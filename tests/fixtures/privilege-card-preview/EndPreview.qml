@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Window
 import "../../../ssh-askpass/plugin" as Plugin
+import "../../../ssh-askpass/plugin/PrivilegeModel.js" as PrivilegeModel
 
 Window {
     id: frame
@@ -23,8 +24,9 @@ Window {
         width: frame.narrow ? 340 : 540
         height: implicitHeight
         payload: ({
-            capability: {version: 1, completeContext: true, requestCleanup: true,
-                combinedApproval: true, boundInvocation: true},
+            capability: {version: 3, completeContext: true, requestCleanup: true,
+                combinedApproval: true, boundInvocation: true, boundReplySocket: true,
+                signedEnvelope: true, ready: true},
             verified: true,
             phase: frame.narrow ? "queue" : "approval",
             requestId: "0123456789abcdef0123456789abcdef",
@@ -48,6 +50,11 @@ Window {
         repeat: true
         running: true
         onTriggered: {
+            if (!PrivilegeModel.validate(card.payload)) {
+                console.error("fixture payload refused");
+                Qt.exit(1);
+                return;
+            }
             if (!card.scrollCommandToEnd()) {
                 console.error("command end is not reachable");
                 Qt.exit(1);

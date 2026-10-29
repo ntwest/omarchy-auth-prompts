@@ -176,8 +176,16 @@ Item {
   // Two card sizes only: a square that frames the key or fingerprint icon, and a wide input card
   // (room for a long passphrase; longer input scrolls). Everything else the card says goes in the
   // message box under it.
+  readonly property var localContext: PolkitModel.localPresentation({message: currentMessage,
+    mode: pinRequested ? "pin" : showSecurityKeyGlyph ? "key" : fingerprintMode ? "fingerprint" :
+      waitingMode ? "waiting" : responseRequired ? "password" : "waiting"})
+  readonly property string localAction: errorFlash || failed ? "Authentication failed" :
+    submitted ? "Checking local authentication" : pinRequested ? "Enter PIN to authorize this local action" :
+    showSecurityKeyGlyph ? "Touch the selected key to authorize this local action" :
+    fingerprintMode ? "Scan your finger to authorize this local action" :
+    responseRequired ? "Enter password to authorize this local action" : "Waiting for local authentication"
   readonly property int cardHeight: fieldHeight + contentMargin * 2
-  readonly property int inputCardWidth: Math.min(Style.space(460), panel.width - Style.gapsOut * 2)
+  readonly property int inputCardWidth: Math.min(Style.space(540), panel.width - Style.gapsOut * 2)
   readonly property int cardWidth: waitingMode ? cardHeight : inputCardWidth
   readonly property var messages: PolkitModel.cardMessages({status: statusText, showStatus: showStatusText,
                                                             note: passwordNote, showNote: showPasswordNote,
@@ -1179,110 +1187,38 @@ Item {
       onClicked: root.refocus()
     }
 
-    BorderSurface {
-      id: card
-      width: root.cardWidth
-      height: root.cardHeight
-      opacity: root.cardShown ? 1 : 0
-      radius: root.cornerRadius
-      anchors.centerIn: parent
-      anchors.horizontalCenterOffset: root.shakeOffset
-      color: root.background
-      borderSpec: root.borderSpec
-      padding: root.contentMargin
-
-      MouseArea { anchors.fill: parent; onClicked: root.refocus() }
-
+    Flickable {
+      id: promptScroll
+      anchors.fill: parent
+      contentWidth: width
+      contentHeight: promptStack.height
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
       Item {
-        id: keyCatcher
-        anchors.fill: parent
-        focus: true
+        id: promptStack
+        width: promptScroll.width
+        height: Math.max(promptScroll.height, root.cardHeight + contextCard.height + Style.space(8) + contextHeading.height + Style.space(10) + Style.space(32))
+        BorderSurface {
+          id: card
+          width: root.cardWidth
+          height: root.cardHeight
+          opacity: root.cardShown ? 1 : 0
+          radius: root.cornerRadius
+          anchors.centerIn: parent
+          anchors.horizontalCenterOffset: root.shakeOffset
+          anchors.verticalCenterOffset: (contextCard.height + Style.space(8) + contextHeading.height + Style.space(10)) / 2
+          color: root.background
+          borderSpec: root.borderSpec
+          padding: root.contentMargin
 
-        Keys.priority: Keys.BeforeItem
-        Keys.onPressed: function(event) {
-          if (root.inputGuard) {
-            event.accepted = true
-            return
-          }
-          if (event.key === Qt.Key_Escape) {
-            root.cancelRequest()
-            event.accepted = true
-          } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-            if (root.responseRequired) root.submitResponse()
-            event.accepted = true
-          }
-        }
-      }
+          MouseArea { anchors.fill: parent; onClicked: root.refocus() }
 
-      // Fingerprint mode shows just the sensor icon, centered and alone \u2014 no
-      // padlock, no field, no prompt text.
-      OpticalGlyph {
-        id: waitingGlyph
-        anchors.centerIn: parent
-        width: Math.round(root.fieldHeight * 0.7)
-        height: width
-        // Bright in key mode; dimmed while a plugged-in key is busy or slow to be reached.
-        visible: root.fingerprintMode || root.securityKeyMode || root.securityKeyWaitingGlyph
-        // The configured security key glyph, or nf-md-fingerprint.
-        text: (root.showSecurityKeyGlyph || root.securityKeyWaitingGlyph) ? root.securityKeyGlyph : "\udb80\ude37"
-
-        // Pulse the icon to echo the key's own blinking, so with several keys
-        // plugged in the eye goes to the one that is flashing.
-        SequentialAnimation {
-          running: root.blinkSecurityKeyIcon
-          loops: Animation.Infinite
-          onRunningChanged: if (!running) waitingGlyph.opacity = 1
-          NumberAnimation { target: waitingGlyph; property: "opacity"; to: 0.25; duration: 450; easing.type: Easing.InOutSine }
-          NumberAnimation { target: waitingGlyph; property: "opacity"; to: 1; duration: 450; easing.type: Easing.InOutSine }
-        }
-        fontFamily: root.fontFamily
-        fontSize: Math.round(root.fieldHeight * 0.7)
-        color: root.errorFlash ? Color.polkit.textError : (root.securityKeyWaitingGlyph ? Util.alpha(root.accent, 0.4) : root.accent)
-      }
-
-      Row {
-        id: cardRow
-        visible: !root.waitingMode
-        anchors.fill: parent
-        anchors.topMargin: card.contentTopInset
-        anchors.rightMargin: card.contentRightInset
-        anchors.bottomMargin: card.contentBottomInset
-        anchors.leftMargin: card.contentLeftInset
-        spacing: Style.space(14)
-
-        Text {
-          // A key for the security key PIN, the padlock for the account password.
-          text: root.pinRequested ? root.securityKeyGlyph : "\uf023"
-          color: root.errorFlash ? Color.polkit.textError : root.accent
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.iconLarge
-          width: Style.space(26)
-          height: root.fieldHeight
-          horizontalAlignment: Text.AlignHCenter
-          verticalAlignment: Text.AlignVCenter
-        }
-
-        Item {
-          width: parent.width - Style.space(40)
-          height: root.fieldHeight
-
-          TextInput {
-            id: passwordInput
+          Item {
+            id: keyCatcher
             anchors.fill: parent
-            verticalAlignment: TextInput.AlignVCenter
-            activeFocusOnPress: true
-            clip: true
-            selectionColor: Util.alpha(root.accent, 0.45)
-            selectedTextColor: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.iconLarge
-            echoMode: root.responseVisible ? TextInput.Normal : TextInput.Password
-            passwordCharacter: "\u2022"
-            color: root.errorFlash ? Color.polkit.textError : root.foreground
-            cursorVisible: activeFocus && !root.submitted && !root.errorFlash
-            readOnly: root.submitted || root.errorFlash || root.inputGuard
-            enabled: root.dialogVisible
-            onAccepted: root.submitResponse()
+            focus: true
+
+            Keys.priority: Keys.BeforeItem
             Keys.onPressed: function(event) {
               if (root.inputGuard) {
                 event.accepted = true
@@ -1291,127 +1227,255 @@ Item {
               if (event.key === Qt.Key_Escape) {
                 root.cancelRequest()
                 event.accepted = true
+              } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                if (root.responseRequired) root.submitResponse()
+                event.accepted = true
               }
             }
           }
 
-          Text {
-            textFormat: Text.PlainText
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            text: root.errorFlash ? "Wrong" : (root.submitted ? "Checking..." : (root.pinRequested ? "Security key PIN" : "Enter password"))
-            color: root.errorFlash ? Color.polkit.textError : root.foreground
-            opacity: root.errorFlash ? 1 : 0.36
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.iconLarge
-            elide: Text.ElideRight
-            visible: passwordInput.text.length === 0
+          // Fingerprint mode shows just the sensor icon, centered and alone \u2014 no
+          // padlock, no field, no prompt text.
+          OpticalGlyph {
+            id: waitingGlyph
+            anchors.centerIn: parent
+            width: Math.round(root.fieldHeight * 0.7)
+            height: width
+            // Bright in key mode; dimmed while a plugged-in key is busy or slow to be reached.
+            visible: root.fingerprintMode || root.securityKeyMode || root.securityKeyWaitingGlyph
+            // The configured security key glyph, or nf-md-fingerprint.
+            text: (root.showSecurityKeyGlyph || root.securityKeyWaitingGlyph) ? root.securityKeyGlyph : "\udb80\ude37"
+
+            // Pulse the icon to echo the key's own blinking, so with several keys
+            // plugged in the eye goes to the one that is flashing.
+            SequentialAnimation {
+              running: root.blinkSecurityKeyIcon
+              loops: Animation.Infinite
+              onRunningChanged: if (!running) waitingGlyph.opacity = 1
+              NumberAnimation { target: waitingGlyph; property: "opacity"; to: 0.25; duration: 450; easing.type: Easing.InOutSine }
+              NumberAnimation { target: waitingGlyph; property: "opacity"; to: 1; duration: 450; easing.type: Easing.InOutSine }
+            }
+            fontFamily: root.fontFamily
+            fontSize: Math.round(root.fieldHeight * 0.7)
+            color: root.errorFlash ? Color.polkit.textError : (root.securityKeyWaitingGlyph ? Util.alpha(root.accent, 0.4) : root.accent)
           }
 
-          Rectangle {
-            width: Math.max(1, Style.space(2))
-            height: Style.space(24)
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-            color: root.errorFlash ? Color.polkit.textError : root.foreground
-            visible: passwordInput.visible && passwordInput.activeFocus && passwordInput.text.length === 0 && !root.submitted && !root.errorFlash
-          }
-
-          MouseArea {
+          Row {
+            id: cardRow
+            visible: !root.waitingMode
             anchors.fill: parent
-            acceptedButtons: Qt.LeftButton
-            enabled: passwordInput.visible
-            onClicked: passwordInput.forceActiveFocus()
+            anchors.topMargin: card.contentTopInset
+            anchors.rightMargin: card.contentRightInset
+            anchors.bottomMargin: card.contentBottomInset
+            anchors.leftMargin: card.contentLeftInset
+            spacing: Style.space(14)
+
+            Text {
+              // A key for the security key PIN, the padlock for the account password.
+              text: root.pinRequested ? root.securityKeyGlyph : "\uf023"
+              color: root.errorFlash ? Color.polkit.textError : root.accent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.iconLarge
+              width: Style.space(26)
+              height: root.fieldHeight
+              horizontalAlignment: Text.AlignHCenter
+              verticalAlignment: Text.AlignVCenter
+            }
+
+            Item {
+              width: parent.width - Style.space(40)
+              height: root.fieldHeight
+
+              TextInput {
+                id: passwordInput
+                anchors.fill: parent
+                verticalAlignment: TextInput.AlignVCenter
+                activeFocusOnPress: true
+                clip: true
+                selectionColor: Util.alpha(root.accent, 0.45)
+                selectedTextColor: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.iconLarge
+                echoMode: root.responseVisible ? TextInput.Normal : TextInput.Password
+                passwordCharacter: "\u2022"
+                color: root.errorFlash ? Color.polkit.textError : root.foreground
+                cursorVisible: activeFocus && !root.submitted && !root.errorFlash
+                readOnly: root.submitted || root.errorFlash || root.inputGuard
+                enabled: root.dialogVisible
+                onAccepted: root.submitResponse()
+                Keys.onPressed: function(event) {
+                  if (root.inputGuard) {
+                    event.accepted = true
+                    return
+                  }
+                  if (event.key === Qt.Key_Escape) {
+                    root.cancelRequest()
+                    event.accepted = true
+                  }
+                }
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.errorFlash ? "Wrong" : (root.submitted ? "Checking..." : (root.pinRequested ? "Security key PIN" : "Enter password"))
+                color: root.errorFlash ? Color.polkit.textError : root.foreground
+                opacity: root.errorFlash ? 1 : 0.36
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.iconLarge
+                elide: Text.ElideRight
+                visible: passwordInput.text.length === 0
+              }
+
+              Rectangle {
+                width: Math.max(1, Style.space(2))
+                height: Style.space(24)
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                color: root.errorFlash ? Color.polkit.textError : root.foreground
+                visible: passwordInput.visible && passwordInput.activeFocus && passwordInput.text.length === 0 && !root.submitted && !root.errorFlash
+              }
+
+              MouseArea {
+                anchors.fill: parent
+                acceptedButtons: Qt.LeftButton
+                enabled: passwordInput.visible
+                onClicked: passwordInput.forceActiveFocus()
+              }
+            }
           }
         }
-      }
-    }
 
-    // Messages under the card, on their own background: status, notes, the cancelled-request text.
-    Rectangle {
-      visible: root.messages.length > 0
-      opacity: card.opacity
-      width: root.inputCardWidth
-      height: messageColumn.implicitHeight + Style.space(10) * 2
-      anchors.horizontalCenter: card.horizontalCenter
-      anchors.top: card.bottom
-      anchors.topMargin: Style.space(8)
-      radius: root.cornerRadius
-      color: root.background
+        Rectangle {
+          id: contextCard
+          width: root.inputCardWidth
+          height: Math.min(contextColumn.implicitHeight + Style.space(20),
+                           Math.max(Style.space(120), panel.height - root.cardHeight - Style.space(96)))
+          anchors.horizontalCenter: card.horizontalCenter
+          anchors.bottom: card.top
+          anchors.bottomMargin: Style.space(8)
+          color: root.background
+          radius: root.cornerRadius
+          border.color: root.accent
+          border.width: Math.max(1, Style.space(1))
+          Flickable {
+            anchors.fill: parent
+            anchors.margins: Style.space(10)
+            contentWidth: width
+            contentHeight: contextColumn.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            Column {
+              id: contextColumn
+              width: parent.width
+              spacing: Style.space(7)
+              Repeater {
+                model: [root.localContext.machine, root.localContext.account, root.localContext.actionLabel]
+                delegate: Text {
+                  required property string modelData
+                  width: contextColumn.width
+                  textFormat: Text.PlainText
+                  text: modelData
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                }
+              }
+              Rectangle {
+                width: parent.width
+                height: Math.min(Style.space(160), actionText.implicitHeight) + Style.space(16)
+                color: root.background
+                radius: root.cornerRadius
+                border.color: root.accent
+                border.width: Math.max(1, Style.space(1))
+                Flickable {
+                  anchors.fill: parent
+                  anchors.margins: Style.space(8)
+                  contentWidth: width
+                  contentHeight: actionText.implicitHeight
+                  clip: true
+                  boundsBehavior: Flickable.StopAtBounds
+                  Text {
+                    id: actionText
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: root.localContext.action
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                  }
+                }
+              }
+              Repeater {
+                model: [{text: root.localContext.method, level: "context"}, {text: root.localAction, level: "context"}].concat(root.messages)
+                delegate: Text {
+                  required property var modelData
+                  width: contextColumn.width
+                  textFormat: Text.PlainText
+                  text: modelData.text
+                  color: modelData.level === "error" || modelData.level === "warn" ? Color.polkit.textError : root.foreground
+                  opacity: modelData.level === "muted" ? 0.66 : 1
+                  font.bold: modelData.level === "error"
+                  font.family: root.fontFamily
+                  font.pixelSize: modelData.level === "context" ? Style.font.bodySmall : Style.font.body
+                  wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                }
+              }
+            }
+          }
+        }
 
-      Column {
-        id: messageColumn
-        anchors.fill: parent
-        anchors.margins: Style.space(10)
-        spacing: Style.space(4)
-
-        Repeater {
-          model: root.messages
-          delegate: Text {
-            required property var modelData
-            width: messageColumn.width
+        Rectangle {
+          id: contextHeading
+          width: root.inputCardWidth
+          height: Math.max(Style.space(28), justificationText.implicitHeight + Style.space(8))
+          anchors.horizontalCenter: card.horizontalCenter
+          anchors.bottom: contextCard.top
+          anchors.bottomMargin: Style.space(10)
+          radius: root.cornerRadius
+          color: root.labelReversed ? root.accent : root.background
+          Text {
+            id: justificationText
             textFormat: Text.PlainText
-            text: modelData.text
+            width: parent.width - Style.space(24)
+            anchors.centerIn: parent
+            text: root.localContext.heading
+            color: root.labelReversed ? root.reversedLabelText : root.foreground
+            font.bold: true
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-            color: modelData.level === "error" || modelData.level === "warn" ? Color.polkit.textError : root.foreground
-            opacity: modelData.level === "muted" ? 0.66 : 1
-            font.bold: modelData.level === "error"
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
           }
         }
-      }
-    }
 
-    Rectangle {
-      width: Math.min(justificationText.implicitWidth + Style.space(24), panel.width - Style.gapsOut * 2)
-      height: Style.space(28)
-      anchors.horizontalCenter: card.horizontalCenter
-      anchors.bottom: card.top
-      anchors.bottomMargin: Style.space(10)
-      radius: root.cornerRadius
-      color: root.labelReversed ? root.accent : root.background
+        // A preview is marked on screen, so it can never pass for a real request.
+        Rectangle {
+          visible: root.previewing && root.previewOpts.tag
+          width: previewTagText.implicitWidth + Style.space(8) * 2
+          height: previewTagText.implicitHeight + Style.space(3) * 2
+          anchors.right: card.right
+          anchors.top: card.top
+          anchors.margins: Style.space(4)
+          radius: Style.space(3)
+          color: root.foreground
+          opacity: 0.85
 
-      Text {
-        id: justificationText
-        textFormat: Text.PlainText
-        anchors.fill: parent
-        anchors.leftMargin: Style.space(12)
-        anchors.rightMargin: Style.space(12)
-        text: root.authorizationLabel(root.currentMessage)
-        color: root.labelReversed ? root.reversedLabelText : root.foreground
-        font.bold: root.labelReversed
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-        horizontalAlignment: Text.AlignHCenter
-        verticalAlignment: Text.AlignVCenter
-        elide: Text.ElideMiddle
-      }
-    }
-
-    // A preview is marked on screen, so it can never pass for a real request.
-    Rectangle {
-      visible: root.previewing && root.previewOpts.tag
-      width: previewTagText.implicitWidth + Style.space(8) * 2
-      height: previewTagText.implicitHeight + Style.space(3) * 2
-      anchors.right: card.right
-      anchors.top: card.top
-      anchors.margins: Style.space(4)
-      radius: Style.space(3)
-      color: root.foreground
-      opacity: 0.85
-
-      Text {
-        id: previewTagText
-        anchors.centerIn: parent
-        textFormat: Text.PlainText
-        text: "PREVIEW"
-        color: root.background
-        font.bold: true
-        font.family: root.fontFamily
-        font.pixelSize: Math.round(Style.font.bodySmall * 0.75)
+          Text {
+            id: previewTagText
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: "PREVIEW"
+            color: root.background
+            font.bold: true
+            font.family: root.fontFamily
+            font.pixelSize: Math.round(Style.font.bodySmall * 0.75)
+          }
+        }
       }
     }
   }

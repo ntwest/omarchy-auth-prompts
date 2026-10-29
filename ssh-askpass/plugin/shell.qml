@@ -118,6 +118,9 @@ Item {
   readonly property string securityKeyGlyph: glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
   // Always shown (unlike polkit's optional hint): say what the touch is for.
   readonly property string touchHint: AskpassModel.keyHint(waiting, keyCount, bio)
+  readonly property string sshAction: waiting ? "Waiting for SSH login" : touchMode ? touchHint :
+    mode === "confirm" ? "Press Enter to approve SSH" : mode === "approve-pin" ? "Enter PIN and approve SSH" :
+    mode === "pin" ? "Enter PIN to log in" : "Answer to log in"
   // Keep the action control below the complete route and approval context, like the remote
   // privilege card. The control still uses the polkit-sized key square or a wide input field.
   readonly property int cardHeight: fieldHeight + contentMargin * 2
@@ -132,16 +135,12 @@ Item {
   readonly property var messages: AskpassModel.cardMessages({keyView: keyView, hint: touchHint,
                                                               finger: fingerNoteShown ? fingerInfo : null,
                                                               pin: pinNoteShown ? pinInfo : null,
-                                                              detail: promptDetail, queue: queueText, seatDetails: seatDetails, requestingMachine: requestingMachine})
-  readonly property var displayMessages: {
-    var rows = messages.slice()
-    if (seatDetails && rows.length >= 4 && rows[0].level === "route" &&
-        String(rows[2].text).startsWith("Submitted description: ")) {
-      var seatRow = rows.splice(1, 1)[0]
-      rows.splice(2, 0, seatRow)
-    }
-    return rows
-  }
+                                                              detail: promptDetail, action: sshAction, queue: queueText, seatDetails: seatDetails, requestingMachine: requestingMachine})
+  readonly property var displayMessages: messages
+  readonly property var diagnostics: AskpassModel.diagnosticMessages({seatDetails: seatDetails})
+  property bool diagnosticsExpanded: false
+  onRequestKeyChanged: diagnosticsExpanded = false
+
 
   function glyphFromSetting(value, fallback) {
     var s = String(value || "").trim()
@@ -399,280 +398,358 @@ Item {
       onClicked: root.refocus()
     }
 
-    BorderSurface {
-      id: card
-      width: root.cardWidth
-      height: root.cardHeight
-      radius: root.cornerRadius
-      anchors.centerIn: parent
-      anchors.verticalCenterOffset: (Style.space(38) + (root.rootLogin ? Style.space(38) : 0) +
-                                     (contextCard.visible ? contextCard.height + Style.space(8) : 0)) / 2
-      color: root.background
-      borderSpec: root.borderSpec
-      padding: root.contentMargin
-
-      MouseArea { anchors.fill: parent; onClicked: root.refocus() }
-
+    Flickable {
+      id: promptScroll
+      anchors.fill: parent
+      contentWidth: width
+      contentHeight: promptStack.height
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
       Item {
-        id: keyCatcher
-        anchors.fill: parent
-        focus: true
-        Keys.priority: Keys.BeforeItem
-        Keys.onPressed: function(event) {
-          if (event.key === Qt.Key_Escape) {
-            root.dismiss()
-            event.accepted = true
-          } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-            root.submitResponse()
-            event.accepted = true
-          }
-        }
-      }
+        id: promptStack
+        width: promptScroll.width
+        height: Math.max(promptScroll.height, root.cardHeight + contextHeading.height + Style.space(10) + (root.rootLogin ? rootWarningBox.height + Style.space(10) : 0) + (contextCard.visible ? contextCard.height + Style.space(8) : 0) + (diagnosticsCard.visible ? diagnosticsCard.height + Style.space(8) : 0) + Style.space(32))
+        BorderSurface {
+          id: card
+          width: root.cardWidth
+          height: root.cardHeight
+          radius: root.cornerRadius
+          anchors.centerIn: parent
+          anchors.verticalCenterOffset: (contextHeading.height + Style.space(10) +
+                                         (root.rootLogin ? rootWarningBox.height + Style.space(10) : 0) +
+                                         (contextCard.visible ? contextCard.height + Style.space(8) : 0) -
+                                         (diagnosticsCard.visible ? diagnosticsCard.height + Style.space(8) : 0)) / 2
+          color: root.background
+          borderSpec: root.borderSpec
+          padding: root.contentMargin
 
-      // Touch mode: the key alone, pulsing, as in the polkit dialog.
-      OpticalGlyph {
-        id: waitingGlyph
-        anchors.centerIn: parent
-        width: Math.round(root.fieldHeight * 0.7)
-        height: width
-        visible: root.keyView
-        text: root.securityKeyGlyph
-        fontFamily: root.fontFamily
-        fontSize: Math.round(root.fieldHeight * 0.7)
-        color: root.waiting ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.4) : root.accent
+          MouseArea { anchors.fill: parent; onClicked: root.refocus() }
 
-        SequentialAnimation {
-          running: root.touchMode && root.opened && root.blinkKey
-          loops: Animation.Infinite
-          onRunningChanged: if (!running) waitingGlyph.opacity = 1
-          NumberAnimation { target: waitingGlyph; property: "opacity"; to: 0.25; duration: 450; easing.type: Easing.InOutSine }
-          NumberAnimation { target: waitingGlyph; property: "opacity"; to: 1; duration: 450; easing.type: Easing.InOutSine }
-        }
-      }
-
-      Row {
-        visible: !root.keyView
-        anchors.fill: parent
-        anchors.topMargin: card.contentTopInset
-        anchors.rightMargin: card.contentRightInset
-        anchors.bottomMargin: card.contentBottomInset
-        anchors.leftMargin: card.contentLeftInset
-        spacing: Style.space(14)
-
-        Text {
-          // The key for a security key PIN, the padlock for anything else ssh asks.
-          textFormat: Text.PlainText
-          text: root.mode === "pin" ? root.securityKeyGlyph : ""
-          color: root.accent
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.iconLarge
-          width: Style.space(26)
-          height: root.fieldHeight
-          horizontalAlignment: Text.AlignHCenter
-          verticalAlignment: Text.AlignVCenter
-        }
-
-        Item {
-          width: parent.width - Style.space(40)
-          height: root.fieldHeight
-
-          TextInput {
-            id: answerInput
+          Item {
+            id: keyCatcher
             anchors.fill: parent
-            verticalAlignment: TextInput.AlignVCenter
-            activeFocusOnPress: true
-            clip: true
-            selectionColor: Util.alpha(root.accent, 0.45)
-            selectedTextColor: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.iconLarge
-            echoMode: root.clearText ? TextInput.Normal : TextInput.Password
-            passwordCharacter: "•"
-            color: root.foreground
-            cursorVisible: activeFocus && !root.submitted
-            readOnly: root.submitted || root.preview || root.mode === "confirm"
-            enabled: root.opened
-            onAccepted: root.submitResponse()
+            focus: true
+            Keys.priority: Keys.BeforeItem
             Keys.onPressed: function(event) {
               if (event.key === Qt.Key_Escape) {
                 root.dismiss()
+                event.accepted = true
+              } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                root.submitResponse()
                 event.accepted = true
               }
             }
           }
 
-          Text {
-            textFormat: Text.PlainText
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            text: root.placeholder
-            color: root.foreground
-            opacity: 0.36
-            font.family: root.fontFamily
-            font.pixelSize: root.mode === "pin" ? Style.font.iconLarge : Style.font.body
-            elide: Text.ElideRight
-            visible: answerInput.text.length === 0
+          // Touch mode: the key alone, pulsing, as in the polkit dialog.
+          OpticalGlyph {
+            id: waitingGlyph
+            anchors.centerIn: parent
+            width: Math.round(root.fieldHeight * 0.7)
+            height: width
+            visible: root.keyView
+            text: root.securityKeyGlyph
+            fontFamily: root.fontFamily
+            fontSize: Math.round(root.fieldHeight * 0.7)
+            color: root.waiting ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.4) : root.accent
+
+            SequentialAnimation {
+              running: root.touchMode && root.opened && root.blinkKey
+              loops: Animation.Infinite
+              onRunningChanged: if (!running) waitingGlyph.opacity = 1
+              NumberAnimation { target: waitingGlyph; property: "opacity"; to: 0.25; duration: 450; easing.type: Easing.InOutSine }
+              NumberAnimation { target: waitingGlyph; property: "opacity"; to: 1; duration: 450; easing.type: Easing.InOutSine }
+            }
           }
 
-          Rectangle {
-            width: Math.max(1, Style.space(2))
-            height: Style.space(24)
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-            color: root.foreground
-            visible: answerInput.activeFocus && answerInput.text.length === 0 && !root.submitted
-          }
-
-          MouseArea {
+          Row {
+            visible: !root.keyView
             anchors.fill: parent
-            acceptedButtons: Qt.LeftButton
-            onClicked: answerInput.forceActiveFocus()
-          }
-        }
-      }
-    }
+            anchors.topMargin: card.contentTopInset
+            anchors.rightMargin: card.contentRightInset
+            anchors.bottomMargin: card.contentBottomInset
+            anchors.leftMargin: card.contentLeftInset
+            spacing: Style.space(14)
 
-    Rectangle {
-      width: Math.min(labelTextItem.implicitWidth + Style.space(24), panel.width - Style.gapsOut * 2)
-      height: Style.space(28)
-      anchors.horizontalCenter: card.horizontalCenter
-      anchors.bottom: root.rootLogin ? rootWarningBox.top : contextCard.visible ? contextCard.top : card.top
-      anchors.bottomMargin: Style.space(root.rootLogin ? 6 : 10)
-      radius: root.cornerRadius
-      // Reversed, like the root warning: the dialog's accent as the fill.
-      color: root.labelReversed ? root.accent : root.background
+            Text {
+              // The key for a security key PIN, the padlock for anything else ssh asks.
+              textFormat: Text.PlainText
+              text: root.mode === "pin" ? root.securityKeyGlyph : ""
+              color: root.accent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.iconLarge
+              width: Style.space(26)
+              height: root.fieldHeight
+              horizontalAlignment: Text.AlignHCenter
+              verticalAlignment: Text.AlignVCenter
+            }
 
-      Text {
-        id: labelTextItem
-        textFormat: Text.PlainText
-        anchors.fill: parent
-        anchors.leftMargin: Style.space(12)
-        anchors.rightMargin: Style.space(12)
-        text: root.labelText()
-        // Choose dark or light text by measured contrast with the accent fill.
-        color: root.labelReversed ? root.accentTextColor(root.accent) : root.accent
-        font.bold: root.labelReversed
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-        horizontalAlignment: Text.AlignHCenter
-        verticalAlignment: Text.AlignVCenter
-        elide: Text.ElideMiddle
-      }
-    }
+            Item {
+              width: parent.width - Style.space(40)
+              height: root.fieldHeight
 
-    // The complete verified context precedes the action control. This mirrors the remote root
-    // card's heading, route, submitted description, seat, expiry, state, then input order.
-    Rectangle {
-      id: contextCard
-      visible: root.displayMessages.length > 0
-      width: root.inputCardWidth
-      height: Math.min(messageColumn.implicitHeight + Style.space(10) * 2,
-                       Math.max(Style.space(120), panel.height - root.cardHeight - Style.space(root.rootLogin ? 110 : 76)))
-      anchors.horizontalCenter: card.horizontalCenter
-      anchors.bottom: card.top
-      anchors.bottomMargin: Style.space(8)
-      radius: root.cornerRadius
-      color: root.background
-      border.color: root.accent
-      border.width: Math.max(1, Style.space(1))
-
-      Flickable {
-        anchors.fill: parent
-        anchors.margins: Style.space(10)
-        clip: true
-        contentWidth: width
-        contentHeight: messageColumn.implicitHeight
-        boundsBehavior: Flickable.StopAtBounds
-
-        Column {
-          id: messageColumn
-          width: parent.width
-          spacing: Style.space(7)
-
-          Repeater {
-            model: root.displayMessages
-            delegate: Rectangle {
-              required property var modelData
-              readonly property bool description: String(modelData.text).startsWith("Submitted description: ")
-              width: messageColumn.width
-              height: messageText.implicitHeight + (description ? Style.space(16) : 0)
-              radius: description ? root.cornerRadius : 0
-              color: root.background
-              border.color: description ? root.accent : "transparent"
-              border.width: description ? Math.max(1, Style.space(1)) : 0
+              TextInput {
+                id: answerInput
+                anchors.fill: parent
+                verticalAlignment: TextInput.AlignVCenter
+                activeFocusOnPress: true
+                clip: true
+                selectionColor: Util.alpha(root.accent, 0.45)
+                selectedTextColor: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.iconLarge
+                echoMode: root.clearText ? TextInput.Normal : TextInput.Password
+                passwordCharacter: "•"
+                color: root.foreground
+                cursorVisible: activeFocus && !root.submitted
+                readOnly: root.submitted || root.preview || root.mode === "confirm"
+                enabled: root.opened
+                onAccepted: root.submitResponse()
+                Keys.onPressed: function(event) {
+                  if (event.key === Qt.Key_Escape) {
+                    root.dismiss()
+                    event.accepted = true
+                  }
+                }
+              }
 
               Text {
-                id: messageText
-                width: parent.width - (parent.description ? Style.space(16) : 0)
-                anchors.centerIn: parent
                 textFormat: Text.PlainText
-                text: modelData.text
-                horizontalAlignment: ["text", "route", "metadata"].indexOf(modelData.level) !== -1 ? Text.AlignLeft : Text.AlignHCenter
-                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                color: modelData.level === "error" || modelData.level === "warn" ? Color.polkit.textError : root.foreground
-                opacity: modelData.level === "muted" || modelData.level === "metadata" ? 0.66 : 1
-                font.bold: modelData.level === "error" || modelData.level === "route"
-                font.family: parent.description ? "monospace" : root.fontFamily
-                font.pixelSize: modelData.level === "text" || modelData.level === "metadata" ? Style.font.bodySmall : Style.font.body
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.placeholder
+                color: root.foreground
+                opacity: 0.36
+                font.family: root.fontFamily
+                font.pixelSize: root.mode === "pin" ? Style.font.iconLarge : Style.font.body
+                elide: Text.ElideRight
+                visible: answerInput.text.length === 0
+              }
+
+              Rectangle {
+                width: Math.max(1, Style.space(2))
+                height: Style.space(24)
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                color: root.foreground
+                visible: answerInput.activeFocus && answerInput.text.length === 0 && !root.submitted
+              }
+
+              MouseArea {
+                anchors.fill: parent
+                acceptedButtons: Qt.LeftButton
+                onClicked: answerInput.forceActiveFocus()
               }
             }
           }
         }
-      }
-    }
 
-    // Between the "Authorize SSH" heading and the verified context.
-    Rectangle {
-      id: rootWarningBox
-      visible: root.rootLogin
-      width: Math.min(rootWarning.implicitWidth + Style.space(24), panel.width - Style.gapsOut * 2)
-      height: Style.space(28)
-      anchors.horizontalCenter: card.horizontalCenter
-      anchors.bottom: contextCard.visible ? contextCard.top : card.top
-      anchors.bottomMargin: Style.space(10)
-      radius: root.cornerRadius
-      // Solid red with white text (about 6.5:1 contrast): red text on the dark card was hard to
-      // read. Override with [ssh-askpass] root-warning / root-warning-text in shell.toml.
-      color: Color.pick("ssh-askpass.root-warning", "#b91c1c")
+        Rectangle {
+          id: contextHeading
+          width: Math.min(labelTextItem.implicitWidth + Style.space(24), panel.width - Style.gapsOut * 2)
+          height: Math.max(Style.space(28), labelTextItem.implicitHeight + Style.space(8))
+          anchors.horizontalCenter: card.horizontalCenter
+          anchors.bottom: root.rootLogin ? rootWarningBox.top : contextCard.visible ? contextCard.top : card.top
+          anchors.bottomMargin: Style.space(root.rootLogin ? 6 : 10)
+          radius: root.cornerRadius
+          // Reversed, like the root warning: the dialog's accent as the fill.
+          color: root.labelReversed ? root.accent : root.background
 
-      Text {
-        id: rootWarning
-        textFormat: Text.PlainText
-        anchors.fill: parent
-        anchors.leftMargin: Style.space(12)
-        anchors.rightMargin: Style.space(12)
-        text: root.verified ? "!! SSH ROOT ACCESS REQUESTED !!" : "!! UNVERIFIED SSH PROMPT !!"
-        color: Color.pick("ssh-askpass.root-warning-text", "#ffffff")
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body
-        font.bold: true
-        horizontalAlignment: Text.AlignHCenter
-        verticalAlignment: Text.AlignVCenter
-      }
-    }
+          Text {
+            id: labelTextItem
+            textFormat: Text.PlainText
+            anchors.fill: parent
+            anchors.leftMargin: Style.space(12)
+            anchors.rightMargin: Style.space(12)
+            text: root.labelText()
+            // Choose dark or light text by measured contrast with the accent fill.
+            color: root.labelReversed ? root.accentTextColor(root.accent) : root.accent
+            font.bold: root.labelReversed
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+            wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+          }
+        }
 
-    // A preview is marked on screen, so it can never pass for a real prompt.
-    Rectangle {
-      visible: root.preview && root.previewOpts.tag
-      width: previewTagText.implicitWidth + Style.space(8) * 2
-      height: previewTagText.implicitHeight + Style.space(3) * 2
-      anchors.right: card.right
-      anchors.top: card.top
-      anchors.margins: Style.space(4)
-      radius: Style.space(3)
-      color: root.foreground
-      opacity: 0.85
+        // The complete verified context precedes the action control. This mirrors the remote root
+        // card's heading, route, submitted description, seat, expiry, state, then input order.
+        Rectangle {
+          id: contextCard
+          visible: root.displayMessages.length > 0
+          width: root.inputCardWidth
+          height: Math.min(messageColumn.implicitHeight + Style.space(10) * 2,
+                           Math.max(Style.space(120), panel.height - root.cardHeight - Style.space(root.rootLogin ? 110 : 76)))
+          anchors.horizontalCenter: card.horizontalCenter
+          anchors.bottom: card.top
+          anchors.bottomMargin: Style.space(8)
+          radius: root.cornerRadius
+          color: root.background
+          border.color: root.accent
+          border.width: Math.max(1, Style.space(1))
 
-      Text {
-        id: previewTagText
-        anchors.centerIn: parent
-        textFormat: Text.PlainText
-        text: "PREVIEW"
-        color: root.background
-        font.bold: true
-        font.family: root.fontFamily
-        font.pixelSize: Math.round(Style.font.bodySmall * 0.75)
+          Flickable {
+            anchors.fill: parent
+            anchors.margins: Style.space(10)
+            clip: true
+            contentWidth: width
+            contentHeight: messageColumn.implicitHeight
+            boundsBehavior: Flickable.StopAtBounds
+
+            Column {
+              id: messageColumn
+              width: parent.width
+              spacing: Style.space(7)
+
+              Repeater {
+                model: root.displayMessages
+                delegate: Rectangle {
+                  required property var modelData
+                  readonly property bool description: modelData.level === "description"
+                  width: messageColumn.width
+                  height: (description ? Math.min(Style.space(160), messageText.implicitHeight) : messageText.implicitHeight) + (description ? Style.space(16) : 0)
+                  radius: description ? root.cornerRadius : 0
+                  color: root.background
+                  border.color: description ? root.accent : "transparent"
+                  border.width: description ? Math.max(1, Style.space(1)) : 0
+
+                  Flickable {
+                    anchors.fill: parent
+                    anchors.margins: parent.description ? Style.space(8) : 0
+                    contentWidth: width
+                    contentHeight: messageText.implicitHeight
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                  Text {
+                    id: messageText
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: modelData.text
+                    horizontalAlignment: ["text", "route", "metadata", "description"].indexOf(modelData.level) !== -1 ? Text.AlignLeft : Text.AlignHCenter
+                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                    color: modelData.level === "error" || modelData.level === "warn" ? Color.polkit.textError : root.foreground
+                    opacity: modelData.level === "muted" || modelData.level === "metadata" ? 0.66 : 1
+                    font.bold: modelData.level === "error" || modelData.level === "route"
+                    font.family: modelData.level === "description" ? "monospace" : root.fontFamily
+                    font.pixelSize: ["text", "metadata", "description"].indexOf(modelData.level) !== -1 ? Style.font.bodySmall : Style.font.body
+                  }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+
+        Rectangle {
+          id: diagnosticsCard
+          visible: root.diagnostics.length > 0
+          width: root.inputCardWidth
+          height: diagnosticsColumn.implicitHeight + Style.space(20)
+          anchors.horizontalCenter: card.horizontalCenter
+          anchors.top: card.bottom
+          anchors.topMargin: Style.space(8)
+          color: root.background
+          radius: root.cornerRadius
+          Column {
+            id: diagnosticsColumn
+            width: parent.width - Style.space(20)
+            x: Style.space(10)
+            y: Style.space(10)
+            spacing: Style.space(7)
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: (root.diagnosticsExpanded ? "▾ " : "▸ ") + "Diagnostics"
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              activeFocusOnTab: true
+              Accessible.role: Accessible.Button
+              Accessible.name: "Diagnostics"
+              Accessible.description: root.diagnosticsExpanded ? "Expanded" : "Collapsed"
+              Keys.onPressed: function(event) {
+                if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+                  root.diagnosticsExpanded = !root.diagnosticsExpanded
+                  event.accepted = true
+                } else if (event.key === Qt.Key_Escape) {
+                  root.dismiss()
+                  event.accepted = true
+                }
+              }
+              MouseArea { anchors.fill: parent; onClicked: root.diagnosticsExpanded = !root.diagnosticsExpanded }
+            }
+            Repeater {
+              model: root.diagnosticsExpanded ? root.diagnostics : []
+              delegate: Text {
+                required property var modelData
+                width: diagnosticsColumn.width
+                textFormat: Text.PlainText
+                text: modelData.text
+                color: root.foreground
+                font.family: "monospace"
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WrapAnywhere
+              }
+            }
+          }
+        }
+        // Between the "Authorize SSH" heading and the verified context.
+        Rectangle {
+          id: rootWarningBox
+          visible: root.rootLogin
+          width: Math.min(rootWarning.implicitWidth + Style.space(24), panel.width - Style.gapsOut * 2)
+          height: Math.max(Style.space(28), rootWarning.implicitHeight + Style.space(8))
+          anchors.horizontalCenter: card.horizontalCenter
+          anchors.bottom: contextCard.visible ? contextCard.top : card.top
+          anchors.bottomMargin: Style.space(10)
+          radius: root.cornerRadius
+          // Solid red with white text (about 6.5:1 contrast): red text on the dark card was hard to
+          // read. Override with [ssh-askpass] root-warning / root-warning-text in shell.toml.
+          color: Color.pick("ssh-askpass.root-warning", "#b91c1c")
+
+          Text {
+            id: rootWarning
+            textFormat: Text.PlainText
+            anchors.fill: parent
+            anchors.leftMargin: Style.space(12)
+            anchors.rightMargin: Style.space(12)
+            text: root.verified ? "!! SSH ROOT ACCESS REQUESTED !!" : "!! UNVERIFIED SSH PROMPT !!"
+            wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+            color: Color.pick("ssh-askpass.root-warning-text", "#ffffff")
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+            font.bold: true
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+          }
+        }
+
+        // A preview is marked on screen, so it can never pass for a real prompt.
+        Rectangle {
+          visible: root.preview && root.previewOpts.tag
+          width: previewTagText.implicitWidth + Style.space(8) * 2
+          height: previewTagText.implicitHeight + Style.space(3) * 2
+          anchors.right: card.right
+          anchors.top: card.top
+          anchors.margins: Style.space(4)
+          radius: Style.space(3)
+          color: root.foreground
+          opacity: 0.85
+
+          Text {
+            id: previewTagText
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: "PREVIEW"
+            color: root.background
+            font.bold: true
+            font.family: root.fontFamily
+            font.pixelSize: Math.round(Style.font.bodySmall * 0.75)
+          }
+        }
       }
     }
   }

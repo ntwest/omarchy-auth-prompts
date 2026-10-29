@@ -121,8 +121,19 @@ function escapeArgument(argument) {
 function summary(payload) {
   function short(value) { return value.length <= 24 ? value : value.slice(0, 23) + "…" }
   return short(payload.requester) + " → " + short(payload.target) + " · Seat " +
-    short(payload.seat) + " · Key " + payload.keyLabel + " · Request " +
-    payload.requestId.slice(0, 8)
+    short(payload.seat) + " · Key " + payload.keyLabel
+}
+
+function phaseAction(phase) {
+  switch (phase) {
+  case "touch": return "Touch the selected key to approve this root command"
+  case "queue": return "Waiting for the authentication queue"
+  case "wait": return "Waiting for the target result"
+  case "cancelled": return "Request cancelled"
+  case "failed": return "Approval failed"
+  case "retry": return "Enter the PIN again to approve this root command"
+  default: return "Enter PIN and approve this root command"
+  }
 }
 
 function rows(payload) {
@@ -144,6 +155,11 @@ function rows(payload) {
     arguments: argumentsText,
     command: argumentsText.join("\n"),
     summary: summary(payload),
+    action: phaseAction(payload.phase),
+    diagnostics: [
+      {text: "Request: " + payload.requestId, level: "metadata"},
+      {text: "Key fingerprint: " + payload.keyFingerprint, level: "metadata"}
+    ],
     preview: payload.preview
   }
 }

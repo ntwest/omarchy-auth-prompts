@@ -707,3 +707,17 @@ if (typeof module !== "undefined") {
     forgetPin: forgetPin
   })
 }
+
+// The interface supplies a human action message and authentication mode, not an invocation.
+function localPresentation(options) {
+  var o = options || {}
+  var method = "Method: local authentication"
+  if (o.mode === "password") method = "Method: account password"
+  else if (o.mode === "pin" || o.mode === "key") method = "Key: selected by local authentication"
+  else if (o.mode === "fingerprint") method = "Method: fingerprint"
+  return {heading: "Authorize local action", machine: "Machine: This machine",
+    account: "Account: Local administrator", actionLabel: "Requested action",
+    action: String(o.message || ""), method: method}
+}
+
+if (typeof module !== "undefined") module.exports.localPresentation = localPresentation

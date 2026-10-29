@@ -156,7 +156,7 @@ function previewQueue(entries) {
 }
 
 // Reflow the existing context for display only. Ambiguous or older labels stay intact.
-function seatMessages(details) {
+function seatPresentation(details) {
   var text = String(details)
   var marker = " · Submitted description: "
   var at = text.indexOf(marker)
@@ -167,31 +167,33 @@ function seatMessages(details) {
       !/^Job: [0-9a-f]{32}$/.test(fields[3]) ||
       fields[4].indexOf("Expires: ") !== 0 || fields[4].length <= 9 ||
       at + marker.length === text.length)
-    return [{text: text, level: "text"}]
-  return [
+    return {primary: [{text: text, level: "text"}], diagnostics: []}
+  return {primary: [
     {text: fields[0], level: "route"},
+    {text: "Submitted description: " + text.substring(at + marker.length), level: "description"},
     {text: "Approve on " + fields[2].substring(6) + " · " + fields[1], level: "text"},
-    {text: "Submitted description: " + text.substring(at + marker.length), level: "text"},
-    {text: fields[4] + "\n" + fields[3], level: "metadata"}
-  ]
+    {text: fields[4], level: "metadata"}
+  ], diagnostics: [{text: fields[3], level: "metadata"}]}
 }
 
-// What the card says besides its field or icon, in one box under the card (the card itself keeps
-// two fixed sizes, the icon square and the input field): the touch or waiting line on the icon
-// card and a fingerprint key's tries under it, the PIN tries, the prompt's detail (host,
-// fingerprint, key file, a long question), and the queue line. Each: {text, level} with level
-// muted | text | warn | error.
+function diagnosticMessages(o) {
+  return o && o.seatDetails ? seatPresentation(o.seatDetails).diagnostics : []
+}
+
+// Primary context precedes state and next action. The icon square and input keep their sizes.
+// Descriptions have their own bounded viewport; diagnostics never enter these rows.
 function cardMessages(o) {
   o = o || {}
   var out = []
-  if (o.seatDetails) out = seatMessages(o.seatDetails)
+  if (o.seatDetails) out = seatPresentation(o.seatDetails).primary
   else if (o.requestingMachine) out.push({text: "Requesting machine: " + String(o.requestingMachine), level: "text"})
+  if (o.detail) out.push({text: String(o.detail), level: "text"})
   if (o.keyView && o.hint) out.push({text: String(o.hint), level: "muted"})
   if (o.keyView && o.finger && o.finger.level !== "none" && o.finger.text)
     out.push({text: String(o.finger.text), level: o.finger.level})
   if (!o.keyView && o.pin && o.pin.level !== "none" && o.pin.text)
     out.push({text: String(o.pin.text), level: o.pin.level === "critical" ? "error" : o.pin.level})
-  if (!o.keyView && o.detail) out.push({text: String(o.detail), level: "text"})
+  if (o.action) out.push({text: String(o.action), level: "text"})
   if (o.queue) out.push({text: String(o.queue), level: "muted"})
   return out
 }
@@ -229,6 +231,8 @@ if (typeof module !== "undefined" && module.exports) {
     promptDetail: promptDetail,
     afterSubmit: afterSubmit,
     cardMessages: cardMessages,
+    seatPresentation: seatPresentation,
+    diagnosticMessages: diagnosticMessages,
     keyHint: keyHint,
     longestLine: longestLine,
     previewOptions: previewOptions,

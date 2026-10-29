@@ -14,6 +14,7 @@ Item {
     property string lastRequestId: ""
     property string lastPhase: ""
     property bool submitted: false
+    property bool diagnosticsExpanded: false
     readonly property bool pinPhase: details !== null && ["approval", "pin", "retry"].indexOf(details.phase) !== -1
     readonly property bool canApprove: pinPhase && !details.preview && !submitted
     readonly property bool canCancel: details !== null && !details.preview
@@ -83,6 +84,8 @@ Item {
         var current = payload || ({});
         var requestId = String(current.requestId || "");
         var phase = String(current.phase || "");
+        if (requestId !== lastRequestId)
+            diagnosticsExpanded = false;
         if (requestId !== lastRequestId || phase !== lastPhase) {
             pinInput.text = "";
             submitted = false;
@@ -123,7 +126,7 @@ Item {
         Flickable {
             id: cardScroll
             anchors.fill: parent
-            anchors.margins: Commons.Style.spacing.panelPadding
+            anchors.margins: Commons.Style.space(10)
             clip: true
             contentWidth: width
             contentHeight: contentColumn.implicitHeight
@@ -231,17 +234,6 @@ Item {
                 Text {
                     width: parent.width
                     textFormat: Text.PlainText
-                    text: root.details ? "Key fingerprint: " + root.details.keyFingerprint : ""
-                    color: root.foreground
-                    opacity: 0.72
-                    font.family: root.fontFamily
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                }
-
-                Text {
-                    width: parent.width
-                    textFormat: Text.PlainText
                     text: root.details ? root.details.expiry : ""
                     color: root.foreground
                     font.family: root.fontFamily
@@ -252,37 +244,8 @@ Item {
                 Text {
                     width: parent.width
                     textFormat: Text.PlainText
-                    text: root.details ? "Request: " + root.details.requestId : ""
-                    color: root.foreground
-                    opacity: 0.72
-                    font.family: "monospace"
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                }
-
-                Text {
-                    width: parent.width
-                    textFormat: Text.PlainText
-                    text: {
-                        if (!root.details)
-                            return "Missing verified request context";
-                        switch (root.details.phase) {
-                        case "touch":
-                            return "Touch the selected key to approve this root command";
-                        case "queue":
-                            return "Waiting for the authentication queue";
-                        case "wait":
-                            return "Waiting for the target result";
-                        case "cancelled":
-                            return "Request cancelled";
-                        case "failed":
-                            return "Approval failed";
-                        case "retry":
-                            return "Enter the PIN again to approve this root command";
-                        default:
-                            return "Enter PIN and approve this root command";
-                        }
-                    }
+                    text: root.details ? root.details.action : "Missing verified request context"
+                    bottomPadding: Commons.Style.space(1)
                     color: root.foreground
                     font.family: root.fontFamily
                     font.pixelSize: Commons.Style.font.bodySmall
@@ -327,6 +290,41 @@ Item {
                     }
                 }
 
+                Text {
+                    width: parent.width
+                    visible: root.details !== null
+                    textFormat: Text.PlainText
+                    text: (root.diagnosticsExpanded ? "▾ " : "▸ ") + "Diagnostics"
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Commons.Style.font.bodySmall
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.Button
+                    Accessible.name: "Diagnostics"
+                    Accessible.description: root.diagnosticsExpanded ? "Expanded" : "Collapsed"
+                    opacity: activeFocus ? 1 : 0.8
+                    Keys.onPressed: function(event) {
+                        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+                            root.diagnosticsExpanded = !root.diagnosticsExpanded;
+                            event.accepted = true;
+                        }
+                    }
+                    MouseArea { anchors.fill: parent; onClicked: root.diagnosticsExpanded = !root.diagnosticsExpanded }
+                }
+
+                Repeater {
+                    model: root.diagnosticsExpanded && root.details ? root.details.diagnostics : []
+                    delegate: Text {
+                        required property var modelData
+                        width: contentColumn.width
+                        textFormat: Text.PlainText
+                        text: modelData.text
+                        color: root.foreground
+                        font.family: "monospace"
+                        font.pixelSize: Commons.Style.font.bodySmall
+                        wrapMode: Text.WrapAnywhere
+                    }
+                }
                 Text {
                     width: parent.width
                     visible: root.details && root.details.preview

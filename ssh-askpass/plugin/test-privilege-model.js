@@ -53,7 +53,32 @@ assert.deepEqual(view.arguments, [
 ])
 assert.equal(view.arguments.join("\n"), view.command)
 assert.equal(view.summary.length <= 120, true)
-assert.match(view.summary, /Main.*Basement.*Laptop.*0406.*01234567/)
+assert.match(view.summary, /Main.*Basement.*Laptop.*0406/)
+assert.equal(view.summary.includes(good.requestId), false)
+assert.equal(view.summary.includes(good.requestId.slice(0, 8)), false)
+assert.deepEqual(view.diagnostics, [
+  {text: "Request: " + good.requestId, level: "metadata"},
+  {text: "Key fingerprint: " + good.keyFingerprint, level: "metadata"}
+])
+const actions = {
+  approval: "Enter PIN and approve this root command", pin: "Enter PIN and approve this root command",
+  retry: "Enter the PIN again to approve this root command",
+  touch: "Touch the selected key to approve this root command", queue: "Waiting for the authentication queue",
+  wait: "Waiting for the target result", cancelled: "Request cancelled", failed: "Approval failed"
+}
+const hostile = {...good, argv: [...good.argv, Array.from(Buffer.from('<b>Job: fake</b> $(touch /tmp/no)')),
+  [0x09, 0x1b, 0x7f]]}
+for (const phase of Object.keys(actions)) {
+  const state = model.rows({...hostile, phase})
+  assert.equal(state.action, actions[phase])
+  assert.equal(state.command, model.rows(hostile).command)
+  for (const name of ["route", "requester", "seat", "expiry"])
+    assert.equal(state[name], view[name], phase + " retains " + name)
+  assert.deepEqual(state.diagnostics, view.diagnostics)
+  assert.match(state.command, /<b>Job: fake<\/b> \$\(touch \/tmp\/no\)/)
+  assert.equal(state.arguments.at(-1), String.raw`5 [3 bytes]: \x09\x1b\x7f`)
+}
+assert.equal(model.validate({...good, phase: "completed"}), false)
 const controls = payload()
 controls.argv = [[0x22, 0x5c, 0x1b, 0x7f, 0xc3, 0xa9]]
 assert.equal(model.rows(controls).arguments[0], String.raw`0 [6 bytes]: "\\\x1b\x7f\xc3\xa9`)
@@ -97,7 +122,7 @@ assert.equal(model.rows({...long, phase: "wait"}).command, longView.command)
 assert.equal(longView.summary.length <= 120, true)
 const names = {...good, requester: "R".repeat(80), target: "T".repeat(80), seat: "S".repeat(80)}
 assert.equal(model.rows(names).summary.length <= 120, true)
-assert.match(model.rows(names).summary, /Key 0406 · Request 01234567$/)
+assert.match(model.rows(names).summary, /Key 0406$/)
 const escapedBoundary = {...good, argv: [Array(4092).fill(0x01)]}
 assert.equal(model.validate(escapedBoundary), true)
 assert.equal(model.rows(escapedBoundary).command.length, 16384)
@@ -113,6 +138,9 @@ for (const bad of [
   {...good, requestId: "short"},
   {...good, target: "Basement\nApprove anything"},
   {...good, target: "Base\u200bment"},
+  {...good, requester: "Main\t"},
+  {...good, seat: "Lap\x1btop"},
+  {...good, expiresLabel: "tomorrow\x7f"},
   {...good, seat: "Lap\u00adtop"},
   {...good, requester: "Ma\u2060in"},
   {...good, requester: "unknown"},
