@@ -22,6 +22,7 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <pwd.h>
 #include <span>
@@ -41,6 +42,23 @@
 #include <unistd.h>
 
 namespace privilege = omarchy::privilege;
+
+namespace omarchy::privilege {
+
+class BrokerTestAccess final {
+  public:
+    static auto install_route_lease(Broker &broker, RouteLease lease) -> void {
+        const std::scoped_lock guard{broker.mutex_};
+        broker.leases_.insert_or_assign(lease.route.id.value, std::move(lease));
+    }
+
+    static auto remove_route_lease(Broker &broker, const RouteId &route_id) -> void {
+        const std::scoped_lock guard{broker.mutex_};
+        broker.leases_.erase(route_id.value);
+    }
+};
+
+} // namespace omarchy::privilege
 
 using InternalPrepare = privilege::Result<privilege::OwnedJob> (privilege::Broker::*)(
     privilege::KernelPeer &, const privilege::PrepareRequest &,
@@ -1724,13 +1742,83 @@ auto wait_for_child(const int child) -> void {
            check(closed.has_value(), "lease remains explicitly closable after failed launch");
 }
 
+[[nodiscard]] auto interactive_scope_currentness_refuses_reopened_route_key() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    auto peer = child_kernel_peer(1000U);
+    if (!broker.has_value() || !peer.has_value()) {
+        return check(false, "broker and peer for interactive scope currentness");
+    }
+
+    const privilege::RouteId route = route_id(std::byte{0x01});
+    const privilege::ProcessIdentity launcher{
+        .uid = 1000U,
+        .pid = 4'242,
+        .start_identity = 99U,
+    };
+    const privilege::Scope held_scope{
+        .route_id = route,
+        .request_id = {.value = {std::byte{0x91}}},
+        .launcher = launcher,
+        .deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            (std::chrono::steady_clock::now() + std::chrono::seconds{60}).time_since_epoch()),
+    };
+    privilege::BrokerTestAccess::install_route_lease(
+        **broker, {
+                      .route =
+                          {
+                              .id = route,
+                              .profile = {.value = bytes("profile-v1")},
+                              .requester = identity("requester-host"),
+                              .target = identity("target-host"),
+                              .seat = identity("seat-host"),
+                              .selected_key = key("SHA256:fixture-0406"),
+                              .policy_generation = 1U,
+                              .remaining_lifetime = std::chrono::seconds{60},
+                          },
+                      .owner = peer->peer().process(),
+                      .deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60},
+                      .scope = held_scope,
+                  });
+    const auto original_current =
+        (*broker)->interactive_scope_is_current_internal(route, held_scope.request_id, launcher);
+
+    // Root closes the held scope before removing its lease. This fixture models that completed
+    // root-only teardown, then uses the ordinary broker open path for the replacement lease.
+    privilege::BrokerTestAccess::remove_route_lease(**broker, route);
+    const privilege::Request reopen{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route,
+                .requested_lifetime = std::chrono::seconds{60},
+                .selected_key = key("SHA256:fixture-0407"),
+            },
+    };
+    const auto reopened = (*broker)->handle(peer->peer(), reopen);
+    const auto current_after_reopen =
+        (*broker)->interactive_scope_is_current_internal(route, held_scope.request_id, launcher);
+    const auto *const replacement =
+        reopened.has_value() ? std::get_if<privilege::RouteLease>(&*reopened) : nullptr;
+    return check(original_current.has_value(), "held interactive scope starts as current") &&
+           check(replacement != nullptr &&
+                     replacement->route.selected_key.value == key("SHA256:fixture-0407").value,
+                 "ordinary reopen records the replacement selected key") &&
+           check(!current_after_reopen.has_value() &&
+                     current_after_reopen.error() == privilege::Error::denied,
+                 "held interactive acknowledgement refuses the reopened route scope");
+}
+
 [[nodiscard]] auto broker_operations_in_disabled_runtime() -> bool {
     return broker_route_lifecycle_allows_later_enrolled_process() &&
            broker_internal_close_authenticates_before_controller_cleanup() &&
            broker_route_lifecycle_is_fail_closed() &&
            broker_accepts_each_enrolled_key_for_each_route() &&
            broker_reclaims_routes_and_refuses_privileged_operations() &&
-           broker_scope_launch_refuses_without_root_scope_environment();
+           broker_scope_launch_refuses_without_root_scope_environment() &&
+           interactive_scope_currentness_refuses_reopened_route_key();
 }
 
 [[nodiscard]] auto isolated_disabled_runtime_broker_operations() -> bool {

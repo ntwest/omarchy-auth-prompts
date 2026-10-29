@@ -1195,16 +1195,18 @@ class EnabledStatusRuntimeFixture final {
             return false;
         }
     }
-    (void)::poll(nullptr, 0, 1'100);
     const Descriptor ready_client = connect_client(endpoint.path);
     const auto ready_id = request_id(std::byte{0x33});
     return check(ready_client.get() >= 0 &&
                      write_packet(ready_client.get(), status_packet(std::byte{0x33})),
-                 "ready client connects after silent fill") &&
+                 "seventeenth client queues a real request during silent fill") &&
            check((*server)->serve_fair_once(std::chrono::seconds{1}).has_value(),
-                 "fair server evicts one idle unregistered client") &&
+                 "temporary full capacity remains nonfatal") &&
+           check(::poll(nullptr, 0, 1'100) == 0, "silent slots become idle") &&
            check((*server)->serve_fair_once(std::chrono::seconds{1}).has_value(),
-                 "fair server services ready client") &&
+                 "fair server expires idle slots and accepts the queued request") &&
+           check((*server)->serve_fair_once(std::chrono::seconds{1}).has_value(),
+                 "fair server services the queued request") &&
            check(unknown_response_matches(read_response(ready_client.get()), ready_id),
                  "ready client receives response within fair bound");
 }

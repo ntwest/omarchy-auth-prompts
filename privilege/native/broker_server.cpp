@@ -470,6 +470,22 @@ struct BrokerStatusServer::Impl final {
           listener_witness{std::move(source_witness)} {}
 
     [[nodiscard]] auto accept_fair_client() -> Result<void> {
+        auto free_slot = std::ranges::find_if(
+            fair_clients, [](const ClientSlot &slot) { return !slot.socket.valid(); });
+        if (free_slot == fair_clients.end()) {
+            const auto evicted = evict_oldest_idle_unregistered_client();
+            if (!evicted.has_value()) {
+                // Leave the connection in the listener queue until an unregistered slot expires.
+                // This is a temporary capacity condition, never a broker-service failure.
+                return std::unexpected{evicted.error() == Error::denied ? Error::unavailable
+                                                                        : evicted.error()};
+            }
+            free_slot = std::ranges::find_if(
+                fair_clients, [](const ClientSlot &slot) { return !slot.socket.valid(); });
+            if (free_slot == fair_clients.end()) {
+                return std::unexpected{Error::unavailable};
+            }
+        }
         const int accepted =
             ::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (accepted < 0) {
@@ -480,21 +496,6 @@ struct BrokerStatusServer::Impl final {
         Descriptor candidate{accepted};
         if (!KernelPeer::enable_capture(candidate.get()).has_value()) {
             return std::unexpected{Error::unavailable};
-        }
-        auto free_slot = std::ranges::find_if(
-            fair_clients, [](const ClientSlot &slot) { return !slot.socket.valid(); });
-        if (free_slot == fair_clients.end()) {
-            const auto evicted = evict_oldest_idle_unregistered_client();
-            if (!evicted.has_value()) {
-                return std::unexpected{evicted.error()};
-            }
-            free_slot = std::ranges::find_if(
-                fair_clients, [](const ClientSlot &slot) { return !slot.socket.valid(); });
-            if (free_slot == fair_clients.end()) {
-                // The accepted descriptor is owned by candidate and is closed on return. Treat a
-                // full bounded set as a dropped connection, not as a server-fatal condition.
-                return std::unexpected{Error::unavailable};
-            }
         }
         free_slot->socket = std::move(candidate);
         free_slot->accepted = std::chrono::steady_clock::now();
@@ -559,6 +560,21 @@ struct BrokerStatusServer::Impl final {
         }
         erase_fair_client(oldest.value());
         return {};
+    }
+
+    auto expire_idle_unregistered_clients() -> void {
+        const auto current = std::chrono::steady_clock::now();
+        for (std::size_t index{}; index < fair_clients.size(); ++index) {
+            const ClientSlot &slot = fair_clients[index];
+            if (!slot.socket.valid() || slot.interactive_controller.has_value() ||
+                current - slot.accepted < maximum_unregistered_client_idle) {
+                continue;
+            }
+            pollfd pending{.fd = slot.socket.get(), .events = POLLIN, .revents = 0};
+            if (::poll(&pending, 1U, 0) == 0) {
+                erase_fair_client(index);
+            }
+        }
     }
 
     [[nodiscard]] auto expire_unacknowledged_interactive_clients() -> Result<void> {
@@ -1211,6 +1227,11 @@ struct BrokerStatusServer::Impl final {
             request->launcher.pid != controller.pending.scope().launcher.pid ||
             request->launcher.start_identity !=
                 controller.pending.scope().launcher.start_identity) {
+            return refuse_held_interactive_controller(Error::denied);
+        }
+        const auto current_scope = broker->interactive_scope_is_current_internal(
+            controller.route_id, controller.scope_id, controller.pending.scope().launcher);
+        if (!current_scope.has_value()) {
             return refuse_held_interactive_controller(Error::denied);
         }
         RootInteractiveLaunchAcknowledgement acknowledgement;
@@ -2476,6 +2497,7 @@ auto BrokerStatusServer::serve_fair_once(const std::chrono::milliseconds timeout
         impl_->client.valid() || impl_->interactive_controller.has_value()) {
         return std::unexpected{Error::invalid_input};
     }
+    impl_->expire_idle_unregistered_clients();
     if (impl_->broker != nullptr) {
         const auto advanced = tick();
         if (!advanced.has_value()) {
@@ -2511,6 +2533,7 @@ auto BrokerStatusServer::maintenance_status_internal() const noexcept -> BrokerM
 }
 
 auto BrokerStatusServer::tick() -> Result<void> {
+    impl_->expire_idle_unregistered_clients();
     const auto expired = impl_->expire_unacknowledged_interactive_clients();
     if (!expired.has_value()) {
         return std::unexpected{expired.error()};

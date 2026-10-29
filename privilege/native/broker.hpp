@@ -20,6 +20,7 @@ namespace omarchy::privilege {
 
 class Launcher;
 class BrokerStatusServer;
+class BrokerTestAccess;
 class InteractiveExitStore;
 class VerifiedRuntimeEligibility;
 class OriginPreflightState;
@@ -296,6 +297,12 @@ class Broker final {
         -> Result<PendingInteractiveScopeLaunch>;
     [[nodiscard]] auto retain_interactive_exit_internal(const Scope &scope, int launcher_pidfd)
         -> Result<void>;
+    // The server checks this immediately before releasing a held interactive child. It binds the
+    // acknowledgement to the current lease rather than only to controller-held wire fields.
+    [[nodiscard]] auto interactive_scope_is_current_internal(const RouteId &route_id,
+                                                             const RequestId &scope_id,
+                                                             const ProcessIdentity &launcher)
+        -> Result<void>;
     [[nodiscard]] auto query_interactive_exit_internal(KernelPeer &peer, const RouteId &route_id,
                                                        const RequestId &scope_id)
         -> Result<InteractiveExitRecord>;
@@ -348,6 +355,7 @@ class Broker final {
         -> Result<RootValidatedRelayCapability>;
 
     friend class BrokerStatusServer;
+    friend class BrokerTestAccess;
 
     RootPolicy policy_;
     std::mutex mutex_;

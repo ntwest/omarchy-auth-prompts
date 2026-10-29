@@ -2533,6 +2533,31 @@ auto Broker::retain_interactive_exit_internal(const Scope &scope, const int laun
                                       launcher_pidfd);
 }
 
+auto Broker::interactive_scope_is_current_internal(const RouteId &route_id,
+                                                   const RequestId &scope_id,
+                                                   const ProcessIdentity &launcher)
+    -> Result<void> {
+    const auto current = std::chrono::steady_clock::now();
+    std::scoped_lock const guard{mutex_};
+    discard_expired(current);
+    const auto found = leases_.find(route_id.value);
+    if (found == leases_.end() || found->second.deadline <= current) {
+        return std::unexpected{Error::denied};
+    }
+    const std::optional<Scope> &active_scope = found->second.scope;
+    if (!active_scope.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const Scope &scope = *active_scope;
+    if (scope.state != ScopeState::active || scope.route_id.value != route_id.value ||
+        scope.request_id.value != scope_id.value || scope.launcher.uid != launcher.uid ||
+        scope.launcher.pid != launcher.pid ||
+        scope.launcher.start_identity != launcher.start_identity) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
 auto Broker::query_interactive_exit_internal(KernelPeer &peer, const RouteId &route_id,
                                              const RequestId &scope_id)
     -> Result<InteractiveExitRecord> {
