@@ -1,4 +1,5 @@
 #include "activation_transaction.hpp"
+#include "closed_status_client.hpp"
 #include "current_policy_witness.hpp"
 #include "types.hpp"
 
@@ -146,8 +147,8 @@ class Descriptor final {
 
 [[nodiscard]] auto read_record(const int directory, const std::string_view name, const uid_t owner)
     -> Result<std::string> {
-    const Descriptor file{
-        ::openat(directory, std::string{name}.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    const Descriptor file{::openat(directory, std::string{name}.c_str(),
+                                   O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
     struct stat metadata{};
     if (file.get() < 0 || ::fstat(file.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
         metadata.st_uid != owner || metadata.st_nlink != 1 || (metadata.st_mode & 0777U) != 0600U) {
@@ -266,6 +267,10 @@ auto begin_pending_activation_transaction() -> Result<ActivationTransaction> {
         !current_policy_witnesses_match(*published, *captured) ||
         !current_policy_witnesses_match(*captured, *refreshed)) {
         return std::unexpected{Error::denied};
+    }
+    const auto closed = prove_fixed_closed_broker_for_activation();
+    if (!closed.has_value()) {
+        return std::unexpected{closed.error()};
     }
     const ActivationTransaction transaction{
         .state = ActivationTransactionState::pending,

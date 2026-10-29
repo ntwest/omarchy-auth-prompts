@@ -1,6 +1,7 @@
 #include "broker.hpp"
 #include "broker_server.hpp"
 #include "broker_wire.hpp"
+#include "closed_status_wire.hpp"
 #include "current_policy_witness.hpp"
 #include "interactive_command_wire.hpp"
 #include "maintenance_wire.hpp"
@@ -2735,7 +2736,9 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
     const auto endpoint = endpoint_for(directory);
     const auto server = create_closed_runtime_fixture(endpoint);
     const auto maintenance = privilege::encode_maintenance_wire_request();
-    if (!check(directory.valid() && server.has_value() && maintenance.has_value(),
+    const auto closed_status = privilege::encode_closed_status_wire_request();
+    if (!check(directory.valid() && server.has_value() && maintenance.has_value() &&
+                   closed_status.has_value(),
                "closed runtime fixture creates")) {
         return false;
     }
@@ -2760,6 +2763,7 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
     const auto requester_response = serve_closed_frame(requester_proof_packet());
     const auto target_response = serve_closed_frame(target_prepare_packet());
     const auto maintenance_response = serve_closed_frame(*maintenance);
+    const auto closed_status_response = serve_closed_frame(*closed_status);
     const privilege::Bytes malformed_maintenance{
         std::byte{'P'}, std::byte{'M'}, std::byte{'N'}, std::byte{'T'}, std::byte{1}, std::byte{0},
     };
@@ -2786,6 +2790,11 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
             ? privilege::decode_maintenance_wire_response(*malformed_response, {})
             : privilege::Result<privilege::MaintenanceWireReply>{
                   std::unexpected{malformed_response.error()}};
+    const auto closed_reply =
+        closed_status_response.has_value()
+            ? privilege::decode_closed_status_wire_response(*closed_status_response, {})
+            : privilege::Result<privilege::ClosedStatusWireReply>{
+                  std::unexpected{closed_status_response.error()}};
     const auto *const requester_refusal =
         requester.has_value() ? std::get_if<privilege::RequesterProofWireRefusal>(&*requester)
                               : nullptr;
@@ -2798,6 +2807,9 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
     const auto *const malformed_refusal =
         malformed.has_value() ? std::get_if<privilege::MaintenanceWireRefusal>(&*malformed)
                               : nullptr;
+    const auto *const closed_refusal =
+        closed_reply.has_value() ? std::get_if<privilege::ClosedStatusWireRefusal>(&*closed_reply)
+                                 : nullptr;
     const auto final = (*server)->maintenance_status_internal();
     return check(status_response.has_value() && expected_status_refusal.has_value() &&
                      *status_response == *expected_status_refusal,
@@ -2813,6 +2825,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
            check(malformed_refusal != nullptr &&
                      malformed_refusal->error == privilege::Error::invalid_input,
                  "closed runtime refuses malformed maintenance") &&
+           check(closed_refusal != nullptr && closed_refusal->error == privilege::Error::denied,
+                 "closed runtime refuses nonroot closed-status proof") &&
            check(initial.admission_closed && !initial.scopes_closed &&
                      initial.active_committed_jobs == 0U && final.admission_closed &&
                      final.active_committed_jobs == 0U,
@@ -2837,7 +2851,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
         }
         auto server = create_closed_runtime_fixture(endpoint);
         const auto request = privilege::encode_maintenance_wire_request();
-        const Descriptor client = connect_client(endpoint.path);
+        const auto closed_status = privilege::encode_closed_status_wire_request();
+        Descriptor client = connect_client(endpoint.path);
         const bool served = server.has_value() && request.has_value() && client.get() >= 0 &&
                             (*server)->accept_client().has_value() &&
                             write_packet(client.get(), *request) &&
@@ -2850,8 +2865,27 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
         const auto *const status = response.has_value()
                                        ? std::get_if<privilege::BrokerMaintenanceStatus>(&*response)
                                        : nullptr;
+        client.reset();
+        const auto released =
+            server.has_value()
+                ? (*server)->discard_clean_disconnect()
+                : privilege::Result<std::optional<bool>>{std::unexpected{privilege::Error::denied}};
+        const Descriptor status_client = connect_client(endpoint.path);
+        const bool closed_served = released.has_value() && released->has_value() && **released &&
+                                   server.has_value() && closed_status.has_value() &&
+                                   status_client.get() >= 0 &&
+                                   (*server)->accept_client().has_value() &&
+                                   write_packet(status_client.get(), *closed_status) &&
+                                   (*server)->serve_request().has_value();
+        const auto closed_reply =
+            closed_served
+                ? privilege::decode_closed_status_wire_response(
+                      read_response_for(status_client.get(), std::chrono::milliseconds{500}), {})
+                : privilege::Result<privilege::ClosedStatusWireReply>{
+                      std::unexpected{privilege::Error::unavailable}};
         _exit(status != nullptr && status->admission_closed && status->scopes_closed &&
-                      status->active_committed_jobs == 0U
+                      status->active_committed_jobs == 0U && closed_reply.has_value() &&
+                      std::holds_alternative<privilege::ClosedStatusWireProof>(*closed_reply)
                   ? 0
                   : 1);
     }

@@ -5,6 +5,7 @@
 #include "authority_instance.hpp"
 #include "broker.hpp"
 #include "broker_wire.hpp"
+#include "closed_status_wire.hpp"
 #include "current_policy_witness.hpp"
 #include "interactive_command_wire.hpp"
 #include "interactive_launch_wire.hpp"
@@ -1943,6 +1944,9 @@ struct BrokerStatusServer::Impl final {
     [[nodiscard]] auto dispatch_packet(BrokerStatusServer &server, KernelPeer &peer,
                                        const ByteView input, bool &close_after_response)
         -> Result<Bytes> {
+        if (is_closed_status_wire_candidate(input)) {
+            return serve_closed_status_wire(peer, input);
+        }
         if (is_maintenance_wire_candidate(input)) {
             return serve_maintenance_wire(peer, input);
         }
@@ -2184,6 +2188,36 @@ struct BrokerStatusServer::Impl final {
         return response.has_value() ? response
                                     : encode_maintenance_wire_response(
                                           MaintenanceWireRefusal{.error = response.error()});
+    }
+
+    [[nodiscard]] auto serves_prepared_closed_runtime() const noexcept -> bool {
+        return admission_closed && broker == nullptr && policy != nullptr && authority == nullptr &&
+               prepared_authority != nullptr && eligibility == nullptr &&
+               requester_submissions == nullptr && requester_policy_source == nullptr &&
+               requester_signer == nullptr && requester_origin_proof == nullptr &&
+               requester_status_crypto == nullptr && requester_status_proof == nullptr &&
+               outcomes == nullptr && target_result_crypto == nullptr &&
+               status_runtime == nullptr && launchers.empty() && controllers.empty() &&
+               !interactive_controller.has_value();
+    }
+
+    [[nodiscard]] auto serve_closed_status_wire(KernelPeer &peer, const ByteView input) const
+        -> Result<Bytes> {
+        const ClosedStatusPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_closed_status_wire_request(input, metadata);
+        if (!request.has_value()) {
+            return encode_closed_status_wire_response(
+                ClosedStatusWireRefusal{.error = request.error()});
+        }
+        if (peer.process().uid != 0U || !serves_prepared_closed_runtime()) {
+            return encode_closed_status_wire_response(
+                ClosedStatusWireRefusal{.error = Error::denied});
+        }
+        return encode_closed_status_wire_response(ClosedStatusWireProof{});
     }
 
     [[nodiscard]] auto configure_requester_origin_proof(const BrokerRuntimePaths &paths)

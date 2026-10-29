@@ -294,8 +294,8 @@ class Descriptor final {
 [[nodiscard]] auto read_regular(const int directory, const std::string_view name,
                                 const std::size_t maximum_bytes, const uid_t expected_owner,
                                 const bool require_private) -> Result<std::string> {
-    const Descriptor file{
-        ::openat(directory, std::string{name}.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    const Descriptor file{::openat(directory, std::string{name}.c_str(),
+                                   O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
     struct stat metadata{};
     if (file.get() < 0 || ::fstat(file.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
         metadata.st_uid != expected_owner || metadata.st_nlink != 1 ||

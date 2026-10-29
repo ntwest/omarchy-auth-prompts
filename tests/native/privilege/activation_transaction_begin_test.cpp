@@ -2,6 +2,7 @@
 #include "current_policy_witness.hpp"
 #include "types.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <expected>
 #include <filesystem>
@@ -133,9 +134,19 @@ class TemporaryDirectory final {
                             : privilege::Result<privilege::ActivationTransaction>{
                                   std::unexpected{privilege::Error::unavailable}};
     const bool repaired = ::chmod(paths.witness.c_str(), 0600U) == 0;
+    const bool removed_for_fifo = repaired && std::filesystem::remove(paths.witness);
+    const bool fifo_created = removed_for_fifo && ::mkfifo(paths.witness.c_str(), 0600U) == 0;
+    const auto fifo_started = std::chrono::steady_clock::now();
+    const auto fifo = fifo_created
+                          ? privilege::LifecycleRecordTestAccess::begin_pending_transaction(
+                                paths, witness(), witness())
+                          : privilege::Result<privilege::ActivationTransaction>{
+                                std::unexpected{privilege::Error::unavailable}};
+    const auto fifo_elapsed = std::chrono::steady_clock::now() - fifo_started;
     const auto reread = privilege::LifecycleRecordTestAccess::read_transaction(paths);
     return directory.valid() && !stale_boot.has_value() && !mismatch.has_value() &&
            !missing.has_value() && !malformed.has_value() && !unsafe.has_value() && repaired &&
+           fifo_created && !fifo.has_value() && fifo_elapsed < std::chrono::seconds{1} &&
            reread.has_value() &&
            reread->state == privilege::ActivationTransactionState::acknowledged &&
            reread->witness.authority_record_digest == prior.witness.authority_record_digest;

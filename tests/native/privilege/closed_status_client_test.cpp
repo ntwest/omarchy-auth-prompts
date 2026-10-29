@@ -1,0 +1,284 @@
+#include "closed_status_client.hpp"
+#include "closed_status_wire.hpp"
+#include "types.hpp"
+
+#include <algorithm>
+#include <array>
+#include <asm-generic/socket.h>
+#include <bits/types/struct_iovec.h>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstring>
+#include <expected>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <sched.h>
+#include <string>
+#include <string_view>
+#include <sys/poll.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+
+namespace privilege = omarchy::privilege;
+
+namespace {
+
+constexpr int linux_sigkill{9};
+constexpr auto fixture_timeout{std::chrono::milliseconds{900}};
+
+class Descriptor final {
+  public:
+    explicit Descriptor(const int descriptor = -1) noexcept : descriptor_{descriptor} {}
+    Descriptor(const Descriptor &) = delete;
+    auto operator=(const Descriptor &) -> Descriptor & = delete;
+    Descriptor(Descriptor &&other) noexcept : descriptor_{std::exchange(other.descriptor_, -1)} {}
+    auto operator=(Descriptor &&other) noexcept -> Descriptor & {
+        if (this != &other) {
+            reset(std::exchange(other.descriptor_, -1));
+        }
+        return *this;
+    }
+    ~Descriptor() { reset(); }
+
+    [[nodiscard]] auto get() const noexcept -> int { return descriptor_; }
+
+  private:
+    auto reset(const int replacement = -1) noexcept -> void {
+        if (descriptor_ >= 0) {
+            (void)::close(descriptor_);
+        }
+        descriptor_ = replacement;
+    }
+
+    int descriptor_;
+};
+
+class TemporaryDirectory final {
+  public:
+    TemporaryDirectory() {
+        const auto base = std::filesystem::temp_directory_path();
+        const std::string prefix{
+            "omarchy-closed-status." + std::to_string(::getpid()) + ".",
+        };
+        for (unsigned int attempt{}; attempt != 64U; ++attempt) {
+            std::error_code error;
+            const auto candidate = base / (prefix + std::to_string(attempt));
+            if (std::filesystem::create_directory(candidate, error)) {
+                std::filesystem::permissions(candidate, std::filesystem::perms::owner_all,
+                                             std::filesystem::perm_options::replace, error);
+                if (!error) {
+                    path_ = candidate;
+                }
+                return;
+            }
+        }
+    }
+    TemporaryDirectory(const TemporaryDirectory &) = delete;
+    auto operator=(const TemporaryDirectory &) -> TemporaryDirectory & = delete;
+    ~TemporaryDirectory() {
+        if (!path_.empty()) {
+            std::error_code error;
+            std::filesystem::remove_all(path_, error);
+        }
+    }
+
+    [[nodiscard]] auto path() const -> const std::filesystem::path & { return path_; }
+    [[nodiscard]] auto valid() const -> bool { return !path_.empty(); }
+
+  private:
+    std::filesystem::path path_;
+};
+
+enum class ReplyKind {
+    closed,
+    open,
+    with_descriptor,
+    unresponsive,
+    dead,
+};
+
+[[nodiscard]] auto write_text(const std::filesystem::path &path, const std::string_view value)
+    -> bool {
+    std::ofstream output{path};
+    output << value;
+    return output.good();
+}
+
+[[nodiscard]] auto enter_root_user_namespace() -> bool {
+    const unsigned long uid = ::getuid();
+    const unsigned long gid = ::getgid();
+    return ::unshare(CLONE_NEWUSER) == 0 && write_text("/proc/self/setgroups", "deny\n") &&
+           write_text("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n") &&
+           write_text("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n") &&
+           ::setresgid(0U, 0U, 0U) == 0 && ::setresuid(0U, 0U, 0U) == 0 && ::getuid() == 0U &&
+           ::geteuid() == 0U;
+}
+
+[[nodiscard]] auto address_for(const std::filesystem::path &path) -> sockaddr_un {
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const std::string text = path.string();
+    // INVARIANT: fixture paths fit sun_path and address is zero initialized.
+    std::memcpy(address.sun_path, text.data(), text.size());
+    return address;
+}
+
+[[nodiscard]] auto notify_ready(const int descriptor) -> bool {
+    constexpr std::array<char, 1U> ready{'R'};
+    return ::write(descriptor, ready.data(), ready.size()) == static_cast<ssize_t>(ready.size());
+}
+
+auto serve_fixture(const std::filesystem::path &path, const ReplyKind kind,
+                   const int readiness_descriptor) -> void {
+    const Descriptor listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+    const sockaddr_un address = address_for(path);
+    const bool bound = listener.get() >= 0 &&
+                       ::bind(listener.get(),
+                              // INVARIANT: sockaddr_un begins with sa_family_t.
+                              reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0 &&
+                       ::listen(listener.get(), 1) == 0 && notify_ready(readiness_descriptor);
+    (void)::close(readiness_descriptor);
+    if (!bound || kind == ReplyKind::dead) {
+        _exit(bound && kind == ReplyKind::dead ? 0 : 1);
+    }
+    const Descriptor client{::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC)};
+    std::array<std::byte, 16U> request{};
+    const ssize_t received =
+        client.get() >= 0 ? ::recv(client.get(), request.data(), request.size(), 0) : -1;
+    const auto expected = privilege::encode_closed_status_wire_request();
+    constexpr std::size_t expected_request_size{5U};
+    if (!std::cmp_equal(received, expected_request_size) || !expected.has_value() ||
+        !std::equal(request.begin(), request.begin() + expected_request_size, expected->begin(),
+                    expected->end())) {
+        _exit(1);
+    }
+    if (kind == ReplyKind::unresponsive) {
+        pollfd pending{.fd = client.get(), .events = 0, .revents = 0};
+        (void)::poll(&pending, 1U, 500);
+        _exit(0);
+    }
+    auto response =
+        kind == ReplyKind::closed
+            ? privilege::encode_closed_status_wire_response(privilege::ClosedStatusWireProof{})
+            : privilege::encode_closed_status_wire_response(privilege::ClosedStatusWireRefusal{
+                  .error = privilege::Error::denied,
+              });
+    if (!response.has_value()) {
+        _exit(1);
+    }
+    if (kind != ReplyKind::with_descriptor) {
+        _exit(::send(client.get(), response->data(), response->size(), MSG_NOSIGNAL) ==
+                      static_cast<ssize_t>(response->size())
+                  ? 0
+                  : 1);
+    }
+    const Descriptor transferred{::open("/dev/null", O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(int))> control{};
+    iovec payload{.iov_base = response->data(), .iov_len = response->size()};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1U;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    cmsghdr *const header = CMSG_FIRSTHDR(&message);
+    if (transferred.get() < 0 || header == nullptr) {
+        _exit(1);
+    }
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(int));
+    const int transferred_descriptor = transferred.get();
+    // INVARIANT: control reserves one checked int descriptor payload.
+    std::memcpy(CMSG_DATA(header), &transferred_descriptor, sizeof(transferred_descriptor));
+    _exit(::sendmsg(client.get(), &message, MSG_NOSIGNAL) == static_cast<ssize_t>(response->size())
+              ? 0
+              : 1);
+}
+
+[[nodiscard]] auto wait_for_child(const int child) -> bool {
+    const Descriptor pidfd{static_cast<int>(::syscall(SYS_pidfd_open, child, 0U))};
+    if (pidfd.get() < 0) {
+        return false;
+    }
+    pollfd pending{.fd = pidfd.get(), .events = POLLIN, .revents = 0};
+    const int ready = ::poll(&pending, 1U, static_cast<int>(fixture_timeout.count()));
+    if (ready != 1 ||
+        (static_cast<unsigned int>(pending.revents) & static_cast<unsigned int>(POLLIN)) == 0U) {
+        (void)::syscall(SYS_pidfd_send_signal, pidfd.get(), linux_sigkill, nullptr, 0U);
+    }
+    int status{};
+    int waited{};
+    do {
+        waited = static_cast<int>(::waitpid(child, &status, 0));
+    } while (waited < 0 && errno == EINTR);
+    return ready == 1 && waited == child && status == 0;
+}
+
+[[nodiscard]] auto current_executable() -> std::filesystem::path {
+    std::array<char, 4'096U> path{};
+    const ssize_t size = ::readlink("/proc/self/exe", path.data(), path.size());
+    return size > 0 && std::cmp_less(size, path.size())
+               ? std::filesystem::path{std::string{path.data(), static_cast<std::size_t>(size)}}
+               : std::filesystem::path{};
+}
+
+[[nodiscard]] auto run_fixture(const std::filesystem::path &path, const ReplyKind kind,
+                               const std::filesystem::path &expected_executable) -> bool {
+    int pipe_descriptors[2]{};
+    if (::pipe2(pipe_descriptors, O_CLOEXEC) != 0) {
+        return false;
+    }
+    const Descriptor reader{pipe_descriptors[0]};
+    const int writer = pipe_descriptors[1];
+    const int child = ::fork();
+    if (child < 0) {
+        (void)::close(writer);
+        return false;
+    }
+    if (child == 0) {
+        serve_fixture(path, kind, writer);
+    }
+    (void)::close(writer);
+    std::array<char, 1U> ready{};
+    const bool listening =
+        ::read(reader.get(), ready.data(), ready.size()) == static_cast<ssize_t>(ready.size());
+    const auto result =
+        listening ? privilege::ClosedStatusClientTestAccess::prove_closed_broker(
+                        path, expected_executable)
+                  : privilege::Result<void>{std::unexpected{privilege::Error::unavailable}};
+    return wait_for_child(child) && result.has_value();
+}
+
+[[nodiscard]] auto fixture_cases_are_bounded_and_fail_closed() -> bool {
+    const TemporaryDirectory directory;
+    const auto executable = current_executable();
+    if (!directory.valid() || executable.empty() || !enter_root_user_namespace()) {
+        return false;
+    }
+    const auto positive =
+        run_fixture(directory.path() / "closed.sock", ReplyKind::closed, executable);
+    const auto wrong_peer = run_fixture(directory.path() / "wrong.sock", ReplyKind::closed,
+                                        directory.path() / "not-the-broker");
+    const auto open = run_fixture(directory.path() / "open.sock", ReplyKind::open, executable);
+    const auto descriptor =
+        run_fixture(directory.path() / "fd.sock", ReplyKind::with_descriptor, executable);
+    const auto unresponsive =
+        run_fixture(directory.path() / "slow.sock", ReplyKind::unresponsive, executable);
+    const auto dead = run_fixture(directory.path() / "dead.sock", ReplyKind::dead, executable);
+    const auto missing = privilege::ClosedStatusClientTestAccess::prove_closed_broker(
+        directory.path() / "missing.sock", executable);
+    return positive && !wrong_peer && !open && !descriptor && !unresponsive && !dead &&
+           !missing.has_value();
+}
+
+} // namespace
+
+auto main() -> int { return fixture_cases_are_bounded_and_fail_closed() ? 0 : 1; }
