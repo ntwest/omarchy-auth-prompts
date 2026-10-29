@@ -733,7 +733,7 @@ def test_crypto_stage_mapping_binds_every_current_source_copy(tmp_path: Path) ->
     assert rejected.returncode != 0
 
 
-def test_crypto_relay_accepts_exact_eight_markers_including_utf8(tmp_path: Path) -> None:
+def test_crypto_relay_accepts_exact_ten_markers_including_sic(tmp_path: Path) -> None:
     repository = Path(__file__).resolve().parent.parent
     guest = (repository / "privilege/lab/guest-run.sh").read_text()
     functions = tmp_path / "guest-functions.sh"
@@ -755,7 +755,8 @@ def test_crypto_relay_accepts_exact_eight_markers_including_utf8(tmp_path: Path)
         *(f"OMARCHY_PRIVILEGE_LAB crypto_assertion {check} passed" for check in [
             "only_up_and_uv_together_accepted", "invalid_shortened_utf8_before_pin",
             "enrolled_sk_application_verified", "modified_bound_invocation_refused",
-            "broker_role_and_purpose_separated", "proof_provider_manifest_accepted",
+            "broker_role_and_purpose_separated", "seat_inbox_controller_software_key_vectors",
+            "proof_provider_manifest_accepted", "production_builtin_provider_is_internal",
             "production_manifest_rejects_proof_provider", "verifier_never_opens_authenticator",
         ]),
     ]

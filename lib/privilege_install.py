@@ -45,7 +45,7 @@ _UNAVAILABLE_ROLES: Final = frozenset(
 )
 _REVIEWED_LOCK: Final = "privilege/lab/reviewed-artifacts.lock.json"
 _REVIEWED_LOCK_SHA256: Final = (
-    "a1f8876999aba55c0cddb548b22b1d9ee0674f60cca9e89d5d6efe3b06753f62"
+    "7c38702ea9b5586106a26d0a092d7195c5267d10210db74a6d49f3aa206de772"
 )
 _TRUSTED_ROSTER: Final = "ssh/authorized_keys"
 _TRUSTED_ROSTER_SHA256: Final = (
@@ -56,8 +56,8 @@ _TRUSTED_KEY_FINGERPRINTS: Final = {
     "0407": "SHA256:Zu4xqFPW8D4nZh+bDX30Jvh7zZHDeGxiX3E9EQwRScw",
 }
 _REVIEWED_LOCK_NAMES: Final = {
-    "helper_verify": ".privilege-build/crypto/review22-production/privilege-verify",
-    "helper_manifest": ".privilege-build/crypto/review22-production/manifest.json",
+    "helper_verify": ".privilege-build/crypto/review23-production/privilege-verify",
+    "helper_manifest": ".privilege-build/crypto/review23-production/manifest.json",
 }
 _REVIEWED_PATHS: Final = {
     "helper_verify": "helpers/privilege-verify",

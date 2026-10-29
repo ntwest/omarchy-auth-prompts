@@ -32,7 +32,7 @@ if [[ $suite == authority-admission ]]; then
     make --no-print-directory -C "$repo" build-privilege-root-relay >/dev/null
 fi
 if [[ $suite == authority || $suite == authority-one || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
-    lab_verify_task4_production "$repo" review22-production || {
+    lab_verify_task4_production "$repo" review23-production || {
         printf 'reviewed Task 4 production verifier is stale or unauthenticated\n' >&2
         exit 70
     }
@@ -602,7 +602,7 @@ verify_proof_inputs() {
         lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
         lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" || return 1
         if [[ $suite == authority || $suite == authority-one || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
-            lab_verify_task4_production "$repo" review22-production || return 1
+            lab_verify_task4_production "$repo" review23-production || return 1
         fi
     else
         return 0
@@ -1063,7 +1063,9 @@ if [[ $suite == crypto ]]; then
         enrolled_sk_application_verified
         modified_bound_invocation_refused
         broker_role_and_purpose_separated
+        seat_inbox_controller_software_key_vectors
         proof_provider_manifest_accepted
+        production_builtin_provider_is_internal
         production_manifest_rejects_proof_provider
         verifier_never_opens_authenticator
     )

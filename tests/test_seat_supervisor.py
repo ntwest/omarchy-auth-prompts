@@ -378,7 +378,7 @@ def test_cleanup_kills_descendants_when_leader_exits(tmp_path: Path) -> None:
     marker = tmp_path / "descendant"
     script = (
         "import os,time,sys; pid=os.fork(); "
-        + '\nif pid == 0:\n open(sys.argv[1],"w").write(str(os.getpid())); time.sleep(30)\n'
+        + '\nif pid == 0:\n with open(sys.argv[1]+".tmp","w") as marker:\n  marker.write(str(os.getpid()))\n os.replace(sys.argv[1]+".tmp",sys.argv[1]); time.sleep(30)\n'
     )
     process = subprocess.Popen(
         ["/usr/bin/python3", "-I", "-c", script, str(marker)], start_new_session=True

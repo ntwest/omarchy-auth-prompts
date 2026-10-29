@@ -22,7 +22,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--crypto-build",
         type=Path,
-        default=root / ".privilege-build/crypto/review22-production",
+        default=root / ".privilege-build/crypto/review23-production",
     )
     arguments = parser.parse_args(argv)
     ProductionCandidateBuilder(

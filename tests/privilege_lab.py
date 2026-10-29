@@ -53,7 +53,9 @@ _CRYPTO_CHECKS = frozenset(
         "enrolled_sk_application_verified",
         "modified_bound_invocation_refused",
         "broker_role_and_purpose_separated",
+        "seat_inbox_controller_software_key_vectors",
         "proof_provider_manifest_accepted",
+        "production_builtin_provider_is_internal",
         "production_manifest_rejects_proof_provider",
         "verifier_never_opens_authenticator",
     }
@@ -1573,8 +1575,8 @@ def _required_composite_inputs(inputs: ProofSuiteInputs) -> None:
         elif inputs.suite == "authority-admission":
             required_source.update(
                 {
-                    ".privilege-build/crypto/review22-production/privilege-verify",
-                    ".privilege-build/crypto/review22-production/privilege-broker-sign",
+                    ".privilege-build/crypto/review23-production/privilege-verify",
+                    ".privilege-build/crypto/review23-production/privilege-broker-sign",
                 }
             )
             required_seed.update(
@@ -1588,8 +1590,8 @@ def _required_composite_inputs(inputs: ProofSuiteInputs) -> None:
             )
         else:
             required_source.update({
-                ".privilege-build/crypto/review22-production/privilege-verify",
-                ".privilege-build/crypto/review22-proof/privilege-sign",
+                ".privilege-build/crypto/review23-production/privilege-verify",
+                ".privilege-build/crypto/review23-proof/privilege-sign",
             })
             required_seed.update({"policy-suite", "policy-transition", "production-verifier", "proof-signer", "sk-dummy.so", "authority-one-sign"})
     if not required_source <= source or not required_seed <= seed:
@@ -1697,11 +1699,11 @@ def validate_composite_proof(repository: Path, frozen_revision: str) -> Composit
             previous_source = observed_sources.setdefault(name, digest)
             if previous_source != digest:
                 raise ValidationError(f"guest suites disagree on frozen source: {name}")
-        verifier = source_entries.get(".privilege-build/crypto/review22-production/privilege-verify")
+        verifier = source_entries.get(".privilege-build/crypto/review23-production/privilege-verify")
         broker_signer = source_entries.get(
-            ".privilege-build/crypto/review22-production/privilege-broker-sign"
+            ".privilege-build/crypto/review23-production/privilege-broker-sign"
         )
-        signer = source_entries.get(".privilege-build/crypto/review22-proof/privilege-sign")
+        signer = source_entries.get(".privilege-build/crypto/review23-proof/privilege-sign")
         if verifier is not None and verifier != _PRODUCTION_VERIFIER_SHA256:
             raise ValidationError("reviewed production verifier hash differs")
         if broker_signer is not None and broker_signer != _PRODUCTION_BROKER_SIGNER_SHA256:
@@ -1746,11 +1748,11 @@ def _capture_frozen_proof(repository: Path) -> FrozenProofRun:
     inputs = tuple(_current_provenance_inputs(repository, suite) for suite in _COMPOSITE_SUITES)
     locked = validate_artifact_lock(repository, inputs)
     if (
-        locked.get(".privilege-build/crypto/review22-production/privilege-verify")
+        locked.get(".privilege-build/crypto/review23-production/privilege-verify")
         != _PRODUCTION_VERIFIER_SHA256
-        or locked.get(".privilege-build/crypto/review22-production/privilege-broker-sign")
+        or locked.get(".privilege-build/crypto/review23-production/privilege-broker-sign")
         != _PRODUCTION_BROKER_SIGNER_SHA256
-        or locked.get(".privilege-build/crypto/review22-proof/privilege-sign")
+        or locked.get(".privilege-build/crypto/review23-proof/privilege-sign")
         != _PROOF_SIGNER_SHA256
     ):
         raise ValidationError("proof helper differs from reviewed artifact")

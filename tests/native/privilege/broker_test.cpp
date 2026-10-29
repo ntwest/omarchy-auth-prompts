@@ -94,8 +94,12 @@ class BrokerTestAccess final {
     static auto expire_active_scope(Broker &broker, const RouteId &route_id) -> void {
         const std::scoped_lock guard{broker.mutex_};
         const auto lease = broker.leases_.find(route_id.value);
-        if (lease != broker.leases_.end() && lease->second.scope.has_value()) {
-            lease->second.scope->deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        if (lease == broker.leases_.end()) {
+            return;
+        }
+        std::optional<Scope> &scope = lease->second.scope;
+        if (scope.has_value()) {
+            scope->deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch());
         }
     }
