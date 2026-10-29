@@ -82,6 +82,105 @@ auto repeated_hex(const char value, const std::size_t count) -> std::string {
     return result;
 }
 
+[[nodiscard]] auto prepared_authority_fixture_rejects_mismatches() -> bool {
+    const std::string profile_hex = repeated_hex('1', 128U);
+    const std::string boot_hex = repeated_hex('2', 64U);
+    const std::string image_hex = repeated_hex('3', 64U);
+    const std::string verity_hex = repeated_hex('4', 64U);
+    const std::string record =
+        "version=1\nprofile=" + profile_hex +
+        "\npid=1\nstart=2\nmount_namespace=3\n"
+        "bus_owner=:1.2\nsnapshot_sha256=" +
+        image_hex + "\nsnapshot_verity_sha256=" + verity_hex +
+        "\nsnapshot_device=4\nsnapshot_inode=5\npolkit_package=127-3\n"
+        "authority_executable=/usr/lib/polkit-1/polkitd\n"
+        "snapshot_image=/var/lib/omarchy-privilege/policy.squashfs\nboot_sha256=" +
+        boot_hex + "\ngeneration=7\n";
+    const privilege::AuthorityInstance instance{
+        .profile = {.value = privilege::Bytes(64U, std::byte{0x11})},
+        .broker_boot_identity = {.value = privilege::Bytes(32U, std::byte{0x22})},
+        .policy_generation = 7U,
+        .authority_process = {.uid = 0U, .pid = 1, .start_identity = 2U},
+        .mount_namespace = 3U,
+        .system_bus_owner = bytes(":1.2"),
+        .policy_snapshot_digest = privilege::Bytes(32U, std::byte{0x33}),
+        .policy_snapshot_verity_digest = privilege::Bytes(32U, std::byte{0x44}),
+        .policy_snapshot_device = 4U,
+        .policy_snapshot_inode = 5U,
+    };
+    const auto matches = [&instance](const std::string_view actual_mode,
+                                     const std::string_view expected_mode,
+                                     const std::string &candidate) {
+        return privilege::AuthorityInstanceTestAccess::record_matches_for_test(
+            actual_mode, expected_mode, candidate, instance);
+    };
+    const auto replace_once = [&record](const std::string_view from, const std::string_view to) {
+        std::string altered = record;
+        const std::size_t position = altered.find(from);
+        if (position == std::string::npos) {
+            return std::string{};
+        }
+        altered.replace(position, from.size(), to);
+        return altered;
+    };
+    const auto digest = privilege::authority_record_digest(record);
+    const std::string receipt = "prepared profile_id=" + profile_hex +
+                                " profile_epoch=7 active_instance_generation=7 "
+                                "authority_instance_sha256=" +
+                                repeated_hex('5', 64U) + "\n";
+    const privilege::Bytes receipt_digest(32U, std::byte{0x55});
+    std::string leading_epoch_receipt = receipt;
+    leading_epoch_receipt.replace(leading_epoch_receipt.find("profile_epoch=7"),
+                                  std::string{"profile_epoch=7"}.size(), "profile_epoch=07");
+    std::string leading_generation_receipt = receipt;
+    leading_generation_receipt.replace(
+        leading_generation_receipt.find("active_instance_generation=7"),
+        std::string{"active_instance_generation=7"}.size(), "active_instance_generation=07");
+    return matches("maintenance\n", "maintenance\n", record) &&
+           !matches("maintenance\n", "enabled\n", record) &&
+           !matches("maintenance\n", "maintenance\n",
+                    replace_once("profile=" + profile_hex, "profile=" + repeated_hex('6', 128U))) &&
+           !matches(
+               "maintenance\n", "maintenance\n",
+               replace_once("boot_sha256=" + boot_hex, "boot_sha256=" + repeated_hex('6', 64U))) &&
+           !matches("maintenance\n", "maintenance\n",
+                    replace_once("generation=7", "generation=8")) &&
+           !matches("maintenance\n", "maintenance\n", replace_once("pid=1", "pid=2")) &&
+           !matches("maintenance\n", "maintenance\n", replace_once("start=2", "start=3")) &&
+           !matches("maintenance\n", "maintenance\n",
+                    replace_once("mount_namespace=3", "mount_namespace=4")) &&
+           !matches("maintenance\n", "maintenance\n",
+                    replace_once("bus_owner=:1.2", "bus_owner=:1.3")) &&
+           !matches("maintenance\n", "maintenance\n",
+                    replace_once("snapshot_sha256=" + image_hex,
+                                 "snapshot_sha256=" + repeated_hex('6', 64U))) &&
+           !matches("maintenance\n", "maintenance\n",
+                    replace_once("snapshot_verity_sha256=" + verity_hex,
+                                 "snapshot_verity_sha256=" + repeated_hex('6', 64U))) &&
+           !matches("maintenance\n", "maintenance\n",
+                    replace_once("snapshot_device=4", "snapshot_device=6")) &&
+           !matches("maintenance\n", "maintenance\n",
+                    replace_once("snapshot_inode=5", "snapshot_inode=6")) &&
+           !matches("maintenance\n", "maintenance\n",
+                    replace_once("polkit_package=127-3", "polkit_package=128-2")) &&
+           !matches("maintenance\n", "maintenance\n",
+                    replace_once("authority_executable=/usr/lib/polkit-1/polkitd",
+                                 "authority_executable=/usr/bin/false")) &&
+           digest.has_value() &&
+           privilege::AuthorityInstanceTestAccess::record_digest_matches_for_test(record,
+                                                                                  *digest) &&
+           !privilege::AuthorityInstanceTestAccess::record_digest_matches_for_test(
+               record, privilege::Bytes(32U, std::byte{0x00})) &&
+           privilege::AuthorityInstanceTestAccess::prepared_receipt_matches_for_test(
+               receipt, instance.profile, instance.policy_generation, receipt_digest) &&
+           !privilege::AuthorityInstanceTestAccess::prepared_receipt_matches_for_test(
+               leading_epoch_receipt, instance.profile, instance.policy_generation,
+               receipt_digest) &&
+           !privilege::AuthorityInstanceTestAccess::prepared_receipt_matches_for_test(
+               leading_generation_receipt, instance.profile, instance.policy_generation,
+               receipt_digest);
+}
+
 [[nodiscard]] auto runtime_metadata_binds_frozen_reviewed_mapping() -> bool {
     const std::string image_hex = repeated_hex('1', 64U);
     const std::string verity_hex = repeated_hex('2', 64U);
@@ -177,7 +276,8 @@ auto repeated_hex(const char value, const std::size_t count) -> std::string {
 } // namespace
 
 auto main() -> int {
-    if (!hashes_canonical_authority_record_bytes()) {
+    if (!hashes_canonical_authority_record_bytes() ||
+        !prepared_authority_fixture_rejects_mismatches()) {
         return 1;
     }
     const auto boot = privilege::current_boot_identity();

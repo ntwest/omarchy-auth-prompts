@@ -184,6 +184,17 @@ auto parse_unsigned(const std::string_view value) -> Result<std::uint64_t> {
     return number;
 }
 
+auto parse_positive_canonical_unsigned(const std::string_view value) -> Result<std::uint64_t> {
+    if (value.size() > 1U && value.front() == '0') {
+        return std::unexpected{Error::invalid_input};
+    }
+    auto number = parse_unsigned(value);
+    if (!number.has_value() || *number == 0U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return number;
+}
+
 auto read_busctl_output(const int read_descriptor, const auto child) -> Result<std::string> {
     std::string output;
     std::array<char, 256> buffer{};
@@ -395,6 +406,21 @@ auto parse_instance(const std::string &contents) -> Result<RecordedInstance> {
         .snapshot_image = snapshot_image,
         .serialized_digest = {},
     };
+}
+
+auto record_matches_instance(const RecordedInstance &record, const AuthorityInstance &instance)
+    -> bool {
+    return record.profile.value == instance.profile.value &&
+           record.boot.value == instance.broker_boot_identity.value &&
+           record.generation == instance.policy_generation &&
+           record.process.pid == instance.authority_process.pid &&
+           record.process.start_identity == instance.authority_process.start_identity &&
+           record.mount_namespace == instance.mount_namespace &&
+           record.bus_owner == instance.system_bus_owner &&
+           record.snapshot_digest == instance.policy_snapshot_digest &&
+           record.snapshot_verity_digest == instance.policy_snapshot_verity_digest &&
+           record.snapshot_device == instance.policy_snapshot_device &&
+           record.snapshot_inode == instance.policy_snapshot_inode;
 }
 
 auto observed_start_identity(const ProcessId pid) -> Result<ProcessStartIdentity> {
@@ -668,12 +694,11 @@ auto parse_prepared_transition_receipt(const std::string_view output)
     const std::string_view digest_hex =
         output.substr(digest_value_start, output.size() - digest_value_start - 1U);
     auto profile = parse_hex(profile_hex);
-    auto profile_epoch = parse_unsigned(epoch_text);
-    auto active_instance_generation = parse_unsigned(generation_text);
+    auto profile_epoch = parse_positive_canonical_unsigned(epoch_text);
+    auto active_instance_generation = parse_positive_canonical_unsigned(generation_text);
     auto authority_record_digest = parse_hex(digest_hex);
     if (!profile.has_value() || profile->size() != 64U || !profile_epoch.has_value() ||
-        *profile_epoch == 0U || !active_instance_generation.has_value() ||
-        *active_instance_generation == 0U || !authority_record_digest.has_value() ||
+        !active_instance_generation.has_value() || !authority_record_digest.has_value() ||
         authority_record_digest->size() != 32U) {
         return std::unexpected{Error::invalid_input};
     }
@@ -1135,12 +1160,7 @@ static auto verify_instance_for_mode(const AuthorityInstance &instance, const st
     if (!bus_binding.has_value()) {
         return std::unexpected{Error::denied};
     }
-    if (record->profile.value != instance.profile.value ||
-        record->process.pid != instance.authority_process.pid ||
-        record->snapshot_digest != instance.policy_snapshot_digest ||
-        record->snapshot_verity_digest != instance.policy_snapshot_verity_digest ||
-        record->snapshot_device != instance.policy_snapshot_device ||
-        record->snapshot_inode != instance.policy_snapshot_inode) {
+    if (!record_matches_instance(*record, instance)) {
         report_stage("verify_record_binding");
         return std::unexpected{Error::denied};
     }
@@ -1163,6 +1183,36 @@ auto verify_prepared_instance(const PreparedAuthorityInstance &instance) -> Resu
     }
     return {};
 }
+
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+auto AuthorityInstanceTestAccess::record_matches_for_test(const std::string_view actual_mode,
+                                                          const std::string_view expected_mode,
+                                                          const std::string &record,
+                                                          const AuthorityInstance &instance)
+    -> bool {
+    if (actual_mode != expected_mode) {
+        return false;
+    }
+    const auto parsed = parse_instance(record);
+    return parsed.has_value() && record_matches_instance(*parsed, instance);
+}
+
+auto AuthorityInstanceTestAccess::prepared_receipt_matches_for_test(
+    const std::string_view receipt, const ProfileId &profile, const PolicyGeneration generation,
+    const Bytes &record_digest) -> bool {
+    const auto parsed = parse_prepared_transition_receipt(receipt);
+    return parsed.has_value() && parsed->profile.value == profile.value &&
+           parsed->profile_epoch == generation &&
+           parsed->active_instance_generation == generation &&
+           parsed->authority_record_digest == record_digest;
+}
+
+auto AuthorityInstanceTestAccess::record_digest_matches_for_test(const std::string_view record,
+                                                                 const Bytes &digest) -> bool {
+    const auto calculated = authority_record_digest(record);
+    return calculated.has_value() && *calculated == digest;
+}
+#endif
 
 auto enter_maintenance() -> Result<void> {
     if (::geteuid() != 0) {

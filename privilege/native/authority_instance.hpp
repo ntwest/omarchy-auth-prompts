@@ -9,6 +9,10 @@
 
 namespace omarchy::privilege {
 
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+class AuthorityInstanceTestAccess;
+#endif
+
 enum class StockPolkitVersion {
     version_127_3,
     version_128_1,
@@ -48,6 +52,9 @@ class PreparedAuthorityInstance final {
     friend auto verify_prepared_instance(const PreparedAuthorityInstance &instance) -> Result<void>;
     friend auto prepare_profile(const ProfileManifest &manifest)
         -> Result<PreparedAuthorityInstance>;
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+    friend class AuthorityInstanceTestAccess;
+#endif
 
     AuthorityInstance instance_;
     Bytes authority_record_digest_;
@@ -69,5 +76,22 @@ class PreparedAuthorityInstance final {
 [[nodiscard]] auto verify_prepared_instance(const PreparedAuthorityInstance &instance)
     -> Result<void>;
 [[nodiscard]] auto enter_maintenance() -> Result<void>;
+
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+// Fixture-only access to parser and binding contracts. It does not construct an authority.
+class AuthorityInstanceTestAccess final {
+  public:
+    [[nodiscard]] static auto record_matches_for_test(std::string_view actual_mode,
+                                                      std::string_view expected_mode,
+                                                      const std::string &record,
+                                                      const AuthorityInstance &instance) -> bool;
+    [[nodiscard]] static auto prepared_receipt_matches_for_test(std::string_view receipt,
+                                                                const ProfileId &profile,
+                                                                PolicyGeneration generation,
+                                                                const Bytes &record_digest) -> bool;
+    [[nodiscard]] static auto record_digest_matches_for_test(std::string_view record,
+                                                             const Bytes &digest) -> bool;
+};
+#endif
 
 } // namespace omarchy::privilege
