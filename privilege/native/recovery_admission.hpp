@@ -70,7 +70,11 @@ class RecoveryAdmissionTestAccess final {
     [[nodiscard]] static auto interrupted_helper_wait() -> RecoveryHelperWaitTestResult;
     [[nodiscard]] static auto failed_helper_wait() -> RecoveryHelperWaitTestResult;
     [[nodiscard]] static auto failed_pidfd_cancels_unreleased_helper() -> bool;
-    [[nodiscard]] static auto helper_descendants_are_reaped() -> bool;
+    // Privileged cgroup creation and cgroup.kill behavior is proved later in an isolated VM.
+    // These fixture-only calls exercise the production release ordering through its containment
+    // operations seam without touching the host cgroup hierarchy.
+    [[nodiscard]] static auto containment_orders_gate_and_cleanup() -> bool;
+    [[nodiscard]] static auto failed_containment_never_releases_or_targets_jobs() -> bool;
     [[nodiscard]] static auto idle_receive_is_rejected() -> bool;
 };
 #endif

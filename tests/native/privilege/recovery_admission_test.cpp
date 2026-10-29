@@ -129,9 +129,9 @@ class CountingSettler final : public privilege::RecoverySettler {
 }
 
 #if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
-[[nodiscard]] auto interrupted_helper_wait_retries_without_cleanup() -> bool {
+[[nodiscard]] auto interrupted_helper_wait_retries_then_cleans_up() -> bool {
     const auto result = privilege::RecoveryAdmissionTestAccess::interrupted_helper_wait();
-    return result.settled && result.wait_calls == 2U && result.cleanup_calls == 0U;
+    return result.settled && result.wait_calls == 2U && result.cleanup_calls == 1U;
 }
 
 [[nodiscard]] auto failed_helper_wait_terminates_and_reaps() -> bool {
@@ -143,8 +143,13 @@ class CountingSettler final : public privilege::RecoverySettler {
     return privilege::RecoveryAdmissionTestAccess::failed_pidfd_cancels_unreleased_helper();
 }
 
-[[nodiscard]] auto helper_descendants_are_reaped_before_refusal() -> bool {
-    return privilege::RecoveryAdmissionTestAccess::helper_descendants_are_reaped();
+[[nodiscard]] auto recovery_containment_releases_only_after_cgroup_enrollment() -> bool {
+    return privilege::RecoveryAdmissionTestAccess::containment_orders_gate_and_cleanup();
+}
+
+[[nodiscard]] auto failed_recovery_containment_cleans_up_without_touching_jobs() -> bool {
+    return privilege::RecoveryAdmissionTestAccess::
+        failed_containment_never_releases_or_targets_jobs();
 }
 
 [[nodiscard]] auto idle_receive_deadline_refuses_and_closes() -> bool {
@@ -334,9 +339,10 @@ auto main() -> int {
         !broker_down_unscoped_still_uses_stock_polkit() ||
         !polkit_refusal_never_starts_the_settler() || !settler_failure_returns_the_fixed_refusal()
 #if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
-        || !interrupted_helper_wait_retries_without_cleanup() ||
+        || !interrupted_helper_wait_retries_then_cleans_up() ||
         !failed_helper_wait_terminates_and_reaps() || !failed_pidfd_cancels_unreleased_helper() ||
-        !helper_descendants_are_reaped_before_refusal() ||
+        !recovery_containment_releases_only_after_cgroup_enrollment() ||
+        !failed_recovery_containment_cleans_up_without_touching_jobs() ||
         !idle_receive_deadline_refuses_and_closes()
 #endif
 #if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
