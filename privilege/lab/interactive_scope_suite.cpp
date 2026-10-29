@@ -40,6 +40,7 @@
 #include <pty.h>
 #include <pwd.h>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/poll.h>
@@ -124,6 +125,23 @@ enum class InteractiveCase : std::uint8_t {
     released_tree,
     released_after_silent_slots,
     queued_origin_proof,
+    queued_origin_proof_cancelled,
+};
+
+// The unprivileged controller reports only values that the root fixture then observes again from
+// procfs while the scoped owner remains alive.  These descriptors never cross an exec boundary.
+struct QueuedOwnerControl final {
+    int ready_report{-1};
+    int parent_release{-1};
+    int pios_report{-1};
+};
+
+struct QueuedOwnerObservation final {
+    privilege::ProcessIdentity owner;
+    privilege::CgroupIdentity cgroup{};
+    privilege::ProcessIdentity controller;
+    privilege::ChallengeDigest invocation_digest;
+    bool pios_matches_owner{};
 };
 
 [[nodiscard]] auto request_hex(const privilege::RequestId &id) -> std::string;
@@ -144,7 +162,8 @@ enum class InteractiveCase : std::uint8_t {
     if (interactive_case == InteractiveCase::released_tree) {
         return "/usr/local/libexec/privilege_interactive_scope_suite tree-probe";
     }
-    if (interactive_case == InteractiveCase::queued_origin_proof) {
+    if (interactive_case == InteractiveCase::queued_origin_proof ||
+        interactive_case == InteractiveCase::queued_origin_proof_cancelled) {
         return "/usr/local/libexec/privilege_interactive_scope_suite "
                "queued-owner-probe " +
                request_hex({.value = route_id.value});
@@ -839,7 +858,14 @@ struct ClientFrame final {
                : std::nullopt;
 }
 
-[[nodiscard]] auto durable_queued_submission_is_original() -> bool {
+[[nodiscard]] auto same_process(const privilege::ProcessIdentity &left,
+                                const privilege::ProcessIdentity &right) -> bool {
+    return left.uid == right.uid && left.pid == right.pid &&
+           left.start_identity == right.start_identity;
+}
+
+[[nodiscard]] auto durable_queued_submission_is_original(const QueuedOwnerObservation &observation)
+    -> bool {
     std::error_code error;
     std::optional<privilege::RequestId> request_id;
     std::size_t proof_markers{};
@@ -869,11 +895,28 @@ struct ClientFrame final {
                             : privilege::Result<std::optional<privilege::RequesterSubmission>>{
                                   std::unexpected{privilege::Error::denied}};
     return request_id.has_value() && proof_markers == 1U && record.has_value() &&
-           record->has_value() && (*record)->requester_uid == 1000U &&
-           (*record)->original_caller.uid == 1000U && (*record)->original_caller.pid > 0 &&
-           (*record)->original_caller.start_identity != 0U &&
-           (*record)->requester_cgroup_identity != 0U &&
-           (*record)->invocation_digest.value.size() == 32U;
+           record->has_value() && observation.pios_matches_owner &&
+           observation.owner.uid == 1000U && observation.owner.pid > 0 &&
+           observation.owner.start_identity != 0U && observation.cgroup != 0U &&
+           observation.owner.pid != observation.controller.pid &&
+           !same_process(observation.owner, observation.controller) &&
+           (*record)->requester_uid == observation.owner.uid &&
+           same_process((*record)->original_caller, observation.owner) &&
+           (*record)->requester_cgroup_identity == observation.cgroup &&
+           (*record)->invocation_digest.value == observation.invocation_digest.value;
+}
+
+[[nodiscard]] auto durable_queued_submission_is_absent() -> bool {
+    std::error_code error;
+    std::size_t entries{};
+    for (const auto &entry : std::filesystem::directory_iterator{queued_submissions_path, error}) {
+        if (error || !entry.is_regular_file(error) || error ||
+            entry.path().filename() != ".nobackup") {
+            return false;
+        }
+        ++entries;
+    }
+    return !error && entries == 1U;
 }
 
 [[nodiscard]] auto queued_invocation() -> privilege::Invocation {
@@ -881,10 +924,28 @@ struct ClientFrame final {
         .argv = {bytes("/usr/bin/true")},
         .executable = {.path = bytes("/usr/bin/true"), .file_identity = bytes("guest-queued")},
         .working_directory = bytes("/"),
-        .environment_policy = {.digest = bytes("guest-queued-environment")},
+        .environment_policy = {.digest = privilege::Bytes(32U, std::byte{0x51})},
         .stdin_policy = privilege::StdinPolicy::closed,
         .output_recipient = {.machine = {.pinned_key = bytes("guest-output")}, .uid = 1000U},
     };
+}
+
+[[nodiscard]] auto write_queued_owner_report(const int descriptor,
+                                             const privilege::ProcessIdentity &owner) -> bool {
+    const std::string report{"owner " + std::to_string(owner.pid) + " " +
+                             std::to_string(owner.start_identity) + "\n"};
+    return descriptor >= 0 && report.size() <= PIPE_BUF &&
+           ::write(descriptor, report.data(), report.size()) == static_cast<ssize_t>(report.size());
+}
+
+[[nodiscard]] auto write_queued_pios_report(const int descriptor,
+                                            const privilege::OriginAttestation &attestation)
+    -> bool {
+    const std::string report{"pios " + std::to_string(attestation.requester_caller.pid) + " " +
+                             std::to_string(attestation.requester_caller.start_identity) + " " +
+                             hex_bytes(attestation.invocation_digest.value) + "\n"};
+    return descriptor >= 0 && report.size() <= PIPE_BUF &&
+           ::write(descriptor, report.data(), report.size()) == static_cast<ssize_t>(report.size());
 }
 
 [[nodiscard]] auto queued_owner_probe(const std::string_view route_text) -> bool {
@@ -914,6 +975,15 @@ struct ClientFrame final {
                                  std::unexpected{privilege::Error::unavailable}};
     const bool queued = reply.has_value() &&
                         std::holds_alternative<privilege::QueueInteractiveCommandReceipt>(*reply);
+    if (!queued) {
+        const auto *const refusal =
+            reply.has_value() ? std::get_if<privilege::InteractiveCommandWireRefusal>(&*reply)
+                              : nullptr;
+        std::cerr << "queued_owner_probe sent=" << sent << " frame=" << frame.has_value()
+                  << " reply=" << reply.has_value() << " refusal=" << (refusal != nullptr)
+                  << " error=" << (refusal == nullptr ? -1 : static_cast<int>(refusal->error))
+                  << '\n';
+    }
     if (!queued || ::write(STDOUT_FILENO, "queued-owner-ready\n", 19U) != 19) {
         return false;
     }
@@ -929,9 +999,13 @@ struct ClientFrame final {
         pollfd ready{.fd = pty_master, .events = POLLIN, .revents = 0};
         if (::poll(&ready, 1U, 50) > 0 && (ready.revents & POLLIN) != 0) {
             const ssize_t count = ::read(pty_master, output.data(), output.size());
-            if (count > 0 && std::string_view{output.data(), static_cast<std::size_t>(count)}.find(
-                                 "queued-owner-ready\n") != std::string_view::npos) {
+            const std::string_view message{output.data(),
+                                           static_cast<std::size_t>(count > 0 ? count : 0)};
+            if (count > 0 && message.find("queued-owner-ready") != std::string_view::npos) {
                 return true;
+            }
+            if (count > 0) {
+                std::cerr << "queued_por owner_pty=" << message;
             }
         }
     }
@@ -1379,9 +1453,9 @@ auto close_prepared_interactive_client(const PreparedInteractiveClient &prepared
     return exited != nullptr && exited->exit_code == 42U;
 }
 
-[[nodiscard]] auto
-queued_origin_proof_uses_original_owner(const PreparedInteractiveClient &prepared,
-                                        const privilege::Route &route) -> bool {
+[[nodiscard]] auto queued_origin_proof_uses_original_owner(
+    const PreparedInteractiveClient &prepared, const privilege::Route &route,
+    const QueuedOwnerControl *const owner_control, const bool cancel_before_proof) -> bool {
     const privilege::InteractiveLaunchAcknowledgement acknowledgement{
         .scope_id = prepared.launch.scope_id,
         .route_id = prepared.launch.route_id,
@@ -1397,9 +1471,21 @@ queued_origin_proof_uses_original_owner(const PreparedInteractiveClient &prepare
                                          release_frame->bytes, {.received_file_descriptors = 0U})
                                    : privilege::Result<privilege::InteractiveReleaseReply>{
                                          std::unexpected{privilege::Error::unavailable}};
-    if (!release_reply.has_value() ||
-        !std::holds_alternative<privilege::InteractiveReleaseConfirmed>(*release_reply) ||
-        !queued_owner_ready(prepared.pty_master) || !pidfd_is_alive(prepared.launcher_pidfd)) {
+    const bool release_confirmed =
+        release_reply.has_value() &&
+        std::holds_alternative<privilege::InteractiveReleaseConfirmed>(*release_reply);
+    const bool owner_ready = release_confirmed && queued_owner_ready(prepared.pty_master);
+    const bool owner_alive = owner_ready && pidfd_is_alive(prepared.launcher_pidfd);
+    const bool owner_reported =
+        owner_alive && owner_control != nullptr &&
+        write_queued_owner_report(owner_control->ready_report, prepared.launch.launcher);
+    const bool parent_released =
+        owner_reported && read_control_byte(owner_control->parent_release, 'G');
+    if (!parent_released) {
+        std::cerr << "queued_por controller release=" << release_confirmed
+                  << " owner_ready=" << owner_ready << " owner_alive=" << owner_alive
+                  << " owner_reported=" << owner_reported << " parent_released=" << parent_released
+                  << '\n';
         close_prepared_interactive_client(prepared);
         return false;
     }
@@ -1418,6 +1504,31 @@ queued_origin_proof_uses_original_owner(const PreparedInteractiveClient &prepare
         read_reply.has_value()
             ? std::get_if<privilege::QueuedInteractiveCommandDispatch>(&*read_reply)
             : nullptr;
+    if (dispatch == nullptr) {
+        std::cerr << "queued_por controller PIRD refused\n";
+    }
+    const auto encoded_cancel = privilege::encode_cancel_queued_interactive_command_request({
+        .request_id = dispatch == nullptr ? privilege::RequestId{} : dispatch->request_id,
+        .ticket = dispatch == nullptr ? privilege::QueueTicket{} : dispatch->ticket,
+        .route_id = route.id,
+    });
+    const bool cancel_sent = cancel_before_proof && dispatch != nullptr &&
+                             encoded_cancel.has_value() &&
+                             send_frame(prepared.client, *encoded_cancel);
+    const auto cancel_frame =
+        cancel_sent ? receive_frame(prepared.client) : std::optional<ClientFrame>{};
+    const auto cancel_reply =
+        cancel_frame.has_value()
+            ? privilege::decode_cancel_queued_interactive_command_reply(
+                  cancel_frame->bytes, {.received_file_descriptors = 0U})
+            : privilege::Result<privilege::CancelQueuedInteractiveCommandResult>{
+                  std::unexpected{privilege::Error::unavailable}};
+    const bool cancelled =
+        !cancel_before_proof ||
+        (cancel_reply.has_value() &&
+         std::holds_alternative<privilege::CancelQueuedInteractiveCommandReply>(*cancel_reply));
+    const bool owner_alive_after_cancel =
+        !cancel_before_proof || pidfd_is_alive(prepared.launcher_pidfd);
     privilege::Nonce nonce{};
     const bool nonce_ready = ::getrandom(nonce.value.data(), nonce.value.size(), 0) ==
                              static_cast<ssize_t>(nonce.value.size());
@@ -1443,8 +1554,8 @@ queued_origin_proof_uses_original_owner(const PreparedInteractiveClient &prepare
         dispatch != nullptr && nonce_ready
             ? privilege::encode_queued_origin_proof_request(proof)
             : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::invalid_input}};
-    const bool proof_sent =
-        encoded_proof.has_value() && send_frame(prepared.client, *encoded_proof);
+    const bool proof_sent = cancelled && owner_alive_after_cancel && encoded_proof.has_value() &&
+                            send_frame(prepared.client, *encoded_proof);
     const auto proof_frame =
         proof_sent ? receive_frame(prepared.client) : std::optional<ClientFrame>{};
     const auto proof_reply = proof_frame.has_value()
@@ -1455,10 +1566,28 @@ queued_origin_proof_uses_original_owner(const PreparedInteractiveClient &prepare
     const auto *const success =
         proof_reply.has_value() ? std::get_if<privilege::QueuedOriginProofSuccess>(&*proof_reply)
                                 : nullptr;
+    const auto *const cancelled_refusal =
+        proof_reply.has_value()
+            ? std::get_if<privilege::InteractiveCommandWireRefusal>(&*proof_reply)
+            : nullptr;
+    if (cancel_before_proof) {
+        const bool refused_without_por = cancelled && owner_alive_after_cancel &&
+                                         success == nullptr && cancelled_refusal != nullptr &&
+                                         cancelled_refusal->error == privilege::Error::denied;
+        close_prepared_interactive_client(prepared);
+        std::cerr << "queued_por cancelled=" << cancelled
+                  << " owner_alive_after_cancel=" << owner_alive_after_cancel
+                  << " refused_without_por=" << refused_without_por << '\n';
+        return refused_without_por;
+    }
+    const auto expected_digest = privilege::invocation_digest(queued_invocation());
     const bool original =
-        success != nullptr && success->attestation.requester_caller.uid == 1000U &&
-        success->attestation.requester_caller.pid > 0 &&
+        success != nullptr &&
+        same_process(success->attestation.requester_caller, prepared.launch.launcher) &&
+        success->attestation.requester_caller.uid == 1000U &&
         success->attestation.requester_caller.pid != ::getpid() && dispatch != nullptr &&
+        expected_digest.has_value() &&
+        success->attestation.invocation_digest.value == expected_digest->value &&
         std::ranges::equal(success->attestation.invocation_digest.value,
                            dispatch->invocation_digest.value);
     const bool replay_sent = original && send_frame(prepared.client, *encoded_proof);
@@ -1473,8 +1602,14 @@ queued_origin_proof_uses_original_owner(const PreparedInteractiveClient &prepare
         replay_reply.has_value()
             ? std::get_if<privilege::InteractiveCommandWireRefusal>(&*replay_reply)
             : nullptr;
+    const bool one_proof = refusal != nullptr && refusal->error == privilege::Error::denied;
+    const bool reported =
+        original && one_proof &&
+        write_queued_pios_report(owner_control->pios_report, success->attestation);
+    std::cerr << "queued_por original=" << original << " one_proof=" << one_proof
+              << " reported=" << reported << '\n';
     close_prepared_interactive_client(prepared);
-    return original && refusal != nullptr && refusal->error == privilege::Error::denied;
+    return reported;
 }
 
 [[nodiscard]] auto query_interactive_exit(const PreparedInteractiveClient &prepared)
@@ -1660,9 +1795,14 @@ released_controller_disconnect_closes_scope(const PreparedInteractiveClient &pre
 
 [[nodiscard]] auto finish_prepared_interactive(const PreparedInteractiveClient &prepared,
                                                const privilege::Route &route,
-                                               const InteractiveCase interactive_case) -> bool {
-    if (interactive_case == InteractiveCase::queued_origin_proof) {
-        return queued_origin_proof_uses_original_owner(prepared, route);
+                                               const InteractiveCase interactive_case,
+                                               const QueuedOwnerControl *const owner_control)
+    -> bool {
+    if (interactive_case == InteractiveCase::queued_origin_proof ||
+        interactive_case == InteractiveCase::queued_origin_proof_cancelled) {
+        return queued_origin_proof_uses_original_owner(
+            prepared, route, owner_control,
+            interactive_case == InteractiveCase::queued_origin_proof_cancelled);
     }
     if (interactive_case == InteractiveCase::held_wrong_operation) {
         return held_wrong_operation_is_refused(prepared);
@@ -1741,8 +1881,8 @@ released_controller_disconnect_closes_scope(const PreparedInteractiveClient &pre
 
 [[nodiscard]] auto client_runs_interactive(const privilege::Route &route,
                                            const InteractiveCase interactive_case,
-                                           const SilentSlotControl *const silent_slot_control)
-    -> bool {
+                                           const SilentSlotControl *const silent_slot_control,
+                                           const QueuedOwnerControl *const owner_control) -> bool {
     std::vector<int> silent_clients;
     const bool fills_fair_slots = interactive_case == InteractiveCase::released_after_silent_slots;
     if (fills_fair_slots != (silent_slot_control != nullptr)) {
@@ -1813,7 +1953,8 @@ released_controller_disconnect_closes_scope(const PreparedInteractiveClient &pre
         close_clients(silent_clients);
         return false;
     }
-    const bool completed = finish_prepared_interactive(*prepared, route, interactive_case);
+    const bool completed =
+        finish_prepared_interactive(*prepared, route, interactive_case, owner_control);
     close_clients(silent_clients);
     return completed;
 }
@@ -1823,12 +1964,33 @@ struct SilentSlotPipes final {
     std::array<int, 2> request_start{-1, -1};
 };
 
+struct QueuedOwnerPipes final {
+    std::array<int, 2> ready_report{-1, -1};
+    std::array<int, 2> parent_release{-1, -1};
+    std::array<int, 2> pios_report{-1, -1};
+};
+
 auto close_silent_slot_pipes(const SilentSlotPipes &pipes) -> void {
     for (const int descriptor : {
              pipes.slots_ready[0],
              pipes.slots_ready[1],
              pipes.request_start[0],
              pipes.request_start[1],
+         }) {
+        if (descriptor >= 0) {
+            (void)::close(descriptor);
+        }
+    }
+}
+
+auto close_queued_owner_pipes(const QueuedOwnerPipes &pipes) -> void {
+    for (const int descriptor : {
+             pipes.ready_report[0],
+             pipes.ready_report[1],
+             pipes.parent_release[0],
+             pipes.parent_release[1],
+             pipes.pios_report[0],
+             pipes.pios_report[1],
          }) {
         if (descriptor >= 0) {
             (void)::close(descriptor);
@@ -1846,6 +2008,17 @@ auto close_silent_slot_pipes(const SilentSlotPipes &pipes) -> void {
     return pipes;
 }
 
+[[nodiscard]] auto open_queued_owner_pipes() -> std::optional<QueuedOwnerPipes> {
+    QueuedOwnerPipes pipes;
+    if (::pipe2(pipes.ready_report.data(), O_CLOEXEC) != 0 ||
+        ::pipe2(pipes.parent_release.data(), O_CLOEXEC) != 0 ||
+        ::pipe2(pipes.pios_report.data(), O_CLOEXEC) != 0) {
+        close_queued_owner_pipes(pipes);
+        return std::nullopt;
+    }
+    return pipes;
+}
+
 auto terminate_child(const decltype(::getpid()) child) -> void {
     constexpr int force_terminate_signal{9};
     (void)::syscall(SYS_kill, child, force_terminate_signal);
@@ -1854,7 +2027,8 @@ auto terminate_child(const decltype(::getpid()) child) -> void {
 
 [[nodiscard]] auto spawn_interactive_client(const gid_t wheel_group, const privilege::Route &route,
                                             const InteractiveCase interactive_case,
-                                            const SilentSlotPipes *const pipes)
+                                            const SilentSlotPipes *const pipes,
+                                            const QueuedOwnerPipes *const queued_owner_pipes)
     -> decltype(::getpid()) {
     const auto child = ::fork();
     if (child != 0) {
@@ -1864,6 +2038,11 @@ auto terminate_child(const decltype(::getpid()) child) -> void {
         (void)::close(pipes->slots_ready[0]);
         (void)::close(pipes->request_start[1]);
     }
+    if (queued_owner_pipes != nullptr) {
+        (void)::close(queued_owner_pipes->ready_report[0]);
+        (void)::close(queued_owner_pipes->parent_release[1]);
+        (void)::close(queued_owner_pipes->pios_report[0]);
+    }
     if (::setgid(wheel_group) != 0 || ::setuid(1000U) != 0) {
         _exit(125);
     }
@@ -1871,7 +2050,14 @@ auto terminate_child(const decltype(::getpid()) child) -> void {
         .slots_ready = pipes == nullptr ? -1 : pipes->slots_ready[1],
         .request_start = pipes == nullptr ? -1 : pipes->request_start[0],
     };
-    _exit(client_runs_interactive(route, interactive_case, pipes == nullptr ? nullptr : &control)
+    const QueuedOwnerControl queued_control{
+        .ready_report = queued_owner_pipes == nullptr ? -1 : queued_owner_pipes->ready_report[1],
+        .parent_release =
+            queued_owner_pipes == nullptr ? -1 : queued_owner_pipes->parent_release[0],
+        .pios_report = queued_owner_pipes == nullptr ? -1 : queued_owner_pipes->pios_report[1],
+    };
+    _exit(client_runs_interactive(route, interactive_case, pipes == nullptr ? nullptr : &control,
+                                  queued_owner_pipes == nullptr ? nullptr : &queued_control)
               ? EXIT_SUCCESS
               : EXIT_FAILURE);
 }
@@ -1888,9 +2074,118 @@ auto terminate_child(const decltype(::getpid()) child) -> void {
     return released;
 }
 
+[[nodiscard]] auto process_start_for_pid(const privilege::ProcessId pid)
+    -> std::optional<privilege::ProcessStartIdentity> {
+    if (pid <= 0) {
+        return std::nullopt;
+    }
+    std::ifstream input{"/proc/" + std::to_string(pid) + "/stat"};
+    std::string line;
+    if (!std::getline(input, line)) {
+        return std::nullopt;
+    }
+    const auto command_end = line.rfind(')');
+    if (command_end == std::string::npos || command_end + 2U >= line.size()) {
+        return std::nullopt;
+    }
+    std::istringstream fields{line.substr(command_end + 2U)};
+    std::string field;
+    for (std::size_t index{}; index <= 19U; ++index) {
+        if (!(fields >> field)) {
+            return std::nullopt;
+        }
+    }
+    std::uint64_t start{};
+    const auto parsed = std::from_chars(field.data(), field.data() + field.size(), start);
+    return parsed.ec == std::errc{} && parsed.ptr == field.data() + field.size() && start != 0U
+               ? std::optional<privilege::ProcessStartIdentity>{start}
+               : std::nullopt;
+}
+
+[[nodiscard]] auto observe_process_identity(const privilege::ProcessId pid)
+    -> std::optional<privilege::ProcessIdentity> {
+    struct stat metadata{};
+    const std::string path{"/proc/" + std::to_string(pid)};
+    const auto start = process_start_for_pid(pid);
+    if (::stat(path.c_str(), &metadata) != 0 || metadata.st_uid > UINT32_MAX ||
+        !start.has_value()) {
+        return std::nullopt;
+    }
+    return privilege::ProcessIdentity{
+        .uid = static_cast<privilege::UserId>(metadata.st_uid),
+        .pid = pid,
+        .start_identity = *start,
+    };
+}
+
+[[nodiscard]] auto cgroup_identity_for_pid(const privilege::ProcessId pid,
+                                           const bool require_managed_scope)
+    -> std::optional<privilege::CgroupIdentity> {
+    std::ifstream cgroup{"/proc/" + std::to_string(pid) + "/cgroup"};
+    std::string line;
+    constexpr std::string_view prefix{"0::"};
+    constexpr std::string_view managed_prefix{"0::/omarchy-privilege/s-"};
+    while (std::getline(cgroup, line)) {
+        const std::string_view view{line};
+        if (!view.starts_with(prefix) ||
+            (require_managed_scope && !view.starts_with(managed_prefix))) {
+            continue;
+        }
+        struct stat metadata{};
+        const std::string directory{"/sys/fs/cgroup" + line.substr(3U)};
+        if (::stat(directory.c_str(), &metadata) != 0 || metadata.st_ino == 0) {
+            return std::nullopt;
+        }
+        return static_cast<privilege::CgroupIdentity>(metadata.st_ino);
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] auto read_queued_report(const int descriptor) -> std::optional<std::string> {
+    pollfd state{.fd = descriptor, .events = POLLIN, .revents = 0};
+    if (descriptor < 0 || ::poll(&state, 1U, 0) != 1 || (state.revents & POLLIN) == 0) {
+        return std::nullopt;
+    }
+    std::array<char, 192> line{};
+    const ssize_t count = ::read(descriptor, line.data(), line.size());
+    if (count <= 0 || count == static_cast<ssize_t>(line.size())) {
+        return std::nullopt;
+    }
+    return std::string{line.data(), static_cast<std::size_t>(count)};
+}
+
+[[nodiscard]] auto parse_queued_owner_report(const std::string_view report)
+    -> std::optional<privilege::ProcessIdentity> {
+    std::istringstream fields{std::string{report}};
+    std::string label;
+    privilege::ProcessId pid{};
+    privilege::ProcessStartIdentity start{};
+    std::string surplus;
+    if (!(fields >> label >> pid >> start) || label != "owner" || pid <= 0 || start == 0U ||
+        fields >> surplus) {
+        return std::nullopt;
+    }
+    return privilege::ProcessIdentity{.uid = 1000U, .pid = pid, .start_identity = start};
+}
+
+[[nodiscard]] auto pios_report_matches(const std::string_view report,
+                                       const QueuedOwnerObservation &observation) -> bool {
+    std::istringstream fields{std::string{report}};
+    std::string label;
+    privilege::ProcessId pid{};
+    privilege::ProcessStartIdentity start{};
+    std::string digest;
+    std::string surplus;
+    return (fields >> label >> pid >> start >> digest) && label == "pios" && pid > 0 &&
+           start != 0U && !(fields >> surplus) && pid == observation.owner.pid &&
+           start == observation.owner.start_identity &&
+           digest == hex_bytes(observation.invocation_digest.value);
+}
+
 struct FairChildResult final {
     bool served{};
     siginfo_t information{};
+    std::optional<QueuedOwnerObservation> queued_owner;
 };
 
 struct TreeSiblingState final {
@@ -1929,11 +2224,13 @@ struct TreeSiblingState final {
 
 [[nodiscard]] auto serve_until_child_exit(privilege::BrokerStatusServer &server,
                                           const decltype(::getpid()) child,
-                                          const InteractiveCase interactive_case)
+                                          const InteractiveCase interactive_case,
+                                          const QueuedOwnerPipes *const queued_owner_pipes)
     -> std::optional<FairChildResult> {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
     bool served{};
     TreeSiblingState tree_sibling;
+    std::optional<QueuedOwnerObservation> queued_owner;
     while (std::chrono::steady_clock::now() < deadline) {
         siginfo_t information{};
         const int waited =
@@ -1942,11 +2239,79 @@ struct TreeSiblingState final {
             return std::nullopt;
         }
         if (information.si_pid != 0) {
-            return FairChildResult{.served = served, .information = information};
+            if (queued_owner_pipes != nullptr && queued_owner.has_value() &&
+                !queued_owner->pios_matches_owner) {
+                const auto report = read_queued_report(queued_owner_pipes->pios_report[0]);
+                if (report.has_value()) {
+                    queued_owner->pios_matches_owner = pios_report_matches(*report, *queued_owner);
+                }
+            }
+            return FairChildResult{
+                .served = served,
+                .information = information,
+                .queued_owner = queued_owner,
+            };
         }
         if (interactive_case == InteractiveCase::released_tree &&
             !progress_tree_sibling(tree_sibling)) {
             return std::nullopt;
+        }
+        if (queued_owner_pipes != nullptr && !queued_owner.has_value()) {
+            const auto report = read_queued_report(queued_owner_pipes->ready_report[0]);
+            if (report.has_value()) {
+                const auto reported_owner = parse_queued_owner_report(*report);
+                const auto observed_owner = reported_owner.has_value()
+                                                ? observe_process_identity(reported_owner->pid)
+                                                : std::optional<privilege::ProcessIdentity>{};
+                const auto owner_cgroup = reported_owner.has_value()
+                                              ? cgroup_identity_for_pid(reported_owner->pid, true)
+                                              : std::optional<privilege::CgroupIdentity>{};
+                const auto controller = observe_process_identity(child);
+                const auto controller_cgroup = cgroup_identity_for_pid(child, false);
+                const auto digest = privilege::invocation_digest(queued_invocation());
+                const int owner_pidfd =
+                    reported_owner.has_value()
+                        ? static_cast<int>(::syscall(SYS_pidfd_open, reported_owner->pid, 0U))
+                        : -1;
+                const bool owner_alive = owner_pidfd >= 0 && pidfd_is_alive(owner_pidfd);
+                if (owner_pidfd >= 0) {
+                    (void)::close(owner_pidfd);
+                }
+                if (!reported_owner.has_value() || !observed_owner.has_value() ||
+                    !owner_cgroup.has_value() || !controller.has_value() ||
+                    !controller_cgroup.has_value() || !digest.has_value() || !owner_alive ||
+                    !same_process(*reported_owner, *observed_owner) ||
+                    reported_owner->uid != observed_owner->uid ||
+                    *owner_cgroup == *controller_cgroup ||
+                    !write_control_byte(queued_owner_pipes->parent_release[1], 'G')) {
+                    std::cerr << "queued_por root report=" << reported_owner.has_value()
+                              << " observed_owner=" << observed_owner.has_value()
+                              << " owner_cgroup=" << owner_cgroup.has_value()
+                              << " controller=" << controller.has_value()
+                              << " controller_cgroup=" << controller_cgroup.has_value()
+                              << " digest=" << digest.has_value() << " owner_alive=" << owner_alive
+                              << '\n';
+                    return std::nullopt;
+                }
+                queued_owner = QueuedOwnerObservation{
+                    .owner = *observed_owner,
+                    .cgroup = *owner_cgroup,
+                    .controller = *controller,
+                    .invocation_digest = *digest,
+                    .pios_matches_owner = false,
+                };
+            }
+        }
+        if (interactive_case == InteractiveCase::queued_origin_proof &&
+            queued_owner_pipes != nullptr && queued_owner.has_value() &&
+            !queued_owner->pios_matches_owner) {
+            const auto report = read_queued_report(queued_owner_pipes->pios_report[0]);
+            if (report.has_value()) {
+                queued_owner->pios_matches_owner = pios_report_matches(*report, *queued_owner);
+                if (!queued_owner->pios_matches_owner) {
+                    return std::nullopt;
+                }
+            }
         }
         const auto step = server.serve_fair_once(std::chrono::milliseconds{50});
         if (!step.has_value() && step.error() != privilege::Error::unavailable) {
@@ -1967,21 +2332,47 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
     if (!pipes.has_value()) {
         return std::nullopt;
     }
-    const SilentSlotPipes *const control = fills_fair_slots ? &*pipes : nullptr;
-    const auto child = spawn_interactive_client(wheel_group, route, interactive_case, control);
-    if (child < 0) {
+    const bool is_queued_por = interactive_case == InteractiveCase::queued_origin_proof ||
+                               interactive_case == InteractiveCase::queued_origin_proof_cancelled;
+    const auto queued_owner_pipes = is_queued_por
+                                        ? open_queued_owner_pipes()
+                                        : std::optional<QueuedOwnerPipes>{QueuedOwnerPipes{}};
+    if (!queued_owner_pipes.has_value()) {
         if (fills_fair_slots) {
             close_silent_slot_pipes(*pipes);
         }
         return std::nullopt;
     }
+    const SilentSlotPipes *const control = fills_fair_slots ? &*pipes : nullptr;
+    const QueuedOwnerPipes *const queued_control = is_queued_por ? &*queued_owner_pipes : nullptr;
+    const auto child =
+        spawn_interactive_client(wheel_group, route, interactive_case, control, queued_control);
+    if (child < 0) {
+        if (fills_fair_slots) {
+            close_silent_slot_pipes(*pipes);
+        }
+        if (queued_control != nullptr) {
+            close_queued_owner_pipes(*queued_owner_pipes);
+        }
+        return std::nullopt;
+    }
+    if (queued_control != nullptr) {
+        (void)::close(queued_owner_pipes->ready_report[1]);
+        (void)::close(queued_owner_pipes->parent_release[0]);
+        (void)::close(queued_owner_pipes->pios_report[1]);
+    }
     if (fills_fair_slots && !release_queued_critical_request(server, *pipes)) {
         terminate_child(child);
         return std::nullopt;
     }
-    const auto result = serve_until_child_exit(server, child, interactive_case);
+    const auto result = serve_until_child_exit(server, child, interactive_case, queued_control);
     if (!result.has_value()) {
         terminate_child(child);
+    }
+    if (queued_control != nullptr) {
+        (void)::close(queued_owner_pipes->ready_report[0]);
+        (void)::close(queued_owner_pipes->parent_release[1]);
+        (void)::close(queued_owner_pipes->pios_report[0]);
     }
     return result;
 }
@@ -2043,7 +2434,11 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
         child->information.si_code == CLD_EXITED && child->information.si_status == EXIT_SUCCESS;
     const bool queued_submission_is_original =
         interactive_case != InteractiveCase::queued_origin_proof ||
-        durable_queued_submission_is_original();
+        (child->queued_owner.has_value() &&
+         durable_queued_submission_is_original(*child->queued_owner));
+    const bool cancelled_submission_is_absent =
+        interactive_case != InteractiveCase::queued_origin_proof_cancelled ||
+        (child->queued_owner.has_value() && durable_queued_submission_is_absent());
     std::cerr << "interactive_scope_server exchange served=" << child->served
               << " exited=" << exited_success << " status=" << child->information.si_status << '\n';
     (*server).reset();
@@ -2061,7 +2456,7 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
     (void)::unlink(disconnect_canary);
     remove_tree_canaries();
     return child->served && exited_success && queued_submission_is_original &&
-           wrong_operation_absent && replay_canary_exactly_once;
+           cancelled_submission_is_absent && wrong_operation_absent && replay_canary_exactly_once;
 }
 
 } // namespace
@@ -2111,12 +2506,15 @@ auto main(const int argc, char *const *const argv) -> int {
         real_fair_interactive_exchange(InteractiveCase::released_after_silent_slots);
     const bool queued_origin_proof =
         real_fair_interactive_exchange(InteractiveCase::queued_origin_proof);
+    const bool queued_origin_proof_cancelled =
+        real_fair_interactive_exchange(InteractiveCase::queued_origin_proof_cancelled);
     std::cerr << "interactive_scope_stage fair_pils_pila_pilr_exit42=" << exchange
               << " held_wrong_operation=" << wrong_operation
               << " held_mismatched_ack=" << mismatched_ack << " held_expiry=" << expiry
               << " replayed_ack=" << replayed_ack << " released_disconnect=" << disconnect
               << " tree=" << tree << " silent_slots=" << silent_slots
-              << " queued_por=" << queued_origin_proof << '\n';
+              << " queued_por=" << queued_origin_proof
+              << " queued_por_cancelled=" << queued_origin_proof_cancelled << '\n';
     const bool markers_written =
         write_marker("OMARCHY_PRIVILEGE_LAB "
                      "interactive_held_wrong_operation_refused passed\n") &&
@@ -2133,13 +2531,14 @@ auto main(const int argc, char *const *const argv) -> int {
                      "passed\n") &&
         write_marker("OMARCHY_PRIVILEGE_LAB queued_por_original_owner_submission "
                      "passed\n") &&
+        write_marker("OMARCHY_PRIVILEGE_LAB queued_por_cancelled_owner_refused passed\n") &&
         write_marker("OMARCHY_PRIVILEGE_LAB interactive_kernel_peer passed\n") &&
         write_marker("OMARCHY_PRIVILEGE_LAB interactive_factory passed\n") &&
         write_marker("OMARCHY_PRIVILEGE_LAB "
                      "interactive_fair_pils_pila_pilr_exit42 passed\n");
     if (!exchange || !wrong_operation || !mismatched_ack || !expiry || !replayed_ack ||
-        !disconnect || !tree || !silent_slots || !queued_origin_proof || !markers_written ||
-        !rewind_marker_channel()) {
+        !disconnect || !tree || !silent_slots || !queued_origin_proof ||
+        !queued_origin_proof_cancelled || !markers_written || !rewind_marker_channel()) {
         return guest_unavailable;
     }
     return EXIT_SUCCESS;

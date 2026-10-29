@@ -490,7 +490,7 @@ interactive_scope_input_paths=(
     tests/native/privilege/interactive_exit_test.cpp
     tests/native/privilege/interactive_command_wire_test.cpp
     .privilege-build/native/privilege_interactive_scope_suite
-    .privilege-build/crypto/review22-production/privilege-broker-sign
+    .privilege-build/crypto/review23-production/privilege-broker-sign
 )
 recovery_scope_input_paths=(
     privilege/lab/guest-run.sh privilege/lab/run.sh privilege/lab/prepare.sh
@@ -671,7 +671,7 @@ authority_one_stage_pairs=("${authority_stage_pairs[@]}")
 interactive_scope_stage_pairs=(
     "${authority_stage_pairs[@]}"
     .privilege-build/native/privilege_interactive_scope_suite\|interactive-scope-suite
-    .privilege-build/crypto/review22-production/privilege-broker-sign\|production-broker-signer
+    .privilege-build/crypto/review23-production/privilege-broker-sign\|production-broker-signer
 )
 recovery_scope_stage_pairs=(
     privilege/lab/guest-run.sh\|guest-run.sh
