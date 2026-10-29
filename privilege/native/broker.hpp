@@ -394,6 +394,10 @@ class Broker final {
 
     struct OriginPreflightRuntime;
 
+    [[nodiscard]] static auto
+    bounded_interactive_deadline(std::chrono::steady_clock::time_point parent_deadline,
+                                 std::chrono::steady_clock::time_point now) noexcept
+        -> std::chrono::steady_clock::time_point;
     auto discard_expired(std::chrono::steady_clock::time_point now) -> void;
     auto discard_queued_for_route(const RouteId &route_id) noexcept -> void;
     [[nodiscard]] auto queued_owner_is_at_capacity(UserId owner) const -> bool;

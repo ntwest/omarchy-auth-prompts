@@ -48,6 +48,13 @@ namespace omarchy::privilege {
 
 class BrokerTestAccess final {
   public:
+    [[nodiscard]] static auto
+    bounded_interactive_deadline(const std::chrono::steady_clock::time_point parent_deadline,
+                                 const std::chrono::steady_clock::time_point now) noexcept
+        -> std::chrono::steady_clock::time_point {
+        return Broker::bounded_interactive_deadline(parent_deadline, now);
+    }
+
     static auto install_route_lease(Broker &broker, RouteLease lease) -> void {
         const std::scoped_lock guard{broker.mutex_};
         broker.leases_.insert_or_assign(lease.route.id.value, std::move(lease));
@@ -81,6 +88,15 @@ class BrokerTestAccess final {
         const auto lease = broker.leases_.find(route_id.value);
         if (lease != broker.leases_.end()) {
             lease->second.deadline = std::chrono::steady_clock::now();
+        }
+    }
+
+    static auto expire_active_scope(Broker &broker, const RouteId &route_id) -> void {
+        const std::scoped_lock guard{broker.mutex_};
+        const auto lease = broker.leases_.find(route_id.value);
+        if (lease != broker.leases_.end() && lease->second.scope.has_value()) {
+            lease->second.scope->deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch());
         }
     }
 
@@ -1968,6 +1984,20 @@ auto wait_for_child(const int child) -> void {
                  "scope");
 }
 
+[[nodiscard]] auto interactive_child_deadline_is_bounded_by_parent_and_six_hundred_seconds()
+    -> bool {
+    const auto now = std::chrono::steady_clock::now();
+    const auto long_parent = now + std::chrono::hours{1};
+    const auto short_parent = now + std::chrono::seconds{30};
+    return check(
+               privilege::BrokerTestAccess::bounded_interactive_deadline(long_parent, now) ==
+                   now + privilege::Limits::default_route_duration,
+               "long borrowed parent keeps its hour while child scope is bounded to 600 seconds") &&
+           check(privilege::BrokerTestAccess::bounded_interactive_deadline(short_parent, now) ==
+                     short_parent,
+                 "short borrowed parent bounds the child scope without extending it");
+}
+
 [[nodiscard]] auto queued_command_read_requires_the_saved_live_controller() -> bool {
     const auto policy = privilege::RootPolicy::create(configuration());
     auto broker = policy.has_value() ? privilege::Broker::create(*policy)
@@ -1999,6 +2029,10 @@ auto wait_for_child(const int child) -> void {
     second_request.value.front() = std::byte{0x54};
     privilege::QueueTicket second_ticket;
     second_ticket.value.front() = std::byte{0x55};
+    privilege::RequestId expired_scope_request;
+    expired_scope_request.value.front() = std::byte{0x56};
+    privilege::QueueTicket expired_scope_ticket;
+    expired_scope_ticket.value.front() = std::byte{0x57};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
     const privilege::Scope scope{
         .route_id = route,
@@ -2031,6 +2065,19 @@ auto wait_for_child(const int child) -> void {
                                     controller->peer(), sibling->peer(), second_request,
                                     second_ticket, queued_digest, *canonical)
                               : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const auto expired_scope_installed =
+        second_installed.has_value()
+            ? privilege::BrokerTestAccess::install_queued_read_fixture(
+                  **broker,
+                  {
+                      .route = enrolled->route,
+                      .owner = sibling->peer().process(),
+                      .deadline = deadline,
+                      .scope = scope,
+                  },
+                  controller->peer(), sibling->peer(), expired_scope_request, expired_scope_ticket,
+                  queued_digest, *canonical)
+            : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
     std::array<privilege::RequestId, privilege::Limits::maximum_pending_jobs_per_uid>
         dead_terminal_requests{};
     bool dead_terminal_records_installed{second_installed.has_value()};
@@ -2078,7 +2125,10 @@ auto wait_for_child(const int child) -> void {
             ? (*broker)->read_queued_interactive_command_internal(controller->peer(), route)
             : privilege::Result<privilege::QueuedInteractiveCommandDispatch>{
                   std::unexpected{privilege::Error::denied}};
-    const auto exhausted_read =
+    privilege::BrokerTestAccess::expire_active_scope(**broker, route);
+    const auto expired_scope_current = (*broker)->interactive_scope_is_current_internal(
+        route, scope_id, controller->peer().process());
+    const auto child_expired_read =
         (*broker)->read_queued_interactive_command_internal(controller->peer(), route);
     privilege::BrokerTestAccess::expire_route_lease(**broker, route);
     const auto expired_read =
@@ -2087,7 +2137,7 @@ auto wait_for_child(const int child) -> void {
     const auto reopened_read =
         (*broker)->read_queued_interactive_command_internal(controller->peer(), route);
     return check(installed.has_value() && second_installed.has_value() &&
-                     dead_terminal_records_installed,
+                     expired_scope_installed.has_value() && dead_terminal_records_installed,
                  "queued command read fixtures install") &&
            check(capacity_before_dead_terminal_reap && dead_terminal_reaped.has_value() &&
                      dead_terminal_reaped->status == privilege::QueuedCommandStatus::pending &&
@@ -2105,8 +2155,12 @@ auto wait_for_child(const int child) -> void {
            check(second_read.has_value() && second_read->request_id.value == second_request.value &&
                      second_read->ticket.value == second_ticket.value,
                  "same controller reads each queued command only once") &&
-           check(!exhausted_read.has_value() && exhausted_read.error() == privilege::Error::denied,
-                 "controller cannot replay a delivered queued command") &&
+           check(!expired_scope_current.has_value() &&
+                     expired_scope_current.error() == privilege::Error::denied,
+                 "expired active child scope refuses acknowledgement currentness") &&
+           check(!child_expired_read.has_value() &&
+                     child_expired_read.error() == privilege::Error::denied,
+                 "expired active child scope refuses queued dispatch") &&
            check(!sibling_read.has_value() && sibling_read.error() == privilege::Error::denied,
                  "same-UID sibling cannot read a queued command") &&
            check(!expired_read.has_value() && expired_read.error() == privilege::Error::denied,
@@ -2401,6 +2455,7 @@ auto wait_for_child(const int child) -> void {
            broker_reclaims_routes_and_refuses_privileged_operations() &&
            broker_scope_launch_refuses_without_root_scope_environment() &&
            interactive_scope_currentness_refuses_reopened_route_key() &&
+           interactive_child_deadline_is_bounded_by_parent_and_six_hundred_seconds() &&
            queued_command_read_requires_the_saved_live_controller() &&
            queued_command_cancel_requires_the_delivered_live_controller() &&
            queued_command_query_requires_the_original_live_wrapper();

@@ -1988,6 +1988,13 @@ Broker::Broker(RootPolicy policy) noexcept
 
 Broker::~Broker() = default;
 
+auto Broker::bounded_interactive_deadline(
+    const std::chrono::steady_clock::time_point parent_deadline,
+    const std::chrono::steady_clock::time_point now) noexcept
+    -> std::chrono::steady_clock::time_point {
+    return std::min(parent_deadline, now + Limits::default_route_duration);
+}
+
 auto Broker::create(RootPolicy policy) -> Result<std::unique_ptr<Broker>> {
     if (policy.routes().empty()) {
         return std::unexpected{Error::denied};
@@ -2390,6 +2397,7 @@ auto Broker::active_scope_for_remote_peer_internal(const KernelPeer &peer) -> Re
     }
     const Scope scope = lease->second.scope.value_or(Scope{});
     if (scope.route_id.value != classification->route_id->value ||
+        std::chrono::steady_clock::time_point{scope.deadline} <= std::chrono::steady_clock::now() ||
         scope.cgroup_identity != peer.cgroup_identity() || !verify_scope(scope).has_value()) {
         return std::unexpected{Error::denied};
     }
@@ -2581,8 +2589,9 @@ auto Broker::launch_interactive_internal(KernelPeer &peer, const RouteId &route_
     launch.working_directory_ = request.working_directory;
     launch.environment_ = std::move(*environment);
     launch.route_id_ = route_id;
-    launch.original_deadline_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        found->second.deadline.time_since_epoch());
+    const auto child_deadline = bounded_interactive_deadline(found->second.deadline, current);
+    launch.original_deadline_ =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(child_deadline.time_since_epoch());
     launch.broker_instance_ = *instance;
     launch.profile_ = snapshot->profile;
     launch.profile_epoch_ = snapshot->profile_epoch;
@@ -2657,21 +2666,23 @@ auto Broker::enqueue_interactive_command_internal(KernelPeer &peer, const RouteI
         return std::unexpected{Error::denied};
     }
     const auto [stored, inserted] = queued_commands_.emplace(
-        request_id.value, QueuedInteractiveCommand{
-                              .scope = *scope,
-                              .original_owner = peer.process(),
-                              .original_cgroup = peer.cgroup_identity(),
-                              .original_owner_pidfd = std::move(owner_pidfd),
-                              .ticket = ticket,
-                              .invocation_digest = queued_digest,
-                              .canonical_invocation = *canonical_invocation,
-                              .mode = mode,
-                              .writers = std::move(writers),
-                              .deadline = found->second.deadline,
-                              .delivered_to = {.uid = 0U, .pid = 0, .start_identity = 0U},
-                              .state = QueuedInteractiveCommand::State::queued,
-                              .verified_result = std::nullopt,
-                          });
+        request_id.value,
+        QueuedInteractiveCommand{
+            .scope = *scope,
+            .original_owner = peer.process(),
+            .original_cgroup = peer.cgroup_identity(),
+            .original_owner_pidfd = std::move(owner_pidfd),
+            .ticket = ticket,
+            .invocation_digest = queued_digest,
+            .canonical_invocation = *canonical_invocation,
+            .mode = mode,
+            .writers = std::move(writers),
+            .deadline = std::min(found->second.deadline,
+                                 std::chrono::steady_clock::time_point{scope->deadline}),
+            .delivered_to = {.uid = 0U, .pid = 0, .start_identity = 0U},
+            .state = QueuedInteractiveCommand::State::queued,
+            .verified_result = std::nullopt,
+        });
     (void)stored;
     if (!inserted) {
         return std::unexpected{Error::unavailable};
@@ -2705,8 +2716,9 @@ auto Broker::read_queued_interactive_command_internal(KernelPeer &peer, const Ro
     }
     const Scope &scope = *leased_scope;
     const auto controller = interactive_controllers_.find(scope.request_id.value);
-    if (scope.state != ScopeState::active || scope.route_id.value != route_id.value ||
-        controller == interactive_controllers_.end() ||
+    if (scope.state != ScopeState::active ||
+        std::chrono::steady_clock::time_point{scope.deadline} <= current ||
+        scope.route_id.value != route_id.value || controller == interactive_controllers_.end() ||
         controller->second.route_id.value != route_id.value ||
         controller->second.scope_id.value != scope.request_id.value ||
         !same_process_identity(controller->second.peer, peer.process()) ||
@@ -2765,8 +2777,9 @@ auto Broker::cancel_queued_interactive_command_internal(KernelPeer &peer,
     const Scope &scope = *leased_scope;
     const auto controller = interactive_controllers_.find(scope.request_id.value);
     const auto queued = queued_commands_.find(request_id.value);
-    if (scope.state != ScopeState::active || scope.route_id.value != route_id.value ||
-        controller == interactive_controllers_.end() ||
+    if (scope.state != ScopeState::active ||
+        std::chrono::steady_clock::time_point{scope.deadline} <= current ||
+        scope.route_id.value != route_id.value || controller == interactive_controllers_.end() ||
         controller->second.route_id.value != route_id.value ||
         controller->second.scope_id.value != scope.request_id.value ||
         !same_process_identity(controller->second.peer, peer.process()) ||
@@ -2912,9 +2925,10 @@ auto Broker::interactive_scope_is_current_internal(const RouteId &route_id,
         return std::unexpected{Error::denied};
     }
     const Scope &scope = *active_scope;
-    if (scope.state != ScopeState::active || scope.route_id.value != route_id.value ||
-        scope.request_id.value != scope_id.value || scope.launcher.uid != launcher.uid ||
-        scope.launcher.pid != launcher.pid ||
+    if (scope.state != ScopeState::active ||
+        std::chrono::steady_clock::time_point{scope.deadline} <= current ||
+        scope.route_id.value != route_id.value || scope.request_id.value != scope_id.value ||
+        scope.launcher.uid != launcher.uid || scope.launcher.pid != launcher.pid ||
         scope.launcher.start_identity != launcher.start_identity) {
         return std::unexpected{Error::denied};
     }
