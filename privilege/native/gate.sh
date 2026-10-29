@@ -158,6 +158,11 @@ readonly broker_wire_test="${repository_dir}/tests/native/privilege/broker_wire_
 readonly maintenance_wire_header="${source_dir}/maintenance_wire.hpp"
 readonly maintenance_wire="${source_dir}/maintenance_wire.cpp"
 readonly maintenance_wire_test="${repository_dir}/tests/native/privilege/maintenance_wire_test.cpp"
+readonly activation_transaction_header="${source_dir}/activation_transaction.hpp"
+readonly activation_transaction="${source_dir}/activation_transaction.cpp"
+readonly current_policy_witness_header="${source_dir}/current_policy_witness.hpp"
+readonly current_policy_witness="${source_dir}/current_policy_witness.cpp"
+readonly lifecycle_records_test="${repository_dir}/tests/native/privilege/lifecycle_records_test.cpp"
 readonly interactive_launch_wire_header="${source_dir}/interactive_launch_wire.hpp"
 readonly interactive_launch_wire="${source_dir}/interactive_launch_wire.cpp"
 readonly interactive_launch_wire_test="${repository_dir}/tests/native/privilege/interactive_launch_wire_test.cpp"
@@ -237,6 +242,8 @@ run_format() {
         "${broker_header}" "${broker}" "${broker_test}" \
         "${broker_wire_header}" "${broker_wire}" "${broker_wire_test}" \
         "${maintenance_wire_header}" "${maintenance_wire}" "${maintenance_wire_test}" \
+        "${activation_transaction_header}" "${activation_transaction}" \
+        "${current_policy_witness_header}" "${current_policy_witness}" "${lifecycle_records_test}" \
         "${interactive_launch_wire_header}" "${interactive_launch_wire}" "${interactive_launch_wire_test}" \
         "${interactive_exit_header}" "${interactive_exit}" "${interactive_exit_test}" \
         "${interactive_broker_factory_test}" \
@@ -295,6 +302,7 @@ run_lint() {
         "${target_seat_state}" "${target_seat_state_test}" \
         "${broker}" "${broker_test}" "${broker_wire}" "${broker_wire_test}" \
         "${maintenance_wire}" "${maintenance_wire_test}" \
+        "${activation_transaction}" "${current_policy_witness}" "${lifecycle_records_test}" \
         "${interactive_launch_wire}" "${interactive_launch_wire_test}" \
         "${interactive_exit}" "${interactive_exit_test}" "${interactive_broker_factory_test}" \
         "${broker_server}" "${broker_main}" "${policy_check_main}" "${policy_check_entry}" "${policy_check_test}" "${broker_server_test}" \

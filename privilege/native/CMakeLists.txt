@@ -498,6 +498,33 @@ target_include_directories(omarchy_privilege_maintenance_wire PUBLIC "${CMAKE_CU
 target_compile_features(omarchy_privilege_maintenance_wire PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_maintenance_wire PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(omarchy_privilege_lifecycle_records
+    "${CMAKE_CURRENT_SOURCE_DIR}/activation_transaction.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/current_policy_witness.cpp"
+)
+add_library(omarchy::privilege_lifecycle_records ALIAS omarchy_privilege_lifecycle_records)
+target_link_libraries(omarchy_privilege_lifecycle_records PUBLIC omarchy::privilege_broker
+    omarchy::privilege_policy)
+target_include_directories(omarchy_privilege_lifecycle_records PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_lifecycle_records PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_lifecycle_records PROPERTIES CXX_EXTENSIONS OFF)
+
+if(BUILD_TESTING)
+    add_library(omarchy_privilege_lifecycle_records_test_harness
+        "${CMAKE_CURRENT_SOURCE_DIR}/activation_transaction.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/current_policy_witness.cpp"
+    )
+    target_compile_definitions(omarchy_privilege_lifecycle_records_test_harness
+        PUBLIC OMARCHY_PRIVILEGE_LIFECYCLE_RECORD_TEST_HARNESS=1)
+    target_link_libraries(omarchy_privilege_lifecycle_records_test_harness PUBLIC
+        omarchy::privilege_broker omarchy::privilege_policy)
+    target_include_directories(omarchy_privilege_lifecycle_records_test_harness PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(omarchy_privilege_lifecycle_records_test_harness PUBLIC cxx_std_23)
+    set_target_properties(omarchy_privilege_lifecycle_records_test_harness PROPERTIES
+        CXX_EXTENSIONS OFF)
+endif()
+
 add_library(omarchy_privilege_broker_server "${CMAKE_CURRENT_SOURCE_DIR}/broker_server.cpp")
 add_library(omarchy::privilege_broker_server ALIAS omarchy_privilege_broker_server)
 target_link_libraries(omarchy_privilege_broker_server PUBLIC omarchy::privilege_broker_wire
@@ -1139,6 +1166,13 @@ add_executable(privilege_maintenance_wire_test
 target_link_libraries(privilege_maintenance_wire_test PRIVATE omarchy::privilege_maintenance_wire)
 set_target_properties(privilege_maintenance_wire_test PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_lifecycle_records_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/lifecycle_records_test.cpp"
+)
+target_link_libraries(privilege_lifecycle_records_test PRIVATE
+    omarchy_privilege_lifecycle_records_test_harness)
+set_target_properties(privilege_lifecycle_records_test PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_interactive_launch_wire_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/interactive_launch_wire_test.cpp"
 )
@@ -1320,6 +1354,7 @@ if(BUILD_TESTING)
     add_test(NAME privilege_policy_check_test COMMAND privilege_policy_check_test)
     add_test(NAME privilege_broker_wire_test COMMAND privilege_broker_wire_test)
     add_test(NAME privilege_maintenance_wire_test COMMAND privilege_maintenance_wire_test)
+    add_test(NAME privilege_lifecycle_records_test COMMAND privilege_lifecycle_records_test)
     add_test(NAME privilege_interactive_launch_wire_test COMMAND privilege_interactive_launch_wire_test)
     add_test(NAME privilege_interactive_exit_test COMMAND privilege_interactive_exit_test)
     add_test(NAME privilege_interactive_broker_factory_test COMMAND privilege_interactive_broker_factory_test)
