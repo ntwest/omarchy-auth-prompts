@@ -54,6 +54,7 @@ struct RecordedInstance final {
     std::string package_version;
     std::filesystem::path authority_executable;
     std::filesystem::path snapshot_image;
+    Bytes serialized_digest;
 };
 
 auto report_stage(const char *const stage) -> void {
@@ -392,6 +393,7 @@ auto parse_instance(const std::string &contents) -> Result<RecordedInstance> {
         .package_version = std::string{package_version},
         .authority_executable = authority_executable,
         .snapshot_image = snapshot_image,
+        .serialized_digest = {},
     };
 }
 
@@ -626,6 +628,63 @@ auto hex_encode(const Bytes &value) -> std::string {
     return result;
 }
 
+struct PreparedTransitionReceipt final {
+    ProfileId profile;
+    PolicyGeneration profile_epoch{};
+    PolicyGeneration active_instance_generation{};
+    Bytes authority_record_digest;
+};
+
+auto parse_prepared_transition_receipt(const std::string_view output)
+    -> Result<PreparedTransitionReceipt> {
+    constexpr std::string_view profile_prefix{"prepared profile_id="};
+    constexpr std::string_view epoch_prefix{" profile_epoch="};
+    constexpr std::string_view generation_prefix{" active_instance_generation="};
+    constexpr std::string_view digest_prefix{" authority_instance_sha256="};
+    if (!output.starts_with(profile_prefix) || !output.ends_with('\n')) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const std::size_t profile_start = profile_prefix.size();
+    const std::size_t epoch_start = output.find(epoch_prefix, profile_start);
+    if (epoch_start == std::string_view::npos) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const std::size_t epoch_value_start = epoch_start + epoch_prefix.size();
+    const std::size_t generation_start = output.find(generation_prefix, epoch_value_start);
+    if (generation_start == std::string_view::npos) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const std::size_t generation_value_start = generation_start + generation_prefix.size();
+    const std::size_t digest_start = output.find(digest_prefix, generation_value_start);
+    if (digest_start == std::string_view::npos) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const std::size_t digest_value_start = digest_start + digest_prefix.size();
+    const std::string_view profile_hex = output.substr(profile_start, epoch_start - profile_start);
+    const std::string_view epoch_text =
+        output.substr(epoch_value_start, generation_start - epoch_value_start);
+    const std::string_view generation_text =
+        output.substr(generation_value_start, digest_start - generation_value_start);
+    const std::string_view digest_hex =
+        output.substr(digest_value_start, output.size() - digest_value_start - 1U);
+    auto profile = parse_hex(profile_hex);
+    auto profile_epoch = parse_unsigned(epoch_text);
+    auto active_instance_generation = parse_unsigned(generation_text);
+    auto authority_record_digest = parse_hex(digest_hex);
+    if (!profile.has_value() || profile->size() != 64U || !profile_epoch.has_value() ||
+        *profile_epoch == 0U || !active_instance_generation.has_value() ||
+        *active_instance_generation == 0U || !authority_record_digest.has_value() ||
+        authority_record_digest->size() != 32U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return PreparedTransitionReceipt{
+        .profile = ProfileId{.value = std::move(*profile)},
+        .profile_epoch = *profile_epoch,
+        .active_instance_generation = *active_instance_generation,
+        .authority_record_digest = std::move(*authority_record_digest),
+    };
+}
+
 auto trusted_transition_helper() -> Result<int> {
     struct stat metadata{};
     const std::filesystem::path helper{transition_helper_path};
@@ -650,8 +709,8 @@ auto trusted_transition_helper() -> Result<int> {
 }
 
 auto run_transition(const std::string_view operation, const ProfileManifest *const manifest)
-    -> Result<void> {
-    if (operation != "activate" && operation != "maintenance") {
+    -> Result<std::string> {
+    if (operation != "activate" && operation != "prepare" && operation != "maintenance") {
         return std::unexpected{Error::invalid_input};
     }
     std::string image_path;
@@ -660,7 +719,7 @@ auto run_transition(const std::string_view operation, const ProfileManifest *con
     std::string profile_digest;
     std::string boot_digest;
     std::string generation;
-    if (operation == "activate") {
+    if (operation == "activate" || operation == "prepare") {
         if (manifest == nullptr || manifest->image_path.native().size() > 4096U) {
             return std::unexpected{Error::invalid_input};
         }
@@ -675,21 +734,40 @@ auto run_transition(const std::string_view operation, const ProfileManifest *con
     if (!helper.has_value()) {
         return std::unexpected{helper.error()};
     }
-    const auto child = ::fork();
-    if (child < 0) {
+    std::array<int, 2> pipe_descriptors{};
+    if (::pipe2(pipe_descriptors.data(), O_CLOEXEC) != 0) {
         (void)::close(*helper);
         return std::unexpected{Error::unavailable};
     }
+    const auto child = ::fork();
+    if (child < 0) {
+        (void)::close(*helper);
+        (void)::close(pipe_descriptors[0]);
+        (void)::close(pipe_descriptors[1]);
+        return std::unexpected{Error::unavailable};
+    }
     if (child == 0) {
+        if (::dup2(pipe_descriptors[1], STDOUT_FILENO) < 0) {
+            _exit(127);
+        }
+        (void)::close(pipe_descriptors[0]);
+        (void)::close(pipe_descriptors[1]);
         char program_name[] = "policy-transition";
         char activate_operation[] = "activate";
+        char prepare_operation[] = "prepare";
         char maintenance_operation[] = "maintenance";
         char *const environment[] = {nullptr};
-        if (operation == "activate") {
+        if (operation == "activate" || operation == "prepare") {
             char *const arguments[] = {
-                program_name,        activate_operation,   image_path.data(),
-                image_digest.data(), verity_digest.data(), profile_digest.data(),
-                boot_digest.data(),  generation.data(),    nullptr,
+                program_name,
+                operation == "activate" ? activate_operation : prepare_operation,
+                image_path.data(),
+                image_digest.data(),
+                verity_digest.data(),
+                profile_digest.data(),
+                boot_digest.data(),
+                generation.data(),
+                nullptr,
             };
             (void)::fexecve(*helper, arguments, environment);
         } else {
@@ -703,14 +781,12 @@ auto run_transition(const std::string_view operation, const ProfileManifest *con
         _exit(127);
     }
     (void)::close(*helper);
-    int status{};
-    if (::waitpid(child, &status, 0) != child || status != 0) {
-        return std::unexpected{Error::unavailable};
-    }
-    return {};
+    (void)::close(pipe_descriptors[1]);
+    return read_busctl_output(pipe_descriptors[0], child);
 }
 
-auto current_record() -> Result<RecordedInstance> {
+auto current_record(const std::string_view expected_mode = "enabled\n")
+    -> Result<RecordedInstance> {
     if (::geteuid() != 0) {
         report_stage("record_euid");
         return std::unexpected{Error::denied};
@@ -720,7 +796,7 @@ auto current_record() -> Result<RecordedInstance> {
         report_stage("record_mode_read");
         return std::unexpected{Error::denied};
     }
-    if (*mode != "enabled\n") {
+    if (*mode != expected_mode) {
         report_stage("record_mode_value");
         return std::unexpected{Error::denied};
     }
@@ -729,11 +805,17 @@ auto current_record() -> Result<RecordedInstance> {
         report_stage("record_instance_read");
         return std::unexpected{contents.error()};
     }
+    auto serialized_digest = authority_record_digest(*contents);
+    if (!serialized_digest.has_value()) {
+        report_stage("record_instance_digest");
+        return std::unexpected{serialized_digest.error()};
+    }
     auto instance = parse_instance(*contents);
     if (!instance.has_value()) {
         report_stage("record_instance_parse");
         return std::unexpected{instance.error()};
     }
+    instance->serialized_digest = std::move(*serialized_digest);
     return instance;
 }
 
@@ -864,6 +946,52 @@ auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstan
     return instance;
 }
 
+auto prepare_profile(const ProfileManifest &manifest) -> Result<PreparedAuthorityInstance> {
+    if (!valid_manifest(manifest)) {
+        report_stage("prepare_manifest");
+        return std::unexpected{Error::invalid_input};
+    }
+    auto recaptured = recapture_manifest(manifest);
+    if (!recaptured.has_value()) {
+        report_stage("prepare_recapture");
+        return std::unexpected{Error::denied};
+    }
+    if (!matching_manifest(manifest, *recaptured)) {
+        report_stage("prepare_manifest_binding");
+        return std::unexpected{Error::denied};
+    }
+    auto image = measure_profile_image(recaptured->image_path);
+    if (!image.has_value() || image->digest != recaptured->image_digest ||
+        image->verity_digest != recaptured->verity_digest) {
+        report_stage("prepare_image_measurement");
+        return std::unexpected{Error::denied};
+    }
+    auto transition = run_transition("prepare", &*recaptured);
+    if (!transition.has_value()) {
+        report_stage("prepare_transition");
+        return std::unexpected{transition.error()};
+    }
+    auto receipt = parse_prepared_transition_receipt(*transition);
+    if (!receipt.has_value() || receipt->profile.value != recaptured->id.value ||
+        receipt->profile_epoch != recaptured->capture_epoch ||
+        receipt->active_instance_generation != recaptured->capture_epoch) {
+        report_stage("prepare_transition_receipt");
+        return std::unexpected{Error::denied};
+    }
+    auto prepared = load_prepared_instance();
+    if (!prepared.has_value()) {
+        report_stage("prepare_load");
+        return std::unexpected{prepared.error()};
+    }
+    if (prepared->profile().value != recaptured->id.value ||
+        prepared->policy_generation() != recaptured->capture_epoch ||
+        prepared->authority_record_digest() != receipt->authority_record_digest) {
+        report_stage("prepare_binding");
+        return std::unexpected{Error::denied};
+    }
+    return prepared;
+}
+
 auto load_active_instance() -> Result<AuthorityInstance> {
     auto record = current_record();
     if (!record.has_value()) {
@@ -888,7 +1016,33 @@ auto load_active_instance() -> Result<AuthorityInstance> {
     return instance;
 }
 
-auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
+auto load_prepared_instance() -> Result<PreparedAuthorityInstance> {
+    auto record = current_record("maintenance\n");
+    if (!record.has_value()) {
+        return std::unexpected{record.error()};
+    }
+    AuthorityInstance instance{
+        .profile = record->profile,
+        .broker_boot_identity = record->boot,
+        .policy_generation = record->generation,
+        .authority_process = record->process,
+        .mount_namespace = record->mount_namespace,
+        .system_bus_owner = record->bus_owner,
+        .policy_snapshot_digest = record->snapshot_digest,
+        .policy_snapshot_verity_digest = record->snapshot_verity_digest,
+        .policy_snapshot_device = record->snapshot_device,
+        .policy_snapshot_inode = record->snapshot_inode,
+    };
+    PreparedAuthorityInstance prepared{std::move(instance), std::move(record->serialized_digest)};
+    auto verified = verify_prepared_instance(prepared);
+    if (!verified.has_value()) {
+        return std::unexpected{verified.error()};
+    }
+    return prepared;
+}
+
+static auto verify_instance_for_mode(const AuthorityInstance &instance, const std::string_view mode)
+    -> Result<void> {
     if (instance.broker_boot_identity.value.size() != 32U || instance.profile.value.size() != 64U ||
         instance.authority_process.uid != 0U || instance.authority_process.pid <= 0 ||
         instance.authority_process.start_identity == 0U || instance.mount_namespace == 0U ||
@@ -898,7 +1052,7 @@ auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
         report_stage("verify_instance_input");
         return std::unexpected{Error::invalid_input};
     }
-    auto record = current_record();
+    auto record = current_record(mode);
     const auto boot = current_boot_identity();
     const auto epoch = current_profile_epoch();
     if (!record.has_value() || !boot.has_value() || !epoch.has_value() ||
@@ -988,6 +1142,23 @@ auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
         record->snapshot_device != instance.policy_snapshot_device ||
         record->snapshot_inode != instance.policy_snapshot_inode) {
         report_stage("verify_record_binding");
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
+auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
+    return verify_instance_for_mode(instance, "enabled\n");
+}
+
+auto verify_prepared_instance(const PreparedAuthorityInstance &instance) -> Result<void> {
+    auto verified = verify_instance_for_mode(instance.instance_, "maintenance\n");
+    if (!verified.has_value()) {
+        return std::unexpected{verified.error()};
+    }
+    auto record = current_record("maintenance\n");
+    if (!record.has_value() || record->serialized_digest != instance.authority_record_digest_) {
+        report_stage("verify_prepared_record_digest");
         return std::unexpected{Error::denied};
     }
     return {};

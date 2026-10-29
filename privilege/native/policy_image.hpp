@@ -97,6 +97,8 @@ class VerifiedRuntimeEligibility final {
 [[nodiscard]] auto measure_profile_sources(const ProfileSources &sources) -> Result<Bytes>;
 [[nodiscard]] auto measure_profile_image(const std::filesystem::path &image)
     -> Result<ImageMeasurement>;
+// SHA-256 of bounded canonical authority-record bytes. This is a pure integrity helper.
+[[nodiscard]] auto authority_record_digest(std::string_view contents) -> Result<Bytes>;
 [[nodiscard]] auto current_boot_identity() -> Result<BootIdentity>;
 [[nodiscard]] auto current_profile_epoch() -> Result<PolicyGeneration>;
 

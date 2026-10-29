@@ -35,7 +35,8 @@ constexpr std::size_t maximum_public_identifier_bytes{64U};
 auto usage(const std::string_view program) -> int {
     std::cerr << "usage: " << program
               << " measure-sources | inspect IMAGE ENROLLMENT REVIEW |"
-                 " activate IMAGE ENROLLMENT REVIEW | status | maintenance\n";
+                 " activate IMAGE ENROLLMENT REVIEW | prepare IMAGE ENROLLMENT REVIEW |"
+                 " status | maintenance\n";
     return EXIT_FAILURE;
 }
 
@@ -84,6 +85,29 @@ auto activate(const privilege::ProfileSources &sources) -> int {
     return EXIT_SUCCESS;
 }
 
+auto prepare(const privilege::ProfileSources &sources) -> int {
+    const auto profile = privilege::capture_profile(sources);
+    if (!profile.has_value()) {
+        return refused("profile capture did not verify");
+    }
+    const auto prepared = privilege::prepare_profile(*profile);
+    if (!prepared.has_value()) {
+        return refused("profile preparation did not verify");
+    }
+    const std::string profile_id = public_identifier(prepared->profile().value);
+    const std::string authority_record_digest =
+        public_identifier(prepared->authority_record_digest());
+    if (profile_id.empty() || prepared->policy_generation() == 0U ||
+        authority_record_digest.size() != 64U) {
+        return refused("invalid prepared profile identifier");
+    }
+    std::cout << "prepared profile_id=" << profile_id
+              << " profile_epoch=" << prepared->policy_generation()
+              << " active_instance_generation=" << prepared->policy_generation()
+              << " authority_instance_sha256=" << authority_record_digest << '\n';
+    return EXIT_SUCCESS;
+}
+
 auto status() -> int {
     const auto instance = privilege::load_active_instance();
     if (!instance.has_value() || !privilege::verify_instance(*instance).has_value()) {
@@ -113,6 +137,8 @@ auto run_command(const privilege::ProfilePreparerCommand &command) -> int {
         return inspect(command.sources);
     case privilege::ProfilePreparerOperation::activate:
         return activate(command.sources);
+    case privilege::ProfilePreparerOperation::prepare:
+        return prepare(command.sources);
     case privilege::ProfilePreparerOperation::status:
         return status();
     case privilege::ProfilePreparerOperation::maintenance:

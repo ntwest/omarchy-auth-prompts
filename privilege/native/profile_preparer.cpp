@@ -98,14 +98,16 @@ auto parse_profile_preparer_command(const std::span<const std::string_view> argu
         }
         return std::unexpected{Error::invalid_input};
     }
-    if (arguments.size() != 4U || (arguments[0] != "inspect" && arguments[0] != "activate") ||
+    if (arguments.size() != 4U ||
+        (arguments[0] != "inspect" && arguments[0] != "activate" && arguments[0] != "prepare") ||
         !safe_administrator_path(arguments[1]) || !safe_administrator_path(arguments[2]) ||
         !safe_administrator_path(arguments[3])) {
         return std::unexpected{Error::invalid_input};
     }
     return ProfilePreparerCommand{
-        .operation = arguments[0] == "inspect" ? ProfilePreparerOperation::inspect
-                                               : ProfilePreparerOperation::activate,
+        .operation = arguments[0] == "inspect"    ? ProfilePreparerOperation::inspect
+                     : arguments[0] == "activate" ? ProfilePreparerOperation::activate
+                                                  : ProfilePreparerOperation::prepare,
         .sources = fixed_sources(std::filesystem::path{std::string{arguments[1]}},
                                  std::filesystem::path{std::string{arguments[2]}},
                                  std::filesystem::path{std::string{arguments[3]}}),

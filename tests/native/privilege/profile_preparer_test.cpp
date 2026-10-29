@@ -1,3 +1,4 @@
+#include "authority_instance.hpp"
 #include "profile_preparer.hpp"
 #include "types.hpp"
 
@@ -5,6 +6,7 @@
 #include <cstddef>
 #include <string_view>
 #include <sys/wait.h>
+#include <type_traits>
 #include <unistd.h>
 
 namespace privilege = omarchy::privilege;
@@ -64,10 +66,17 @@ constexpr std::array<std::string_view, 8U> expected_source_directories{
         "/etc/omarchy-privilege/policy.enrollment",
         "/etc/omarchy-privilege/policy.review",
     };
+    constexpr std::array<std::string_view, 4U> prepare{
+        "prepare",
+        "/var/lib/omarchy-privilege/policy.squashfs",
+        "/etc/omarchy-privilege/policy.enrollment",
+        "/etc/omarchy-privilege/policy.review",
+    };
     constexpr std::array<std::string_view, 1U> status{"status"};
     constexpr std::array<std::string_view, 1U> maintenance{"maintenance"};
     const auto parsed_inspect = privilege::parse_profile_preparer_command(inspect);
     const auto parsed_activate = privilege::parse_profile_preparer_command(activate);
+    const auto parsed_prepare = privilege::parse_profile_preparer_command(prepare);
     const auto parsed_status = privilege::parse_profile_preparer_command(status);
     const auto parsed_maintenance = privilege::parse_profile_preparer_command(maintenance);
     return parsed_inspect.has_value() &&
@@ -77,11 +86,17 @@ constexpr std::array<std::string_view, 8U> expected_source_directories{
            parsed_inspect->sources.review_evidence_path == inspect[3] &&
            parsed_activate.has_value() &&
            parsed_activate->operation == privilege::ProfilePreparerOperation::activate &&
+           parsed_prepare.has_value() &&
+           parsed_prepare->operation == privilege::ProfilePreparerOperation::prepare &&
            parsed_status.has_value() &&
            parsed_status->operation == privilege::ProfilePreparerOperation::status &&
            parsed_maintenance.has_value() &&
            parsed_maintenance->operation == privilege::ProfilePreparerOperation::maintenance;
 }
+
+static_assert(
+    !std::is_convertible_v<privilege::PreparedAuthorityInstance, privilege::AuthorityInstance>);
+static_assert(!std::is_default_constructible_v<privilege::PreparedAuthorityInstance>);
 
 [[nodiscard]] auto refuses_missing_extra_relative_and_unsafe_paths() -> bool {
     constexpr std::array<std::string_view, 0U> empty{};

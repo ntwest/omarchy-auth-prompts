@@ -12,6 +12,7 @@ enum class ProfilePreparerOperation {
     measure_sources,
     inspect,
     activate,
+    prepare,
     status,
     maintenance,
 };

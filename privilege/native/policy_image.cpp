@@ -1153,6 +1153,16 @@ auto measure_profile_image(const std::filesystem::path &image) -> Result<ImageMe
     return measured_image(image);
 }
 
+auto authority_record_digest(const std::string_view contents) -> Result<Bytes> {
+    constexpr std::size_t maximum_authority_record_bytes{1'048'576U};
+    if (contents.empty() || contents.size() > maximum_authority_record_bytes) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Sha256 hasher;
+    hasher.update(contents);
+    return hasher.finish();
+}
+
 auto current_boot_identity() -> Result<BootIdentity> {
     auto contents = read_regular_file("/proc/sys/kernel/random/boot_id", false);
     if (!contents.has_value() || contents->size() != 37U || contents->back() != std::byte{'\n'}) {

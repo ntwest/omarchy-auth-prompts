@@ -1,7 +1,9 @@
 #include "authority_instance.hpp"
 #include "policy_image.hpp"
 #include "types.hpp"
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -27,6 +29,21 @@ class PolicyImageTestAccess final {
 namespace privilege = omarchy::privilege;
 
 namespace {
+
+[[nodiscard]] auto hashes_canonical_authority_record_bytes() -> bool {
+    constexpr std::array<std::uint8_t, 32U> expected{
+        0xbaU, 0x78U, 0x16U, 0xbfU, 0x8fU, 0x01U, 0xcfU, 0xeaU, 0x41U, 0x41U, 0x40U,
+        0xdeU, 0x5dU, 0xaeU, 0x22U, 0x23U, 0xb0U, 0x03U, 0x61U, 0xa3U, 0x96U, 0x17U,
+        0x7aU, 0x9cU, 0xb4U, 0x10U, 0xffU, 0x61U, 0xf2U, 0x00U, 0x15U, 0xadU,
+    };
+    const auto digest = privilege::authority_record_digest("abc");
+    return digest.has_value() && digest->size() == expected.size() &&
+           std::ranges::equal(*digest, expected,
+                              [](const std::byte actual, const std::uint8_t wanted) {
+                                  return std::to_integer<std::uint8_t>(actual) == wanted;
+                              }) &&
+           !privilege::authority_record_digest({}).has_value();
+}
 
 auto profile_sources() -> privilege::ProfileSources {
     return {
@@ -160,6 +177,9 @@ auto repeated_hex(const char value, const std::size_t count) -> std::string {
 } // namespace
 
 auto main() -> int {
+    if (!hashes_canonical_authority_record_bytes()) {
+        return 1;
+    }
     const auto boot = privilege::current_boot_identity();
     const auto same_boot = privilege::current_boot_identity();
     if (!boot.has_value() || !same_boot.has_value() || boot->value.size() != 32U ||
