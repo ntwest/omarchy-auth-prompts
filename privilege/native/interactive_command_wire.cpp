@@ -60,9 +60,16 @@ constexpr std::array<std::byte, 5> pirw{
 constexpr std::array<std::byte, 5> pirx{
     std::byte{'P'}, std::byte{'I'}, std::byte{'R'}, std::byte{'X'}, std::byte{1},
 };
+constexpr std::array<std::byte, 5> piro{
+    std::byte{'P'}, std::byte{'I'}, std::byte{'R'}, std::byte{'O'}, std::byte{1},
+};
+constexpr std::array<std::byte, 5> pios{
+    std::byte{'P'}, std::byte{'I'}, std::byte{'O'}, std::byte{'S'}, std::byte{1},
+};
 constexpr std::size_t maximum_field{65'536U};
 constexpr std::size_t maximum_key_or_pin{512U};
 constexpr std::size_t maximum_sic_record{4'096U};
+constexpr std::size_t maximum_origin_record{2'048U};
 constexpr std::size_t maximum_queue_invocation{
     Limits::maximum_frame_bytes - pirq.size() - 16U - sizeof(std::uint32_t) - sizeof(std::uint8_t),
 };
@@ -248,6 +255,33 @@ class Reader final {
     const auto encoded = encode_invocation_record(*decoded);
     return encoded && std::ranges::equal(*encoded, record);
 }
+[[nodiscard]] auto valid_origin_notice(const OriginPreflightNotice &notice) -> bool {
+    return nonzero(notice.request_id.value) && nonzero(notice.route_id.value) &&
+           nonzero(notice.target_nonce.value) && notice.target_boot_identity.value.size() == 32U &&
+           notice.target_policy_generation != 0U &&
+           notice.invocation_digest.value.size() == InvocationDigest{}.value.size() &&
+           std::ranges::any_of(notice.invocation_digest.value,
+                               [](const std::byte value) { return value != std::byte{}; });
+}
+
+[[nodiscard]] auto canonical_queued_origin_success(const QueuedOriginProofSuccess &value) -> bool {
+    const auto decoded = decode_origin_attestation_record(value.record, value.signature);
+    const auto encoded = decoded.has_value() ? encode_origin_attestation_record(*decoded)
+                                             : Result<Bytes>{std::unexpected{Error::invalid_input}};
+    return decoded.has_value() && encoded.has_value() && *encoded == value.record &&
+           decoded->route_id.value == value.attestation.route_id.value &&
+           decoded->request_id.value == value.attestation.request_id.value &&
+           decoded->target_nonce.value == value.attestation.target_nonce.value &&
+           decoded->requester_caller.uid == value.attestation.requester_caller.uid &&
+           decoded->requester_caller.pid == value.attestation.requester_caller.pid &&
+           decoded->requester_caller.start_identity ==
+               value.attestation.requester_caller.start_identity &&
+           decoded->invocation_digest.value == value.attestation.invocation_digest.value &&
+           decoded->requester_broker.pinned_key == value.attestation.requester_broker.pinned_key &&
+           value.attestation.signature == value.signature && !value.signature.empty() &&
+           !value.requester_broker.pinned_key.empty() &&
+           value.requester_broker.pinned_key.size() <= maximum_key_or_pin;
+}
 } // namespace
 
 auto is_inbox_registration_request(ByteView frame) -> bool {
@@ -273,6 +307,9 @@ auto is_cancel_queued_interactive_command_request(ByteView frame) -> bool {
 }
 auto is_query_queued_interactive_command_request(ByteView frame) -> bool {
     return frame.size() <= Limits::maximum_frame_bytes && starts(frame, pirw);
+}
+auto is_queued_origin_proof_request(ByteView frame) -> bool {
+    return frame.size() <= Limits::maximum_frame_bytes && starts(frame, piro);
 }
 auto encode_inbox_registration_request(const InboxRegistrationRequest &value) -> Result<Bytes> {
     if (!nonzero(value.route_id.value) || !nonzero(value.scope_id.value)) {
@@ -948,6 +985,113 @@ auto decode_query_queued_interactive_command_reply(const ByteView frame,
         .status = status,
         .code = code,
     };
+}
+
+auto encode_queued_origin_proof_request(const QueuedOriginProofRequest &value) -> Result<Bytes> {
+    if (!nonzero(value.route_id.value) || !nonzero(value.request_id.value) ||
+        !nonzero(value.ticket.value) || !valid_origin_notice(value.notice) ||
+        value.notice.route_id.value != value.route_id.value ||
+        value.notice.request_id.value != value.request_id.value) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Writer writer{piro};
+    if (!writer.bytes(value.route_id.value) || !writer.bytes(value.request_id.value) ||
+        !writer.bytes(value.ticket.value) || !writer.bytes(value.notice.target_nonce.value) ||
+        !writer.field(value.notice.target_boot_identity.value) ||
+        !writer.u64(value.notice.target_policy_generation) ||
+        !writer.bytes(value.notice.invocation_digest.value)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_queued_origin_proof_request(const ByteView frame, const BrokerPacketMetadata &metadata)
+    -> Result<QueuedOriginProofRequest> {
+    if (!valid_frame(frame, piro, metadata)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(piro.size())};
+    const auto route = reader.fixed<16U>();
+    const auto request = reader.fixed<16U>();
+    const auto ticket = reader.fixed<32U>();
+    const auto nonce = reader.fixed<32U>();
+    const auto boot = reader.field(32U);
+    const auto generation = reader.u64();
+    const auto digest = reader.fixed<32U>();
+    if (!route || !request || !ticket || !nonce || !boot || !generation || !digest ||
+        !reader.end() || !nonzero(*route) || !nonzero(*request) || !nonzero(*ticket) ||
+        !nonzero(*nonce) || boot->size() != 32U || *generation == 0U || !nonzero(*digest)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return QueuedOriginProofRequest{
+        .route_id = {.value = *route},
+        .request_id = {.value = *request},
+        .ticket = {.value = *ticket},
+        .notice =
+            {
+                .request_id = {.value = *request},
+                .route_id = {.value = *route},
+                .target_nonce = {.value = *nonce},
+                .target_boot_identity = {.value = *boot},
+                .target_policy_generation = *generation,
+                .invocation_digest = {.value = Bytes{digest->begin(), digest->end()}},
+            },
+    };
+}
+
+auto encode_queued_origin_proof_reply(const QueuedOriginProofReply &reply) -> Result<Bytes> {
+    Writer writer{pios};
+    if (const auto *const refused = std::get_if<InteractiveCommandWireRefusal>(&reply);
+        refused != nullptr) {
+        return refusal(writer, *refused) ? Result<Bytes>{std::move(writer).release()}
+                                         : Result<Bytes>{std::unexpected{Error::invalid_input}};
+    }
+    const auto &value = std::get<QueuedOriginProofSuccess>(reply);
+    if (!canonical_queued_origin_success(value) || value.record.size() > maximum_origin_record ||
+        !writer.byte(std::byte{0}) || !writer.field(value.record) ||
+        !writer.field(value.signature) || !writer.field(value.requester_broker.pinned_key)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_queued_origin_proof_reply(const ByteView frame, const BrokerPacketMetadata &metadata)
+    -> Result<QueuedOriginProofReply> {
+    if (!valid_frame(frame, pios, metadata)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(pios.size())};
+    const auto tag = reader.fixed<1U>();
+    if (!tag) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if ((*tag)[0] == std::byte{1}) {
+        const auto refused = decode_refusal(reader);
+        return refused ? Result<QueuedOriginProofReply>{*refused}
+                       : Result<QueuedOriginProofReply>{std::unexpected{refused.error()}};
+    }
+    if ((*tag)[0] != std::byte{0}) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto record = reader.field(maximum_origin_record);
+    const auto signature = reader.field();
+    const auto requester = reader.field(maximum_key_or_pin);
+    if (!record || !signature || !requester || !reader.end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto attestation = decode_origin_attestation_record(*record, *signature);
+    if (!attestation) {
+        return std::unexpected{attestation.error()};
+    }
+    QueuedOriginProofSuccess success{
+        .attestation = *attestation,
+        .record = *record,
+        .signature = *signature,
+        .requester_broker = {.pinned_key = *requester},
+    };
+    return canonical_queued_origin_success(success)
+               ? Result<QueuedOriginProofReply>{std::move(success)}
+               : Result<QueuedOriginProofReply>{std::unexpected{Error::invalid_input}};
 }
 
 } // namespace omarchy::privilege

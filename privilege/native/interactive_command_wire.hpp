@@ -2,6 +2,7 @@
 
 #include "broker_wire.hpp"
 #include "queued_command.hpp"
+#include "requester_origin_proof.hpp"
 #include "seat_inbox_controller.hpp"
 #include "types.hpp"
 
@@ -85,6 +86,21 @@ struct QueryQueuedInteractiveCommandRequest final {
 using QueryQueuedInteractiveCommandReply =
     std::variant<QueuedInteractiveCommandTerminal, InteractiveCommandWireRefusal>;
 
+struct QueuedOriginProofRequest final {
+    RouteId route_id;
+    RequestId request_id;
+    QueueTicket ticket;
+    OriginPreflightNotice notice;
+};
+struct QueuedOriginProofSuccess final {
+    OriginAttestation attestation;
+    Bytes record;
+    Bytes signature;
+    MachineIdentity requester_broker;
+};
+using QueuedOriginProofReply =
+    std::variant<QueuedOriginProofSuccess, InteractiveCommandWireRefusal>;
+
 [[nodiscard]] auto is_inbox_registration_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_inbox_relay_query(ByteView frame) -> bool;
 [[nodiscard]] auto is_inbox_claim_submission(ByteView frame) -> bool;
@@ -93,6 +109,7 @@ using QueryQueuedInteractiveCommandReply =
 [[nodiscard]] auto is_read_queued_interactive_command_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_cancel_queued_interactive_command_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_query_queued_interactive_command_request(ByteView frame) -> bool;
+[[nodiscard]] auto is_queued_origin_proof_request(ByteView frame) -> bool;
 
 [[nodiscard]] auto encode_inbox_registration_request(const InboxRegistrationRequest &value)
     -> Result<Bytes>;
@@ -177,5 +194,15 @@ encode_query_queued_interactive_command_reply(const QueryQueuedInteractiveComman
 [[nodiscard]] auto
 decode_query_queued_interactive_command_reply(ByteView frame, const BrokerPacketMetadata &metadata)
     -> Result<QueryQueuedInteractiveCommandReply>;
+[[nodiscard]] auto encode_queued_origin_proof_request(const QueuedOriginProofRequest &value)
+    -> Result<Bytes>;
+[[nodiscard]] auto decode_queued_origin_proof_request(ByteView frame,
+                                                      const BrokerPacketMetadata &metadata)
+    -> Result<QueuedOriginProofRequest>;
+[[nodiscard]] auto encode_queued_origin_proof_reply(const QueuedOriginProofReply &reply)
+    -> Result<Bytes>;
+[[nodiscard]] auto decode_queued_origin_proof_reply(ByteView frame,
+                                                    const BrokerPacketMetadata &metadata)
+    -> Result<QueuedOriginProofReply>;
 
 } // namespace omarchy::privilege

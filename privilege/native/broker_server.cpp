@@ -2145,7 +2145,7 @@ struct BrokerStatusServer::Impl final {
             return encode_query_queued_interactive_command_reply(QueryQueuedInteractiveCommandReply{
                 InteractiveCommandWireRefusal{.error = request.error()}});
         }
-        if (admission_closed || broker == nullptr) {
+        if (broker == nullptr) {
             return encode_query_queued_interactive_command_reply(QueryQueuedInteractiveCommandReply{
                 InteractiveCommandWireRefusal{.error = Error::unsupported_operation}});
         }

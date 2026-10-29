@@ -1,5 +1,6 @@
 #include "interactive_command_wire.hpp"
 #include "queued_command.hpp"
+#include "requester_origin_proof.hpp"
 #include "seat_inbox_controller.hpp"
 #include "types.hpp"
 
@@ -120,6 +121,53 @@ template <typename Decoder>
                  std::string{family} + " rejects packet truncation") &&
            check(!decoder(literal, {.control_truncated = true}),
                  std::string{family} + " rejects control truncation");
+}
+
+[[nodiscard]] auto piro_literal_vectors() -> bool {
+    const privilege::QueuedOriginProofRequest request{
+        .route_id = route(),
+        .request_id = scope(),
+        .ticket = {.value = nonce(0x41U).value},
+        .notice =
+            {
+                .request_id = scope(),
+                .route_id = route(),
+                .target_nonce = nonce(0x61U),
+                .target_boot_identity =
+                    {.value = hex_bytes(
+                         "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0")},
+                .target_policy_generation = 9U,
+                .invocation_digest =
+                    {.value = hex_bytes(
+                         "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0")},
+            },
+    };
+    const auto literal =
+        hex_bytes("5049524f010102030405060708090a0b0c0d0e0f102122232425262728292a2b2c2d2e2f30"
+                  "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465"
+                  "666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8000000020818283848586"
+                  "8788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa00000000000000009a1a2a3a4"
+                  "a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0");
+    const auto encoded = privilege::encode_queued_origin_proof_request(request);
+    const auto decoded = privilege::decode_queued_origin_proof_request(literal, {});
+    const auto refusal = hex_bytes("50494f53010102");
+    const auto decoded_refusal = privilege::decode_queued_origin_proof_reply(refusal, {});
+    return check(encoded.has_value() && *encoded == literal, "PIRO literal request vector") &&
+           check(decoded.has_value() && decoded->route_id.value == request.route_id.value &&
+                     decoded->request_id.value == request.request_id.value &&
+                     decoded->ticket.value == request.ticket.value &&
+                     decoded->notice.target_nonce.value == request.notice.target_nonce.value &&
+                     decoded->notice.invocation_digest.value ==
+                         request.notice.invocation_digest.value,
+                 "PIRO literal request decodes") &&
+           check(decoded_refusal.has_value() &&
+                     std::holds_alternative<privilege::InteractiveCommandWireRefusal>(
+                         *decoded_refusal),
+                 "PIOS literal refusal decodes") &&
+           rejects_zero_descriptor_frame_negatives(
+               literal, privilege::decode_queued_origin_proof_request, "PIRO") &&
+           rejects_zero_descriptor_frame_negatives(
+               refusal, privilege::decode_queued_origin_proof_reply, "PIOS");
 }
 
 [[nodiscard]] auto pic_family_literal_vectors() -> bool {
@@ -576,7 +624,7 @@ template <std::size_t Size>
 } // namespace
 
 int main() {
-    return canonical_inbox_vectors() && sic_is_canonical_and_bound() &&
+    return canonical_inbox_vectors() && piro_literal_vectors() && sic_is_canonical_and_bound() &&
                    pic_family_literal_vectors() && pirq_pira_literal_vectors()
                ? 0
                : 1;
