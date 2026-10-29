@@ -10,7 +10,7 @@ import math
 import secrets
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, final
+from typing import TYPE_CHECKING, Protocol, final, override
 
 from privilege_entry_contracts import (
     AuthenticatedStdioCapability,
@@ -18,6 +18,7 @@ from privilege_entry_contracts import (
     CheckedCommandScope,
     CommandScopeClassifier,
     ExecutionOutputBinding,
+    ExpectedExecutionBinding,
     OutputCompletion,
     ReleasedEntryDriver,
     ReleasedEntryDriverFactory,
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
 _REQUEST_ID_BYTES = 16
 _MINIMUM_LIFETIME_SECONDS = 120
 _MINIMUM_LIFETIME_NS = _MINIMUM_LIFETIME_SECONDS * 1_000_000_000
+_MAX_PARENT_LIFETIME_NS = 86_400 * 1_000_000_000
 _MAX_EXIT_STATUS = 255
 _MAX_SIGNAL = 64
 
@@ -50,6 +52,7 @@ class EntryRefused(ValueError):
 
     request_id: None
 
+    @override
     def __init__(self, message: str) -> None:
         super().__init__(message)
         self.request_id = None
@@ -60,6 +63,7 @@ class PrivilegeEntryUnknownOutcome(RunSessionUnknownOutcome):
 
     request_id: bytes | None
 
+    @override
     def __init__(self, message: str, *, request_id: bytes | None) -> None:
         super().__init__(message)
         self.request_id = request_id
@@ -163,8 +167,14 @@ class PrivilegeEntryRuntime:
             request_id=request_id,
         )
         result = self._run_driver(driver, request_id=request_id, invocation=invocation)
+        expected_binding = self._expected_binding(
+            observer, scope=scope, request_id=request_id
+        )
         command_exit_status = self._require_terminal_result(
-            result, scope=scope, request_id=request_id
+            result,
+            scope=scope,
+            request_id=request_id,
+            expected_binding=expected_binding,
         )
         completion = self._output_completion(observer, request_id=request_id, result=result)
         client_exit_status = self._client_exit_status(command_exit_status, completion)
@@ -270,6 +280,31 @@ class PrivilegeEntryRuntime:
             ) from error
 
     @staticmethod
+    def _expected_binding(
+        observer: ReleasedOutputObserver,
+        *,
+        scope: CheckedCommandScope,
+        request_id: bytes,
+    ) -> ExpectedExecutionBinding:
+        try:
+            expected = observer.expected_binding(request_id=request_id)
+            if (
+                expected.request_id != request_id
+                or expected.route_id != scope.route_id
+                or len(expected.target_preflight_nonce) != 32
+                or not any(expected.target_preflight_nonce)
+                or len(expected.challenge_digest) != 32
+                or not any(expected.challenge_digest)
+            ):
+                raise ValueError("pre-approval execution binding is malformed")
+        except Exception as error:
+            raise PrivilegeEntryUnknownOutcome(
+                "the driver did not retain a verified pre-approval binding",
+                request_id=request_id,
+            ) from error
+        return expected
+
+    @staticmethod
     def _output_completion(
         observer: ReleasedOutputObserver,
         *,
@@ -299,18 +334,18 @@ class PrivilegeEntryRuntime:
         *,
         scope: CheckedCommandScope,
         request_id: bytes,
+        expected_binding: ExpectedExecutionBinding,
     ) -> int | None:
         try:
             outcome = result.state.outcome
             binding_valid = (
                 result.state.operation
                 in {TargetExchangeOperation.APPROVE, TargetExchangeOperation.ACTIVE_RESULT}
-                and outcome.request_id == request_id
-                and outcome.route_id == scope.route_id
-                and len(outcome.target_preflight_nonce) == 32
-                and any(outcome.target_preflight_nonce)
-                and len(outcome.challenge_digest) == 32
-                and any(outcome.challenge_digest)
+                and outcome.request_id == expected_binding.request_id
+                and outcome.route_id == expected_binding.route_id == scope.route_id
+                and outcome.target_preflight_nonce
+                == expected_binding.target_preflight_nonce
+                and outcome.challenge_digest == expected_binding.challenge_digest
             )
         except (AttributeError, TypeError) as error:
             raise PrivilegeEntryUnknownOutcome(
@@ -360,9 +395,14 @@ class PrivilegeEntryRuntime:
             scope.selected_route != selected_route
             or scope.plan != expected_plan
             or scope.route_id != selected_route.route_id
-            or not scope.scope_id
+            or len(scope.scope_id) != _REQUEST_ID_BYTES
+            or not any(scope.scope_id)
             or scope.local_parent_lease.route_id != selected_route.route_id
             or scope.remote_parent_lease.route_id != selected_route.route_id
+            or scope.local_parent_lease.selected_key
+            != selected_route.key.fingerprint.encode("ascii")
+            or scope.remote_parent_lease.selected_key
+            != selected_route.key.fingerprint.encode("ascii")
             or scope.ssh_lease.host != expected_plan.host
         ):
             raise ValueError("checked scope bindings do not match the selected route")
@@ -371,8 +411,9 @@ class PrivilegeEntryRuntime:
             raise ValueError("checked scope is dated in the future")
         elapsed_ns = math.ceil((now - checked_at) * 1_000_000_000)
         for lease in (scope.local_parent_lease, scope.remote_parent_lease):
-            remaining = lease.remaining_lifetime_ns
-            if remaining - elapsed_ns < _MINIMUM_LIFETIME_NS:
+            remaining = _parent_budget(lease)
+            adjusted = remaining - elapsed_ns
+            if adjusted < 0 or adjusted < _MINIMUM_LIFETIME_NS:
                 raise ValueError("parent route lacks the minimum command lifetime")
 
 
@@ -384,6 +425,17 @@ def _valid_code(value: object, *, minimum: int, maximum: int) -> bool:
     )
 
 
+def _parent_budget(lease: object) -> int:
+    value: object = object.__getattribute__(lease, "remaining_lifetime_ns")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 <= value <= _MAX_PARENT_LIFETIME_NS
+    ):
+        raise ValueError("parent route lifetime is malformed")
+    return value
+
+
 __all__ = (
     "AuthenticatedStdioCapability",
     "ByteSink",
@@ -391,6 +443,7 @@ __all__ = (
     "CommandScopeClassifier",
     "EntryRefused",
     "ExecutionOutputBinding",
+    "ExpectedExecutionBinding",
     "OutputCompletion",
     "PrivilegeEntryResult",
     "PrivilegeEntryRuntime",

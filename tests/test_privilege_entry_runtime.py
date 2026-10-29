@@ -20,6 +20,7 @@ from privilege_entry_contracts import (
     ByteSink,
     CheckedCommandScope,
     ExecutionOutputBinding,
+    ExpectedExecutionBinding,
     OutputCompletion,
 )
 from privilege_entry_runtime import (
@@ -112,12 +113,14 @@ def _scope(route: SelectedRoute, tmp_path: Path) -> CheckedCommandScope:
         control_device=1,
         control_inode=2,
     )
-    parent = RouteLease(route.route_id, 120_000_000_000, b"0406")
+    parent = RouteLease(
+        route.route_id, 120_000_000_000, route.key.fingerprint.encode("ascii")
+    )
     return CheckedCommandScope(
         selected_route=route,
         plan=PrivateRoutePlan.from_selected_route(route),
         route_id=route.route_id,
-        scope_id=b"scope",
+        scope_id=b"s" * 16,
         local_parent_lease=parent,
         remote_parent_lease=parent,
         ssh_lease=ssh_lease,
@@ -390,6 +393,101 @@ def test_stale_checked_scope_refuses_after_elapsed_parent_budget(tmp_path: Path)
     assert events == ["classify"]
 
 
+def _scope_with_parent_budget(
+    scope: CheckedCommandScope, *, remaining_lifetime_ns: object
+) -> CheckedCommandScope:
+    local = replace(scope.local_parent_lease)
+    remote = replace(scope.remote_parent_lease)
+    object.__setattr__(local, "remaining_lifetime_ns", remaining_lifetime_ns)
+    object.__setattr__(remote, "remaining_lifetime_ns", remaining_lifetime_ns)
+    return replace(scope, local_parent_lease=local, remote_parent_lease=remote)
+
+
+@pytest.mark.parametrize(
+    "remaining_lifetime_ns",
+    [math.inf, math.nan, 120_000_000_000.0, True, 86_400_000_000_001],
+)
+def test_noninteger_or_out_of_policy_parent_budget_refuses_before_preflight(
+    tmp_path: Path, remaining_lifetime_ns: object
+) -> None:
+    events: list[str] = []
+    route = _route()
+    runtime = _runtime(
+        classifier=_Classifier(
+            _scope_with_parent_budget(
+                _scope(route, tmp_path),
+                remaining_lifetime_ns=remaining_lifetime_ns,
+            ),
+            events,
+        ),
+        capability=_Capability(events),
+        events=events,
+    )
+
+    with pytest.raises(EntryRefused):
+        runtime.run(
+            selected_route=route,
+            argv=(b"/usr/bin/true",),
+            stdout=_Sink(),
+            stderr=_Sink(),
+            report_request_id=lambda _request_id: pytest.fail("request ID was reported"),
+        )
+
+    assert events == ["classify"]
+
+
+@pytest.mark.parametrize("scope_id", [b"", b"s" * 15, b"\0" * 16])
+def test_wrong_scope_id_shape_refuses_before_preflight(
+    tmp_path: Path, scope_id: bytes
+) -> None:
+    events: list[str] = []
+    route = _route()
+    runtime = _runtime(
+        classifier=_Classifier(replace(_scope(route, tmp_path), scope_id=scope_id), events),
+        capability=_Capability(events),
+        events=events,
+    )
+
+    with pytest.raises(EntryRefused):
+        runtime.run(
+            selected_route=route,
+            argv=(b"/usr/bin/true",),
+            stdout=_Sink(),
+            stderr=_Sink(),
+            report_request_id=lambda _request_id: pytest.fail("request ID was reported"),
+        )
+
+    assert events == ["classify"]
+
+
+def test_wrong_parent_key_refuses_before_preflight(tmp_path: Path) -> None:
+    events: list[str] = []
+    route = _route()
+    scope = _scope(route, tmp_path)
+    runtime = _runtime(
+        classifier=_Classifier(
+            replace(
+                scope,
+                local_parent_lease=replace(scope.local_parent_lease, selected_key=b"wrong"),
+            ),
+            events,
+        ),
+        capability=_Capability(events),
+        events=events,
+    )
+
+    with pytest.raises(EntryRefused):
+        runtime.run(
+            selected_route=route,
+            argv=(b"/usr/bin/true",),
+            stdout=_Sink(),
+            stderr=_Sink(),
+            report_request_id=lambda _request_id: pytest.fail("request ID was reported"),
+        )
+
+    assert events == ["classify"]
+
+
 def _invocation(argv: tuple[bytes, ...]) -> Invocation:
     return Invocation(
         argv=argv,
@@ -471,8 +569,15 @@ class _Driver:
 @dataclass
 class _Observer:
     events: list[str]
+    expected_binding_factory: Callable[[bytes], ExpectedExecutionBinding]
     completion_factory: Callable[[bytes, SignedTargetExecutionResult], OutputCompletion]
+    expected_binding_calls: list[bytes]
     calls: list[bytes]
+
+    def expected_binding(self, *, request_id: bytes) -> ExpectedExecutionBinding:
+        self.events.append("expected-binding")
+        self.expected_binding_calls.append(request_id)
+        return self.expected_binding_factory(request_id)
 
     def completion(
         self, *, request_id: bytes, result: SignedTargetExecutionResult
@@ -490,8 +595,10 @@ class _ReleasedFactory:
     stderr: ByteSink
     events: list[str]
     result_factory: Callable[[bytes], SignedTargetExecutionResult]
+    expected_binding_factory: Callable[[bytes], ExpectedExecutionBinding]
     completion_factory: Callable[[bytes, SignedTargetExecutionResult], OutputCompletion]
     driver_calls: list[bytes]
+    expected_binding_calls: list[bytes]
     completion_calls: list[bytes]
 
     def __call__(
@@ -511,8 +618,25 @@ class _ReleasedFactory:
         self.events.append("driver")
         return (
             _Driver(self.scope.selected_route, self.events, self.result_factory, self.driver_calls),
-            _Observer(self.events, self.completion_factory, self.completion_calls),
+            _Observer(
+                self.events,
+                self.expected_binding_factory,
+                self.completion_factory,
+                self.expected_binding_calls,
+                self.completion_calls,
+            ),
         )
+
+
+def _expected_binding(
+    request_id: bytes, route: SelectedRoute
+) -> ExpectedExecutionBinding:
+    return ExpectedExecutionBinding(
+        request_id=request_id,
+        route_id=route.route_id,
+        target_preflight_nonce=b"n" * 32,
+        challenge_digest=b"d" * 32,
+    )
 
 
 def _live_runtime(
@@ -521,6 +645,7 @@ def _live_runtime(
     events: list[str],
     request_ids: Callable[[], bytes],
     result_factory: Callable[[bytes], SignedTargetExecutionResult],
+    expected_binding_factory: Callable[[bytes, SelectedRoute], ExpectedExecutionBinding] = _expected_binding,
     completion_factory: Callable[[bytes, SignedTargetExecutionResult], OutputCompletion] = lambda _request_id, _result: OutputCompletion(True, None),
 ) -> tuple[PrivilegeEntryRuntime, SelectedRoute, _ReleasedFactory, _Sink, _Sink]:
     route = _route()
@@ -535,8 +660,12 @@ def _live_runtime(
         stderr=stderr,
         events=events,
         result_factory=result_factory,
+        expected_binding_factory=lambda request_id: expected_binding_factory(
+            request_id, route
+        ),
         completion_factory=completion_factory,
         driver_calls=[],
+        expected_binding_calls=[],
         completion_calls=[],
     )
 
@@ -581,19 +710,23 @@ def test_two_commands_borrow_one_parent_scope_without_parent_lifecycle(
     reported: list[bytes] = []
     argv = (b"/usr/bin/printf", b"%s", b"hello")
 
+    def report_request_id(request_id: bytes) -> None:
+        events.append("report")
+        reported.append(request_id)
+
     first = runtime.run(
         selected_route=route,
         argv=argv,
         stdout=stdout,
         stderr=stderr,
-        report_request_id=reported.append,
+        report_request_id=report_request_id,
     )
     second = runtime.run(
         selected_route=route,
         argv=argv,
         stdout=stdout,
         stderr=stderr,
-        report_request_id=reported.append,
+        report_request_id=report_request_id,
     )
 
     assert first.command_exit_status == 0
@@ -606,19 +739,55 @@ def test_two_commands_borrow_one_parent_scope_without_parent_lifecycle(
         "preflight",
         "verify",
         "inspect",
+        "report",
         "seat",
         "driver",
         "run",
+        "expected-binding",
         "completion",
         "classify",
         "preflight",
         "verify",
         "inspect",
+        "report",
         "seat",
         "driver",
         "run",
+        "expected-binding",
         "completion",
     ]
+
+
+@pytest.mark.parametrize("field", ["target_preflight_nonce", "challenge_digest"])
+def test_signed_result_must_match_the_observer_preapproval_binding(
+    tmp_path: Path, field: str
+) -> None:
+    events: list[str] = []
+
+    def result_factory(request_id: bytes) -> SignedTargetExecutionResult:
+        result = _result(route, request_id)
+        changed = replace(result.state.outcome, **{field: b"x" * 32})
+        return replace(result, state=replace(result.state, outcome=changed))
+
+    runtime, route, factory, stdout, stderr = _live_runtime(
+        tmp_path,
+        events=events,
+        request_ids=lambda: b"a" * 16,
+        result_factory=result_factory,
+    )
+
+    with pytest.raises(PrivilegeEntryUnknownOutcome) as caught:
+        runtime.run(
+            selected_route=route,
+            argv=(b"/usr/bin/true",),
+            stdout=stdout,
+            stderr=stderr,
+            report_request_id=lambda _request_id: None,
+        )
+
+    assert caught.value.request_id == b"a" * 16
+    assert factory.expected_binding_calls == [b"a" * 16]
+    assert factory.completion_calls == []
 
 
 def test_signed_nonzero_exit_is_returned_unchanged(tmp_path: Path) -> None:
