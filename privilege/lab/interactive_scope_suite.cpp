@@ -2579,12 +2579,22 @@ struct FairLoopState final {
     const auto controller_identity = observe_process_identity(controller);
     const auto controller_cgroup = cgroup_identity_for_pid(controller, false);
     const auto digest = privilege::invocation_digest(queued_invocation());
+    const bool owner_alive = process_is_alive(reported->pid);
+    const bool identities_match = owner.has_value() && same_process(*reported, *owner);
+    const bool cgroups_differ = owner_cgroup.has_value() && controller_cgroup.has_value() &&
+                                *owner_cgroup != *controller_cgroup;
     const bool valid = owner.has_value() && owner_cgroup.has_value() && owner_scope.has_value() &&
                        controller_identity.has_value() && controller_cgroup.has_value() &&
-                       digest.has_value() && process_is_alive(reported->pid) &&
-                       same_process(*reported, *owner) && reported->uid == owner->uid &&
-                       *owner_cgroup != *controller_cgroup;
+                       digest.has_value() && owner_alive && identities_match &&
+                       reported->uid == owner->uid && cgroups_differ;
     if (!valid || !write_control_byte(pipes->parent_release[1], 'G')) {
+        std::cerr << "queued_por root_owner_observation reported=" << reported.has_value()
+                  << " owner=" << owner.has_value() << " owner_cgroup=" << owner_cgroup.has_value()
+                  << " owner_scope=" << owner_scope.has_value()
+                  << " controller=" << controller_identity.has_value()
+                  << " controller_cgroup=" << controller_cgroup.has_value()
+                  << " digest=" << digest.has_value() << " alive=" << owner_alive
+                  << " match=" << identities_match << " cgroups_differ=" << cgroups_differ << '\n';
         return false;
     }
     state.queued_owner = QueuedOwnerObservation{
