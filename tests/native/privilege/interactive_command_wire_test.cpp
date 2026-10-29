@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <expected>
 #include <iostream>
+#include <string>
 #include <string_view>
+#include <variant>
 
 namespace privilege = omarchy::privilege;
 
@@ -75,16 +77,44 @@ class RefusingGate final : public privilege::SeatInboxControllerAdmissionGate {
                              ? privilege::decode_inbox_registration_request(*encoded, {})
                              : privilege::Result<privilege::InboxRegistrationRequest>{
                                    std::unexpected{privilege::Error::invalid_input}};
+    const auto literal =
+        hex_bytes("50494348010102030405060708090a0b0c0d0e0f102122232425262728292a2b2c2d2e2f30");
+    const auto literal_decoded = privilege::decode_inbox_registration_request(literal, {});
+    privilege::Bytes truncated = literal;
+    truncated.pop_back();
     return check(encoded.has_value(), "PICH encodes") &&
-           check(encoded->size() == 37U, "PICH fixed size") &&
-           check((*encoded)[0] == std::byte{'P'} && (*encoded)[3] == std::byte{'H'},
-                 "PICH magic") &&
+           check(*encoded == literal, "PICH literal encodes") &&
+           check(literal_decoded.has_value(), "PICH literal decodes") &&
+           check(literal_decoded->route_id.value == request.route_id.value, "PICH literal route") &&
+           check(literal_decoded->scope_id.value == request.scope_id.value, "PICH literal scope") &&
            check(decoded.has_value(), "PICH decodes") &&
            check(decoded->route_id.value == request.route_id.value, "PICH route round-trips") &&
            check(decoded->scope_id.value == request.scope_id.value, "PICH scope round-trips") &&
            check(!privilege::decode_inbox_registration_request(*encoded,
                                                                {.received_file_descriptors = 1U}),
-                 "PICH rejects descriptors");
+                 "PICH rejects descriptors") &&
+           check(!privilege::decode_inbox_registration_request(truncated, {}),
+                 "PICH rejects truncation") &&
+           check(!privilege::decode_inbox_registration_request(literal, {.packet_truncated = true}),
+                 "PICH rejects truncated packet metadata") &&
+           check(
+               !privilege::decode_inbox_registration_request(literal, {.control_truncated = true}),
+               "PICH rejects truncated control metadata");
+}
+
+template <typename Decoder>
+[[nodiscard]] auto rejects_zero_descriptor_frame_negatives(const privilege::Bytes &literal,
+                                                           Decoder decoder,
+                                                           const std::string_view family) -> bool {
+    privilege::Bytes truncated = literal;
+    truncated.pop_back();
+    return check(!decoder(truncated, {}), std::string{family} + " rejects truncation") &&
+           check(!decoder(literal, {.received_file_descriptors = 1U}),
+                 std::string{family} + " rejects descriptors") &&
+           check(!decoder(literal, {.packet_truncated = true}),
+                 std::string{family} + " rejects packet truncation") &&
+           check(!decoder(literal, {.control_truncated = true}),
+                 std::string{family} + " rejects control truncation");
 }
 
 [[nodiscard]] auto pic_family_literal_vectors() -> bool {
@@ -137,27 +167,60 @@ class RefusingGate final : public privilege::SeatInboxControllerAdmissionGate {
                   {.claim_record = *sic, .signature = {std::byte{0x55}}})
             : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::invalid_input}};
     const auto picv = privilege::encode_inbox_registration_verification_reply(verified);
+    const auto picv_request = privilege::encode_inbox_registration_verification(verified);
+    const auto pica_literal =
+        hex_bytes("5049434101000102030405060708090a0b0c0d0e0f102122232425262728"
+                  "292a2b2c2d2e2f304142434445464748494a4b4c4d4e4f505152535455"
+                  "565758595a5b5c5d5e5f60000204070000000000000009");
+    const auto picq_literal = hex_bytes("50494351010102030405060708090a0b0c0d0e0f10");
+    const auto picd_literal =
+        hex_bytes("5049434401000102030405060708090a0b0c0d0e0f102122232425262728292a2"
+                  "b2c2d2e2f304142434445464748494a4b4c4d4e4f505152535455565758595a"
+                  "5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797"
+                  "a7b7c7d7e7f80000204070000000000000009000000020102000000020304");
+    const auto pics_literal =
+        hex_bytes("5049435301000000ad53494301bb0102030405060708090a0b0c0d0e0f10212"
+                  "2232425262728292a2b2c2d2e2f304142434445464748494a4b4c4d4e4f5051"
+                  "52535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707"
+                  "172737475767778797a7b7c7d7e7f8000020407000000000000000900000002"
+                  "0102000000020304000003e8000003e90000000000000002010000000000000"
+                  "00000000000000000000000000000000000000000000000000000000155");
+    const auto picv_request_literal =
+        hex_bytes("50494356010102030405060708090a0b0c0d0e0f102122232425262728292a2b2c2d2"
+                  "e2f304142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60");
+    const auto picv_reply_literal =
+        hex_bytes("5049435601000102030405060708090a0b0c0d0e0f102122232425262728292a2b2c2d2"
+                  "e2f304142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60");
+    const auto pica_refusal = hex_bytes("50494341010102");
+    const auto picd_refusal = hex_bytes("50494344010102");
+    const auto picv_refusal = hex_bytes("50494356010102");
+    const auto decoded_pica = privilege::decode_inbox_registration_reply(pica_literal, {});
+    const auto decoded_picq = privilege::decode_inbox_relay_query(picq_literal, {});
+    const auto decoded_picd = privilege::decode_inbox_relay_discovery_reply(picd_literal, {});
+    const auto decoded_pics = privilege::decode_inbox_claim_submission(pics_literal, {});
+    const auto decoded_picv_request =
+        privilege::decode_inbox_registration_verification(picv_request_literal, {});
+    const auto decoded_picv_reply =
+        privilege::decode_inbox_registration_verification_reply(picv_reply_literal, {});
+    const auto decoded_pica_refusal = privilege::decode_inbox_registration_reply(pica_refusal, {});
+    const auto decoded_picd_refusal =
+        privilege::decode_inbox_relay_discovery_reply(picd_refusal, {});
+    const auto decoded_picv_refusal =
+        privilege::decode_inbox_registration_verification_reply(picv_refusal, {});
+    auto boundary_challenge = challenge;
+    boundary_challenge.selected_key.value.assign(512U, std::byte{0x5a});
+    const auto boundary_pica = privilege::encode_inbox_registration_reply(boundary_challenge);
+    boundary_challenge.selected_key.value.push_back(std::byte{0x5a});
+    const auto excessive_pica = privilege::encode_inbox_registration_reply(boundary_challenge);
+    const auto arbitrary_pics = privilege::encode_inbox_claim_submission(
+        {.claim_record = {std::byte{0x01}}, .signature = {std::byte{0x55}}});
     const auto overlong = [](privilege::Bytes value) {
         value.resize(privilege::Limits::maximum_frame_bytes + 1U);
         return value;
     };
-    return check(pica.has_value() &&
-                     *pica ==
-                         hex_bytes("5049434101000102030405060708090a0b0c0d0e0f102122232425262728"
-                                   "292a2b2c2d2e2f304142434445464748494a4b4c4d4e4f505152535455"
-                                   "565758595a5b5c5d5e5f60000204070000000000000009"),
-                 "PICA literal success vector") &&
-           check(picq.has_value() &&
-                     *picq == hex_bytes("50494351010102030405060708090a0b0c0d0e0f10"),
-                 "PICQ literal vector") &&
-           check(
-               picd.has_value() &&
-                   *picd ==
-                       hex_bytes("5049434401000102030405060708090a0b0c0d0e0f102122232425262728292a2"
-                                 "b2c2d2e2f304142434445464748494a4b4c4d4e4f505152535455565758595a"
-                                 "5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797"
-                                 "a7b7c7d7e7f80000204070000000000000009000000020102000000020304"),
-               "PICD literal success vector") &&
+    return check(pica.has_value() && *pica == pica_literal, "PICA literal success vector") &&
+           check(picq.has_value() && *picq == picq_literal, "PICQ literal vector") &&
+           check(picd.has_value() && *picd == picd_literal, "PICD literal success vector") &&
            check(
                sic.has_value() &&
                    *sic ==
@@ -168,22 +231,62 @@ class RefusingGate final : public privilege::SeatInboxControllerAdmissionGate {
                            "0000000000009000000020102000000020304000003e8000003e9000000000000000201"
                            "00000000000000000000000000000000000000000000000000000000000000"),
                "SIC literal vector") &&
-           check(pics.has_value() &&
-                     *pics ==
-                         hex_bytes("5049435301000000ad53494301bb0102030405060708090a0b0c0d0e0f10212"
-                                   "2232425262728292a2b2c2d2e2f304142434445464748494a4b4c4d4e4f5051"
-                                   "52535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707"
-                                   "172737475767778797a7b7c7d7e7f8000020407000000000000000900000002"
-                                   "0102000000020304000003e8000003e90000000000000002010000000000000"
-                                   "00000000000000000000000000000000000000000000000000000000155"),
-                 "PICS literal SIC envelope") &&
-           check(
-               picv.has_value() &&
-                   *picv ==
-                       hex_bytes(
-                           "5049435601000102030405060708090a0b0c0d0e0f102122232425262728292a2b2c2d2"
-                           "e2f304142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60"),
-               "PICV literal success vector") &&
+           check(pics.has_value() && *pics == pics_literal, "PICS literal SIC envelope") &&
+           check(picv_request.has_value() && *picv_request == picv_request_literal,
+                 "PICV request literal vector") &&
+           check(picv.has_value() && *picv == picv_reply_literal, "PICV reply literal vector") &&
+           check(decoded_pica.has_value() &&
+                     std::holds_alternative<privilege::InboxRegistrationChallenge>(*decoded_pica),
+                 "PICA literal success decodes") &&
+           check(decoded_picq.has_value(), "PICQ literal decodes") &&
+           check(decoded_picd.has_value() &&
+                     std::holds_alternative<privilege::InboxRelayDiscovery>(*decoded_picd),
+                 "PICD literal success decodes") &&
+           check(decoded_pics.has_value() && decoded_pics->claim_record == *sic,
+                 "PICS literal success decodes") &&
+           check(decoded_picv_request.has_value(), "PICV request literal decodes") &&
+           check(decoded_picv_reply.has_value() &&
+                     std::holds_alternative<privilege::InboxRegistrationVerification>(
+                         *decoded_picv_reply),
+                 "PICV reply literal decodes") &&
+           check(decoded_pica_refusal.has_value() &&
+                     std::holds_alternative<privilege::InteractiveCommandWireRefusal>(
+                         *decoded_pica_refusal),
+                 "PICA literal refusal decodes") &&
+           check(decoded_picd_refusal.has_value() &&
+                     std::holds_alternative<privilege::InteractiveCommandWireRefusal>(
+                         *decoded_picd_refusal),
+                 "PICD literal refusal decodes") &&
+           check(decoded_picv_refusal.has_value() &&
+                     std::holds_alternative<privilege::InteractiveCommandWireRefusal>(
+                         *decoded_picv_refusal),
+                 "PICV literal refusal decodes") &&
+           check(boundary_pica.has_value() &&
+                     privilege::decode_inbox_registration_reply(*boundary_pica, {}).has_value(),
+                 "PICA accepts the 512-byte key boundary") &&
+           check(!excessive_pica, "PICA rejects a key above the decoder bound") &&
+           check(!arbitrary_pics, "PICS rejects a noncanonical SIC record") &&
+           rejects_zero_descriptor_frame_negatives(
+               pica_literal, privilege::decode_inbox_registration_reply, "PICA") &&
+           rejects_zero_descriptor_frame_negatives(picq_literal,
+                                                   privilege::decode_inbox_relay_query, "PICQ") &&
+           rejects_zero_descriptor_frame_negatives(
+               picd_literal, privilege::decode_inbox_relay_discovery_reply, "PICD") &&
+           rejects_zero_descriptor_frame_negatives(
+               pics_literal, privilege::decode_inbox_claim_submission, "PICS") &&
+           rejects_zero_descriptor_frame_negatives(
+               picv_request_literal, privilege::decode_inbox_registration_verification,
+               "PICV request") &&
+           rejects_zero_descriptor_frame_negatives(
+               picv_reply_literal, privilege::decode_inbox_registration_verification_reply,
+               "PICV reply") &&
+           rejects_zero_descriptor_frame_negatives(
+               pica_refusal, privilege::decode_inbox_registration_reply, "PICA refusal") &&
+           rejects_zero_descriptor_frame_negatives(
+               picd_refusal, privilege::decode_inbox_relay_discovery_reply, "PICD refusal") &&
+           rejects_zero_descriptor_frame_negatives(
+               picv_refusal, privilege::decode_inbox_registration_verification_reply,
+               "PICV refusal") &&
            check(!privilege::decode_inbox_registration_reply(overlong(*pica), {}),
                  "PICA rejects oversized frame") &&
            check(!privilege::decode_inbox_relay_query(overlong(*picq), {}),
@@ -194,6 +297,91 @@ class RefusingGate final : public privilege::SeatInboxControllerAdmissionGate {
                  "PICS rejects oversized frame") &&
            check(!privilege::decode_inbox_registration_verification_reply(overlong(*picv), {}),
                  "PICV rejects oversized frame");
+}
+
+template <std::size_t Size>
+[[nodiscard]] auto sequence(const std::uint8_t first) -> std::array<std::byte, Size> {
+    std::array<std::byte, Size> result{};
+    for (std::size_t index{}; index < result.size(); ++index) {
+        result[index] = static_cast<std::byte>(first + index);
+    }
+    return result;
+}
+
+[[nodiscard]] auto pirq_pira_literal_vectors() -> bool {
+    const auto piv =
+        hex_bytes("5049560100000001000000022f61000000022f610000000169000000012f0000000165"
+                  "000000000172000003e8");
+    const auto pirq_literal =
+        hex_bytes("50495251010102030405060708090a0b0c0d0e0f100000002d504956010000000100000002"
+                  "2f61000000022f610000000169000000012f0000000165000000000172000003e800");
+    const privilege::QueueInteractiveCommandRequest request{
+        .route_id = route(),
+        .canonical_invocation = piv,
+        .mode = privilege::QueuedCommandMode::direct,
+    };
+    const privilege::QueueInteractiveCommandReceipt receipt{
+        .request_id = {.value = sequence<16U>(0x10U)},
+        .ticket = {.value = sequence<32U>(0x20U)},
+        .route_id = {.value = sequence<16U>(0x00U)},
+        .invocation_digest = {.value = sequence<32U>(0x60U)},
+        .mode = privilege::QueuedCommandMode::direct,
+    };
+    const auto pira_literal =
+        hex_bytes("504952410100101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+                  "303132333435363738393a3b3c3d3e3f000102030405060708090a0b0c0d0e0f606162636465"
+                  "666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f00");
+    const auto pira_refusal = hex_bytes("50495241010102");
+    const auto encoded_pirq = privilege::encode_queue_interactive_command_request(request);
+    const auto encoded_pira = privilege::encode_queue_interactive_command_reply(receipt);
+    const auto decoded_pirq = privilege::decode_queue_interactive_command_request(
+        pirq_literal, {.received_file_descriptors = 2U});
+    const auto decoded_pira = privilege::decode_queue_interactive_command_reply(pira_literal, {});
+    const auto decoded_pira_refusal =
+        privilege::decode_queue_interactive_command_reply(pira_refusal, {});
+    privilege::Bytes truncated_pirq = pirq_literal;
+    truncated_pirq.pop_back();
+    const auto noncanonical_piv = privilege::encode_queue_interactive_command_request({
+        .route_id = route(),
+        .canonical_invocation = {std::byte{0x01}},
+        .mode = privilege::QueuedCommandMode::direct,
+    });
+    return check(encoded_pirq.has_value() && *encoded_pirq == pirq_literal,
+                 "PIRQ literal success vector") &&
+           check(encoded_pira.has_value() && *encoded_pira == pira_literal,
+                 "PIRA literal success vector") &&
+           check(decoded_pirq.has_value() && decoded_pirq->canonical_invocation == piv,
+                 "PIRQ literal success decodes") &&
+           check(
+               decoded_pira.has_value() &&
+                   std::holds_alternative<privilege::QueueInteractiveCommandReceipt>(*decoded_pira),
+               "PIRA literal success decodes") &&
+           check(decoded_pira_refusal.has_value() &&
+                     std::holds_alternative<privilege::InteractiveCommandWireRefusal>(
+                         *decoded_pira_refusal),
+                 "PIRA literal refusal decodes") &&
+           check(!noncanonical_piv, "PIRQ rejects a noncanonical PIV record") &&
+           check(!privilege::decode_queue_interactive_command_request(
+                     truncated_pirq, {.received_file_descriptors = 2U}),
+                 "PIRQ rejects truncation") &&
+           check(!privilege::decode_queue_interactive_command_request(pirq_literal, {}),
+                 "PIRQ rejects zero descriptors") &&
+           check(!privilege::decode_queue_interactive_command_request(
+                     pirq_literal, {.received_file_descriptors = 1U}),
+                 "PIRQ rejects one descriptor") &&
+           check(!privilege::decode_queue_interactive_command_request(
+                     pirq_literal, {.received_file_descriptors = 3U}),
+                 "PIRQ rejects three descriptors") &&
+           check(!privilege::decode_queue_interactive_command_request(
+                     pirq_literal, {.received_file_descriptors = 2U, .packet_truncated = true}),
+                 "PIRQ rejects packet truncation") &&
+           check(!privilege::decode_queue_interactive_command_request(
+                     pirq_literal, {.received_file_descriptors = 2U, .control_truncated = true}),
+                 "PIRQ rejects control truncation") &&
+           rejects_zero_descriptor_frame_negatives(
+               pira_literal, privilege::decode_queue_interactive_command_reply, "PIRA") &&
+           rejects_zero_descriptor_frame_negatives(
+               pira_refusal, privilege::decode_queue_interactive_command_reply, "PIRA refusal");
 }
 
 [[nodiscard]] auto sic_is_canonical_and_bound() -> bool {
@@ -231,7 +419,8 @@ class RefusingGate final : public privilege::SeatInboxControllerAdmissionGate {
 } // namespace
 
 int main() {
-    return canonical_inbox_vectors() && sic_is_canonical_and_bound() && pic_family_literal_vectors()
+    return canonical_inbox_vectors() && sic_is_canonical_and_bound() &&
+                   pic_family_literal_vectors() && pirq_pira_literal_vectors()
                ? 0
                : 1;
 }
