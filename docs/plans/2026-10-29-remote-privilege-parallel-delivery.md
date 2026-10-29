@@ -14,7 +14,7 @@ last_verified: 2026-10-29
 
 **Tech Stack:** System Python 3.14+ and standard library, existing native C++, OpenSSH, stock polkit, QML/JavaScript, pytest and native test fixtures.
 
-**Spec:** [Remote approval design](../../plans/remote-privilege-approval-design.md), [verified rollout](../handoff/2026-10-29-085836-reusable-connection-live-verified.md), and [connection implementation](../superpowers/plans/2026-10-28-reusable-privilege-connection.md).
+**Spec:** [Remote approval design](../../plans/remote-privilege-approval-design.md), [verified rollout](../_archive/handoff/2026-10-29-085836-reusable-connection-live-verified.md), and [connection implementation](../superpowers/plans/2026-10-28-reusable-privilege-connection.md).
 
 This is a coordination plan. It defines ownership, dependencies, contracts and acceptance. Each track needs a reviewed implementation plan with exact new signatures and tests before product code starts. The ordinary-SSH entry proposal also needs a design amendment; the current design explicitly excludes plain SSH scope propagation.
 

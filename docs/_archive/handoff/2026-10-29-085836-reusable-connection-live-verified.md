@@ -1,7 +1,6 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-10-29"
+kind: archive
+status: retired
 created_at: "2026-10-29T09:01:44Z"
 owner: "ntw"
 branch: "ssh-seat-signing-design"
@@ -11,7 +10,12 @@ base_commit: "df471d881955beba06d213ede86c2f5518f36530"
 supersedes: "2026-10-28-194922-reusable-connection-built.md"
 handoff_reason: "material_resume_change"
 host: "codex"
+created: "2026-10-29"
+last_verified: "2026-10-29"
 ---
+
+> **Retired — superseded by `docs/handoff/2026-10-29-190237-parallel-build-paused.md`.**
+
 
 # Reusable connection installed and live acceptance verified
 
