@@ -47,6 +47,8 @@ class LifecycleOperation(StrEnum):
     MAINTENANCE = "maintenance"
     DISABLE = "disable"
     ROLLBACK = "rollback"
+    REACTIVATE = "reactivate"
+    RECOVER_TO_DISABLED = "recover-to-disabled"
 
 
 class LifecycleAction(StrEnum):
@@ -55,6 +57,7 @@ class LifecycleAction(StrEnum):
     PERSIST_MAINTENANCE_REFUSAL = "persist_maintenance_refusal"
     CLOSE_SCOPES = "close_scopes"
     SETTLE_AUTHENTICATION = "settle_authentication"
+    SETTLE_OUTCOMES = "settle_outcomes"
     REMOVE_POLICY_BINDS = "remove_policy_binds"
     RESTART_STOCK_POLKIT = "restart_stock_polkit"
     WRITE_DISABLED_AFTER_CLOSURE = "write_disabled_after_closure"
@@ -89,6 +92,28 @@ class LiveAuthorityConfirmation:
     def admitted(self) -> bool:
         """Return whether both required live services confirmed the enabled state."""
         return self.broker_active and self.authority_active
+
+
+@dataclass(frozen=True, slots=True)
+class BrokerSettlement:
+    """Terminal settlement evidence required before a policy transition."""
+
+    admission_closed: bool
+    scopes_closed: bool
+    authentication_settled: bool
+    outcomes_settled: bool
+    active_committed_jobs: int
+
+    @property
+    def complete(self) -> bool:
+        """Return whether every required broker record reached a terminal state."""
+        return (
+            self.admission_closed
+            and self.scopes_closed
+            and self.authentication_settled
+            and self.outcomes_settled
+            and self.active_committed_jobs >= 0
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,6 +327,10 @@ def plan_lifecycle(*, operation: object, status: LifecycleStatus) -> LifecyclePl
     """Return a non-mutating, fail-closed sequence for a verified enabled lifecycle."""
     if not isinstance(operation, LifecycleOperation):
         raise LifecyclePlanError("lifecycle operation is unsupported")
+    if operation is LifecycleOperation.REACTIVATE:
+        if status.state is not LifecycleState.MAINTENANCE:
+            raise LifecyclePlanError("reactivation requires maintenance")
+        return LifecyclePlan(operation=operation, actions=())
     if (
         status.state is not LifecycleState.ENABLED
         or status.routing is not RoutingDecision.REMOTE
@@ -313,6 +342,7 @@ def plan_lifecycle(*, operation: object, status: LifecycleStatus) -> LifecyclePl
         LifecycleAction.PERSIST_MAINTENANCE_REFUSAL,
         LifecycleAction.CLOSE_SCOPES,
         LifecycleAction.SETTLE_AUTHENTICATION,
+        LifecycleAction.SETTLE_OUTCOMES,
         LifecycleAction.REMOVE_POLICY_BINDS,
         LifecycleAction.RESTART_STOCK_POLKIT,
     )

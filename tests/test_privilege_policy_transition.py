@@ -92,7 +92,16 @@ class _BackendContract(Protocol):
 class _Transition(Protocol):
     def activate(self, arguments: Sequence[str]) -> None: ...
 
+    def prepare_activate(self, arguments: Sequence[str]) -> _PreparedActivation: ...
+
+    def publish_enabled(self, prepared: _PreparedActivation) -> None: ...
+
     def maintenance(self) -> None: ...
+
+
+class _PreparedActivation(Protocol):
+    profile_epoch: int
+    active_instance_generation: int
 
 
 class _SystemBackend(Protocol):
@@ -455,7 +464,9 @@ def test_activate_binds_an_approved_installed_polkit_version_into_the_record(
     )
     assert lock_index < mount_index < restart_index
     assert backend.writes[paths.mode] == b"enabled\n"
-    assert backend.events[-1] == f"unlock:{paths.authentication_lock}"
+    assert backend.events.index(f"unlock:{paths.authentication_lock}") < backend.events.index(
+        f"write:{paths.mode}:644:enabled"
+    )
     dropin = backend.writes[paths.dropin].decode("ascii")
     assert dropin.count("BindReadOnlyPaths=") == 8
     record = backend.writes[paths.instance].decode("ascii")
@@ -554,3 +565,20 @@ def test_activate_restart_failure_leaves_persisted_maintenance_state(
 
     assert backend.writes[paths.mode] == b"maintenance\n"
     assert paths.instance not in backend.writes
+
+
+def test_prepare_activation_keeps_maintenance_until_explicit_publish(tmp_path: Path) -> None:
+    """Publishing inside preparation would open the lifecycle before transaction acknowledgement."""
+    module = _module()
+    backend = _Backend(epoch=2)
+    paths = _paths(module, tmp_path)
+    arguments = _activate_arguments(paths, backend)
+
+    transition = module.Transition(backend, paths)
+    prepared = transition.prepare_activate(arguments)
+
+    assert prepared.profile_epoch == 2
+    assert prepared.active_instance_generation == 2
+    assert backend.writes[paths.mode] == b"maintenance\n"
+    transition.publish_enabled(prepared)
+    assert backend.writes[paths.mode] == b"enabled\n"

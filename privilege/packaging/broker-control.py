@@ -47,6 +47,25 @@ class BrokerStatus:
 
 
 @dataclass(frozen=True)
+class BrokerSettlement:
+    """The terminal record emitted by the fixed broker-independent settler."""
+
+    admission_closed: bool
+    scopes_closed: bool
+    authentication_settled: bool
+    outcomes_settled: bool
+    active_committed_jobs: int
+
+
+@dataclass(frozen=True)
+class ReactivationQuiescence:
+    """Whether the old authority can safely be replaced without touching a job."""
+
+    replacement_ready: bool
+    active_committed_jobs: int
+
+
+@dataclass(frozen=True)
 class BrokerRefusal:
     error: Literal[
         "invalid_input",
@@ -236,6 +255,44 @@ def _decode(packet: Packet) -> BrokerStatus | BrokerRefusal:
     ):
         return BrokerRefusal(_ERRORS[packet.data[5]])
     raise BrokerControlError("broker reply is invalid")
+
+
+def _decimal(value: str, *, positive: bool) -> int:
+    if not value.isdecimal() or (len(value) > 1 and value.startswith("0")):
+        raise BrokerControlError("fixed maintenance record is invalid")
+    count = int(value)
+    if (positive and count == 0) or count > 2_147_483_647:
+        raise BrokerControlError("fixed maintenance record is invalid")
+    return count
+
+
+def parse_settlement_output(output: str) -> BrokerSettlement:
+    """Decode F's one-line terminal settlement result without inferring any evidence."""
+    prefix = "settlement=complete active_committed_jobs="
+    if not output.startswith(prefix) or not output.endswith("\n"):
+        raise BrokerControlError("fixed maintenance record is invalid")
+    return BrokerSettlement(
+        admission_closed=True,
+        scopes_closed=True,
+        authentication_settled=True,
+        outcomes_settled=True,
+        active_committed_jobs=_decimal(output.removeprefix(prefix)[:-1], positive=False),
+    )
+
+
+def parse_reactivation_quiesce_output(output: str) -> ReactivationQuiescence:
+    """Decode only the two no-argument quiescer records defined by the native boundary."""
+    prefix = "reactivation_quiesce="
+    suffix = " active_committed_jobs="
+    if not output.startswith(prefix) or not output.endswith("\n"):
+        raise BrokerControlError("fixed reactivation record is invalid")
+    state, separator, count = output[len(prefix) : -1].partition(suffix)
+    if not separator or state not in {"ready", "blocked"}:
+        raise BrokerControlError("fixed reactivation record is invalid")
+    jobs = _decimal(count, positive=state == "blocked")
+    if state == "ready" and jobs != 0:
+        raise BrokerControlError("fixed reactivation record is invalid")
+    return ReactivationQuiescence(replacement_ready=state == "ready", active_committed_jobs=jobs)
 
 
 def maintenance_status(

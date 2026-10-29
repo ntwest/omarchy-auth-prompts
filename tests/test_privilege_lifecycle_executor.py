@@ -27,6 +27,104 @@ class _Lifecycle(Protocol):
 
     def disable(self) -> int: ...
 
+    def rollback(self) -> int: ...
+
+    def reactivate(self) -> None: ...
+
+
+class _BrokerStatus(Protocol):
+    admission_closed: bool
+    scopes_closed: bool
+    active_committed_jobs: int
+
+
+class _BrokerSettlement(Protocol):
+    admission_closed: bool
+    scopes_closed: bool
+    authentication_settled: bool
+    outcomes_settled: bool
+    active_committed_jobs: int
+
+
+class _ReactivationQuiescence(Protocol):
+    replacement_ready: bool
+    active_committed_jobs: int
+
+
+class _CurrentPolicyWitness(Protocol):
+    profile_id: str
+    profile_epoch: int
+    active_instance_generation: int
+    root_policy_generation: int
+    boot_sha256: str
+    root_policy_sha256: str
+    public_enrollment_sha256: str
+    authority_instance_sha256: str
+
+
+class _ActivationTransaction(Protocol):
+    state: str
+    profile_id: str
+    profile_epoch: int
+    active_instance_generation: int
+    root_policy_generation: int
+    boot_sha256: str
+    root_policy_sha256: str
+    public_enrollment_sha256: str
+    authority_instance_sha256: str
+
+
+class _BrokerStatusFactory(Protocol):
+    def __call__(
+        self, admission_closed: bool, scopes_closed: bool, active_committed_jobs: int
+    ) -> _BrokerStatus: ...
+
+
+class _BrokerSettlementFactory(Protocol):
+    def __call__(
+        self,
+        admission_closed: bool,
+        scopes_closed: bool,
+        authentication_settled: bool,
+        outcomes_settled: bool,
+        active_committed_jobs: int,
+    ) -> _BrokerSettlement: ...
+
+
+class _ReactivationQuiescenceFactory(Protocol):
+    def __call__(
+        self, replacement_ready: bool, active_committed_jobs: int
+    ) -> _ReactivationQuiescence: ...
+
+
+class _CurrentPolicyWitnessFactory(Protocol):
+    def __call__(
+        self,
+        profile_id: str,
+        profile_epoch: int,
+        active_instance_generation: int,
+        root_policy_generation: int,
+        boot_sha256: str,
+        root_policy_sha256: str,
+        public_enrollment_sha256: str,
+        authority_instance_sha256: str,
+    ) -> _CurrentPolicyWitness: ...
+
+
+class _ActivationTransactionFactory(Protocol):
+    def __call__(
+        self,
+        state: str,
+        profile_id: str,
+        profile_epoch: int,
+        active_instance_generation: int,
+        root_policy_generation: int,
+        boot_sha256: str,
+        root_policy_sha256: str,
+        public_enrollment_sha256: str,
+        authority_instance_sha256: str,
+    ) -> _ActivationTransaction: ...
+
 
 class _SystemBackend(Protocol):
     def write_disabled(self, path: Path) -> None: ...
@@ -37,7 +135,11 @@ class _SystemBackend(Protocol):
 class _Module(Protocol):
     LifecycleError: type[Exception]
     Paths: type
-    BrokerStatus: type
+    BrokerStatus: _BrokerStatusFactory
+    BrokerSettlement: _BrokerSettlementFactory
+    ReactivationQuiescence: _ReactivationQuiescenceFactory
+    CurrentPolicyWitness: _CurrentPolicyWitnessFactory
+    ActivationTransaction: _ActivationTransactionFactory
     SystemBackend: Callable[[], _SystemBackend]
 
     def Lifecycle(self, backend: object, paths: object = ...) -> _Lifecycle: ...
@@ -70,10 +172,14 @@ class _Backend:
     image: str = "1" * 64
     verity: str = "2" * 64
     boot: str = "4" * 64
+    root_policy_generation: int = 1
     context_ok: bool = True
     runtime_absent: bool = True
     services_active: bool = True
-    broker: object | None = None
+    broker: _BrokerStatus | None = None
+    quiescence: _ReactivationQuiescence | None = None
+    transaction_state: str = "pending"
+    witness_profile: str | None = None
     fail: str | None = None
     mode: bytes = b"maintenance\n"
     epoch: bytes = b"1\n"
@@ -97,7 +203,7 @@ class _Backend:
                     "version": 1,
                     "boot_identity": self.boot,
                     "profile": self.profile,
-                    "policy_generation": 1,
+                    "policy_generation": self.root_policy_generation,
                 },
                 sort_keys=True,
             ).encode(),
@@ -144,6 +250,10 @@ class _Backend:
         self.events.append("write-disabled")
         self.mode = b"disabled\n"
 
+    def write_enabled(self, _path: Path) -> None:
+        self.events.append("write-enabled")
+        self.mode = b"enabled\n"
+
     def run(self, argv: Sequence[str]) -> str:
         command = tuple(argv)
         self.events.append("run:" + " ".join(command))
@@ -177,9 +287,69 @@ class _Backend:
         if self.fail == "omarchy-privilege-boot-disable.service":
             raise self.module.LifecycleError("failed: boot guard")
 
-    def broker_status(self) -> object | None:
+    def broker_status(self) -> _BrokerStatus | None:
         self.events.append("broker-status")
         return self.broker
+
+    def settle_broker(self) -> _BrokerSettlement:
+        self.events.append("settle-broker")
+        if self.broker is None:
+            raise self.module.LifecycleError("broker settlement is unavailable")
+        status = self.broker
+        return self.module.BrokerSettlement(
+            admission_closed=status.admission_closed,
+            scopes_closed=status.scopes_closed,
+            authentication_settled=True,
+            outcomes_settled=True,
+            active_committed_jobs=status.active_committed_jobs,
+        )
+
+    def remove_installed(self, _path: Path) -> None:
+        self.events.append("remove:installed")
+
+    def quiesce_for_reactivation(self) -> _ReactivationQuiescence:
+        self.events.append("reactivation-quiesce")
+        if self.quiescence is not None:
+            return self.quiescence
+        return self.module.ReactivationQuiescence(
+            replacement_ready=True,
+            active_committed_jobs=0,
+        )
+
+    def current_policy_witness(self) -> _CurrentPolicyWitness:
+        self.events.append("current-policy-witness")
+        return self.module.CurrentPolicyWitness(
+            profile_id=self.profile if self.witness_profile is None else self.witness_profile,
+            profile_epoch=int(self.epoch[:-1]),
+            active_instance_generation=int(self.epoch[:-1]),
+            root_policy_generation=self.root_policy_generation,
+            boot_sha256=self.boot,
+            root_policy_sha256="5" * 64,
+            public_enrollment_sha256="6" * 64,
+            authority_instance_sha256="7" * 64,
+        )
+
+    def begin_activation_transaction(self) -> _ActivationTransaction:
+        self.events.append("activation-transaction-begin")
+        return self.activation_transaction()
+
+    def activation_transaction(self) -> _ActivationTransaction:
+        self.events.append("activation-transaction-ack")
+        return self.module.ActivationTransaction(
+            state=self.transaction_state,
+            profile_id=self.profile,
+            profile_epoch=int(self.epoch[:-1]),
+            active_instance_generation=int(self.epoch[:-1]),
+            root_policy_generation=self.root_policy_generation,
+            boot_sha256=self.boot,
+            root_policy_sha256="5" * 64,
+            public_enrollment_sha256="6" * 64,
+            authority_instance_sha256="7" * 64,
+        )
+
+    def admission_handoff(self) -> None:
+        self.events.append("admission-handoff")
+        self.transaction_state = "acknowledged"
 
 
 def _lifecycle(module: _Module, backend: _Backend) -> _Lifecycle:
@@ -307,7 +477,7 @@ def test_maintenance_reports_committed_jobs_without_killing_the_broker() -> None
     assert (
         backend.events.index("write-maintenance")
         < backend.events.index("stop:omarchy-privilege-seat.service")
-        < backend.events.index("broker-status")
+        < backend.events.index("settle-broker")
     )
     assert not any("kill" in event or "wait" in event for event in backend.events)
     assert any(
@@ -465,10 +635,10 @@ def test_fresh_postboot_disable_leaves_the_local_router_without_a_broker(
     tmp_path: Path,
 ) -> None:
     module = _module()
-    backend = _Backend(module, runtime_absent=True, broker=None)
+    backend = _Backend(module, runtime_absent=True, broker=None, mode=b"disabled\n")
 
     assert _lifecycle(module, backend).disable() == 0
-    assert "fresh-runtime" in backend.events
+    assert "settle-broker" not in backend.events
     etc = tmp_path / "etc/omarchy-privilege"
     state = tmp_path / "var/lib/omarchy-privilege"
     etc.mkdir(parents=True, mode=0o700)
@@ -500,3 +670,84 @@ def test_boot_cleanup_unit_starts_only_the_fixed_disable_command() -> None:
     assert "ExecStart=/usr/libexec/omarchy-privilege/install-root.py disable\n" in unit
     assert "WantedBy=multi-user.target\n" in unit
     assert "Private" not in unit
+
+
+def test_rollback_writes_disabled_before_removing_the_installed_marker() -> None:
+    """Removing the marker earlier would expose ordinary local routing after a failed rollback."""
+    module = _module()
+    backend = _Backend(
+        module,
+        runtime_absent=False,
+        broker=module.BrokerStatus(
+            admission_closed=True,
+            scopes_closed=True,
+            active_committed_jobs=0,
+        ),
+    )
+
+    _lifecycle(module, backend).rollback()
+
+    assert backend.events.index("write-disabled") < backend.events.index(
+        "remove:installed"
+    )
+
+
+def test_reactivate_epoch_two_publishes_only_after_pending_transaction() -> None:
+    """Moving publication before the pending record would admit a crash window."""
+    module = _module()
+    backend = _Backend(
+        module,
+        runtime_absent=False,
+        epoch=b"2\n",
+        root_policy_generation=41,
+        broker=module.BrokerStatus(True, True, 0),
+    )
+
+    _lifecycle(module, backend).reactivate()
+
+    assert backend.mode == b"enabled\n"
+    assert backend.events.index("reactivation-quiesce") < backend.events.index(
+        "start:omarchy-privilege-broker.service"
+    )
+    assert backend.events.index("current-policy-witness") < backend.events.index(
+        "activation-transaction-begin"
+    ) < backend.events.index("write-enabled") < backend.events.index("admission-handoff")
+
+
+def test_reactivate_with_a_committed_job_leaves_maintenance_without_replacement() -> None:
+    """Treating a blocked quiescer as ready would replace an authority with a live root job."""
+    module = _module()
+    backend = _Backend(
+        module,
+        runtime_absent=False,
+        epoch=b"2\n",
+        broker=module.BrokerStatus(True, True, 1),
+        quiescence=module.ReactivationQuiescence(
+            replacement_ready=False,
+            active_committed_jobs=1,
+        ),
+    )
+
+    _lifecycle(module, backend).reactivate()
+
+    assert backend.mode == b"maintenance\n"
+    assert "start:omarchy-privilege-broker.service" not in backend.events
+    assert not any("kill" in event or "cancel" in event for event in backend.events)
+
+
+def test_reactivate_reenters_maintenance_when_witness_does_not_match_profile() -> None:
+    """Accepting a stale witness would bind a new route to a different policy profile."""
+    module = _module()
+    backend = _Backend(
+        module,
+        runtime_absent=False,
+        epoch=b"2\n",
+        broker=module.BrokerStatus(True, True, 0),
+        witness_profile="8" * 128,
+    )
+
+    with pytest.raises(module.LifecycleError, match="witness"):
+        _lifecycle(module, backend).reactivate()
+
+    assert backend.mode == b"maintenance\n"
+    assert "settle-broker" in backend.events

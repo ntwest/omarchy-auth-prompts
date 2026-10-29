@@ -18,7 +18,7 @@ import struct
 import subprocess
 import sys
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -98,6 +98,16 @@ class Authority:
     pid: int
     start: int
     mount_namespace: int
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedActivation:
+    """A verified inactive authority instance that has not published enabled mode."""
+
+    profile_id: str
+    profile_epoch: int
+    active_instance_generation: int
+    authority_instance_sha256: str
 
 
 class Backend(Protocol):
@@ -492,6 +502,7 @@ class Transition:
 
     backend: Backend
     paths: Paths = Paths()
+    _prepared: PreparedActivation | None = field(default=None, init=False)
 
     def _polkit_package(self) -> str:
         package = self.backend.polkit_package()
@@ -499,7 +510,8 @@ class Transition:
             raise TransitionError("polkit package is invalid or unsupported")
         return package
 
-    def activate(self, arguments: Sequence[str]) -> None:
+    def prepare_activate(self, arguments: Sequence[str]) -> PreparedActivation:
+        """Prepare and verify a new authority while durable mode stays maintenance."""
         if len(arguments) != 6:
             raise TransitionError("activate arguments are invalid")
         image, image_sha, verity_sha, profile, boot, generation_text = arguments
@@ -513,7 +525,7 @@ class Transition:
         ):
             raise TransitionError("activate arguments are invalid")
         generation = int(generation_text)
-        if generation > _MAX_EPOCH or (
+        if generation <= 0 or generation > _MAX_EPOCH or (
             len(generation_text) > 1 and generation_text.startswith("0")
         ):
             raise TransitionError("activate arguments are invalid")
@@ -541,19 +553,42 @@ class Transition:
             if package_after_restart != package_before_transition:
                 raise TransitionError("polkit package changed during restart")
             authority = self.backend.authority()
-            self.backend.write_atomic(
-                self.paths.instance,
-                _record(
-                    profile=profile,
-                    image=measurement,
-                    authority=authority,
-                    boot=boot,
-                    generation=generation,
-                    polkit_package=package_after_restart,
-                    paths=self.paths,
-                ),
+            instance = _record(
+                profile=profile,
+                image=measurement,
+                authority=authority,
+                boot=boot,
+                generation=generation,
+                polkit_package=package_after_restart,
+                paths=self.paths,
             )
-            self.backend.write_atomic(self.paths.mode, b"enabled\n", mode=0o644)
+            self.backend.write_atomic(self.paths.instance, instance)
+        prepared = PreparedActivation(
+            profile_id=profile,
+            profile_epoch=generation,
+            active_instance_generation=generation,
+            authority_instance_sha256=hashlib.sha256(instance).hexdigest(),
+        )
+        self._prepared = prepared
+        return prepared
+
+    def publish_enabled(self, prepared: PreparedActivation) -> None:
+        """Durably publish enabled only for this transition's verified authority."""
+        if self._prepared != prepared:
+            raise TransitionError("prepared authority instance is not current")
+        if (
+            prepared.profile_epoch <= 0
+            or prepared.profile_epoch != prepared.active_instance_generation
+            or _HEX_64.fullmatch(prepared.profile_id) is None
+            or _HEX_32.fullmatch(prepared.authority_instance_sha256) is None
+            or self.backend.read_epoch(self.paths.epoch) != prepared.profile_epoch
+        ):
+            raise TransitionError("prepared authority instance is invalid")
+        self.backend.write_atomic(self.paths.mode, b"enabled\n", mode=0o644)
+
+    def activate(self, arguments: Sequence[str]) -> None:
+        """Compatibility operation for callers that do not use activation handoff."""
+        self.publish_enabled(self.prepare_activate(arguments))
 
     def maintenance(self) -> None:
         self._maintenance_mode()
@@ -568,6 +603,7 @@ class Transition:
             self.backend.run(("/usr/bin/systemctl", "restart", "polkit.service"))
             if self.backend.is_mounted(self.paths.image_root):
                 self.backend.unmount(self.paths.image_root)
+        self._prepared = None
 
     def _maintenance_mode(self) -> None:
         self.backend.ensure_directory(self.paths.state_root, 0o755)

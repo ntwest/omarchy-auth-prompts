@@ -37,6 +37,14 @@ class _Status(Protocol):
     active_committed_jobs: int
 
 
+class _Settlement(Protocol):
+    admission_closed: bool
+    scopes_closed: bool
+    authentication_settled: bool
+    outcomes_settled: bool
+    active_committed_jobs: int
+
+
 class _Transport(Protocol):
     calls: int
 
@@ -47,6 +55,7 @@ class _Module(Protocol):
     BrokerControlError: type[Exception]
     BrokerStatus: type[_Status]
     Packet: type[_Packet]
+    parse_settlement_output: Callable[[str], _Settlement]
 
     def maintenance_status(
         self,
@@ -213,3 +222,32 @@ def test_received_rights_from_an_actual_socket_are_closed() -> None:
         receiver.close()
         os.close(read_end)
         os.close(write_end)
+
+
+def test_decodes_only_the_complete_fixed_settlement_record() -> None:
+    """Dropping an exact settlement confirmation would let maintenance race a dead broker."""
+    module = _module()
+
+    settlement = module.parse_settlement_output("settlement=complete active_committed_jobs=2\n")
+
+    assert settlement.admission_closed is True
+    assert settlement.scopes_closed is True
+    assert settlement.authentication_settled is True
+    assert settlement.outcomes_settled is True
+    assert settlement.active_committed_jobs == 2
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "settlement=complete active_committed_jobs=02\n",
+        "settlement=complete active_committed_jobs=2",
+        "settlement=complete active_committed_jobs=2 extra=yes\n",
+        "settlement=complete active_committed_jobs=-1\n",
+    ],
+)
+def test_rejects_noncanonical_settlement_records(output: str) -> None:
+    module = _module()
+
+    with pytest.raises(module.BrokerControlError):
+        module.parse_settlement_output(output)

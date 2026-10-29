@@ -12,7 +12,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -25,6 +25,12 @@ _SEAT_UNIT: Final = "omarchy-privilege-seat.service"
 _BOOT_GUARD_UNIT: Final = "omarchy-privilege-boot-disable.service"
 _POLICY_PREPARER: Final = "/usr/libexec/omarchy-privilege/policy-image-preparer"
 _BROKER_CONTROL: Final = "/usr/libexec/omarchy-privilege/broker-control.py"
+_SETTLER: Final = "/usr/libexec/omarchy-privilege/privilege-maintenance-settle"
+_QUIESCER: Final = "/usr/libexec/omarchy-privilege/privilege-reactivation-quiesce"
+_ACTIVATION_BEGIN: Final = (
+    "/usr/libexec/omarchy-privilege/privilege-activation-transaction-begin"
+)
+_ADMISSION_HANDOFF: Final = "/usr/libexec/omarchy-privilege/privilege-admission-handoff"
 _SYSTEMCTL: Final = "/usr/bin/systemctl"
 
 
@@ -117,6 +123,54 @@ class BrokerStatus:
     active_committed_jobs: int
 
 
+@dataclass(frozen=True, slots=True)
+class BrokerSettlement:
+    """Terminal evidence from the broker or its fixed broker-independent settler."""
+
+    admission_closed: bool
+    scopes_closed: bool
+    authentication_settled: bool
+    outcomes_settled: bool
+    active_committed_jobs: int
+
+
+@dataclass(frozen=True, slots=True)
+class ReactivationQuiescence:
+    """Replacement evidence that never implies a committed root job was stopped."""
+
+    replacement_ready: bool
+    active_committed_jobs: int
+
+
+@dataclass(frozen=True, slots=True)
+class CurrentPolicyWitness:
+    """The current root-owned policy and prepared-authority evidence."""
+
+    profile_id: str
+    profile_epoch: int
+    active_instance_generation: int
+    root_policy_generation: int
+    boot_sha256: str
+    root_policy_sha256: str
+    public_enrollment_sha256: str
+    authority_instance_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class ActivationTransaction:
+    """The durable pending or acknowledged admission transaction."""
+
+    state: Literal["pending", "acknowledged"]
+    profile_id: str
+    profile_epoch: int
+    active_instance_generation: int
+    root_policy_generation: int
+    boot_sha256: str
+    root_policy_sha256: str
+    public_enrollment_sha256: str
+    authority_instance_sha256: str
+
+
 class Backend(Protocol):
     """Narrow system boundary; alternative implementations are test-only Python API inputs."""
 
@@ -136,6 +190,10 @@ class Backend(Protocol):
 
     def write_disabled(self, path: Path) -> None: ...
 
+    def write_enabled(self, path: Path) -> None: ...
+
+    def remove_installed(self, path: Path) -> None: ...
+
     def run(self, argv: Sequence[str]) -> str: ...
 
     def daemon_reload(self) -> None: ...
@@ -149,6 +207,18 @@ class Backend(Protocol):
     def enable_boot_guard(self) -> None: ...
 
     def broker_status(self) -> BrokerStatus | None: ...
+
+    def settle_broker(self) -> BrokerSettlement: ...
+
+    def quiesce_for_reactivation(self) -> ReactivationQuiescence: ...
+
+    def current_policy_witness(self) -> CurrentPolicyWitness: ...
+
+    def begin_activation_transaction(self) -> ActivationTransaction: ...
+
+    def activation_transaction(self) -> ActivationTransaction: ...
+
+    def admission_handoff(self) -> None: ...
 
 
 def _secure_ancestors(path: Path) -> bool:
@@ -338,7 +408,7 @@ class SystemBackend:
         finally:
             os.close(parent)
 
-    def _write_mode(self, path: Path, *, disabled: bool) -> None:
+    def _write_mode(self, path: Path, *, mode: bytes) -> None:
         if not _secure_ancestors(path):
             raise LifecycleError("mode parent is unsafe")
         try:
@@ -360,7 +430,9 @@ class SystemBackend:
             )
         except OSError as error:
             raise LifecycleError("mode parent is unavailable") from error
-        contents = b"disabled\n" if disabled else b"maintenance\n"
+        if mode not in {b"maintenance\n", b"disabled\n", b"enabled\n"}:
+            raise LifecycleError("lifecycle mode is invalid")
+        contents = mode
         temporary = f".{path.name}.{os.getpid()}.{secrets.token_hex(16)}"
         created = False
         try:
@@ -396,10 +468,20 @@ class SystemBackend:
             os.close(parent)
 
     def write_maintenance(self, path: Path) -> None:
-        self._write_mode(path, disabled=False)
+        self._write_mode(path, mode=b"maintenance\n")
 
     def write_disabled(self, path: Path) -> None:
-        self._write_mode(path, disabled=True)
+        self._write_mode(path, mode=b"disabled\n")
+
+    def write_enabled(self, path: Path) -> None:
+        self._write_mode(path, mode=b"enabled\n")
+
+    def remove_installed(self, path: Path) -> None:
+        self.secure_regular(path)
+        try:
+            path.unlink()
+        except OSError as error:
+            raise LifecycleError("installed marker cannot be removed") from error
 
     def _run(self, argv: Sequence[str]) -> str:
         if not argv:
@@ -417,6 +499,10 @@ class SystemBackend:
             (_POLICY_PREPARER, "maintenance"),
             preparer_activate,
             (_BROKER_CONTROL,),
+            (_SETTLER,),
+            (_QUIESCER,),
+            (_ACTIVATION_BEGIN,),
+            (_ADMISSION_HANDOFF,),
             (_SYSTEMCTL, "daemon-reload"),
             (_SYSTEMCTL, "start", _BROKER_UNIT),
             (_SYSTEMCTL, "start", _SEAT_UNIT),
@@ -530,6 +616,43 @@ class SystemBackend:
             raise LifecycleError("broker control output is invalid")
         return BrokerStatus(admission, scopes, jobs)
 
+    def settle_broker(self) -> BrokerSettlement:
+        output = self._run((_SETTLER,))
+        prefix = "settlement=complete active_committed_jobs="
+        if not output.startswith(prefix) or not output.endswith("\n"):
+            raise LifecycleError("broker settlement output is invalid")
+        jobs = _decimal(output.removeprefix(prefix)[:-1], label="broker settlement")
+        return BrokerSettlement(True, True, True, True, jobs)
+
+    def quiesce_for_reactivation(self) -> ReactivationQuiescence:
+        output = self._run((_QUIESCER,))
+        prefix = "reactivation_quiesce="
+        suffix = " active_committed_jobs="
+        if not output.startswith(prefix) or not output.endswith("\n"):
+            raise LifecycleError("reactivation quiesce output is invalid")
+        state, separator, count = output[len(prefix) : -1].partition(suffix)
+        if not separator or state not in {"ready", "blocked"}:
+            raise LifecycleError("reactivation quiesce output is invalid")
+        jobs = _decimal(count, label="reactivation quiesce")
+        if (state == "ready" and jobs != 0) or (state == "blocked" and jobs == 0):
+            raise LifecycleError("reactivation quiesce output is invalid")
+        return ReactivationQuiescence(state == "ready", jobs)
+
+    def current_policy_witness(self) -> CurrentPolicyWitness:
+        raise LifecycleError("native current-policy witness support is unavailable")
+
+    def begin_activation_transaction(self) -> ActivationTransaction:
+        if self._run((_ACTIVATION_BEGIN,)) != "activation=pending\n":
+            raise LifecycleError("activation transaction begin output is invalid")
+        return self.activation_transaction()
+
+    def activation_transaction(self) -> ActivationTransaction:
+        raise LifecycleError("native activation transaction support is unavailable")
+
+    def admission_handoff(self) -> None:
+        if self._run((_ADMISSION_HANDOFF,)) != "admission=opened\n":
+            raise LifecycleError("admission handoff output is invalid")
+
 
 def _document(contents: bytes, *, label: str) -> dict[str, object]:
     try:
@@ -563,6 +686,15 @@ def _epoch(contents: bytes) -> int:
     ):
         raise LifecycleError("profile epoch is invalid")
     return int(text[:-1])
+
+
+def _decimal(value: str, *, label: str) -> int:
+    if not value.isdecimal() or (len(value) > 1 and value.startswith("0")):
+        raise LifecycleError(f"{label} is invalid")
+    count = int(value)
+    if count > 2_147_483_647:
+        raise LifecycleError(f"{label} is invalid")
+    return count
 
 
 @dataclass(frozen=True, slots=True)
@@ -622,27 +754,104 @@ class Lifecycle:
         self.backend.secure_regular(self.paths.seat_unit)
         self.backend.stop(_SEAT_UNIT)
         before = _epoch(self.backend.read(self.paths.epoch))
-        status = self.backend.broker_status()
-        if status is None:
-            if not self.backend.fresh_runtime_absent(self.paths):
-                raise LifecycleError(
-                    "broker is unavailable after privilege runtime started"
-                )
-            jobs = 0
-        else:
-            if not status.admission_closed or not status.scopes_closed:
-                raise LifecycleError("broker did not close admission and scopes")
-            jobs = status.active_committed_jobs
+        settlement = self.backend.settle_broker()
+        self._require_settlement(settlement)
         self._enter_native_maintenance(before)
-        return jobs
+        return settlement.active_committed_jobs
 
     def disable(self) -> int:
         """Publish disabled only after the full maintenance settlement succeeds."""
+        self.backend.require_execution_context()
+        self._validate_installed_controls()
+        if self.backend.read(self.paths.mode) == b"disabled\n":
+            return 0
         jobs = self.maintenance()
         self.backend.write_disabled(self.paths.mode)
         return jobs
 
+    def rollback(self) -> int:
+        """Reach disabled before removing the installed marker that keeps routing fail-closed."""
+        jobs = self.disable()
+        self.backend.remove_installed(self.paths.installed)
+        return jobs
+
+    def recover_to_disabled(self) -> int:
+        """Fixed inputless recovery target; it deliberately preserves the installed marker."""
+        return self.disable()
+
+    def boot_guard(self) -> int:
+        """Keep disabled idempotent; every other boot state is closed in maintenance."""
+        self.backend.require_execution_context()
+        self._validate_installed_controls()
+        if self.backend.read(self.paths.mode) == b"disabled\n":
+            return 0
+        self.backend.write_maintenance(self.paths.mode)
+        return 0
+
+    def reactivate(self) -> None:
+        """Reopen admission only after an F-owned durable acknowledgement is reread."""
+        self.backend.require_execution_context()
+        activation = self._validate_reactivation()
+        self.backend.write_maintenance(self.paths.mode)
+        quiescence = self.backend.quiesce_for_reactivation()
+        if not quiescence.replacement_ready:
+            if quiescence.active_committed_jobs <= 0:
+                raise LifecycleError("reactivation quiesce result is invalid")
+            return
+        if quiescence.active_committed_jobs != 0:
+            raise LifecycleError("reactivation quiesce result is invalid")
+        try:
+            output = self.backend.run(
+                (
+                    str(self.paths.preparer),
+                    "activate",
+                    str(self.paths.image),
+                    str(self.paths.enrollment),
+                    str(self.paths.review),
+                )
+            )
+            self._expect_profile(output, activation.profile)
+            self.backend.prepare_scope_runtime(self.paths.cgroup)
+            self.backend.daemon_reload()
+            self.backend.start(_BROKER_UNIT)
+            if activation.starts_seat:
+                self.backend.start(_SEAT_UNIT)
+            if not self.backend.active(_BROKER_UNIT) or (
+                activation.starts_seat and not self.backend.active(_SEAT_UNIT)
+            ):
+                raise LifecycleError("replacement privilege services are not active")
+            witness = self.backend.current_policy_witness()
+            root_policy = _document(
+                self.backend.read(self.paths.root_policy), label="root policy"
+            )
+            policy_generation = root_policy.get("policy_generation")
+            if type(policy_generation) is not int:
+                raise LifecycleError("root policy generation is invalid")
+            self._require_witness(
+                activation,
+                witness,
+                profile_epoch=_epoch(self.backend.read(self.paths.epoch)),
+                root_policy_generation=policy_generation,
+            )
+            pending = self.backend.begin_activation_transaction()
+            self._require_transaction(pending, witness, state="pending")
+            self.backend.write_enabled(self.paths.mode)
+            self.backend.admission_handoff()
+            acknowledged = self.backend.activation_transaction()
+            self._require_transaction(acknowledged, witness, state="acknowledged")
+            self.backend.enable_boot_guard()
+        except BaseException as error:
+            self.backend.write_maintenance(self.paths.mode)
+            try:
+                self._require_settlement(self.backend.settle_broker())
+            except BaseException as settlement_error:
+                error.add_note(f"post-reactivation settlement failed: {settlement_error}")
+            raise
+
     def _validate_initial_activation(self) -> _Activation:
+        return self._validate_activation(initial=True)
+
+    def _validate_activation(self, *, initial: bool) -> _Activation:
         for path in (
             self.paths.installed,
             self.paths.mode,
@@ -666,9 +875,10 @@ class Lifecycle:
             raise LifecycleError("installed marker is invalid")
         if self.backend.read(self.paths.mode) != b"maintenance\n":
             raise LifecycleError("lifecycle mode is not maintenance")
-        if _epoch(self.backend.read(self.paths.epoch)) != 1:
-            raise LifecycleError("initial activation requires profile epoch 1")
-        if not self.backend.fresh_runtime_absent(self.paths):
+        epoch = _epoch(self.backend.read(self.paths.epoch))
+        if (initial and epoch != 1) or (not initial and epoch <= 0):
+            raise LifecycleError("profile epoch is invalid for activation")
+        if initial and not self.backend.fresh_runtime_absent(self.paths):
             raise LifecycleError(
                 "initial activation requires an absent privilege runtime"
             )
@@ -693,7 +903,8 @@ class Lifecycle:
         if (
             root_policy.get("version") != 1
             or type(generation) is not int
-            or generation != 1
+            or generation <= 0
+            or (initial and generation != 1)
             or root_policy.get("profile") != profile
             or root_policy.get("boot_identity") != current_boot
         ):
@@ -715,6 +926,80 @@ class Lifecycle:
             isinstance(route, dict) and route.get("seat") == local for route in routes
         )
         return _Activation(profile, image, verity, current_boot, starts_seat)
+
+    def _validate_installed_controls(self) -> None:
+        for path in (self.paths.installed, self.paths.mode):
+            self.backend.secure_regular(path)
+        if self.backend.read(self.paths.installed) != b"installed\n":
+            raise LifecycleError("installed marker is invalid")
+
+    def _validate_reactivation(self) -> _Activation:
+        activation = self._validate_activation(initial=False)
+        epoch = _epoch(self.backend.read(self.paths.epoch))
+        if epoch <= 0:
+            raise LifecycleError("profile epoch is invalid")
+        root_policy = _document(self.backend.read(self.paths.root_policy), label="root policy")
+        generation = root_policy.get("policy_generation")
+        if type(generation) is not int or generation <= 0:
+            raise LifecycleError("root policy generation is invalid")
+        return activation
+
+    def _require_settlement(self, settlement: BrokerSettlement) -> None:
+        if (
+            not settlement.admission_closed
+            or not settlement.scopes_closed
+            or not settlement.authentication_settled
+            or not settlement.outcomes_settled
+            or settlement.active_committed_jobs < 0
+        ):
+            raise LifecycleError("broker settlement is incomplete")
+
+    def _require_witness(
+        self,
+        activation: _Activation,
+        witness: CurrentPolicyWitness,
+        *,
+        profile_epoch: int,
+        root_policy_generation: int,
+    ) -> None:
+        if (
+            witness.profile_id != activation.profile
+            or witness.profile_epoch != profile_epoch
+            or witness.active_instance_generation != profile_epoch
+            or witness.root_policy_generation != root_policy_generation
+            or witness.boot_sha256 != activation.boot
+            or any(
+                _hex(value, length, label="current policy witness") != value
+                for value, length in (
+                    (witness.profile_id, 128),
+                    (witness.boot_sha256, 64),
+                    (witness.root_policy_sha256, 64),
+                    (witness.public_enrollment_sha256, 64),
+                    (witness.authority_instance_sha256, 64),
+                )
+            )
+        ):
+            raise LifecycleError("current policy witness is invalid")
+
+    def _require_transaction(
+        self,
+        transaction: ActivationTransaction,
+        witness: CurrentPolicyWitness,
+        *,
+        state: Literal["pending", "acknowledged"],
+    ) -> None:
+        if transaction.state != state or transaction != ActivationTransaction(
+            state=state,
+            profile_id=witness.profile_id,
+            profile_epoch=witness.profile_epoch,
+            active_instance_generation=witness.active_instance_generation,
+            root_policy_generation=witness.root_policy_generation,
+            boot_sha256=witness.boot_sha256,
+            root_policy_sha256=witness.root_policy_sha256,
+            public_enrollment_sha256=witness.public_enrollment_sha256,
+            authority_instance_sha256=witness.authority_instance_sha256,
+        ):
+            raise LifecycleError("activation transaction does not match the current witness")
 
     def _expect_profile(self, output: str, profile: str) -> None:
         if output != f"profile=active profile_id={profile}\n":

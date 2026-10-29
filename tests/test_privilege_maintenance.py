@@ -212,6 +212,7 @@ def test_proof_rejects_a_different_root_or_ownership_mismatch(tmp_path: Path) ->
                 "persist_maintenance_refusal",
                 "close_scopes",
                 "settle_authentication",
+                "settle_outcomes",
                 "remove_policy_binds",
                 "restart_stock_polkit",
             ),
@@ -222,6 +223,7 @@ def test_proof_rejects_a_different_root_or_ownership_mismatch(tmp_path: Path) ->
                 "persist_maintenance_refusal",
                 "close_scopes",
                 "settle_authentication",
+                "settle_outcomes",
                 "remove_policy_binds",
                 "restart_stock_polkit",
                 "write_disabled_after_closure",
@@ -233,6 +235,7 @@ def test_proof_rejects_a_different_root_or_ownership_mismatch(tmp_path: Path) ->
                 "persist_maintenance_refusal",
                 "close_scopes",
                 "settle_authentication",
+                "settle_outcomes",
                 "remove_policy_binds",
                 "restart_stock_polkit",
                 "write_disabled_after_closure",
@@ -296,3 +299,31 @@ def test_planning_refuses_an_unknown_operation(tmp_path: Path) -> None:
 
     with pytest.raises(privilege_root_lifecycle.LifecyclePlanError, match="unsupported"):
         privilege_root_lifecycle.plan_lifecycle(operation="unknown", status=admitted)
+
+
+def test_recovery_plan_settles_outcomes_before_unbinding_policy(tmp_path: Path) -> None:
+    """Removing outcome settlement would permit a policy change with an unknown job result."""
+    _install(tmp_path, "enabled")
+    admitted = privilege_root_lifecycle.check_lifecycle(
+        root=tmp_path,
+        proof=_proof(tmp_path),
+        confirmation=privilege_root_lifecycle.LiveAuthorityConfirmation(
+            broker_active=True,
+            authority_active=True,
+        ),
+    )
+
+    plan = privilege_root_lifecycle.plan_lifecycle(
+        operation=privilege_root_lifecycle.LifecycleOperation.RECOVER_TO_DISABLED,
+        status=admitted,
+    )
+
+    assert tuple(action.value for action in plan.actions) == (
+        "persist_maintenance_refusal",
+        "close_scopes",
+        "settle_authentication",
+        "settle_outcomes",
+        "remove_policy_binds",
+        "restart_stock_polkit",
+        "write_disabled_after_closure",
+    )
