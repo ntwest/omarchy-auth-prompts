@@ -66,6 +66,16 @@ class ExecutionOutputBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class ExpectedExecutionBinding:
+    """Expected control-session facts captured before approval, not result-derived."""
+
+    request_id: bytes
+    route_id: bytes
+    target_preflight_nonce: bytes
+    challenge_digest: bytes
+
+
+@dataclass(frozen=True, slots=True)
 class OutputCompletion:
     output_complete: bool
     diagnostic: str | None
@@ -105,6 +115,8 @@ class ReleasedEntryDriver(Protocol):
 
 
 class ReleasedOutputObserver(Protocol):
+    def expected_binding(self, *, request_id: bytes) -> ExpectedExecutionBinding: ...
+
     def completion(
         self, *, request_id: bytes, result: SignedTargetExecutionResult
     ) -> OutputCompletion: ...
