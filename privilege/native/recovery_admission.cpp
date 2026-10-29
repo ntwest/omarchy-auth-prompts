@@ -131,6 +131,7 @@ class Descriptor final {
     ~Descriptor() { reset(); }
 
     [[nodiscard]] auto get() const noexcept -> int { return descriptor_; }
+    auto close() noexcept -> void { reset(); }
 
   private:
     auto reset(const int replacement = -1) noexcept -> void {
@@ -147,8 +148,8 @@ class FixedRecoveryChildOperations {
   public:
     virtual ~FixedRecoveryChildOperations() = default;
     [[nodiscard]] virtual auto wait_for(ProcessId child, int &status) -> ProcessId = 0;
-    // This only receives a child created by FixedRecoverySettler.  It must leave that fixed
-    // helper reaped before the caller returns a failure response.
+    // This only receives a leader created by FixedRecoverySettler.  Its process group was
+    // validated while the unreaped leader retained the group identity.
     virtual auto terminate_and_reap(ProcessId child, int pidfd) -> void = 0;
 };
 
@@ -160,17 +161,24 @@ class LinuxFixedRecoveryChildOperations final : public FixedRecoveryChildOperati
 
     auto terminate_and_reap(const ProcessId child, const int pidfd) -> void override {
         constexpr int linux_sigkill{9};
-        if (pidfd >= 0) {
-            (void)::syscall(SYS_pidfd_send_signal, pidfd, linux_sigkill, nullptr, 0U);
-        } else {
-            (void)::syscall(SYS_kill, child, linux_sigkill);
-        }
+        // The unreaped session leader pins this negative process-group target against PID reuse.
+        (void)::syscall(SYS_kill, -child, linux_sigkill);
+        (void)::syscall(SYS_pidfd_send_signal, pidfd, linux_sigkill, nullptr, 0U);
         int ignored_status{};
         for (;;) {
             const auto reaped = ::waitpid(child, &ignored_status, 0);
             if (reaped == child || (reaped < 0 && errno == ECHILD)) {
+                break;
+            }
+        }
+        // No reply may escape while a descendant from the fixed helper remains in its owned
+        // process group.  Keep killing until the group no longer has any member.
+        for (;;) {
+            if (::syscall(SYS_kill, -child, 0) < 0 && errno == ESRCH) {
                 return;
             }
+            (void)::syscall(SYS_kill, -child, linux_sigkill);
+            (void)::poll(nullptr, 0U, 1);
         }
     }
 };
@@ -181,6 +189,41 @@ class LinuxFixedRecoveryChildOperations final : public FixedRecoveryChildOperati
         return Descriptor{};
     }
     return Descriptor{static_cast<int>(result)};
+}
+
+[[nodiscard]] auto reap_unreleased_fixed_recovery_child(const ProcessId child,
+                                                        Descriptor &release_gate) -> bool {
+    // The child has not been released to exec and has no lifecycle descendants. Closing its gate
+    // makes the child exit without a PID fallback after pidfd setup fails.
+    release_gate.close();
+    int ignored_status{};
+    for (;;) {
+        const auto reaped = ::waitpid(child, &ignored_status, 0);
+        if (reaped == child) {
+            return ignored_status == 0;
+        }
+        if (reaped < 0 && errno == ECHILD) {
+            return false;
+        }
+        if (reaped < 0 && errno != EINTR) {
+            continue;
+        }
+    }
+}
+
+[[nodiscard]] auto release_gate_is_ready(const int ready_gate) -> bool {
+    if (!wait_for_recovery_request_until(
+            ready_gate,
+            std::chrono::duration_cast<std::chrono::milliseconds>(recovery_receive_timeout))) {
+        return false;
+    }
+    char ready{};
+    return ::read(ready_gate, &ready, 1U) == 1 && ready == 'R';
+}
+
+[[nodiscard]] auto fixed_recovery_group_is_valid(const ProcessId child, const int pidfd) -> bool {
+    return child > 0 && pidfd >= 0 && ::getpgid(child) == child && ::getsid(child) == child &&
+           ::syscall(SYS_pidfd_send_signal, pidfd, 0, nullptr, 0U) == 0;
 }
 
 [[nodiscard]] auto finish_fixed_recovery_child(const ProcessId child, const int pidfd,
@@ -481,11 +524,34 @@ class StockPolkitAuthorization final : public RecoveryAuthorization {
 class FixedRecoverySettler final : public RecoverySettler {
   public:
     auto recover_to_disabled() -> Result<void> override {
+        std::array<int, 2> release_descriptors{-1, -1};
+        if (::pipe2(release_descriptors.data(), O_CLOEXEC) != 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        Descriptor release_read{release_descriptors[0]};
+        Descriptor release_write{release_descriptors[1]};
+        std::array<int, 2> ready_descriptors{-1, -1};
+        if (::pipe2(ready_descriptors.data(), O_CLOEXEC) != 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        const Descriptor ready_read{ready_descriptors[0]};
+        Descriptor ready_write{ready_descriptors[1]};
         const auto child = ::fork();
         if (child < 0) {
             return std::unexpected{Error::unavailable};
         }
         if (child == 0) {
+            (void)::close(release_write.get());
+            (void)::close(ready_read.get());
+            if (::setsid() < 0 || ::write(ready_write.get(), "R", 1U) != 1) {
+                _exit(127);
+            }
+            (void)::close(ready_write.get());
+            char release{};
+            if (::read(release_read.get(), &release, 1U) != 1 || release != 'R') {
+                _exit(127);
+            }
+            (void)::close(release_read.get());
             const int null_device = ::open("/dev/null", O_RDWR | O_CLOEXEC);
             if (null_device < 0 || ::dup2(null_device, STDIN_FILENO) < 0 ||
                 ::dup2(null_device, STDOUT_FILENO) < 0 || ::dup2(null_device, STDERR_FILENO) < 0) {
@@ -504,7 +570,15 @@ class FixedRecoverySettler final : public RecoverySettler {
         LinuxFixedRecoveryChildOperations operations;
         const Descriptor child_pidfd{open_fixed_recovery_child_pidfd(child)};
         if (child_pidfd.get() < 0) {
-            operations.terminate_and_reap(child, -1);
+            (void)reap_unreleased_fixed_recovery_child(child, release_write);
+            return std::unexpected{Error::unavailable};
+        }
+        release_read.close();
+        ready_write.close();
+        if (!release_gate_is_ready(ready_read.get()) ||
+            !fixed_recovery_group_is_valid(child, child_pidfd.get()) ||
+            ::write(release_write.get(), "R", 1U) != 1) {
+            (void)reap_unreleased_fixed_recovery_child(child, release_write);
             return std::unexpected{Error::unavailable};
         }
         return finish_fixed_recovery_child(child, child_pidfd.get(), operations);
@@ -588,6 +662,88 @@ auto RecoveryAdmissionTestAccess::interrupted_helper_wait() -> RecoveryHelperWai
 
 auto RecoveryAdmissionTestAccess::failed_helper_wait() -> RecoveryHelperWaitTestResult {
     return scripted_helper_wait(RecoveryWaitScenario::failed);
+}
+
+auto RecoveryAdmissionTestAccess::failed_pidfd_cancels_unreleased_helper() -> bool {
+    std::array<int, 2> release_descriptors{-1, -1};
+    if (::pipe2(release_descriptors.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    Descriptor release_read{release_descriptors[0]};
+    Descriptor release_write{release_descriptors[1]};
+    const auto child = ::fork();
+    if (child < 0) {
+        return false;
+    }
+    if (child == 0) {
+        (void)::close(release_write.get());
+        char release{};
+        _exit(::read(release_read.get(), &release, 1U) == 0 ? 0 : 127);
+    }
+    release_read.close();
+    return reap_unreleased_fixed_recovery_child(child, release_write);
+}
+
+static auto descendant_cleanup_test_child(const int ready_read, const int ready_write) -> void {
+    (void)::close(ready_read);
+    if (::setsid() < 0) {
+        _exit(127);
+    }
+    const auto descendant = ::fork();
+    if (descendant < 0) {
+        _exit(127);
+    }
+    if (descendant == 0) {
+        for (;;) {
+            (void)::poll(nullptr, 0U, 1000);
+        }
+    }
+    if (::write(ready_write, "R", 1U) != 1) {
+        _exit(127);
+    }
+    for (;;) {
+        (void)::poll(nullptr, 0U, 1000);
+    }
+}
+
+static auto cleanup_descendant_test_child(const ProcessId child, const Descriptor &pidfd,
+                                          LinuxFixedRecoveryChildOperations &operations) -> void {
+    if (pidfd.get() >= 0 && ::getpgid(child) == child) {
+        operations.terminate_and_reap(child, pidfd.get());
+        return;
+    }
+    (void)::syscall(SYS_kill, child, 9);
+    int ignored_status{};
+    while (::waitpid(child, &ignored_status, 0) < 0 && errno == EINTR) {
+    }
+}
+
+auto RecoveryAdmissionTestAccess::helper_descendants_are_reaped() -> bool {
+    std::array<int, 2> ready_descriptors{-1, -1};
+    if (::pipe2(ready_descriptors.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    const Descriptor ready_read{ready_descriptors[0]};
+    Descriptor ready_write{ready_descriptors[1]};
+    const auto child = ::fork();
+    if (child < 0) {
+        return false;
+    }
+    if (child == 0) {
+        descendant_cleanup_test_child(ready_read.get(), ready_write.get());
+        _exit(127);
+    }
+    ready_write.close();
+    LinuxFixedRecoveryChildOperations operations;
+    const Descriptor child_pidfd{open_fixed_recovery_child_pidfd(child)};
+    const bool ready = child_pidfd.get() >= 0 && release_gate_is_ready(ready_read.get());
+    const bool valid = ready && fixed_recovery_group_is_valid(child, child_pidfd.get());
+    if (!valid) {
+        cleanup_descendant_test_child(child, child_pidfd, operations);
+        return false;
+    }
+    operations.terminate_and_reap(child, child_pidfd.get());
+    return ::syscall(SYS_kill, -child, 0) < 0 && errno == ESRCH;
 }
 
 auto RecoveryAdmissionTestAccess::idle_receive_is_rejected() -> bool {

@@ -139,6 +139,14 @@ class CountingSettler final : public privilege::RecoverySettler {
     return !result.settled && result.wait_calls == 1U && result.cleanup_calls == 1U;
 }
 
+[[nodiscard]] auto failed_pidfd_cancels_unreleased_helper() -> bool {
+    return privilege::RecoveryAdmissionTestAccess::failed_pidfd_cancels_unreleased_helper();
+}
+
+[[nodiscard]] auto helper_descendants_are_reaped_before_refusal() -> bool {
+    return privilege::RecoveryAdmissionTestAccess::helper_descendants_are_reaped();
+}
+
 [[nodiscard]] auto idle_receive_deadline_refuses_and_closes() -> bool {
     return privilege::RecoveryAdmissionTestAccess::idle_receive_is_rejected();
 }
@@ -327,7 +335,9 @@ auto main() -> int {
         !polkit_refusal_never_starts_the_settler() || !settler_failure_returns_the_fixed_refusal()
 #if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
         || !interrupted_helper_wait_retries_without_cleanup() ||
-        !failed_helper_wait_terminates_and_reaps() || !idle_receive_deadline_refuses_and_closes()
+        !failed_helper_wait_terminates_and_reaps() || !failed_pidfd_cancels_unreleased_helper() ||
+        !helper_descendants_are_reaped_before_refusal() ||
+        !idle_receive_deadline_refuses_and_closes()
 #endif
 #if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
         || !actual_reader_exercises_every_recovery_vector()

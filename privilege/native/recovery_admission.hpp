@@ -69,6 +69,8 @@ class RecoveryAdmissionTestAccess final {
     static auto clear() -> void;
     [[nodiscard]] static auto interrupted_helper_wait() -> RecoveryHelperWaitTestResult;
     [[nodiscard]] static auto failed_helper_wait() -> RecoveryHelperWaitTestResult;
+    [[nodiscard]] static auto failed_pidfd_cancels_unreleased_helper() -> bool;
+    [[nodiscard]] static auto helper_descendants_are_reaped() -> bool;
     [[nodiscard]] static auto idle_receive_is_rejected() -> bool;
 };
 #endif
