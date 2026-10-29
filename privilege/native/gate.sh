@@ -130,6 +130,22 @@ readonly target_exchange_wire_test="${repository_dir}/tests/native/privilege/tar
 readonly target_authentication_turn_wire_header="${source_dir}/target_authentication_turn_wire.hpp"
 readonly target_authentication_turn_wire="${source_dir}/target_authentication_turn_wire.cpp"
 readonly target_authentication_turn_wire_test="${repository_dir}/tests/native/privilege/target_authentication_turn_wire_test.cpp"
+readonly recovery_format_sources=(
+    "${source_dir}/offline_scope_admission.hpp"
+    "${source_dir}/offline_scope_admission.cpp"
+    "${source_dir}/recovery_admission.hpp"
+    "${source_dir}/recovery_admission.cpp"
+    "${source_dir}/recovery_service_main.cpp"
+    "${source_dir}/recovery_client_main.cpp"
+    "${repository_dir}/tests/native/privilege/recovery_admission_test.cpp"
+)
+readonly recovery_tidy_sources=(
+    "${source_dir}/offline_scope_admission.cpp"
+    "${source_dir}/recovery_admission.cpp"
+    "${source_dir}/recovery_service_main.cpp"
+    "${source_dir}/recovery_client_main.cpp"
+    "${repository_dir}/tests/native/privilege/recovery_admission_test.cpp"
+)
 readonly scope="${source_dir}/scope.cpp"
 readonly scope_suite="${repository_dir}/privilege/lab/scope_suite.cpp"
 readonly interactive_scope_suite="${repository_dir}/privilege/lab/interactive_scope_suite.cpp"
@@ -233,6 +249,7 @@ run_format() {
         "${seat_service_configuration_test}" "${seat_service_main}" \
         "${target_exchange_wire_header}" "${target_exchange_wire}" "${target_exchange_wire_test}" \
         "${target_authentication_turn_wire_header}" "${target_authentication_turn_wire}" "${target_authentication_turn_wire_test}" \
+        "${recovery_format_sources[@]}" \
         "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${interactive_scope_suite}" "${scope_test}" \
         "${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
         "${source_dir}/launcher.hpp" "${launcher}" "${offline_verifier}" "${launcher_test}" \
@@ -294,6 +311,7 @@ run_lint() {
         "${status_helper_crypto}" "${status_helper_crypto_test}" \
         "${status_runtime}" "${status_runtime_test}" \
         "${origin_preflight}" "${origin_preflight_test}" \
+        "${recovery_tidy_sources[@]}" \
         "${outcomes_test}" "${scope}" "${scope_suite}" "${interactive_scope_suite}" \
         "${scope_test}" "${authority_suite}" "${callback_suite}" "${authority_marker_test}" \
         "${scope_outcome_marker_test}" \

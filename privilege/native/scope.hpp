@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -63,7 +64,32 @@ class KernelPeer final {
     ProcessIdentity process_;
     CgroupIdentity cgroup_identity_;
     std::vector<ReceivedFd> transferred_;
+
+#if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
+    friend class OfflineScopeTestAccess;
+#endif
 };
+
+#if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
+// This exists only in the separately compiled recovery test harness.  Production always obtains
+// these values from fixed root paths and the captured kernel peer.
+struct OfflineScopeTestEnvironment final {
+    std::filesystem::path scope_root;
+    std::filesystem::path cgroup_root;
+    UserId secure_owner{};
+    ProcessIdentity observed_peer;
+    CgroupIdentity observed_cgroup{};
+    std::string boot_identity;
+    bool pidfd_live{};
+};
+
+class OfflineScopeTestAccess final {
+  public:
+    static auto install(OfflineScopeTestEnvironment environment) -> void;
+    static auto clear() -> void;
+    [[nodiscard]] static auto peer(ProcessIdentity process, CgroupIdentity cgroup) -> KernelPeer;
+};
+#endif
 
 // The broker server creates this only after it owns and listens on the fixed root endpoint.
 // While the witness remains live, scope checks inspect its duplicated listening descriptor instead
@@ -337,6 +363,15 @@ struct ScopeClassification final {
     std::optional<RouteId> route_id;
 };
 
+// This is intentionally narrower than ScopeClassification.  It never considers lifecycle mode,
+// broker reachability, or a post-closure local exception.  Recovery uses it to fail closed while
+// the broker is unavailable.
+enum class PersistedScopePeerDisposition : std::uint8_t {
+    unscoped,
+    scoped,
+    unsafe,
+};
+
 // Route.remaining_lifetime is a duration. The returned Scope.deadline is an absolute
 // target-local steady_clock reading in nanoseconds, bound to the current OS boot.
 // This initial launcher uses a headless unprivileged command. A later caller may supply
@@ -361,6 +396,8 @@ launch_scoped_relay(const Route &route, std::vector<ReceivedFd> descriptors,
     -> Result<PendingInteractiveScopeLaunch>;
 [[nodiscard]] auto verify_scope(const Scope &scope) -> Result<void>;
 [[nodiscard]] auto classify_caller(const KernelPeer &peer) -> Result<ScopeClassification>;
+[[nodiscard]] auto classify_persisted_scope_peer(const KernelPeer &peer)
+    -> Result<PersistedScopePeerDisposition>;
 [[nodiscard]] auto close_scope(const RequestId &id) -> Result<void>;
 
 } // namespace omarchy::privilege

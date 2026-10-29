@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <dirent.h>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
@@ -43,6 +44,7 @@
 #include <system_error>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -87,6 +89,35 @@ class Descriptor final {
 
   private:
     int fd_;
+};
+
+class DirectoryStream final {
+  public:
+    explicit DirectoryStream(DIR *stream = nullptr) noexcept : stream_{stream} {}
+    DirectoryStream(const DirectoryStream &) = delete;
+    auto operator=(const DirectoryStream &) -> DirectoryStream & = delete;
+    DirectoryStream(DirectoryStream &&other) noexcept
+        : stream_{std::exchange(other.stream_, nullptr)} {}
+    auto operator=(DirectoryStream &&other) noexcept -> DirectoryStream & {
+        if (this != &other) {
+            reset(std::exchange(other.stream_, nullptr));
+        }
+        return *this;
+    }
+    ~DirectoryStream() { reset(); }
+
+    [[nodiscard]] auto get() const noexcept -> DIR * { return stream_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return stream_ != nullptr; }
+
+  private:
+    auto reset(DIR *stream = nullptr) noexcept -> void {
+        if (stream_ != nullptr) {
+            (void)::closedir(stream_);
+        }
+        stream_ = stream;
+    }
+
+    DIR *stream_;
 };
 
 class CreatedCgroup final {
@@ -156,6 +187,12 @@ struct BrokerListenerRegistry final {
     std::uint64_t next_registration{1U};
 };
 
+#if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
+struct OfflineScopeTestRegistry final {
+    std::optional<OfflineScopeTestEnvironment> environment;
+};
+#endif
+
 [[nodiscard]] auto scope_registry() -> ScopeRegistry & {
     static ScopeRegistry registry;
     return registry;
@@ -169,6 +206,63 @@ struct BrokerListenerRegistry final {
 [[nodiscard]] auto broker_listener_registry() -> BrokerListenerRegistry & {
     static BrokerListenerRegistry registry;
     return registry;
+}
+
+#if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
+[[nodiscard]] auto offline_scope_test_registry() -> OfflineScopeTestRegistry & {
+    static OfflineScopeTestRegistry registry;
+    return registry;
+}
+
+[[nodiscard]] auto offline_scope_test_environment() -> const OfflineScopeTestEnvironment * {
+    const auto &environment = offline_scope_test_registry().environment;
+    return environment.has_value() ? std::addressof(*environment) : nullptr;
+}
+#endif
+
+[[nodiscard]] auto trusted_root_uid() -> UserId {
+#if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
+    if (const auto *const environment = offline_scope_test_environment(); environment != nullptr) {
+        return environment->secure_owner;
+    }
+#endif
+    return 0U;
+}
+
+[[nodiscard]] auto root_execution() -> bool {
+#if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
+    if (offline_scope_test_environment() != nullptr) {
+        return true;
+    }
+#endif
+    return ::geteuid() == 0;
+}
+
+[[nodiscard]] auto trusted_owner(const uid_t owner) -> bool {
+#if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
+    return owner == trusted_root_uid() ||
+           (offline_scope_test_environment() != nullptr && owner == 0U);
+#else
+    return owner == trusted_root_uid();
+#endif
+}
+
+[[nodiscard]] auto recovery_scope_root() -> std::filesystem::path {
+#if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
+    if (const auto *const environment = offline_scope_test_environment(); environment != nullptr) {
+        return environment->scope_root;
+    }
+#endif
+    return std::filesystem::path{scope_path};
+}
+
+[[nodiscard]] auto recovery_cgroup_root() -> std::filesystem::path {
+#if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
+    if (const auto *const environment = offline_scope_test_environment(); environment != nullptr) {
+        return environment->cgroup_root;
+    }
+#endif
+    return std::filesystem::path{cgroup_path};
 }
 
 [[nodiscard]] auto hex(const auto &id) -> std::string {
@@ -249,7 +343,7 @@ template <typename Id>
 
 [[nodiscard]] auto secure_directory(const std::filesystem::path &path, const bool private_final)
     -> Result<Descriptor> {
-    if (::geteuid() != 0 || !path.is_absolute() || path != path.lexically_normal()) {
+    if (!root_execution() || !path.is_absolute() || path != path.lexically_normal()) {
         return std::unexpected{Error::denied};
     }
     Descriptor current{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
@@ -267,7 +361,7 @@ template <typename Id>
         }
         struct stat metadata{};
         if (::fstat(next.get(), &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
-            metadata.st_uid != 0 || (metadata.st_mode & 0022U) != 0U) {
+            !trusted_owner(metadata.st_uid) || (metadata.st_mode & 0022U) != 0U) {
             return std::unexpected{Error::denied};
         }
         current = std::move(next);
@@ -293,9 +387,9 @@ template <typename Id>
         return std::unexpected{Error::denied};
     }
     struct stat metadata{};
-    if (::fstat(file.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) || metadata.st_uid != 0 ||
-        (metadata.st_mode & 0022U) != 0U || metadata.st_size < 0 ||
-        std::cmp_greater(metadata.st_size, maximum)) {
+    if (::fstat(file.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        !trusted_owner(metadata.st_uid) || (metadata.st_mode & 0022U) != 0U ||
+        metadata.st_size < 0 || std::cmp_greater(metadata.st_size, maximum)) {
         return std::unexpected{Error::denied};
     }
     std::string data(static_cast<std::size_t>(metadata.st_size), '\0');
@@ -465,6 +559,11 @@ template <typename Id>
 }
 
 [[nodiscard]] auto boot_identity() -> std::optional<std::string> {
+#if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
+    if (const auto *const environment = offline_scope_test_environment(); environment != nullptr) {
+        return environment->boot_identity;
+    }
+#endif
     std::ifstream input{"/proc/sys/kernel/random/boot_id"};
     std::string value;
     if (!std::getline(input, value) || value.size() != 36U) {
@@ -619,6 +718,46 @@ template <typename Id>
     return *record;
 }
 
+[[nodiscard]] auto read_persisted_scope_record(const int directory, const std::string_view name)
+    -> Result<ScopeRecord> {
+    if (directory < 0 || name.empty() || name.contains('/')) {
+        return std::unexpected{Error::denied};
+    }
+    Descriptor const file{
+        ::openat(directory, std::string{name}.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    if (file.get() < 0) {
+        return std::unexpected{Error::denied};
+    }
+    struct stat before{};
+    if (::fstat(file.get(), &before) != 0 || !S_ISREG(before.st_mode) ||
+        !trusted_owner(before.st_uid) || before.st_nlink != 1U ||
+        (before.st_mode & 0777U) != 0600U || before.st_size < 0 ||
+        std::cmp_greater(before.st_size, maximum_scope_record_bytes)) {
+        return std::unexpected{Error::denied};
+    }
+    std::string data(static_cast<std::size_t>(before.st_size), '\0');
+    std::size_t offset{};
+    while (offset < data.size()) {
+        const auto read_count = ::read(file.get(), data.data() + offset, data.size() - offset);
+        if (read_count <= 0) {
+            return std::unexpected{Error::denied};
+        }
+        offset += static_cast<std::size_t>(read_count);
+    }
+    struct stat after{};
+    if (::fstat(file.get(), &after) != 0 || after.st_dev != before.st_dev ||
+        after.st_ino != before.st_ino || after.st_mode != before.st_mode ||
+        after.st_uid != before.st_uid || after.st_nlink != before.st_nlink ||
+        after.st_size != before.st_size) {
+        return std::unexpected{Error::denied};
+    }
+    auto record = parse_record(data);
+    if (!record.has_value() || scope_name(record->request) != name) {
+        return std::unexpected{Error::denied};
+    }
+    return *record;
+}
+
 [[nodiscard]] auto save_scope(const ScopeRecord &record) -> Result<void> {
     auto directory = secure_directory(std::filesystem::path{scope_path}, true);
     if (!directory.has_value()) {
@@ -706,6 +845,24 @@ template <typename Id>
         return std::unexpected{Error::unavailable};
     }
     return ProcessIdentity{.uid = *uid, .pid = pid, .start_identity = *start};
+}
+
+[[nodiscard]] auto peer_capture_is_current(const KernelPeer &peer) -> bool {
+#if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
+    if (const auto *const environment = offline_scope_test_environment(); environment != nullptr) {
+        return environment->pidfd_live && environment->observed_peer.uid == peer.process().uid &&
+               environment->observed_peer.pid == peer.process().pid &&
+               environment->observed_peer.start_identity == peer.process().start_identity &&
+               environment->observed_cgroup == peer.cgroup_identity();
+    }
+#endif
+    const auto observed = child_identity(peer.process().pid);
+    const auto cgroup = process_cgroup(peer.process().pid);
+    return observed.has_value() && cgroup.has_value() &&
+           pidfd_alive(peer.pidfd(), peer.process().pid) && observed->uid == peer.process().uid &&
+           observed->pid == peer.process().pid &&
+           observed->start_identity == peer.process().start_identity &&
+           observed_cgroup_inode(peer.process().pid) == peer.cgroup_identity();
 }
 
 [[nodiscard]] auto wait_for_child_exit(ProcessId pid) -> bool;
@@ -2119,14 +2276,82 @@ auto verify_scope(const Scope &scope) -> Result<void> {
     return {};
 }
 
+[[nodiscard]] static auto
+scan_persisted_scope_entry(const int directory, const std::string_view name,
+                           const std::string_view current_boot, const CgroupIdentity peer_cgroup,
+                           std::unordered_set<CgroupIdentity> &observed_cgroups) -> Result<bool> {
+    if (!name.starts_with("s-") || name.size() != 34U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto request = parse_id<RequestId>(name.substr(2U));
+    if (!request.has_value() || scope_name(*request) != name) {
+        return std::unexpected{Error::denied};
+    }
+    auto record = read_persisted_scope_record(directory, name);
+    if (!record.has_value() || record->boot_identity != current_boot ||
+        !observed_cgroups.insert(record->cgroup).second) {
+        return std::unexpected{Error::denied};
+    }
+    auto cgroup = secure_directory(recovery_cgroup_root() / scope_name(record->request), true);
+    struct stat cgroup_metadata{};
+    if (!cgroup.has_value() || ::fstat(cgroup->get(), &cgroup_metadata) != 0 ||
+        cgroup_metadata.st_ino != record->cgroup) {
+        return std::unexpected{Error::denied};
+    }
+    return record->cgroup == peer_cgroup;
+}
+
+auto classify_persisted_scope_peer(const KernelPeer &peer)
+    -> Result<PersistedScopePeerDisposition> {
+    if (!root_execution() || !peer_capture_is_current(peer)) {
+        return PersistedScopePeerDisposition::unsafe;
+    }
+    const auto current_boot = boot_identity();
+    auto directory = secure_directory(recovery_scope_root(), true);
+    if (!current_boot.has_value() || !directory.has_value()) {
+        return PersistedScopePeerDisposition::unsafe;
+    }
+    const int duplicated = ::fcntl(directory->get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (duplicated < 0) {
+        return PersistedScopePeerDisposition::unsafe;
+    }
+    const DirectoryStream entries{::fdopendir(duplicated)};
+    if (!entries) {
+        (void)::close(duplicated);
+        return PersistedScopePeerDisposition::unsafe;
+    }
+    std::unordered_set<CgroupIdentity> cgroups;
+    std::size_t matching_cgroups{};
+    errno = 0;
+    while (dirent *const entry = ::readdir(entries.get())) {
+        const std::string_view name{entry->d_name};
+        if (name == "." || name == "..") {
+            continue;
+        }
+        const auto matches = scan_persisted_scope_entry(directory->get(), name, *current_boot,
+                                                        peer.cgroup_identity(), cgroups);
+        if (!matches.has_value()) {
+            return PersistedScopePeerDisposition::unsafe;
+        }
+        if (*matches) {
+            ++matching_cgroups;
+        }
+    }
+    if (errno != 0) {
+        return PersistedScopePeerDisposition::unsafe;
+    }
+    if (matching_cgroups == 0U) {
+        return PersistedScopePeerDisposition::unscoped;
+    }
+    if (matching_cgroups == 1U) {
+        return PersistedScopePeerDisposition::scoped;
+    }
+    return PersistedScopePeerDisposition::unsafe;
+}
+
 auto classify_caller(const KernelPeer &peer) -> Result<ScopeClassification> {
-    const auto observed = child_identity(peer.process().pid);
     const auto cgroup = process_cgroup(peer.process().pid);
-    if (!observed.has_value() || !cgroup.has_value() ||
-        !pidfd_alive(peer.pidfd(), peer.process().pid) || observed->uid != peer.process().uid ||
-        observed->pid != peer.process().pid ||
-        observed->start_identity != peer.process().start_identity ||
-        observed_cgroup_inode(peer.process().pid) != peer.cgroup_identity()) {
+    if (!peer_capture_is_current(peer) || !cgroup.has_value()) {
         return ScopeClassification{
             .disposition = ScopeDisposition::refuse,
             .route_id = std::nullopt,
@@ -2434,5 +2659,18 @@ auto PendingScopedRelayLaunch::scope() const noexcept -> const Scope & { return 
 auto PendingScopedRelayLaunch::launcher_pidfd() const noexcept -> int {
     return launcher_pidfd_.get();
 }
+
+#if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
+auto OfflineScopeTestAccess::install(OfflineScopeTestEnvironment environment) -> void {
+    offline_scope_test_registry().environment = std::move(environment);
+}
+
+auto OfflineScopeTestAccess::clear() -> void { offline_scope_test_registry().environment.reset(); }
+
+auto OfflineScopeTestAccess::peer(const ProcessIdentity process, const CgroupIdentity cgroup)
+    -> KernelPeer {
+    return KernelPeer{-1, process, cgroup, {}};
+}
+#endif
 
 } // namespace omarchy::privilege
