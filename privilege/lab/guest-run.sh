@@ -190,6 +190,8 @@ bootstrap_from_seed() {
         suite=authority-one
     elif test -f "$seed_mount/omarchy-privilege-lab-interactive-scope"; then
         suite=interactive-scope
+    elif test -f "$seed_mount/omarchy-privilege-lab-recovery-scope"; then
+        suite=recovery-scope
     elif test -f "$seed_mount/omarchy-privilege-lab-authority-callbacks"; then
         suite=authority-callbacks
     elif test -f "$seed_mount/omarchy-privilege-lab-authority-admission"; then
@@ -218,7 +220,7 @@ bootstrap_from_seed() {
         stage_crypto_from_seed "$seed_mount"
     elif [[ $suite == policy ]]; then
         stage_policy_from_seed "$seed_mount"
-    elif [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == interactive-scope || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
+    elif [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == interactive-scope || $suite == recovery-scope || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
         stage_native_from_seed "$suite" "$seed_mount"
     fi
     umount "$seed_mount"
@@ -243,6 +245,8 @@ bootstrap_from_seed() {
         authority_reverse
     elif [[ $suite == interactive-scope ]]; then
         interactive_scope
+    elif [[ $suite == recovery-scope ]]; then
+        recovery_scope
     elif [[ $suite == scope-attacks ]]; then
         scope_attacks
     else
@@ -255,7 +259,7 @@ bootstrap_from_seed() {
         crypto_verify_installed after
         crypto_verify_built_artifacts /opt/omarchy-privilege-crypto
         emit "crypto_seed_installed_reverified"
-    elif [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == interactive-scope || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
+    elif [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == interactive-scope || $suite == recovery-scope || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
         native_verify_installed "$suite"
         emit "${suite//-/_}_seed_installed_reverified"
     fi
@@ -268,6 +272,7 @@ native_seed_entry_count() {
     case $1 in
         scope) printf '%s\n' 5 ;;
         interactive-scope) printf '%s\n' 20 ;;
+        recovery-scope) printf '%s\n' 2 ;;
         scope-attacks) printf '%s\n' 2 ;;
         authority | authority-one) printf '%s\n' 19 ;;
         authority-admission) printf '%s\n' 20 ;;
@@ -279,7 +284,7 @@ native_seed_entry_count() {
 
 stage_native_from_seed() {
     local suite=$1 seed_mount=$2 source_manifest_hash seed_manifest_hash expected_lines
-    [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == interactive-scope || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]
+    [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == interactive-scope || $suite == recovery-scope || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]
     expected_lines=$(native_seed_entry_count "$suite")
     test "$(wc -l <"$seed_mount/$suite-seed.sha256")" -eq "$expected_lines"
     (cd "$seed_mount" && sha256sum --check --status "$suite-seed.sha256")
@@ -288,7 +293,10 @@ stage_native_from_seed() {
     seed_manifest_hash=$(sha256sum "$seed_mount/$suite-seed.sha256" | awk '{print $1}')
     install --directory --mode 0700 /var/lib/omarchy-privilege-lab
     : >/var/lib/omarchy-privilege-lab/.nobackup
-    if [[ $suite == authority-callbacks ]]; then
+    if [[ $suite == recovery-scope ]]; then
+        install --mode 0755 "$seed_mount/recovery-scope-suite" \
+            /usr/local/libexec/privilege_recovery_scope_suite
+    elif [[ $suite == authority-callbacks ]]; then
         install --mode 0755 "$seed_mount/authority-suite" /usr/local/libexec/privilege_authority_suite
         install --mode 0755 "$seed_mount/callback-suite" /usr/local/libexec/privilege_callback_suite
     elif [[ $suite == authority-admission ]]; then
@@ -368,7 +376,9 @@ native_verify_installed() {
     local suite=$1 name path expected actual
     local manifest="/run/omarchy-privilege-lab-$suite-seed.sha256"
     local names=(guest-run.sh scope-suite outcomes-test requester-submissions-test requester-status-proof-test)
-    if [[ $suite == scope-attacks ]]; then
+    if [[ $suite == recovery-scope ]]; then
+        names=(guest-run.sh recovery-scope-suite)
+    elif [[ $suite == scope-attacks ]]; then
         names=(guest-run.sh scope-suite)
     elif [[ $suite == authority-callbacks ]]; then
         names=(guest-run.sh authority-suite callback-suite)
@@ -427,6 +437,7 @@ native_verify_installed() {
             authority-one-sign) path=/usr/local/libexec/omarchy-privilege-lab-sign ;;
             authority-one-askpass) path=/var/lib/omarchy-privilege-lab/crypto/askpass ;;
             interactive-scope-suite) path=/usr/local/libexec/privilege_interactive_scope_suite ;;
+            recovery-scope-suite) path=/usr/local/libexec/privilege_recovery_scope_suite ;;
         esac
         test "$(awk -v name="$name" '$2 == name { count++ } END { print count+0 }' "$manifest")" -eq 1
         expected=$(awk -v name="$name" '$2 == name { print $1 }' "$manifest")
@@ -477,6 +488,16 @@ interactive_scope() {
     run_marked_native_suite interactive-scope /run/omarchy-privilege-lab/interactive-scope.log \
         /usr/local/libexec/privilege_interactive_scope_suite run
     emit "interactive-scope passed"
+}
+
+recovery_scope() {
+    require_lab_guest
+    test -f /var/lib/omarchy-privilege-lab-prepared
+    install --directory --mode 0700 /run/omarchy-privilege-lab
+    : >/run/omarchy-privilege-lab/.nobackup
+    run_marked_native_suite recovery-scope /run/omarchy-privilege-lab/recovery-scope.log \
+        /usr/local/libexec/privilege_recovery_scope_suite run
+    emit "recovery-scope passed"
 }
 
 authority_callbacks() {
@@ -759,6 +780,7 @@ lab_relay_native_assertions() {
         interactive-scope)
             checks=(interactive_master_pty_refused interactive_held_wrong_operation_refused interactive_held_mismatched_ack_refused interactive_held_expiry_refused interactive_replayed_ack_refused interactive_released_disconnect_closes_scope interactive_s2_tree_reparent_refuses_after_closure interactive_silent_slots_expire_before_critical_response interactive_kernel_peer interactive_factory interactive_fair_pils_pila_pilr_exit42)
             ;;
+        recovery-scope) checks=(recovery_helper_cgroup_contained) ;;
         authority-callbacks)
             checks=(
                 non_root_response_sender_rejected uid_zero_response_subject_rejected
@@ -1836,7 +1858,7 @@ crypto() {
 }
 
 case "${1:-}" in
-    prepare|bootstrap|policy|crypto|scope|authority|interactive_scope)
+    prepare|bootstrap|policy|crypto|scope|authority|interactive_scope|recovery_scope)
         require_lab_guest
         "$1"
         sync
@@ -1847,7 +1869,7 @@ case "${1:-}" in
         bootstrap_from_seed
         ;;
     *)
-        printf 'usage: %s prepare|bootstrap|policy|crypto|scope|authority|interactive_scope\n' "$0" >&2
+        printf 'usage: %s prepare|bootstrap|policy|crypto|scope|authority|interactive_scope|recovery_scope\n' "$0" >&2
         exit 64
         ;;
 esac

@@ -1135,6 +1135,11 @@ auto RecoveryAdmissionTestAccess::populated_owned_cgroup_blocks_restart_release(
            !result->cgroup_created && !result->released && result->cleanup_attempts == 0U;
 }
 
+auto RecoveryAdmissionTestAccess::fixed_helper_containment() -> Result<void> {
+    FixedRecoverySettler settler;
+    return settler.recover_to_disabled();
+}
+
 auto RecoveryAdmissionTestAccess::idle_receive_is_rejected() -> bool {
     std::array<int, 2> sockets{-1, -1};
     if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {

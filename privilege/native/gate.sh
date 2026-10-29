@@ -138,6 +138,7 @@ readonly recovery_format_sources=(
     "${source_dir}/recovery_service_main.cpp"
     "${source_dir}/recovery_client_main.cpp"
     "${repository_dir}/tests/native/privilege/recovery_admission_test.cpp"
+    "${repository_dir}/privilege/lab/recovery_scope_suite.cpp"
 )
 readonly recovery_tidy_sources=(
     "${source_dir}/offline_scope_admission.cpp"
@@ -145,6 +146,7 @@ readonly recovery_tidy_sources=(
     "${source_dir}/recovery_service_main.cpp"
     "${source_dir}/recovery_client_main.cpp"
     "${repository_dir}/tests/native/privilege/recovery_admission_test.cpp"
+    "${repository_dir}/privilege/lab/recovery_scope_suite.cpp"
 )
 readonly scope="${source_dir}/scope.cpp"
 readonly scope_suite="${repository_dir}/privilege/lab/scope_suite.cpp"

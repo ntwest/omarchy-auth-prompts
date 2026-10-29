@@ -484,6 +484,17 @@ interactive_scope_input_paths=(
     tests/native/privilege/interactive_exit_test.cpp
     .privilege-build/native/privilege_interactive_scope_suite
 )
+recovery_scope_input_paths=(
+    privilege/lab/guest-run.sh privilege/lab/run.sh privilege/lab/prepare.sh
+    privilege/lab/provenance.sh privilege/lab/reviewed-artifacts.lock.json privilege/lab/image.lock
+    privilege/lab/arch-boxes.asc privilege/lab/recovery_scope_suite.cpp
+    privilege/native/types.hpp privilege/native/scope.hpp privilege/native/scope.cpp
+    privilege/native/offline_scope_admission.hpp privilege/native/offline_scope_admission.cpp
+    privilege/native/recovery_admission.hpp privilege/native/recovery_admission.cpp
+    privilege/native/CMakeLists.txt privilege/native/CMakePresets.json privilege/native/gate.sh
+    tests/native/privilege/recovery_admission_test.cpp
+    .privilege-build/native/privilege_recovery_scope_suite
+)
 callback_input_paths=(
     privilege/lab/guest-run.sh privilege/lab/run.sh privilege/lab/prepare.sh
     privilege/lab/provenance.sh privilege/lab/reviewed-artifacts.lock.json
@@ -602,6 +613,7 @@ authority_seed_paths=(
 )
 authority_one_seed_paths=("${authority_seed_paths[@]}")
 interactive_scope_seed_paths=("${authority_seed_paths[@]}" interactive-scope-suite)
+recovery_scope_seed_paths=(guest-run.sh recovery-scope-suite)
 lifecycle_seed_paths=(
     guest-run.sh authority-suite policy-suite policy-transition
     production-verifier production-manifest.json production-artifacts.sha256
@@ -651,6 +663,10 @@ authority_one_stage_pairs=("${authority_stage_pairs[@]}")
 interactive_scope_stage_pairs=(
     "${authority_stage_pairs[@]}"
     .privilege-build/native/privilege_interactive_scope_suite\|interactive-scope-suite
+)
+recovery_scope_stage_pairs=(
+    privilege/lab/guest-run.sh\|guest-run.sh
+    .privilege-build/native/privilege_recovery_scope_suite\|recovery-scope-suite
 )
 callback_stage_pairs=(
     privilege/lab/guest-run.sh\|guest-run.sh
@@ -748,6 +764,7 @@ lab_record_inputs() (
         authority) paths=("${authority_input_paths[@]}") ;;
         authority-one) paths=("${authority_one_input_paths[@]}") ;;
         interactive-scope) paths=("${interactive_scope_input_paths[@]}") ;;
+        recovery-scope) paths=("${recovery_scope_input_paths[@]}") ;;
         authority-callbacks) paths=("${callback_input_paths[@]}") ;;
         authority-admission) paths=("${admission_input_paths[@]}") ;;
         authority-lifecycle) paths=("${lifecycle_input_paths[@]}") ;;
@@ -787,6 +804,7 @@ lab_verify_inputs() (
         authority) paths=("${authority_input_paths[@]}") ;;
         authority-one) paths=("${authority_one_input_paths[@]}") ;;
         interactive-scope) paths=("${interactive_scope_input_paths[@]}") ;;
+        recovery-scope) paths=("${recovery_scope_input_paths[@]}") ;;
         authority-callbacks) paths=("${callback_input_paths[@]}") ;;
         authority-admission) paths=("${admission_input_paths[@]}") ;;
         authority-lifecycle) paths=("${lifecycle_input_paths[@]}") ;;
@@ -826,6 +844,7 @@ lab_record_seed() (
         authority) paths=("${authority_seed_paths[@]}") ;;
         authority-one) paths=("${authority_one_seed_paths[@]}") ;;
         interactive-scope) paths=("${interactive_scope_seed_paths[@]}") ;;
+        recovery-scope) paths=("${recovery_scope_seed_paths[@]}") ;;
         authority-callbacks) paths=("${callback_seed_paths[@]}") ;;
         authority-admission) paths=("${admission_seed_paths[@]}") ;;
         authority-lifecycle) paths=("${lifecycle_seed_paths[@]}") ;;
@@ -860,6 +879,7 @@ lab_verify_seed() (
         authority) paths=("${authority_seed_paths[@]}") ;;
         authority-one) paths=("${authority_one_seed_paths[@]}") ;;
         interactive-scope) paths=("${interactive_scope_seed_paths[@]}") ;;
+        recovery-scope) paths=("${recovery_scope_seed_paths[@]}") ;;
         authority-callbacks) paths=("${callback_seed_paths[@]}") ;;
         authority-admission) paths=("${admission_seed_paths[@]}") ;;
         authority-lifecycle) paths=("${lifecycle_seed_paths[@]}") ;;
@@ -895,6 +915,7 @@ lab_verify_staged() (
         authority) pairs=("${authority_stage_pairs[@]}") ;;
         authority-one) pairs=("${authority_one_stage_pairs[@]}") ;;
         interactive-scope) pairs=("${interactive_scope_stage_pairs[@]}") ;;
+        recovery-scope) pairs=("${recovery_scope_stage_pairs[@]}") ;;
         authority-callbacks) pairs=("${callback_stage_pairs[@]}") ;;
         authority-admission) pairs=("${admission_stage_pairs[@]}") ;;
         authority-lifecycle) pairs=("${lifecycle_stage_pairs[@]}") ;;

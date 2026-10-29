@@ -79,6 +79,9 @@ class RecoveryAdmissionTestAccess final {
     [[nodiscard]] static auto unresolved_cleanup_blocks_the_channel_reply() -> bool;
     [[nodiscard]] static auto populated_owned_cgroup_blocks_restart_release() -> bool;
     [[nodiscard]] static auto idle_receive_is_rejected() -> bool;
+    // The disposable VM uses this macro-only entry to exercise the fixed helper's real Linux
+    // cgroup containment. Production service and client targets never define this macro.
+    [[nodiscard]] static auto fixed_helper_containment() -> Result<void>;
 };
 #endif
 
