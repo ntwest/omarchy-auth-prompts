@@ -8,6 +8,9 @@
 
 namespace omarchy::privilege {
 
+class PreparedAuthorityInstance;
+class RootPolicy;
+
 struct CurrentPolicyWitness final {
     ProfileId profile;
     PolicyGeneration profile_epoch{};
@@ -28,6 +31,11 @@ struct CurrentPolicyWitness final {
 [[nodiscard]] auto capture_current_policy_witness() -> Result<CurrentPolicyWitness>;
 // Publishes the captured witness at its fixed root-owned path. It does not admit requests.
 [[nodiscard]] auto publish_current_policy_witness() -> Result<void>;
+// Publishes only evidence that freshly matches the retained closed-runtime bindings. It does not
+// admit requests or convert a prepared authority into an active authority.
+[[nodiscard]] auto publish_current_policy_witness(const RootPolicy &policy,
+                                                  const PreparedAuthorityInstance &prepared)
+    -> Result<void>;
 
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_RECORD_TEST_HARNESS
 struct LifecycleRecordTestPaths final {

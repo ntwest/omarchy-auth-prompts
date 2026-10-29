@@ -12,6 +12,9 @@ namespace omarchy::privilege {
 #ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
 class AuthorityInstanceTestAccess;
 #endif
+#ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
+class BrokerStatusServerTestAccess;
+#endif
 
 enum class StockPolkitVersion {
     version_127_3,
@@ -54,6 +57,9 @@ class PreparedAuthorityInstance final {
         -> Result<PreparedAuthorityInstance>;
 #ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
     friend class AuthorityInstanceTestAccess;
+#endif
+#ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
+    friend class BrokerStatusServerTestAccess;
 #endif
 
     AuthorityInstance instance_;

@@ -12,17 +12,10 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <utility>
 
 namespace {
 constexpr char policy_path[]{"/etc/omarchy-privilege/root-policy-v1.json"};
-constexpr char outcomes_path[]{"/var/lib/omarchy-privilege/outcomes"};
-constexpr char administrator_enrollment_path[]{
-    "/etc/omarchy-privilege/administrator-enrollment-v1",
-};
-constexpr char broker_signing_key_path[]{
-    "/var/lib/omarchy-privilege/identity/target-broker-ed25519",
-};
-constexpr char requester_submissions_path[]{"/var/lib/omarchy-privilege/requester-submissions"};
 constexpr char socket_directory[]{"/run/omarchy-privilege-broker"};
 constexpr char socket_path[]{"/run/omarchy-privilege-broker/broker.sock"};
 
@@ -55,13 +48,6 @@ auto report_startup_failure(const std::string_view stage, const omarchy::privile
     return valid;
 }
 
-[[nodiscard]] auto policy_matches_authority(const omarchy::privilege::RootPolicy &policy,
-                                            const omarchy::privilege::AuthorityInstance &instance)
-    -> bool {
-    return policy.profile().value == instance.profile.value &&
-           policy.policy_generation() == instance.policy_generation &&
-           policy.boot_identity().value == instance.broker_boot_identity.value;
-}
 } // namespace
 
 auto main() -> int {
@@ -74,9 +60,14 @@ auto main() -> int {
         report_startup_failure("policy", policy.error());
         return 1;
     }
-    const auto authority = omarchy::privilege::load_active_instance();
-    if (!authority.has_value()) {
-        report_startup_failure("authority", authority.error());
+    auto prepared = omarchy::privilege::load_prepared_instance();
+    if (!prepared.has_value()) {
+        report_startup_failure("prepared-authority", prepared.error());
+        return 1;
+    }
+    const auto prepared_verified = omarchy::privilege::verify_prepared_instance(*prepared);
+    if (!prepared_verified.has_value()) {
+        report_startup_failure("prepared-authority-verify", prepared_verified.error());
         return 1;
     }
     const group *const wheel = ::getgrnam("wheel");
@@ -84,27 +75,13 @@ auto main() -> int {
         report_startup_failure("wheel-group", omarchy::privilege::Error::unavailable);
         return 1;
     }
-    if (!policy_matches_authority(*policy, *authority)) {
-        report_startup_failure("policy-authority", omarchy::privilege::Error::denied);
-        return 1;
-    }
     if (!prepare_socket_directory(wheel->gr_gid)) {
         report_startup_failure("socket-directory", omarchy::privilege::Error::denied);
         return 1;
     }
-    auto server = omarchy::privilege::BrokerStatusServer::create_with_routes(
+    auto server = omarchy::privilege::BrokerStatusServer::create_closed(
         {.path = socket_path, .owner = 0, .group = wheel->gr_gid, .mode = 0660U}, *policy,
-        *authority,
-        {
-            .policy = policy_path,
-            .outcomes = outcomes_path,
-            .administrator_enrollment = administrator_enrollment_path,
-            .status_signing_key = broker_signing_key_path,
-            .target_challenge_signing_key = broker_signing_key_path,
-            .requester_submissions = requester_submissions_path,
-            .requester_signing_key = broker_signing_key_path,
-            .requester_status_signing_key = broker_signing_key_path,
-        });
+        std::move(*prepared));
     if (!server.has_value()) {
         report_startup_failure("server", server.error());
         return 1;

@@ -1,9 +1,11 @@
 #pragma once
 
+#include "authority_instance.hpp"
 #include "broker.hpp"
 #include "types.hpp"
 
 #ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
+#include "current_policy_witness.hpp"
 #include "status_runtime.hpp"
 #endif
 
@@ -17,6 +19,22 @@ namespace omarchy::privilege {
 
 #ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
 class BrokerStatusServerTestAccess;
+
+// Fixture-only binding values. Production obtains every field from the opaque prepared authority
+// and root-owned policy; this cannot be compiled into the installed server.
+struct ClosedRuntimeTestBinding final {
+    ProfileId profile;
+    PolicyGeneration generation{};
+    BootIdentity boot;
+    Bytes authority_record_digest;
+};
+
+struct ClosedRuntimeTestEvidence final {
+    bool prepared_verified{};
+    RootPolicy current_policy;
+    CurrentPolicyWitness witness;
+    bool witness_published{};
+};
 #endif
 struct ProfileManifest;
 
@@ -58,6 +76,12 @@ class BrokerStatusServer final {
     [[nodiscard]] static auto create_with_routes(const BrokerSocketEndpoint &endpoint,
                                                  RootPolicy policy, AuthorityInstance authority,
                                                  BrokerRuntimePaths paths)
+        -> Result<std::unique_ptr<BrokerStatusServer>>;
+    // Creates the fixed root lifecycle endpoint while admission is closed. This accepts only
+    // maintenance-verified prepared authority evidence and never constructs active runtime
+    // dependencies.
+    [[nodiscard]] static auto create_closed(const BrokerSocketEndpoint &endpoint, RootPolicy policy,
+                                            PreparedAuthorityInstance prepared)
         -> Result<std::unique_ptr<BrokerStatusServer>>;
 
     BrokerStatusServer(const BrokerStatusServer &) = delete;
@@ -124,6 +148,17 @@ class BrokerStatusServer final {
     [[nodiscard]] static auto
     held_pila_expired_for_test(std::chrono::steady_clock::time_point prepared,
                                std::chrono::steady_clock::time_point now) -> bool;
+
+    // Test-only evidence seam for the exact retained-policy/witness comparison used after the
+    // production factory has independently verified its opaque prepared authority.
+    [[nodiscard]] static auto
+    closed_runtime_binding_matches_for_test(const ClosedRuntimeTestBinding &binding,
+                                            const CurrentPolicyWitness &witness) -> bool;
+    [[nodiscard]] static auto closed_runtime_factory_evidence_matches_for_test(
+        const RootPolicy &retained, const RootPolicy &current,
+        const ClosedRuntimeTestBinding &binding, const CurrentPolicyWitness &witness) -> bool;
+    static auto install_closed_runtime_evidence_for_test(ClosedRuntimeTestEvidence evidence)
+        -> void;
 
     friend class BrokerStatusServerTestAccess;
 #endif

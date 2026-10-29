@@ -1,6 +1,7 @@
 #include "broker.hpp"
 #include "broker_server.hpp"
 #include "broker_wire.hpp"
+#include "current_policy_witness.hpp"
 #include "interactive_command_wire.hpp"
 #include "maintenance_wire.hpp"
 #include "policy_image.hpp"
@@ -83,6 +84,29 @@ class BrokerStatusServerTestAccess final {
     held_pila_expired(const std::chrono::steady_clock::time_point prepared,
                       const std::chrono::steady_clock::time_point now) -> bool {
         return BrokerStatusServer::held_pila_expired_for_test(prepared, now);
+    }
+
+    [[nodiscard]] static auto
+    closed_runtime_binding_matches(const ClosedRuntimeTestBinding &binding,
+                                   const CurrentPolicyWitness &witness) -> bool {
+        return BrokerStatusServer::closed_runtime_binding_matches_for_test(binding, witness);
+    }
+
+    [[nodiscard]] static auto
+    closed_runtime_factory_evidence_matches(const RootPolicy &retained, const RootPolicy &current,
+                                            const ClosedRuntimeTestBinding &binding,
+                                            const CurrentPolicyWitness &witness) -> bool {
+        return BrokerStatusServer::closed_runtime_factory_evidence_matches_for_test(
+            retained, current, binding, witness);
+    }
+
+    [[nodiscard]] static auto create_prepared(AuthorityInstance instance, Bytes digest)
+        -> PreparedAuthorityInstance {
+        return PreparedAuthorityInstance{std::move(instance), std::move(digest)};
+    }
+
+    static auto install_closed_evidence(ClosedRuntimeTestEvidence evidence) -> void {
+        BrokerStatusServer::install_closed_runtime_evidence_for_test(std::move(evidence));
     }
 };
 
@@ -208,6 +232,117 @@ template <std::size_t Size>
 template <std::size_t Size>
 [[nodiscard]] auto array_bytes(const std::array<std::byte, Size> &source) -> privilege::Bytes {
     return {source.begin(), source.end()};
+}
+
+[[nodiscard]] auto broker_identity(const std::uint8_t first) -> privilege::MachineIdentity {
+    constexpr std::array<unsigned char, 19U> header{
+        0U, 0U, 0U, 11U, 's', 's', 'h', '-', 'e', 'd', '2', '5', '5', '1', '9', 0U, 0U, 0U, 32U,
+    };
+    privilege::MachineIdentity result;
+    result.pinned_key.reserve(header.size() + 32U);
+    for (const unsigned char byte : header) {
+        result.pinned_key.push_back(static_cast<std::byte>(byte));
+    }
+    for (std::uint8_t offset{}; offset < 32U; ++offset) {
+        result.pinned_key.push_back(static_cast<std::byte>(first + offset));
+    }
+    return result;
+}
+
+[[nodiscard]] auto closed_factory_policy(const std::chrono::seconds route_lifetime,
+                                         const std::size_t maximum_pending)
+    -> privilege::Result<privilege::RootPolicy> {
+    const privilege::HardwareKeyFingerprint selected{.value = bytes("closed-key")};
+    privilege::Route route{
+        .id = {.value = filled<16U>(1U)},
+        .profile = {.value = bytes("closed-profile")},
+        .requester = {.pinned_key = bytes("closed-requester")},
+        .target = {.pinned_key = bytes("closed-target")},
+        .seat = {.pinned_key = bytes("closed-seat")},
+        .selected_key = selected,
+        .policy_generation = 7U,
+        .remaining_lifetime = route_lifetime,
+    };
+    privilege::BrokerLimits limits;
+    limits.maximum_pending_jobs_per_uid = maximum_pending;
+    return privilege::RootPolicy::create({
+        .boot_identity = {.value = bytes("closed-boot")},
+        .profile = {.value = bytes("closed-profile")},
+        .policy_generation = 7U,
+        .limits = limits,
+        .routes =
+            {
+                {
+                    .route = std::move(route),
+                    .requester_broker = broker_identity(1U),
+                    .target_broker = broker_identity(33U),
+                    .seat_broker = broker_identity(65U),
+                    .allowed_keys = {selected},
+                    .caller_uids = {1'000U},
+                    .administrator_uids = {1'000U},
+                },
+            },
+        .displayed_keys = {},
+    });
+}
+
+[[nodiscard]] auto closed_factory_binding() -> privilege::ClosedRuntimeTestBinding {
+    return {
+        .profile = {.value = bytes("closed-profile")},
+        .generation = 7U,
+        .boot = {.value = bytes("closed-boot")},
+        .authority_record_digest = privilege::Bytes(32U, std::byte{0x66}),
+    };
+}
+
+[[nodiscard]] auto closed_factory_witness(const privilege::ClosedRuntimeTestBinding &binding)
+    -> privilege::CurrentPolicyWitness {
+    return {
+        .profile = binding.profile,
+        .profile_epoch = binding.generation,
+        .authority_instance_generation = binding.generation,
+        .root_policy_generation = binding.generation,
+        .boot = binding.boot,
+        .root_policy_digest = privilege::Bytes(32U, std::byte{0x77}),
+        .public_enrollment_digest = privilege::Bytes(32U, std::byte{0x88}),
+        .authority_record_digest = binding.authority_record_digest,
+    };
+}
+
+[[nodiscard]] auto closed_factory_authority(const privilege::ClosedRuntimeTestBinding &binding)
+    -> privilege::AuthorityInstance {
+    return {
+        .profile = binding.profile,
+        .broker_boot_identity = binding.boot,
+        .policy_generation = binding.generation,
+        .authority_process = {.uid = 0U, .pid = 1, .start_identity = 1U},
+        .mount_namespace = 1U,
+        .system_bus_owner = privilege::Bytes{std::byte{1}},
+        .policy_snapshot_digest = privilege::Bytes{std::byte{2}},
+        .policy_snapshot_verity_digest = privilege::Bytes{std::byte{3}},
+        .policy_snapshot_device = 1U,
+        .policy_snapshot_inode = 1U,
+    };
+}
+
+[[nodiscard]] auto create_closed_runtime_fixture(const privilege::BrokerSocketEndpoint &endpoint)
+    -> privilege::Result<std::unique_ptr<privilege::BrokerStatusServer>> {
+    auto retained = closed_factory_policy(std::chrono::seconds{60}, 1U);
+    auto current = closed_factory_policy(std::chrono::seconds{60}, 1U);
+    if (!retained.has_value() || !current.has_value()) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    const auto binding = closed_factory_binding();
+    privilege::BrokerStatusServerTestAccess::install_closed_evidence({
+        .prepared_verified = true,
+        .current_policy = std::move(*current),
+        .witness = closed_factory_witness(binding),
+        .witness_published = true,
+    });
+    return privilege::BrokerStatusServer::create_closed(
+        endpoint, std::move(*retained),
+        privilege::BrokerStatusServerTestAccess::create_prepared(closed_factory_authority(binding),
+                                                                 binding.authority_record_digest));
 }
 
 [[nodiscard]] auto requester_proof_packet() -> privilege::Bytes {
@@ -774,6 +909,51 @@ class SessionStatusWireRuntime final : public privilege::StatusWireRuntime {
     return {buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(received)};
 }
 
+[[nodiscard]] auto read_response_for(const int client, const std::chrono::milliseconds timeout)
+    -> privilege::Bytes {
+    pollfd pending{.fd = client, .events = POLLIN, .revents = 0};
+    const int ready = ::poll(&pending, 1U, static_cast<int>(timeout.count()));
+    if (ready != 1 ||
+        (static_cast<unsigned int>(pending.revents) & static_cast<unsigned int>(POLLIN)) == 0U) {
+        return {};
+    }
+    return read_response(client);
+}
+
+[[nodiscard]] auto wait_for_owned_child_for(const int child,
+                                            const std::chrono::milliseconds timeout) -> bool {
+    constexpr int kill_signal{9}; // Linux SIGKILL ABI.
+    const int pidfd = static_cast<int>(::syscall(SYS_pidfd_open, child, 0U));
+    if (pidfd < 0) {
+        (void)::syscall(SYS_kill, child, kill_signal);
+        int status{};
+        while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
+        }
+        return false;
+    }
+    const Descriptor descriptor{pidfd};
+    pollfd pending{.fd = descriptor.get(), .events = POLLIN, .revents = 0};
+    const int ready = ::poll(&pending, 1U, static_cast<int>(timeout.count()));
+    if (ready != 1 ||
+        (static_cast<unsigned int>(pending.revents) & static_cast<unsigned int>(POLLIN)) == 0U) {
+        (void)::syscall(SYS_pidfd_send_signal, descriptor.get(), kill_signal, nullptr, 0U);
+        int status{};
+        while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
+        }
+        return false;
+    }
+    for (;;) {
+        int status{};
+        const auto waited = ::waitpid(child, &status, 0);
+        if (waited == child) {
+            return status == 0;
+        }
+        if (waited >= 0 || errno != EINTR) {
+            return false;
+        }
+    }
+}
+
 struct RelayResponse final {
     privilege::Bytes frame;
     std::size_t descriptor_count{};
@@ -834,6 +1014,16 @@ struct RelayResponse final {
     std::ofstream output{path};
     output << contents;
     return output.good();
+}
+
+[[nodiscard]] auto enter_root_user_namespace() -> bool {
+    const unsigned long uid = ::getuid();
+    const unsigned long gid = ::getgid();
+    return ::unshare(CLONE_NEWUSER) == 0 && write_text_file("/proc/self/setgroups", "deny\n") &&
+           write_text_file("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n") &&
+           write_text_file("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n") &&
+           ::setresgid(0U, 0U, 0U) == 0 && ::setresuid(0U, 0U, 0U) == 0 && ::geteuid() == 0U &&
+           ::getegid() == 0U;
 }
 
 [[nodiscard]] auto enter_root_scope_fixture(const std::filesystem::path &root) -> bool {
@@ -2539,6 +2729,274 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                  "a nonroot maintenance frame is denied without latching admission");
 }
 
+[[nodiscard]] auto closed_runtime_starts_closed_and_refuses_public_frames() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = create_closed_runtime_fixture(endpoint);
+    const auto maintenance = privilege::encode_maintenance_wire_request();
+    if (!check(directory.valid() && server.has_value() && maintenance.has_value(),
+               "closed runtime fixture creates")) {
+        return false;
+    }
+    const auto initial = (*server)->maintenance_status_internal();
+    const auto serve_closed_frame =
+        [&server, &endpoint](const privilege::Bytes &frame) -> privilege::Result<privilege::Bytes> {
+        const Descriptor client = connect_client(endpoint.path);
+        if (client.get() < 0 || frame.empty() || !write_packet(client.get(), frame) ||
+            !(*server)->serve_fair_once(std::chrono::seconds{1}).has_value() ||
+            !(*server)->serve_fair_once(std::chrono::seconds{1}).has_value()) {
+            return std::unexpected{privilege::Error::unavailable};
+        }
+        const privilege::Bytes response =
+            read_response_for(client.get(), std::chrono::milliseconds{500});
+        return response.empty() ? privilege::Result<privilege::Bytes>{std::unexpected{
+                                      privilege::Error::unavailable}}
+                                : privilege::Result<privilege::Bytes>{response};
+    };
+    const auto status_response = serve_closed_frame(status_packet(std::byte{0x31}));
+    const auto expected_status_refusal = privilege::encode_broker_error_response(
+        privilege::BrokerOperation::status, privilege::Error::unsupported_operation);
+    const auto requester_response = serve_closed_frame(requester_proof_packet());
+    const auto target_response = serve_closed_frame(target_prepare_packet());
+    const auto maintenance_response = serve_closed_frame(*maintenance);
+    const privilege::Bytes malformed_maintenance{
+        std::byte{'P'}, std::byte{'M'}, std::byte{'N'}, std::byte{'T'}, std::byte{1}, std::byte{0},
+    };
+    const auto malformed_response = serve_closed_frame(malformed_maintenance);
+    const auto requester =
+        requester_response.has_value()
+            ? privilege::decode_requester_proof_wire_response(*requester_response, {})
+            : privilege::Result<privilege::RequesterProofWireResponse>{
+                  std::unexpected{requester_response.error()}};
+    const privilege::TargetExchangePacketMetadata target_metadata{};
+    const auto target =
+        target_response.has_value()
+            ? privilege::decode_target_exchange_wire_response(
+                  *target_response, target_metadata, privilege::TargetExchangeOperation::prepare)
+            : privilege::Result<privilege::TargetExchangeWireResponse>{
+                  std::unexpected{target_response.error()}};
+    const auto maintenance_reply =
+        maintenance_response.has_value()
+            ? privilege::decode_maintenance_wire_response(*maintenance_response, {})
+            : privilege::Result<privilege::MaintenanceWireReply>{
+                  std::unexpected{maintenance_response.error()}};
+    const auto malformed =
+        malformed_response.has_value()
+            ? privilege::decode_maintenance_wire_response(*malformed_response, {})
+            : privilege::Result<privilege::MaintenanceWireReply>{
+                  std::unexpected{malformed_response.error()}};
+    const auto *const requester_refusal =
+        requester.has_value() ? std::get_if<privilege::RequesterProofWireRefusal>(&*requester)
+                              : nullptr;
+    const auto *const target_refusal =
+        target.has_value() ? std::get_if<privilege::TargetExchangeWireRefusal>(&*target) : nullptr;
+    const auto *const maintenance_refusal =
+        maintenance_reply.has_value()
+            ? std::get_if<privilege::MaintenanceWireRefusal>(&*maintenance_reply)
+            : nullptr;
+    const auto *const malformed_refusal =
+        malformed.has_value() ? std::get_if<privilege::MaintenanceWireRefusal>(&*malformed)
+                              : nullptr;
+    const auto final = (*server)->maintenance_status_internal();
+    return check(status_response.has_value() && expected_status_refusal.has_value() &&
+                     *status_response == *expected_status_refusal,
+                 "closed runtime refuses unsigned status") &&
+           check(requester_refusal != nullptr &&
+                     requester_refusal->error == privilege::Error::unsupported_operation,
+                 "closed runtime refuses requester proof") &&
+           check(target_refusal != nullptr && target_refusal->error == privilege::Error::denied,
+                 "closed runtime refuses target prepare") &&
+           check(maintenance_refusal != nullptr &&
+                     maintenance_refusal->error == privilege::Error::denied,
+                 "closed runtime refuses nonroot maintenance") &&
+           check(malformed_refusal != nullptr &&
+                     malformed_refusal->error == privilege::Error::invalid_input,
+                 "closed runtime refuses malformed maintenance") &&
+           check(initial.admission_closed && !initial.scopes_closed &&
+                     initial.active_committed_jobs == 0U && final.admission_closed &&
+                     final.active_committed_jobs == 0U,
+                 "closed runtime retains no active broker state");
+}
+
+[[nodiscard]] auto closed_runtime_allows_root_maintenance_in_user_namespace() -> bool {
+    const TemporaryDirectory directory;
+    if (!directory.valid()) {
+        return false;
+    }
+    auto endpoint = endpoint_for(directory);
+    endpoint.owner = 0U;
+    endpoint.group = 0U;
+    const int child = ::fork();
+    if (child < 0) {
+        return false;
+    }
+    if (child == 0) {
+        if (!enter_root_user_namespace()) {
+            _exit(2);
+        }
+        auto server = create_closed_runtime_fixture(endpoint);
+        const auto request = privilege::encode_maintenance_wire_request();
+        const Descriptor client = connect_client(endpoint.path);
+        const bool served = server.has_value() && request.has_value() && client.get() >= 0 &&
+                            (*server)->accept_client().has_value() &&
+                            write_packet(client.get(), *request) &&
+                            (*server)->serve_request().has_value();
+        const auto response =
+            served ? privilege::decode_maintenance_wire_response(
+                         read_response_for(client.get(), std::chrono::milliseconds{500}), {})
+                   : privilege::Result<privilege::MaintenanceWireReply>{
+                         std::unexpected{privilege::Error::unavailable}};
+        const auto *const status = response.has_value()
+                                       ? std::get_if<privilege::BrokerMaintenanceStatus>(&*response)
+                                       : nullptr;
+        _exit(status != nullptr && status->admission_closed && status->scopes_closed &&
+                      status->active_committed_jobs == 0U
+                  ? 0
+                  : 1);
+    }
+    return check(wait_for_owned_child_for(child, std::chrono::seconds{2}),
+                 "closed runtime accepts root maintenance in its user namespace");
+}
+
+[[nodiscard]] auto closed_runtime_rejects_changed_prepared_or_root_evidence() -> bool {
+    const privilege::ClosedRuntimeTestBinding binding{
+        .profile = {.value = privilege::Bytes(64U, std::byte{0x11})},
+        .generation = 7U,
+        .boot = {.value = privilege::Bytes(32U, std::byte{0x22})},
+        .authority_record_digest = privilege::Bytes(32U, std::byte{0x33}),
+    };
+    const privilege::CurrentPolicyWitness matching{
+        .profile = binding.profile,
+        .profile_epoch = binding.generation,
+        .authority_instance_generation = binding.generation,
+        .root_policy_generation = binding.generation,
+        .boot = binding.boot,
+        .root_policy_digest = privilege::Bytes(32U, std::byte{0x44}),
+        .public_enrollment_digest = privilege::Bytes(32U, std::byte{0x55}),
+        .authority_record_digest = binding.authority_record_digest,
+    };
+    auto changed_profile = matching;
+    changed_profile.profile.value.front() ^= std::byte{0x01};
+    auto changed_root_generation = matching;
+    ++changed_root_generation.root_policy_generation;
+    auto changed_boot = matching;
+    changed_boot.boot.value.front() ^= std::byte{0x01};
+    auto changed_prepared_record = matching;
+    changed_prepared_record.authority_record_digest.front() ^= std::byte{0x01};
+    const auto retained = closed_factory_policy(std::chrono::seconds{60}, 1U);
+    const auto current = closed_factory_policy(std::chrono::seconds{60}, 1U);
+    const auto changed_route = closed_factory_policy(std::chrono::seconds{59}, 1U);
+    const auto changed_limit = closed_factory_policy(std::chrono::seconds{60}, 2U);
+    const privilege::ClosedRuntimeTestBinding factory_binding{
+        .profile = {.value = bytes("closed-profile")},
+        .generation = 7U,
+        .boot = {.value = bytes("closed-boot")},
+        .authority_record_digest = privilege::Bytes(32U, std::byte{0x66}),
+    };
+    const privilege::CurrentPolicyWitness factory_witness{
+        .profile = factory_binding.profile,
+        .profile_epoch = factory_binding.generation,
+        .authority_instance_generation = factory_binding.generation,
+        .root_policy_generation = factory_binding.generation,
+        .boot = factory_binding.boot,
+        .root_policy_digest = privilege::Bytes(32U, std::byte{0x77}),
+        .public_enrollment_digest = privilege::Bytes(32U, std::byte{0x88}),
+        .authority_record_digest = factory_binding.authority_record_digest,
+    };
+    const auto factory_retained = closed_factory_policy(std::chrono::seconds{60}, 1U);
+    const auto factory_current = closed_factory_policy(std::chrono::seconds{60}, 1U);
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto actual_factory =
+        [&factory_binding](const privilege::BrokerSocketEndpoint &factory_endpoint,
+                           privilege::RootPolicy factory_retained,
+                           privilege::RootPolicy factory_current,
+                           privilege::CurrentPolicyWitness factory_witness,
+                           const bool prepared_verified, const bool witness_published)
+        -> privilege::Result<std::unique_ptr<privilege::BrokerStatusServer>> {
+        privilege::BrokerStatusServerTestAccess::install_closed_evidence({
+            .prepared_verified = prepared_verified,
+            .current_policy = std::move(factory_current),
+            .witness = std::move(factory_witness),
+            .witness_published = witness_published,
+        });
+        return privilege::BrokerStatusServer::create_closed(
+            factory_endpoint, std::move(factory_retained),
+            privilege::BrokerStatusServerTestAccess::create_prepared(
+                closed_factory_authority(factory_binding),
+                factory_binding.authority_record_digest));
+    };
+    const auto factory_server =
+        factory_retained.has_value() && factory_current.has_value() && directory.valid()
+            ? actual_factory(endpoint, std::move(*factory_retained), std::move(*factory_current),
+                             factory_witness, true, true)
+            : privilege::Result<std::unique_ptr<privilege::BrokerStatusServer>>{
+                  std::unexpected{privilege::Error::unavailable}};
+    const TemporaryDirectory root_mismatch_directory;
+    const auto root_mismatch_retained = closed_factory_policy(std::chrono::seconds{60}, 1U);
+    const auto root_mismatch_current = closed_factory_policy(std::chrono::seconds{59}, 1U);
+    const auto root_mismatch =
+        root_mismatch_retained.has_value() && root_mismatch_current.has_value() &&
+                root_mismatch_directory.valid()
+            ? actual_factory(endpoint_for(root_mismatch_directory),
+                             std::move(*root_mismatch_retained), std::move(*root_mismatch_current),
+                             factory_witness, true, true)
+            : privilege::Result<std::unique_ptr<privilege::BrokerStatusServer>>{
+                  std::unexpected{privilege::Error::unavailable}};
+    const TemporaryDirectory authority_mismatch_directory;
+    const auto authority_mismatch_retained = closed_factory_policy(std::chrono::seconds{60}, 1U);
+    const auto authority_mismatch_current = closed_factory_policy(std::chrono::seconds{60}, 1U);
+    const auto authority_mismatch =
+        authority_mismatch_retained.has_value() && authority_mismatch_current.has_value() &&
+                authority_mismatch_directory.valid()
+            ? actual_factory(endpoint_for(authority_mismatch_directory),
+                             std::move(*authority_mismatch_retained),
+                             std::move(*authority_mismatch_current), factory_witness, false, true)
+            : privilege::Result<std::unique_ptr<privilege::BrokerStatusServer>>{
+                  std::unexpected{privilege::Error::unavailable}};
+    auto witness_mismatch = factory_witness;
+    witness_mismatch.boot.value.front() ^= std::byte{0x01};
+    const TemporaryDirectory witness_mismatch_directory;
+    const auto witness_mismatch_retained = closed_factory_policy(std::chrono::seconds{60}, 1U);
+    const auto witness_mismatch_current = closed_factory_policy(std::chrono::seconds{60}, 1U);
+    const auto witness_rejected =
+        witness_mismatch_retained.has_value() && witness_mismatch_current.has_value() &&
+                witness_mismatch_directory.valid()
+            ? actual_factory(
+                  endpoint_for(witness_mismatch_directory), std::move(*witness_mismatch_retained),
+                  std::move(*witness_mismatch_current), std::move(witness_mismatch), true, true)
+            : privilege::Result<std::unique_ptr<privilege::BrokerStatusServer>>{
+                  std::unexpected{privilege::Error::unavailable}};
+    return check(retained.has_value() && current.has_value() && changed_route.has_value() &&
+                     changed_limit.has_value() &&
+                     privilege::BrokerStatusServerTestAccess::closed_runtime_binding_matches(
+                         binding, matching) &&
+                     !privilege::BrokerStatusServerTestAccess::closed_runtime_binding_matches(
+                         binding, changed_profile) &&
+                     !privilege::BrokerStatusServerTestAccess::closed_runtime_binding_matches(
+                         binding, changed_root_generation) &&
+                     !privilege::BrokerStatusServerTestAccess::closed_runtime_binding_matches(
+                         binding, changed_boot) &&
+                     !privilege::BrokerStatusServerTestAccess::closed_runtime_binding_matches(
+                         binding, changed_prepared_record),
+                 "closed runtime rejects changed prepared and root evidence without "
+                 "hardware") &&
+           check(privilege::BrokerStatusServerTestAccess::closed_runtime_factory_evidence_matches(
+                     *retained, *current, factory_binding, factory_witness) &&
+                     !privilege::BrokerStatusServerTestAccess::
+                         closed_runtime_factory_evidence_matches(
+                             *retained, *changed_route, factory_binding, factory_witness) &&
+                     !privilege::BrokerStatusServerTestAccess::
+                         closed_runtime_factory_evidence_matches(*retained, *changed_limit,
+                                                                 factory_binding, factory_witness),
+                 "closed factory rejects same-generation route and limit replacement") &&
+           check(factory_server.has_value(),
+                 "closed factory accepts harness-supplied verified maintenance evidence") &&
+           check(!root_mismatch.has_value() && !authority_mismatch.has_value() &&
+                     !witness_rejected.has_value(),
+                 "closed factory rejects mismatched root, authority, and witness evidence");
+}
+
 [[nodiscard]] auto reviewed_profile_mapping_allows_only_the_exact_program() -> bool {
     const privilege::ProfileManifest manifest{
         .id = {.value = privilege::Bytes(64U, std::byte{0x11})},
@@ -2684,6 +3142,9 @@ auto main() -> int {
         unread_client_cannot_block_response() &&
         maintenance_status_latches_admission_before_empty_cleanup() &&
         maintenance_wire_refuses_nonroot_without_latching() &&
+        closed_runtime_starts_closed_and_refuses_public_frames() &&
+        closed_runtime_allows_root_maintenance_in_user_namespace() &&
+        closed_runtime_rejects_changed_prepared_or_root_evidence() &&
         reviewed_profile_mapping_allows_only_the_exact_program();
     return passed ? 0 : 1;
 }

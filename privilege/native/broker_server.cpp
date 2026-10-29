@@ -5,6 +5,7 @@
 #include "authority_instance.hpp"
 #include "broker.hpp"
 #include "broker_wire.hpp"
+#include "current_policy_witness.hpp"
 #include "interactive_command_wire.hpp"
 #include "interactive_launch_wire.hpp"
 #include "launcher.hpp"
@@ -75,7 +76,15 @@ using BrokerStatusRuntime = StatusRuntime;
 constexpr std::string_view root_broker_socket_path{
     "/run/omarchy-privilege-broker/broker.sock",
 };
+constexpr std::string_view root_policy_path{"/etc/omarchy-privilege/root-policy-v1.json"};
 constexpr std::size_t maximum_fair_clients{16U};
+
+#ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
+[[nodiscard]] auto closed_runtime_test_evidence() -> std::optional<ClosedRuntimeTestEvidence> & {
+    static std::optional<ClosedRuntimeTestEvidence> evidence;
+    return evidence;
+}
+#endif
 constexpr auto maximum_unregistered_client_idle{std::chrono::seconds{1}};
 using FairPollSet = std::array<pollfd, maximum_fair_clients + 1U>;
 
@@ -425,6 +434,29 @@ class BoundSocketPath final {
     return policy.profile().value == authority.profile.value &&
            policy.policy_generation() == authority.policy_generation &&
            policy.boot_identity().value == authority.broker_boot_identity.value;
+}
+
+[[nodiscard]] auto closed_runtime_bindings_match(const ProfileId &profile,
+                                                 const PolicyGeneration generation,
+                                                 const BootIdentity &boot,
+                                                 const Bytes &authority_record_digest,
+                                                 const CurrentPolicyWitness &witness) -> bool {
+    return profile.value == witness.profile.value && generation == witness.profile_epoch &&
+           generation == witness.authority_instance_generation &&
+           generation == witness.root_policy_generation && boot.value == witness.boot.value &&
+           authority_record_digest == witness.authority_record_digest;
+}
+
+[[nodiscard]] auto closed_runtime_factory_evidence_matches(
+    const RootPolicy &retained, const RootPolicy &current, const ProfileId &prepared_profile,
+    const PolicyGeneration prepared_generation, const Bytes &prepared_record_digest,
+    const CurrentPolicyWitness &witness) -> bool {
+    return same_policy(retained, current) &&
+           closed_runtime_bindings_match(retained.profile(), retained.policy_generation(),
+                                         retained.boot_identity(), prepared_record_digest,
+                                         witness) &&
+           retained.profile().value == prepared_profile.value &&
+           retained.policy_generation() == prepared_generation;
 }
 
 [[nodiscard]] auto wait_for_packet(const int socket) -> bool {
@@ -1935,6 +1967,10 @@ struct BrokerStatusServer::Impl final {
             return std::unexpected{request.error()};
         }
         if (request->operation == BrokerOperation::status) {
+            if (admission_closed && broker == nullptr) {
+                return encode_broker_error_response(request->operation,
+                                                    Error::unsupported_operation);
+            }
             return status_response(*request);
         }
         const auto handled = handle_route(peer, *request);
@@ -2305,6 +2341,9 @@ struct BrokerStatusServer::Impl final {
     std::unique_ptr<Broker> broker;
     std::unique_ptr<RootPolicy> policy;
     std::unique_ptr<AuthorityInstance> authority;
+    // A closed server keeps only the maintenance binding. It is deliberately not convertible to
+    // AuthorityInstance, so no active-only dependency can borrow it.
+    std::unique_ptr<PreparedAuthorityInstance> prepared_authority;
     std::unique_ptr<VerifiedRuntimeEligibility> eligibility;
     // The requester service borrows its policy source, signer, and submission store. These
     // declarations ensure it is destroyed before every borrowed root-owned dependency.
@@ -2493,6 +2532,75 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
     return server;
 }
 
+auto BrokerStatusServer::create_closed(const BrokerSocketEndpoint &endpoint, RootPolicy policy,
+                                       PreparedAuthorityInstance prepared)
+    -> Result<std::unique_ptr<BrokerStatusServer>> {
+#ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
+    std::optional<ClosedRuntimeTestEvidence> evidence;
+    auto &test_evidence = closed_runtime_test_evidence();
+    if (test_evidence.has_value()) {
+        evidence.emplace(std::move(*test_evidence));
+        test_evidence.reset();
+    }
+#endif
+    const auto prepared_verified =
+#ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
+        evidence.has_value()
+            ? (evidence->prepared_verified ? Result<void>{}
+                                           : Result<void>{std::unexpected{Error::denied}})
+            : verify_prepared_instance(prepared);
+#else
+        verify_prepared_instance(prepared);
+#endif
+    if (!prepared_verified.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current_policy =
+#ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
+        evidence.has_value() ? Result<RootPolicy>{std::move(evidence->current_policy)}
+                             : RootPolicy::load_root_owned(std::filesystem::path{root_policy_path});
+#else
+        RootPolicy::load_root_owned(std::filesystem::path{root_policy_path});
+#endif
+    const auto witness =
+#ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
+        evidence.has_value() ? Result<CurrentPolicyWitness>{evidence->witness}
+                             : capture_current_policy_witness();
+#else
+        capture_current_policy_witness();
+#endif
+    if (!current_policy.has_value() || !witness.has_value() ||
+        !closed_runtime_factory_evidence_matches(policy, *current_policy, prepared.profile(),
+                                                 prepared.policy_generation(),
+                                                 prepared.authority_record_digest(), *witness)) {
+        return std::unexpected{Error::denied};
+    }
+    auto server = create(endpoint);
+    if (!server.has_value()) {
+        return std::unexpected{server.error()};
+    }
+    (*server)->impl_->policy = std::make_unique<RootPolicy>(std::move(policy));
+    (*server)->impl_->prepared_authority =
+        std::make_unique<PreparedAuthorityInstance>(std::move(prepared));
+    (*server)->impl_->admission_closed = true;
+    (*server)->impl_->policy_path = std::filesystem::path{root_policy_path};
+    const auto published =
+#ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
+        evidence.has_value()
+            ? (evidence->witness_published ? Result<void>{}
+                                           : Result<void>{std::unexpected{Error::denied}})
+            : publish_current_policy_witness(*(*server)->impl_->policy,
+                                             *(*server)->impl_->prepared_authority);
+#else
+        publish_current_policy_witness(*(*server)->impl_->policy,
+                                       *(*server)->impl_->prepared_authority);
+#endif
+    if (!published.has_value()) {
+        return std::unexpected{published.error()};
+    }
+    return server;
+}
+
 #ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
 auto BrokerStatusServer::create_with_status_runtime_for_test(
     const BrokerSocketEndpoint &endpoint, std::unique_ptr<StatusWireRuntime> runtime)
@@ -2524,6 +2632,25 @@ auto BrokerStatusServer::held_pila_expired_for_test(
     const std::chrono::steady_clock::time_point prepared,
     const std::chrono::steady_clock::time_point now) -> bool {
     return held_pila_expired(prepared, now);
+}
+
+auto BrokerStatusServer::closed_runtime_binding_matches_for_test(
+    const ClosedRuntimeTestBinding &binding, const CurrentPolicyWitness &witness) -> bool {
+    return closed_runtime_bindings_match(binding.profile, binding.generation, binding.boot,
+                                         binding.authority_record_digest, witness);
+}
+
+auto BrokerStatusServer::closed_runtime_factory_evidence_matches_for_test(
+    const RootPolicy &retained, const RootPolicy &current, const ClosedRuntimeTestBinding &binding,
+    const CurrentPolicyWitness &witness) -> bool {
+    return closed_runtime_factory_evidence_matches(retained, current, binding.profile,
+                                                   binding.generation,
+                                                   binding.authority_record_digest, witness);
+}
+
+auto BrokerStatusServer::install_closed_runtime_evidence_for_test(
+    ClosedRuntimeTestEvidence evidence) -> void {
+    closed_runtime_test_evidence().emplace(std::move(evidence));
 }
 #endif
 

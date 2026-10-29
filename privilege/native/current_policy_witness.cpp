@@ -8,6 +8,7 @@
 #include "policy_image.hpp"
 #include "types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <charconv>
@@ -141,6 +142,63 @@ class Descriptor final {
            left.root_policy_digest == right.root_policy_digest &&
            left.public_enrollment_digest == right.public_enrollment_digest &&
            left.authority_record_digest == right.authority_record_digest;
+}
+
+[[nodiscard]] auto same_route(const RouteEnrollment &left, const RouteEnrollment &right) -> bool {
+    const Route &a = left.route;
+    const Route &b = right.route;
+    return a.id.value == b.id.value && a.profile.value == b.profile.value &&
+           a.requester.pinned_key == b.requester.pinned_key &&
+           a.target.pinned_key == b.target.pinned_key && a.seat.pinned_key == b.seat.pinned_key &&
+           a.selected_key.value == b.selected_key.value &&
+           a.policy_generation == b.policy_generation &&
+           a.remaining_lifetime == b.remaining_lifetime &&
+           left.requester_broker.pinned_key == right.requester_broker.pinned_key &&
+           left.target_broker.pinned_key == right.target_broker.pinned_key &&
+           left.seat_broker.pinned_key == right.seat_broker.pinned_key &&
+           left.caller_uids == right.caller_uids &&
+           left.administrator_uids == right.administrator_uids &&
+           left.allowed_keys.size() == right.allowed_keys.size() &&
+           std::ranges::equal(left.allowed_keys, right.allowed_keys,
+                              [](const HardwareKeyFingerprint &x, const HardwareKeyFingerprint &y) {
+                                  return x.value == y.value;
+                              });
+}
+
+[[nodiscard]] auto same_root_policy(const RootPolicy &left, const RootPolicy &right) -> bool {
+    const BrokerLimits &a = left.limits();
+    const BrokerLimits &b = right.limits();
+    return left.boot_identity().value == right.boot_identity().value &&
+           left.profile().value == right.profile().value &&
+           left.policy_generation() == right.policy_generation() &&
+           a.maximum_route_lifetime == b.maximum_route_lifetime &&
+           a.maximum_approval_lifetime == b.maximum_approval_lifetime &&
+           a.maximum_pending_jobs_per_uid == b.maximum_pending_jobs_per_uid &&
+           a.maximum_active_routes_per_uid == b.maximum_active_routes_per_uid &&
+           left.routes().size() == right.routes().size() &&
+           std::ranges::equal(left.routes(), right.routes(), same_route) &&
+           left.displayed_keys().size() == right.displayed_keys().size() &&
+           std::ranges::equal(left.displayed_keys(), right.displayed_keys(),
+                              [](const DisplayedHardwareKeyEnrollment &a,
+                                 const DisplayedHardwareKeyEnrollment &b) {
+                                  return a.label == b.label &&
+                                         a.fingerprint.value == b.fingerprint.value &&
+                                         a.public_key == b.public_key;
+                              });
+}
+
+[[nodiscard]] auto witness_matches_closed_bindings(const CurrentPolicyWitness &witness,
+                                                   const RootPolicy &policy,
+                                                   const PreparedAuthorityInstance &prepared)
+    -> bool {
+    return witness.profile.value == policy.profile().value &&
+           witness.profile.value == prepared.profile().value &&
+           witness.profile_epoch == policy.policy_generation() &&
+           witness.profile_epoch == prepared.policy_generation() &&
+           witness.authority_instance_generation == prepared.policy_generation() &&
+           witness.root_policy_generation == policy.policy_generation() &&
+           witness.boot.value == policy.boot_identity().value &&
+           witness.authority_record_digest == prepared.authority_record_digest();
 }
 
 [[nodiscard]] auto next_value(const std::string_view contents, std::size_t &offset,
@@ -484,6 +542,36 @@ auto publish_current_policy_witness() -> Result<void> {
                                : Result<CurrentPolicyWitness>{std::unexpected{captured.error()}};
     if (!captured.has_value() || !refreshed.has_value()) {
         return std::unexpected{captured.has_value() ? refreshed.error() : captured.error()};
+    }
+    const auto directory = root_owned_directory(std::filesystem::path{witness_directory}, false);
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    return publish_witness_if_current(directory->get(), witness_name, *captured, *refreshed);
+}
+
+auto publish_current_policy_witness(const RootPolicy &policy,
+                                    const PreparedAuthorityInstance &prepared) -> Result<void> {
+    const auto lock = acquire_lifecycle_read_lock();
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    const auto current_policy =
+        RootPolicy::load_root_owned(std::filesystem::path{root_policy_path});
+    if (!current_policy.has_value() || !same_root_policy(policy, *current_policy) ||
+        !verify_prepared_instance(prepared).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto captured = capture_current_policy_witness_locked();
+    const auto refreshed = captured.has_value()
+                               ? capture_current_policy_witness_locked()
+                               : Result<CurrentPolicyWitness>{std::unexpected{captured.error()}};
+    if (!captured.has_value() || !refreshed.has_value()) {
+        return std::unexpected{captured.has_value() ? refreshed.error() : captured.error()};
+    }
+    if (!witness_matches_closed_bindings(*captured, policy, prepared) ||
+        !witness_matches_closed_bindings(*refreshed, policy, prepared)) {
+        return std::unexpected{Error::denied};
     }
     const auto directory = root_owned_directory(std::filesystem::path{witness_directory}, false);
     if (!directory.has_value()) {
