@@ -993,17 +993,20 @@ auto prepare_profile(const ProfileManifest &manifest) -> Result<PreparedAuthorit
         report_stage("prepare_image_measurement");
         return std::unexpected{Error::denied};
     }
-    // This lock serializes prepared-state creation with witness publication and handoff.  The
-    // nested ledger lock is narrower and is always acquired after this lifecycle lock.
-    const auto lifecycle_lock = acquire_lifecycle_write_lock();
-    if (!lifecycle_lock.has_value()) {
-        report_stage("prepare_lifecycle_lock");
-        return std::unexpected{lifecycle_lock.error()};
-    }
-    const auto initialized = AuthenticationSettlementLedger::initialize_root_owned();
-    if (!initialized.has_value()) {
-        report_stage("prepare_authentication_ledger");
-        return std::unexpected{initialized.error()};
+    // Ledger initialization precedes helper execution, but the fixed helper owns the same
+    // lifecycle flock while it creates the prepared authority.  Do not retain this descriptor
+    // across the child process: that would make the helper wait on its parent indefinitely.
+    {
+        const auto lifecycle_lock = acquire_lifecycle_write_lock();
+        if (!lifecycle_lock.has_value()) {
+            report_stage("prepare_lifecycle_lock");
+            return std::unexpected{lifecycle_lock.error()};
+        }
+        const auto initialized = AuthenticationSettlementLedger::initialize_root_owned();
+        if (!initialized.has_value()) {
+            report_stage("prepare_authentication_ledger");
+            return std::unexpected{initialized.error()};
+        }
     }
     auto transition = run_transition("prepare", &*recaptured);
     if (!transition.has_value()) {
