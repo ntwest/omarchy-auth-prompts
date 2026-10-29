@@ -209,6 +209,13 @@ class BrokerTestAccess final {
         return delegate.guard_->finalize(notice);
     }
 
+    [[nodiscard]] static auto
+    queued_guard_classifications_are_current(const ScopeClassification &owner,
+                                             const ScopeClassification &controller,
+                                             const RouteId &route_id) noexcept -> bool {
+        return QueuedOriginalOwnerGuard::classifications_are_current(owner, controller, route_id);
+    }
+
     static auto
     install_queued_read_fixture(Broker &broker, RouteLease lease, const KernelPeer &controller,
                                 const KernelPeer &original_owner, const RequestId &queued_request,
@@ -602,6 +609,42 @@ extern "C" long wrapped_syscall(long number, ...) {
                  "profile remains part of the authority binding") &&
            check(differs_from_baseline(std::move(changed_boot)),
                  "boot identity remains part of the authority binding");
+}
+
+[[nodiscard]] auto queued_original_owner_guard_classification_pairs() -> bool {
+    const privilege::RouteId enrolled_route = route_id(std::byte{0x01});
+    const privilege::ScopeClassification remote_owner{
+        .disposition = privilege::ScopeDisposition::remote,
+        .route_id = enrolled_route,
+    };
+    const privilege::ScopeClassification local_controller{
+        .disposition = privilege::ScopeDisposition::local,
+        .route_id = std::nullopt,
+    };
+    const privilege::ScopeClassification remote_controller{
+        .disposition = privilege::ScopeDisposition::remote,
+        .route_id = enrolled_route,
+    };
+    const privilege::ScopeClassification scoped_local_controller{
+        .disposition = privilege::ScopeDisposition::local,
+        .route_id = enrolled_route,
+    };
+    const privilege::ScopeClassification refused_controller{
+        .disposition = privilege::ScopeDisposition::refuse,
+        .route_id = std::nullopt,
+    };
+    return check(privilege::BrokerTestAccess::queued_guard_classifications_are_current(
+                     remote_owner, local_controller, enrolled_route),
+                 "queued POR accepts the local PIRO controller and remote original owner") &&
+           check(!privilege::BrokerTestAccess::queued_guard_classifications_are_current(
+                     remote_owner, remote_controller, enrolled_route),
+                 "queued POR refuses a controller moved into the remote scope") &&
+           check(!privilege::BrokerTestAccess::queued_guard_classifications_are_current(
+                     remote_owner, scoped_local_controller, enrolled_route),
+                 "queued POR refuses a scoped controller classification") &&
+           check(!privilege::BrokerTestAccess::queued_guard_classifications_are_current(
+                     remote_owner, refused_controller, enrolled_route),
+                 "queued POR refuses a copied or replaced controller identity");
 }
 
 [[nodiscard]] auto challenge_for(const privilege::RouteEnrollment &enrollment)
@@ -3402,6 +3445,7 @@ class RefusingOnwardPrecommitBinder final : public privilege::OnwardPrecommitBin
 auto main() -> int {
     return policy_accepts_enrolled_routes() &&
                    root_policy_semantics_reject_same_generation_changes() &&
+                   queued_original_owner_guard_classification_pairs() &&
                    policy_refuses_invalid_enrollment() &&
                    binary_policy_ids_require_canonical_hex() && request_operation_is_closed() &&
                    policy_parser_and_secure_file_admission() &&

@@ -2863,6 +2863,7 @@ auto Broker::claim_queued_original_owner_internal(KernelPeer &peer, const Reques
         !pidfd_is_live(controller->second.peer_pidfd.get()) ||
         queued->second.ticket.value != ticket.value || queued->second.origin_proof_claimed ||
         queued->second.state != QueuedInteractiveCommand::State::prepared ||
+        !same_process_identity(queued->second.delivered_to, peer.process()) ||
         queued->second.scope.request_id.value != scope.request_id.value ||
         queued->second.scope.route_id.value != route_id.value ||
         queued->second.deadline <= current ||

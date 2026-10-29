@@ -62,17 +62,22 @@ auto QueuedOriginalOwnerGuard::is_current_locked(const OriginPreflightNotice &no
     }
     const auto owner = classify_caller(owner_peer_);
     const auto controller = classify_caller(controller_peer_);
+    // classify_caller rechecks each retained peer's pidfd, PID/start identity, and cgroup before
+    // this disposition pair admits the original S2 owner and the unscoped PIRO controller.
     if (!owner.has_value() || !controller.has_value() ||
-        owner->disposition != ScopeDisposition::remote ||
-        controller->disposition != ScopeDisposition::remote || !owner->route_id.has_value() ||
-        !controller->route_id.has_value() || owner->route_id->value != route_id_.value ||
-        controller->route_id->value != route_id_.value ||
-        controller_peer_.process().uid != scope_.launcher.uid ||
-        controller_peer_.process().pid != scope_.launcher.pid ||
-        controller_peer_.process().start_identity != scope_.launcher.start_identity) {
+        !classifications_are_current(*owner, *controller, route_id_)) {
         return std::unexpected{Error::denied};
     }
     return {};
+}
+
+auto QueuedOriginalOwnerGuard::classifications_are_current(const ScopeClassification &owner,
+                                                           const ScopeClassification &controller,
+                                                           const RouteId &route_id) noexcept
+    -> bool {
+    return owner.disposition == ScopeDisposition::remote && owner.route_id.has_value() &&
+           owner.route_id->value == route_id.value &&
+           controller.disposition == ScopeDisposition::local && !controller.route_id.has_value();
 }
 
 auto QueuedOriginalOwnerGuard::is_current(const OriginPreflightNotice &notice) const

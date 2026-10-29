@@ -95,6 +95,9 @@ class QueuedOriginalOwnerGuard final {
     auto revoke() noexcept -> void;
 
     [[nodiscard]] auto is_current_locked(const OriginPreflightNotice &notice) const -> Result<void>;
+    [[nodiscard]] static auto classifications_are_current(const ScopeClassification &owner,
+                                                          const ScopeClassification &controller,
+                                                          const RouteId &route_id) noexcept -> bool;
 
     mutable std::mutex mutex_;
     RequestId request_id_;
