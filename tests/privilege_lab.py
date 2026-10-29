@@ -161,6 +161,7 @@ _INTERACTIVE_SCOPE_CHECKS = frozenset(
         "interactive_fair_pils_pila_pilr_exit42",
         "queued_por_original_owner_submission",
         "queued_por_cancelled_owner_refused",
+        "queued_por_scope_closed_owner_refused",
     }
 )
 _AUTHORITY_CHECKS = frozenset(

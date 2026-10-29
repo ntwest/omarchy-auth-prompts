@@ -35,6 +35,17 @@ class AttacksTransport:
         return self.report
 
 
+class InteractiveScopeTransport:
+    """Return a saved interactive-scope report without starting a guest."""
+
+    def __init__(self, report: Path) -> None:
+        self.report: Path = report
+
+    def run_suite(self, name: str) -> Path:
+        assert name == "interactive-scope"
+        return self.report
+
+
 REPO = Path(__file__).resolve().parent.parent
 PROVENANCE = REPO / "privilege/lab/provenance.sh"
 
@@ -572,6 +583,33 @@ def test_scope_report_rejects_incomplete_marker_set(tmp_path: Path) -> None:
     report.write_text(json.dumps({"version": 1, "passed": True, "checks": {}, "events": [], "evidence": {}}))
     with pytest.raises(ValidationError, match="checks"):
         PrivilegeVM(FixtureTransport(report)).run_suite("scope")
+
+
+def test_interactive_scope_report_rejects_missing_or_duplicate_queued_por_marker(
+    tmp_path: Path,
+) -> None:
+    """The queued POR closure refusal remains a mandatory, unique guest claim."""
+    report = tmp_path / "interactive-scope.json"
+    report.write_text(
+        json.dumps({"version": 1, "passed": True, "checks": {}, "events": [], "evidence": {}})
+    )
+    with pytest.raises(ValidationError, match="checks"):
+        PrivilegeVM(InteractiveScopeTransport(report)).run_suite("interactive-scope")
+
+    report.write_text(
+        """{
+            "version": 1,
+            "passed": true,
+            "checks": {
+                "queued_por_scope_closed_owner_refused": true,
+                "queued_por_scope_closed_owner_refused": true
+            },
+            "events": [],
+            "evidence": {}
+        }"""
+    )
+    with pytest.raises(ValidationError, match="malformed"):
+        PrivilegeVM(InteractiveScopeTransport(report)).run_suite("interactive-scope")
 
 
 def test_scope_attacks_report_requires_exact_three_checks(tmp_path: Path) -> None:
