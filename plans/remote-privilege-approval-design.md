@@ -377,8 +377,12 @@ Requested through Main
 
 Approve on Laptop · Key 0407
 Approval expires: <time>
-Request: <full ID, smaller text>
+Diagnostics [collapsed]: Request ID and key fingerprint
 ```
+
+Request and Job IDs belong in collapsed diagnostics, not the primary display. Keep full internal identifiers for verification, exact cancellation and audit correlation. Diagnostics never expose PINs, cookies, reply paths or raw signatures.
+
+Local polkit uses the same context order but labels its available message as a requested action. It must not present that message as verified remote command arguments or invent a selected identity.
 
 The command has its own plain-text, monospace block. It wraps or scrolls without dropping arguments, and the full invocation remains inspectable.
 

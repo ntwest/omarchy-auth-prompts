@@ -82,6 +82,8 @@ This is a coordination plan. It defines ownership, dependencies, contracts and a
 
 ## Task C: Make authentication prompts consistent
 
+**Component plan:** [Prompt consistency](2026-10-29-privilege-prompt-consistency.md).
+
 **Owner:** UI worker. **Starts:** Wave 1 after the existing payload contract is frozen; can finish before command integration.
 
 **Exclusive files:** Canonical `ssh-askpass/plugin/PrivilegeCard.qml`, `PrivilegeModel.js`, `AskpassModel.js`, `shell.qml`, and their model tests; `polkit-dialog/PolkitAgent.qml`, `PolkitModel.js`, and their model tests. Installer-owned generated/shared copies are not edited directly.
