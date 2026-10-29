@@ -211,6 +211,16 @@ class ActivationTransaction:
     authority_instance_sha256: str
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedActivation:
+    """The fixed native receipt for a maintenance-only authority preparation."""
+
+    profile_id: str
+    profile_epoch: int
+    active_instance_generation: int
+    authority_instance_sha256: str
+
+
 class Backend(Protocol):
     """Narrow system boundary; alternative implementations are test-only Python API inputs."""
 
@@ -381,6 +391,42 @@ def parse_activation_transaction(contents: bytes) -> ActivationTransaction:
     if state == "acknowledged":
         return _transaction_from_witness("acknowledged", witness)
     raise LifecycleError("activation transaction is invalid")
+
+
+def parse_prepared_activation(output: str) -> PreparedActivation:
+    """Parse the exact native preparation receipt before any service starts."""
+    if len(output) > _MAX_EVIDENCE_BYTES:
+        raise LifecycleError("prepared activation is too large")
+    fields = output.removesuffix("\n").split(" ")
+    if not output.endswith("\n") or len(fields) != 5 or fields[0] != "prepared":
+        raise LifecycleError("prepared activation is invalid")
+    names = (
+        "profile_id",
+        "profile_epoch",
+        "active_instance_generation",
+        "authority_instance_sha256",
+    )
+    values: list[str] = []
+    for field, name in zip(fields[1:], names, strict=True):
+        prefix = f"{name}="
+        if not field.startswith(prefix):
+            raise LifecycleError("prepared activation is invalid")
+        values.append(field.removeprefix(prefix))
+    profile_id, profile_epoch, instance_generation, authority_sha = values
+    parsed_epoch = _positive_u64(profile_epoch, label="prepared activation")
+    parsed_generation = _positive_u64(
+        instance_generation, label="prepared activation"
+    )
+    if parsed_epoch != parsed_generation:
+        raise LifecycleError("prepared activation is invalid")
+    return PreparedActivation(
+        profile_id=_hex(profile_id, 128, label="prepared activation"),
+        profile_epoch=parsed_epoch,
+        active_instance_generation=parsed_generation,
+        authority_instance_sha256=_hex(
+            authority_sha, 64, label="prepared activation"
+        ),
+    )
 
 
 def _parse_authority_instance(contents: bytes) -> tuple[str, int, str]:
@@ -729,17 +775,16 @@ class SystemBackend:
         if not argv:
             raise LifecycleError("fixed command is invalid")
         command = tuple(argv)
-        preparer_activate = (
+        preparer_prepare = (
             _POLICY_PREPARER,
-            "activate",
+            "prepare",
             "/var/lib/omarchy-privilege/policy/profile.squashfs",
             "/var/lib/omarchy-privilege/policy/policy.enrollment",
             "/var/lib/omarchy-privilege/policy/policy.review",
         )
         allowed = {
-            (_POLICY_PREPARER, "status"),
             (_POLICY_PREPARER, "maintenance"),
-            preparer_activate,
+            preparer_prepare,
             (_BROKER_CONTROL,),
             (_SETTLER,),
             (_QUIESCER,),
@@ -1012,30 +1057,8 @@ class Lifecycle:
         activation_attempted = False
         try:
             activation_attempted = True
-            output = self.backend.run(
-                (
-                    str(self.paths.preparer),
-                    "activate",
-                    str(self.paths.image),
-                    str(self.paths.enrollment),
-                    str(self.paths.review),
-                )
-            )
-            self._expect_profile(output, activation.profile)
-            self._expect_profile(
-                self.backend.run((str(self.paths.preparer), "status")),
-                activation.profile,
-            )
-            self.backend.prepare_scope_runtime(self.paths.cgroup)
-            self.backend.daemon_reload()
-            self.backend.start(_BROKER_UNIT)
-            if activation.starts_seat:
-                self.backend.start(_SEAT_UNIT)
-            if not self.backend.active(_BROKER_UNIT) or (
-                activation.starts_seat and not self.backend.active(_SEAT_UNIT)
-            ):
-                raise LifecycleError("manually started privilege service is not active")
-            self.backend.enable_boot_guard()
+            prepared = self._prepare_activation(activation)
+            self._start_closed_runtime(activation, prepared)
         except BaseException as error:
             if activation_attempted:
                 self._preserve_primary_after_activation(error)
@@ -1094,45 +1117,8 @@ class Lifecycle:
                 return
             if quiescence.active_committed_jobs != 0:
                 raise LifecycleError("reactivation quiesce result is invalid")
-            output = self.backend.run(
-                (
-                    str(self.paths.preparer),
-                    "activate",
-                    str(self.paths.image),
-                    str(self.paths.enrollment),
-                    str(self.paths.review),
-                )
-            )
-            self._expect_profile(output, activation.profile)
-            self.backend.prepare_scope_runtime(self.paths.cgroup)
-            self.backend.daemon_reload()
-            self.backend.start(_BROKER_UNIT)
-            if activation.starts_seat:
-                self.backend.start(_SEAT_UNIT)
-            if not self.backend.active(_BROKER_UNIT) or (
-                activation.starts_seat and not self.backend.active(_SEAT_UNIT)
-            ):
-                raise LifecycleError("replacement privilege services are not active")
-            witness = self.backend.current_policy_witness()
-            root_policy = _document(
-                self.backend.read(self.paths.root_policy), label="root policy"
-            )
-            policy_generation = root_policy.get("policy_generation")
-            if type(policy_generation) is not int:
-                raise LifecycleError("root policy generation is invalid")
-            self._require_witness(
-                activation,
-                witness,
-                profile_epoch=_epoch(self.backend.read(self.paths.epoch)),
-                root_policy_generation=policy_generation,
-            )
-            pending = self.backend.begin_activation_transaction()
-            self._require_transaction(pending, witness, state="pending")
-            self.backend.write_enabled(self.paths.mode)
-            self.backend.admission_handoff()
-            acknowledged = self.backend.activation_transaction()
-            self._require_transaction(acknowledged, witness, state="acknowledged")
-            self.backend.enable_boot_guard()
+            prepared = self._prepare_activation(activation)
+            self._start_closed_runtime(activation, prepared)
         except BaseException as error:
             self.backend.write_maintenance(self.paths.mode)
             try:
@@ -1197,7 +1183,9 @@ class Lifecycle:
             root_policy.get("version") != 1
             or type(generation) is not int
             or generation <= 0
+            or generation > _MAX_U64
             or (initial and generation != 1)
+            or generation != epoch
             or root_policy.get("profile") != profile
             or root_policy.get("boot_identity") != current_boot
         ):
@@ -1227,15 +1215,7 @@ class Lifecycle:
             raise LifecycleError("installed marker is invalid")
 
     def _validate_reactivation(self) -> _Activation:
-        activation = self._validate_activation(initial=False)
-        epoch = _epoch(self.backend.read(self.paths.epoch))
-        if epoch <= 0:
-            raise LifecycleError("profile epoch is invalid")
-        root_policy = _document(self.backend.read(self.paths.root_policy), label="root policy")
-        generation = root_policy.get("policy_generation")
-        if type(generation) is not int or generation <= 0:
-            raise LifecycleError("root policy generation is invalid")
-        return activation
+        return self._validate_activation(initial=False)
 
     def _require_settlement(self, settlement: BrokerSettlement) -> None:
         if (
@@ -1260,6 +1240,7 @@ class Lifecycle:
             or witness.profile_epoch != profile_epoch
             or witness.active_instance_generation != profile_epoch
             or witness.root_policy_generation != root_policy_generation
+            or witness.root_policy_generation != profile_epoch
             or witness.boot_sha256 != activation.boot
             or any(
                 _hex(value, length, label="current policy witness") != value
@@ -1273,6 +1254,78 @@ class Lifecycle:
             )
         ):
             raise LifecycleError("current policy witness is invalid")
+
+    def _prepare_activation(self, activation: _Activation) -> PreparedActivation:
+        """Prepare inactive authority and bind it to the still-current rooted policy."""
+        prepared = parse_prepared_activation(
+            self.backend.run(
+                (
+                    str(self.paths.preparer),
+                    "prepare",
+                    str(self.paths.image),
+                    str(self.paths.enrollment),
+                    str(self.paths.review),
+                )
+            )
+        )
+        epoch = _epoch(self.backend.read(self.paths.epoch))
+        root_policy = _document(
+            self.backend.read(self.paths.root_policy), label="root policy"
+        )
+        generation = root_policy.get("policy_generation")
+        if (
+            prepared.profile_id != activation.profile
+            or prepared.profile_epoch != epoch
+            or prepared.active_instance_generation != epoch
+            or type(generation) is not int
+            or generation != epoch
+        ):
+            raise LifecycleError("prepared activation does not match the current policy")
+        return prepared
+
+    def _start_closed_runtime(
+        self, activation: _Activation, prepared: PreparedActivation
+    ) -> None:
+        """Start closed endpoints and open admission only after durable acknowledgement."""
+        self.backend.prepare_scope_runtime(self.paths.cgroup)
+        self.backend.daemon_reload()
+        self.backend.start(_BROKER_UNIT)
+        if activation.starts_seat:
+            self.backend.start(_SEAT_UNIT)
+        if not self.backend.active(_BROKER_UNIT) or (
+            activation.starts_seat and not self.backend.active(_SEAT_UNIT)
+        ):
+            raise LifecycleError("prepared privilege service is not active")
+        witness = self.backend.current_policy_witness()
+        root_policy = _document(
+            self.backend.read(self.paths.root_policy), label="root policy"
+        )
+        policy_generation = root_policy.get("policy_generation")
+        if type(policy_generation) is not int:
+            raise LifecycleError("root policy generation is invalid")
+        profile_epoch = _epoch(self.backend.read(self.paths.epoch))
+        self._require_witness(
+            activation,
+            witness,
+            profile_epoch=profile_epoch,
+            root_policy_generation=policy_generation,
+        )
+        if (
+            prepared.profile_id != witness.profile_id
+            or prepared.profile_epoch != witness.profile_epoch
+            or prepared.active_instance_generation
+            != witness.active_instance_generation
+            or prepared.authority_instance_sha256
+            != witness.authority_instance_sha256
+        ):
+            raise LifecycleError("prepared activation does not match the current witness")
+        pending = self.backend.begin_activation_transaction()
+        self._require_transaction(pending, witness, state="pending")
+        self.backend.write_enabled(self.paths.mode)
+        self.backend.admission_handoff()
+        acknowledged = self.backend.activation_transaction()
+        self._require_transaction(acknowledged, witness, state="acknowledged")
+        self.backend.enable_boot_guard()
 
     def _require_transaction(
         self,
@@ -1293,12 +1346,6 @@ class Lifecycle:
             authority_instance_sha256=witness.authority_instance_sha256,
         ):
             raise LifecycleError("activation transaction does not match the current witness")
-
-    def _expect_profile(self, output: str, profile: str) -> None:
-        if output != f"profile=active profile_id={profile}\n":
-            raise LifecycleError(
-                "native profile activation did not verify the expected profile"
-            )
 
     def _enter_native_maintenance(self, before: int) -> None:
         output = self.backend.run((str(self.paths.preparer), "maintenance"))

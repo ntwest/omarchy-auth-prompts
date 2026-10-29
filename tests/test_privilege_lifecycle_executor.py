@@ -78,6 +78,13 @@ class _ActivationTransaction(Protocol):
     authority_instance_sha256: str
 
 
+class _PreparedActivation(Protocol):
+    profile_id: str
+    profile_epoch: int
+    active_instance_generation: int
+    authority_instance_sha256: str
+
+
 class _BrokerStatusFactory(Protocol):
     def __call__(
         self, admission_closed: bool, scopes_closed: bool, active_committed_jobs: int
@@ -130,6 +137,10 @@ class _ActivationTransactionFactory(Protocol):
     ) -> _ActivationTransaction: ...
 
 
+class _PreparedActivationParser(Protocol):
+    def __call__(self, output: str) -> _PreparedActivation: ...
+
+
 class _SystemBackend(Protocol):
     def write_disabled(self, path: Path) -> None: ...
 
@@ -144,6 +155,7 @@ class _Module(Protocol):
     ReactivationQuiescence: _ReactivationQuiescenceFactory
     CurrentPolicyWitness: _CurrentPolicyWitnessFactory
     ActivationTransaction: _ActivationTransactionFactory
+    parse_prepared_activation: _PreparedActivationParser
     SystemBackend: Callable[[], _SystemBackend]
 
     def Lifecycle(self, backend: object, paths: object = ...) -> _Lifecycle: ...
@@ -154,7 +166,13 @@ class _Module(Protocol):
 def _is_module(value: ModuleType) -> TypeGuard[_Module]:
     return all(
         hasattr(value, name)
-        for name in ("Lifecycle", "LifecycleError", "Paths", "BrokerStatus")
+        for name in (
+            "Lifecycle",
+            "LifecycleError",
+            "Paths",
+            "BrokerStatus",
+            "parse_prepared_activation",
+        )
     )
 
 
@@ -179,6 +197,8 @@ class _Backend:
     verity: str = "2" * 64
     boot: str = "4" * 64
     root_policy_generation: int = 1
+    prepared_authority_sha: str = "7" * 64
+    prepare_output: str | None = None
     context_ok: bool = True
     runtime_absent: bool = True
     services_active: bool = True
@@ -267,6 +287,14 @@ class _Backend:
         if self.fail is not None and self.fail in " ".join(command):
             raise self.module.LifecycleError(f"failed: {self.fail}")
         if command[0].endswith("policy-image-preparer"):
+            if command[1] == "prepare":
+                if self.prepare_output is not None:
+                    return self.prepare_output
+                return (
+                    f"prepared profile_id={self.profile} profile_epoch={self.epoch[:-1].decode()} "
+                    f"active_instance_generation={self.epoch[:-1].decode()} "
+                    f"authority_instance_sha256={self.prepared_authority_sha}\n"
+                )
             if command[1] in {"activate", "status"}:
                 return f"profile=active profile_id={self.profile}\n"
             if command[1] == "maintenance":
@@ -365,6 +393,143 @@ def _lifecycle(module: _Module, backend: _Backend) -> _Lifecycle:
     return module.Lifecycle(backend, module.Paths())
 
 
+def test_prepared_activation_parser_requires_the_exact_native_receipt() -> None:
+    """A partial receipt must not select a prepared authority for publication."""
+    module = _module()
+    prepared = module.parse_prepared_activation(
+        "prepared "
+        + "profile_id="
+        + "3" * 128
+        + " profile_epoch=2 active_instance_generation=2 "
+        + "authority_instance_sha256="
+        + "7" * 64
+        + "\n"
+    )
+    assert prepared.profile_id == "3" * 128
+    assert prepared.profile_epoch == 2
+    assert prepared.active_instance_generation == 2
+    assert prepared.authority_instance_sha256 == "7" * 64
+
+    with pytest.raises(module.LifecycleError, match="prepared activation"):
+        module.parse_prepared_activation(
+            "prepared profile_id="
+            + "3" * 128
+            + " profile_epoch=02 active_instance_generation=2 "
+            + "authority_instance_sha256="
+            + "7" * 64
+            + "\n"
+        )
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        "",
+        "prepared\n",
+        "prepared profile_id=" + "3" * 128 + " profile_epoch=2\n",
+        "prepared "
+        + "profile_id="
+        + "3" * 128
+        + " active_instance_generation=2 profile_epoch=2 "
+        + "authority_instance_sha256="
+        + "7" * 64
+        + "\n",
+        "prepared "
+        + "profile_id="
+        + "3" * 128
+        + " profile_epoch=2 active_instance_generation=2 "
+        + "authority_instance_sha256="
+        + "7" * 64
+        + " extra=1\n",
+        "prepared "
+        + "profile_id="
+        + "3" * 128
+        + " profile_epoch=2 profile_epoch=2 "
+        + "authority_instance_sha256="
+        + "7" * 64
+        + "\n",
+        "prepared "
+        + "profile_id="
+        + "3" * 128
+        + " profile_epoch=2 active_instance_generation=3 "
+        + "authority_instance_sha256="
+        + "7" * 64
+        + "\n",
+        "prepared "
+        + "profile_id="
+        + "3" * 128
+        + " profile_epoch=2 active_instance_generation=2 "
+        + "authority_instance_sha256="
+        + "7" * 64
+        + "\n"
+        + "x" * 4_097,
+    ],
+)
+def test_prepared_activation_parser_refuses_noncanonical_receipts(receipt: str) -> None:
+    module = _module()
+    with pytest.raises(module.LifecycleError, match="prepared activation"):
+        module.parse_prepared_activation(receipt)
+
+
+def test_initial_activation_prepares_before_it_starts_closed_services() -> None:
+    """A legacy active preparer could expose authority before the pending transaction exists."""
+    module = _module()
+    backend = _Backend(module, broker=module.BrokerStatus(True, True, 0))
+
+    _lifecycle(module, backend).initial_activate()
+
+    prepare = backend.events.index(
+        "run:/usr/libexec/omarchy-privilege/policy-image-preparer prepare "
+        "/var/lib/omarchy-privilege/policy/profile.squashfs "
+        "/var/lib/omarchy-privilege/policy/policy.enrollment "
+        "/var/lib/omarchy-privilege/policy/policy.review"
+    )
+    broker = backend.events.index("start:omarchy-privilege-broker.service")
+    pending = backend.events.index("activation-transaction-begin")
+    enabled = backend.events.index("write-enabled")
+    handoff = backend.events.index("admission-handoff")
+    assert prepare < broker < pending < enabled < handoff
+    assert not any("policy-image-preparer activate" in event for event in backend.events)
+
+
+def test_reactivate_refuses_unequal_epoch_and_root_policy_generation() -> None:
+    """The parser can retain fields separately, but production cannot publish 2/41."""
+    module = _module()
+    backend = _Backend(
+        module,
+        runtime_absent=False,
+        epoch=b"2\n",
+        root_policy_generation=41,
+        broker=module.BrokerStatus(True, True, 0),
+    )
+
+    with pytest.raises(module.LifecycleError, match="root policy"):
+        _lifecycle(module, backend).reactivate()
+
+    assert "write-enabled" not in backend.events
+    assert "admission-handoff" not in backend.events
+    assert not any("policy-image-preparer prepare" in event for event in backend.events)
+
+
+def test_reactivate_refuses_a_prepared_receipt_that_does_not_match_the_witness() -> None:
+    """A receipt from another prepared authority cannot reach pending or publication."""
+    module = _module()
+    backend = _Backend(
+        module,
+        runtime_absent=False,
+        epoch=b"2\n",
+        root_policy_generation=2,
+        prepared_authority_sha="8" * 64,
+        broker=module.BrokerStatus(True, True, 0),
+    )
+
+    with pytest.raises(module.LifecycleError, match="prepared activation"):
+        _lifecycle(module, backend).reactivate()
+
+    assert "activation-transaction-begin" not in backend.events
+    assert "write-enabled" not in backend.events
+
+
 def test_initial_activation_refuses_outside_pid_one_mount_and_cgroup_namespaces() -> (
     None
 ):
@@ -385,16 +550,16 @@ def test_initial_activation_orders_the_verified_profile_before_manual_services()
 
     _lifecycle(module, backend).initial_activate()
 
-    activate = next(
+    prepare = next(
         index
         for index, event in enumerate(backend.events)
         if event.startswith(
-            "run:/usr/libexec/omarchy-privilege/policy-image-preparer activate"
+            "run:/usr/libexec/omarchy-privilege/policy-image-preparer prepare"
         )
     )
     broker = backend.events.index("start:omarchy-privilege-broker.service")
     seat = backend.events.index("start:omarchy-privilege-seat.service")
-    assert activate < broker < seat
+    assert prepare < broker < seat
     assert backend.events.count("daemon-reload") == 1
     assert backend.events.count("enable:omarchy-privilege-boot-disable.service") == 1
     assert not any(
@@ -409,16 +574,16 @@ def test_initial_activation_prepares_the_scope_runtime_before_the_broker() -> No
 
     _lifecycle(module, backend).initial_activate()
 
-    activated = next(
+    prepared = next(
         index
         for index, event in enumerate(backend.events)
         if event.startswith(
-            "run:/usr/libexec/omarchy-privilege/policy-image-preparer activate"
+            "run:/usr/libexec/omarchy-privilege/policy-image-preparer prepare"
         )
     )
     runtime = backend.events.index("prepare-scope-runtime")
     broker = backend.events.index("start:omarchy-privilege-broker.service")
-    assert activated < runtime < broker
+    assert prepared < runtime < broker
 
 
 def test_initial_activation_refuses_a_current_profile_mismatch_before_commands() -> (
@@ -455,16 +620,16 @@ def test_initial_activation_quiesces_after_a_failing_native_activation_attempt()
     None
 ):
     module = _module()
-    backend = _Backend(module, fail="policy-image-preparer activate")
+    backend = _Backend(module, fail="policy-image-preparer prepare")
 
-    with pytest.raises(module.LifecycleError, match="policy-image-preparer activate"):
+    with pytest.raises(module.LifecycleError, match="policy-image-preparer prepare"):
         _lifecycle(module, backend).initial_activate()
 
     assert backend.events.index("write-maintenance") > next(
         index
         for index, event in enumerate(backend.events)
         if event.startswith(
-            "run:/usr/libexec/omarchy-privilege/policy-image-preparer activate"
+            "run:/usr/libexec/omarchy-privilege/policy-image-preparer prepare"
         )
     )
     assert "stop:omarchy-privilege-seat.service" in backend.events
@@ -667,7 +832,7 @@ def test_fresh_postboot_disable_leaves_the_local_router_without_a_broker(
     )
 
 
-def test_boot_cleanup_unit_starts_only_the_fixed_disable_command() -> None:
+def test_boot_guard_unit_starts_only_the_fixed_boot_guard_command() -> None:
     unit = (
         Path(__file__).resolve().parent.parent
         / "privilege/packaging/omarchy-privilege-boot-disable.service"
@@ -676,7 +841,7 @@ def test_boot_cleanup_unit_starts_only_the_fixed_disable_command() -> None:
     assert "ConditionPathExists=/etc/omarchy-privilege/installed\n" in unit
     assert "Wants=polkit.service\nAfter=polkit.service\n" in unit
     assert "Before=graphical.target\n" in unit
-    assert "ExecStart=/usr/libexec/omarchy-privilege/install-root.py disable\n" in unit
+    assert "ExecStart=/usr/libexec/omarchy-privilege/install-root.py boot-guard\n" in unit
     assert "WantedBy=multi-user.target\n" in unit
     assert "Private" not in unit
 
@@ -708,7 +873,7 @@ def test_reactivate_epoch_two_publishes_only_after_pending_transaction() -> None
         module,
         runtime_absent=False,
         epoch=b"2\n",
-        root_policy_generation=41,
+        root_policy_generation=2,
         broker=module.BrokerStatus(True, True, 0),
     )
 
@@ -730,6 +895,7 @@ def test_reactivate_with_a_committed_job_leaves_maintenance_without_replacement(
         module,
         runtime_absent=False,
         epoch=b"2\n",
+        root_policy_generation=2,
         broker=module.BrokerStatus(True, True, 1),
         quiescence=module.ReactivationQuiescence(
             replacement_ready=False,
@@ -751,6 +917,7 @@ def test_reactivate_reenters_maintenance_when_witness_does_not_match_profile() -
         module,
         runtime_absent=False,
         epoch=b"2\n",
+        root_policy_generation=2,
         broker=module.BrokerStatus(True, True, 0),
         witness_profile="8" * 128,
     )
@@ -769,6 +936,7 @@ def test_reactivate_settles_after_quiescer_failure() -> None:
         module,
         runtime_absent=False,
         epoch=b"2\n",
+        root_policy_generation=2,
         broker=module.BrokerStatus(True, True, 0),
         fail_quiesce=True,
     )
