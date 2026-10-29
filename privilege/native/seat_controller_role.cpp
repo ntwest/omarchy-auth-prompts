@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <expected>
 #include <limits>
-#include <memory>
 #include <optional>
 #include <utility>
 
@@ -265,19 +264,6 @@ auto decode_seat_controller_role_grant(const ByteView record) -> Result<SeatCont
     };
     return valid(grant) ? Result<SeatControllerRoleGrant>{std::move(grant)}
                         : Result<SeatControllerRoleGrant>{std::unexpected{Error::invalid_input}};
-}
-
-auto SeatControllerRole::create(SeatControllerRoleGrant grant,
-                                const SeatControllerRoleAdmissionGate &gate)
-    -> Result<std::unique_ptr<SeatControllerRole>> {
-    if (!valid(grant)) {
-        return std::unexpected{Error::invalid_input};
-    }
-    const auto authorized = gate.authorize(grant);
-    if (!authorized) {
-        return std::unexpected{authorized.error()};
-    }
-    return std::make_unique<SeatControllerRole>(std::move(grant), ConstructionToken{});
 }
 
 } // namespace omarchy::privilege

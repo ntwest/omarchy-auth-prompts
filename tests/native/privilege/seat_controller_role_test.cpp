@@ -1,10 +1,11 @@
 #include "seat_controller_role.hpp"
+#include "seat_controller_role_vectors.hpp"
 #include "types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <expected>
 #include <iostream>
 #include <optional>
 #include <string_view>
@@ -12,14 +13,6 @@
 namespace privilege = omarchy::privilege;
 
 namespace {
-
-class RefusingGate final : public privilege::SeatControllerRoleAdmissionGate {
-  public:
-    [[nodiscard]] auto authorize(const privilege::SeatControllerRoleGrant &) const
-        -> privilege::Result<void> override {
-        return std::unexpected{privilege::Error::denied};
-    }
-};
 
 [[nodiscard]] auto check(const bool condition, const std::string_view name) -> bool {
     if (!condition) {
@@ -82,54 +75,26 @@ canonical_subpurpose_round_trip(const privilege::SeatControllerRoleSubpurpose su
                                 const privilege::Bytes &literal) -> bool {
     const auto value = grant(subpurpose);
     const auto encoded = privilege::encode_seat_controller_role_grant(value);
-    const auto decoded = encoded.has_value()
-                             ? privilege::decode_seat_controller_role_grant(*encoded)
-                             : privilege::Result<privilege::SeatControllerRoleGrant>{
-                                   std::unexpected{privilege::Error::invalid_input}};
-    const auto reencoded =
-        decoded.has_value()
-            ? privilege::encode_seat_controller_role_grant(*decoded)
-            : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::invalid_input}};
-    return check(encoded.has_value(), "SRC encodes") &&
-           check(encoded.has_value() && *encoded == literal, "SRC literal encodes") &&
-           check(privilege::decode_seat_controller_role_grant(literal).has_value(),
-                 "SRC literal decodes") &&
-           check(decoded.has_value(), "SRC decodes") &&
-           check(decoded.has_value() && decoded->subpurpose == subpurpose,
-                 "SRC preserves subpurpose") &&
-           check(decoded.has_value() && decoded->ticket.has_value() == value.ticket.has_value(),
+    if (!check(encoded.has_value(), "SRC encodes") ||
+        !check(encoded.has_value() && *encoded == literal, "SRC literal encodes")) {
+        return false;
+    }
+    const auto decoded = privilege::decode_seat_controller_role_grant(literal);
+    if (!check(decoded.has_value(), "SRC literal decodes")) {
+        return false;
+    }
+    const auto reencoded = privilege::encode_seat_controller_role_grant(*decoded);
+    return check(decoded->subpurpose == subpurpose, "SRC preserves subpurpose") &&
+           check(decoded->ticket.has_value() == value.ticket.has_value(),
                  "SRC preserves ticket condition") &&
-           check(reencoded.has_value() && encoded.has_value() && *encoded == *reencoded,
-                 "SRC canonically re-encodes");
+           check(reencoded.has_value() && *encoded == *reencoded, "SRC canonically re-encodes");
 }
 
 [[nodiscard]] auto canonical_round_trip() -> bool {
-    const auto requester_literal =
-        hex_bytes("53524301bc010102030405060708090a0b0c0d0e0f1000036b65790000000000000007"
-                  "000000017300000001720000000174000003e80000002a0000000000000063404142434445464748"
-                  "494a4b4c4d4e4f"
-                  "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071727374757677"
-                  "78797a7b7c7d7e7f"
-                  "808182838485868788898a8b8c8d8e8fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7"
-                  "b8b9babbbcbdbebf01"
-                  "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf");
-    const auto target_literal =
-        hex_bytes("53524301bc020102030405060708090a0b0c0d0e0f1000036b65790000000000000007"
-                  "000000017300000001720000000174000003e80000002a0000000000000063404142434445464748"
-                  "494a4b4c4d4e4f"
-                  "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071727374757677"
-                  "78797a7b7c7d7e7f"
-                  "808182838485868788898a8b8c8d8e8fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7"
-                  "b8b9babbbcbdbebf00");
-    const auto output_literal =
-        hex_bytes("53524301bc030102030405060708090a0b0c0d0e0f1000036b65790000000000000007"
-                  "000000017300000001720000000174000003e80000002a0000000000000063404142434445464748"
-                  "494a4b4c4d4e4f"
-                  "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071727374757677"
-                  "78797a7b7c7d7e7f"
-                  "808182838485868788898a8b8c8d8e8fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7"
-                  "b8b9babbbcbdbebf01"
-                  "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf");
+    namespace vectors = privilege::seat_controller_role_vectors;
+    const auto requester_literal = hex_bytes(vectors::requester_proof_hex);
+    const auto target_literal = hex_bytes(vectors::target_output_attach_hex);
+    const auto output_literal = hex_bytes(vectors::requester_output_attach_hex);
     return canonical_subpurpose_round_trip(privilege::SeatControllerRoleSubpurpose::requester_proof,
                                            requester_literal) &&
            canonical_subpurpose_round_trip(
@@ -138,87 +103,55 @@ canonical_subpurpose_round_trip(const privilege::SeatControllerRoleSubpurpose su
                privilege::SeatControllerRoleSubpurpose::requester_output_attach, output_literal);
 }
 
-[[nodiscard]] auto rejection_vectors() -> bool {
-    auto requester = privilege::encode_seat_controller_role_grant(
-        grant(privilege::SeatControllerRoleSubpurpose::requester_proof));
-    auto target = privilege::encode_seat_controller_role_grant(
-        grant(privilege::SeatControllerRoleSubpurpose::target_output_attach));
-    if (!requester || !target) {
-        return false;
+[[nodiscard]] auto shared_source(const std::string_view source) -> std::string_view {
+    namespace vectors = privilege::seat_controller_role_vectors;
+    if (source == "requester_proof") {
+        return vectors::requester_proof_hex;
     }
-    privilege::Bytes requester_record{*requester};
-    const privilege::Bytes &target_record{*target};
-    if (requester_record.size() < 179U || target_record.size() < 179U) {
-        return false;
+    if (source == "target_output_attach") {
+        return vectors::target_output_attach_hex;
     }
-    auto wrong_purpose = requester_record;
-    wrong_purpose[4] = std::byte{0xBB};
-    auto wrong_subpurpose = requester_record;
-    wrong_subpurpose[5] = std::byte{4};
-    auto ticket_missing = requester_record;
-    ticket_missing.resize(ticket_missing.size() - 33U);
-    ticket_missing.push_back(std::byte{});
-    auto ticket_present = target_record;
-    ticket_present[ticket_present.size() - 1U] = std::byte{1};
-    const auto appended_ticket = filled<32U>(1U);
-    ticket_present.insert(ticket_present.end(), appended_ticket.begin(), appended_ticket.end());
-    auto zero_route = requester_record;
-    for (std::size_t index{6U}; index < 22U; ++index) {
-        zero_route[index] = std::byte{};
+    if (source == "requester_output_attach") {
+        return vectors::requester_output_attach_hex;
     }
-    auto zero_uid = requester_record;
-    for (std::size_t index{50U}; index < 54U; ++index) {
-        zero_uid[index] = std::byte{};
-    }
-    auto zero_nonce = requester_record;
-    for (std::size_t index{98U}; index < 130U; ++index) {
-        zero_nonce[index] = std::byte{};
-    }
-    auto zero_digest = requester_record;
-    for (std::size_t index{146U}; index < 178U; ++index) {
-        zero_digest[index] = std::byte{};
-    }
-    auto oversized_pin = requester_record;
-    oversized_pin[35U] = std::byte{};
-    oversized_pin[36U] = std::byte{};
-    oversized_pin[37U] = std::byte{2};
-    oversized_pin[38U] = std::byte{1};
-    auto trailing = requester_record;
-    trailing.push_back(std::byte{});
-    requester_record.pop_back();
-    return check(!privilege::decode_seat_controller_role_grant(wrong_purpose),
-                 "SRC rejects wrong purpose") &&
-           check(!privilege::decode_seat_controller_role_grant(wrong_subpurpose),
-                 "SRC rejects role") &&
-           check(!privilege::decode_seat_controller_role_grant(ticket_missing),
-                 "SRC rejects missing ticket") &&
-           check(!privilege::decode_seat_controller_role_grant(ticket_present),
-                 "SRC rejects forbidden ticket") &&
-           check(!privilege::decode_seat_controller_role_grant(zero_route),
-                 "SRC rejects zero identifier") &&
-           check(!privilege::decode_seat_controller_role_grant(zero_uid),
-                 "SRC rejects wrong UID") &&
-           check(!privilege::decode_seat_controller_role_grant(zero_nonce),
-                 "SRC rejects zero nonce") &&
-           check(!privilege::decode_seat_controller_role_grant(zero_digest),
-                 "SRC rejects zero digest") &&
-           check(!privilege::decode_seat_controller_role_grant(oversized_pin),
-                 "SRC rejects field limit") &&
-           check(!privilege::decode_seat_controller_role_grant(trailing),
-                 "SRC rejects trailing bytes") &&
-           check(!privilege::decode_seat_controller_role_grant(requester_record),
-                 "SRC rejects truncation");
+    return {};
 }
 
-[[nodiscard]] auto role_remains_admission_gated() -> bool {
-    const RefusingGate gate;
-    const auto result = privilege::SeatControllerRole::create(
-        grant(privilege::SeatControllerRoleSubpurpose::requester_proof), gate);
-    return check(!result, "SRC role refuses without active authority and durable acknowledgement");
+[[nodiscard]] auto
+apply_negative_vector(const privilege::seat_controller_role_vectors::NegativeVector &negative)
+    -> std::optional<privilege::Bytes> {
+    auto record = hex_bytes(shared_source(negative.source));
+    const auto value = hex_bytes(negative.value_hex);
+    if (record.empty()) {
+        return std::nullopt;
+    }
+    if (negative.operation == "replace") {
+        if (negative.offset > record.size() || value.size() > record.size() - negative.offset) {
+            return std::nullopt;
+        }
+        std::ranges::copy(value, record.begin() + static_cast<std::ptrdiff_t>(negative.offset));
+        return record;
+    }
+    if (negative.operation == "append") {
+        record.insert(record.end(), value.begin(), value.end());
+        return record;
+    }
+    if (negative.operation == "truncate" && negative.offset <= record.size()) {
+        record.resize(record.size() - negative.offset);
+        return record;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] auto rejection_vectors() -> bool {
+    namespace vectors = privilege::seat_controller_role_vectors;
+    return std::ranges::all_of(vectors::negative_vectors, [](const auto &negative) {
+        const auto record = apply_negative_vector(negative);
+        return check(record.has_value() && !privilege::decode_seat_controller_role_grant(*record),
+                     negative.name);
+    });
 }
 
 } // namespace
 
-int main() {
-    return canonical_round_trip() && rejection_vectors() && role_remains_admission_gated() ? 0 : 1;
-}
+int main() { return canonical_round_trip() && rejection_vectors() ? 0 : 1; }

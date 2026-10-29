@@ -60,6 +60,26 @@
       "requester_queue_ticket:32-nonzero-bytes only when ticket_presence is 1"
     ],
     "ticket_rule": "subpurposes 1 and 3 require ticket_presence=1; subpurpose 2 requires ticket_presence=0",
+    "vectors": {
+      "requester_proof": "53524301bc010102030405060708090a0b0c0d0e0f1000036b65790000000000000007000000017300000001720000000174000003e80000002a0000000000000063404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf01c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+      "target_output_attach": "53524301bc020102030405060708090a0b0c0d0e0f1000036b65790000000000000007000000017300000001720000000174000003e80000002a0000000000000063404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf00",
+      "requester_output_attach": "53524301bc030102030405060708090a0b0c0d0e0f1000036b65790000000000000007000000017300000001720000000174000003e80000002a0000000000000063404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf01c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf"
+    },
+    "negative_vectors": [
+      {"name": "wrong_purpose", "source": "requester_proof", "operation": "replace", "offset": 4, "value_hex": "bb"},
+      {"name": "wrong_subpurpose", "source": "requester_proof", "operation": "replace", "offset": 5, "value_hex": "04"},
+      {"name": "missing_ticket", "source": "target_output_attach", "operation": "replace", "offset": 5, "value_hex": "01"},
+      {"name": "forbidden_ticket", "source": "requester_proof", "operation": "replace", "offset": 5, "value_hex": "02"},
+      {"name": "invalid_ticket_tag", "source": "requester_proof", "operation": "replace", "offset": 178, "value_hex": "02"},
+      {"name": "zero_route", "source": "requester_proof", "operation": "replace", "offset": 6, "value_hex": "00000000000000000000000000000000"},
+      {"name": "wrong_uid", "source": "requester_proof", "operation": "replace", "offset": 50, "value_hex": "00000000"},
+      {"name": "zero_nonce", "source": "requester_proof", "operation": "replace", "offset": 98, "value_hex": "0000000000000000000000000000000000000000000000000000000000000000"},
+      {"name": "zero_request", "source": "requester_proof", "operation": "replace", "offset": 130, "value_hex": "00000000000000000000000000000000"},
+      {"name": "zero_digest", "source": "requester_proof", "operation": "replace", "offset": 146, "value_hex": "0000000000000000000000000000000000000000000000000000000000000000"},
+      {"name": "oversized_pin", "source": "requester_proof", "operation": "replace", "offset": 35, "value_hex": "00000201"},
+      {"name": "trailing", "source": "requester_proof", "operation": "append", "offset": 0, "value_hex": "00"},
+      {"name": "truncation", "source": "requester_proof", "operation": "truncate", "offset": 1, "value_hex": ""}
+    ],
     "excludes": "live role creation, capabilities, output descriptors, target nonce, expiry, remote pidfd, and hardware state"
   },
   "fields": [

@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <expected>
 #include <limits>
-#include <memory>
 #include <utility>
 
 namespace omarchy::privilege {
@@ -21,7 +20,7 @@ constexpr UserId controller_uid{1'000U};
 
 template <std::size_t Size>
 [[nodiscard]] auto nonzero(const std::array<std::byte, Size> &value) noexcept -> bool {
-    return std::ranges::any_of(value, [](const std::byte value) { return value != std::byte{}; });
+    return std::ranges::any_of(value, [](const std::byte byte) { return byte != std::byte{}; });
 }
 
 class Writer final {
@@ -223,19 +222,6 @@ auto decode_seat_inbox_controller_claim(const ByteView record) -> Result<SeatInb
     };
     return valid(claim) ? Result<SeatInboxControllerClaim>{std::move(claim)}
                         : Result<SeatInboxControllerClaim>{std::unexpected{Error::invalid_input}};
-}
-
-auto SeatInboxControllerRole::create(SeatInboxControllerClaim claim,
-                                     const SeatInboxControllerAdmissionGate &gate)
-    -> Result<std::unique_ptr<SeatInboxControllerRole>> {
-    if (!valid(claim)) {
-        return std::unexpected{Error::invalid_input};
-    }
-    const auto authorized = gate.authorize(claim);
-    if (!authorized.has_value()) {
-        return std::unexpected{authorized.error()};
-    }
-    return std::make_unique<SeatInboxControllerRole>(std::move(claim), ConstructionToken{});
 }
 
 } // namespace omarchy::privilege

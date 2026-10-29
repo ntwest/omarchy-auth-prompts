@@ -4,9 +4,7 @@
 
 #include <array>
 #include <cstdint>
-#include <memory>
 #include <optional>
-#include <utility>
 
 namespace omarchy::privilege {
 
@@ -42,38 +40,5 @@ struct SeatControllerRoleGrant final {
     -> Result<Bytes>;
 [[nodiscard]] auto decode_seat_controller_role_grant(ByteView record)
     -> Result<SeatControllerRoleGrant>;
-
-// A valid RootPolicy or a selected-seat label is not enough. A later integration must prove both
-// active authority and the exact durable activation acknowledgement before it creates this role.
-class SeatControllerRoleAdmissionGate {
-  public:
-    virtual ~SeatControllerRoleAdmissionGate() = default;
-    [[nodiscard]] virtual auto authorize(const SeatControllerRoleGrant &grant) const
-        -> Result<void> = 0;
-};
-
-// This shell cannot sign, mint, or extend a grant. Production construction remains impossible
-// until the authority and durable-ack integration supplies the admission gate.
-class SeatControllerRole final {
-  private:
-    class ConstructionToken final {
-      private:
-        friend class SeatControllerRole;
-        ConstructionToken() = default;
-    };
-
-  public:
-    [[nodiscard]] static auto create(SeatControllerRoleGrant grant,
-                                     const SeatControllerRoleAdmissionGate &gate)
-        -> Result<std::unique_ptr<SeatControllerRole>>;
-
-    SeatControllerRole(SeatControllerRoleGrant grant, ConstructionToken) noexcept
-        : grant_{std::move(grant)} {}
-
-    [[nodiscard]] auto grant() const noexcept -> const SeatControllerRoleGrant & { return grant_; }
-
-  private:
-    SeatControllerRoleGrant grant_;
-};
 
 } // namespace omarchy::privilege

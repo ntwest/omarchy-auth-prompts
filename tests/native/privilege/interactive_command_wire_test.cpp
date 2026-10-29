@@ -16,14 +16,6 @@
 namespace privilege = omarchy::privilege;
 
 namespace {
-class RefusingGate final : public privilege::SeatInboxControllerAdmissionGate {
-  public:
-    [[nodiscard]] auto authorize(const privilege::SeatInboxControllerClaim &) const
-        -> privilege::Result<void> override {
-        return std::unexpected{privilege::Error::denied};
-    }
-};
-
 [[nodiscard]] auto
 terminal_matches(const privilege::Result<privilege::QueryQueuedInteractiveCommandReply> &reply,
                  const privilege::QueuedCommandStatus status,
@@ -574,15 +566,12 @@ template <std::size_t Size>
                                    std::unexpected{privilege::Error::invalid_input}};
     privilege::Bytes trailing = encoded.value_or(privilege::Bytes{});
     trailing.push_back(std::byte{});
-    const RefusingGate gate;
-    const auto role = privilege::SeatInboxControllerRole::create(claim, gate);
     return check(encoded.has_value(), "SIC encodes") && check(decoded.has_value(), "SIC decodes") &&
            check(decoded->relay_nonce.value == claim.relay_nonce.value,
                  "SIC binds root relay nonce") &&
            check(decoded->controller.uid == 1'000U, "SIC fixes controller UID") &&
            check(!privilege::decode_seat_inbox_controller_claim(trailing),
-                 "SIC rejects trailing data") &&
-           check(!role, "SIC role requires verified authority and activation gate");
+                 "SIC rejects trailing data");
 }
 } // namespace
 

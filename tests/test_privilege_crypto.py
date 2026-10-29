@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from typing import cast
 
 import pytest
 from privilege_protocol import (
@@ -115,44 +116,77 @@ def _seat_inbox_controller_record(
     )
 
 
-def _seat_controller_role_record(
-    *,
-    subpurpose: int = 1,
-    ticket_tag: int | None = None,
-    controller_uid: int = 1_000,
-    route_id: bytes = b"R" * 16,
-    grant_nonce: bytes = b"N" * 32,
-    request_id: bytes = b"Q" * 16,
-    invocation_digest: bytes = b"D" * 32,
-) -> bytes:
-    def field(value: bytes) -> bytes:
-        return len(value).to_bytes(4, "big") + value
+def _json_object(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise AssertionError("protocol JSON value is not an object")
+    object_value = cast("dict[object, object]", value)
+    if not all(isinstance(key, str) for key in object_value):
+        raise AssertionError("protocol JSON object has a non-string key")
+    return {key: item for key, item in object_value.items() if isinstance(key, str)}
 
-    tag = (0 if subpurpose == 2 else 1) if ticket_tag is None else ticket_tag
-    record = (
-        b"SRC\x01\xbc"
-        + bytes((subpurpose,))
-        + route_id
-        + len(b"0407").to_bytes(2, "big")
-        + b"0407"
-        + (9).to_bytes(8, "big")
-        + field(b"seat-broker")
-        + field(b"requester-broker")
-        + field(b"target-broker")
-        + controller_uid.to_bytes(4, "big")
-        + (1001).to_bytes(4, "big")
-        + (2).to_bytes(8, "big")
-        + b"E" * 32
-        + grant_nonce
-        + request_id
-        + invocation_digest
-        + bytes((tag,))
+
+def _json_array(value: object) -> list[object]:
+    if not isinstance(value, list):
+        raise AssertionError("protocol JSON value is not an array")
+    return cast("list[object]", value)
+
+
+def _seat_controller_role_vectors() -> tuple[dict[str, bytes], dict[str, bytes]]:
+    document = _json_object(
+        json.loads(
+        (Path(__file__).parents[1] / "privilege" / "protocol-v2.json").read_text(
+            encoding="utf-8"
+        )
+        )
     )
-    return record if tag == 0 else record + b"T" * 32
+    if "seat_controller_role_record" not in document:
+        raise AssertionError("SRC shared vectors are absent")
+    role_record = _json_object(document["seat_controller_role_record"])
+    if "vectors" not in role_record or "negative_vectors" not in role_record:
+        raise AssertionError("SRC shared vectors are absent")
+    raw_vectors = _json_object(role_record["vectors"])
+    raw_negative_vectors = _json_array(role_record["negative_vectors"])
+    vectors: dict[str, bytes] = {}
+    for name, value in raw_vectors.items():
+        if not isinstance(value, str):
+            raise AssertionError("SRC canonical vector is malformed")
+        vectors[name] = bytes.fromhex(value)
+    negatives: dict[str, bytes] = {}
+    for item in raw_negative_vectors:
+        negative = _json_object(item)
+        name = negative.get("name")
+        source = negative.get("source")
+        operation = negative.get("operation")
+        offset = negative.get("offset")
+        value_hex = negative.get("value_hex")
+        if (
+            not isinstance(name, str)
+            or not isinstance(source, str)
+            or not isinstance(operation, str)
+            or not isinstance(offset, int)
+            or not isinstance(value_hex, str)
+            or source not in vectors
+        ):
+            raise AssertionError("SRC negative vector fields are malformed")
+        record = bytearray(vectors[source])
+        value = bytes.fromhex(value_hex)
+        if operation == "replace":
+            if offset < 0 or offset + len(value) > len(record):
+                raise AssertionError("SRC replacement vector exceeds its source")
+            record[offset : offset + len(value)] = value
+        elif operation == "append":
+            record.extend(value)
+        elif operation == "truncate" and 0 <= offset <= len(record):
+            del record[len(record) - offset :]
+        else:
+            raise AssertionError("SRC negative vector operation is malformed")
+        negatives[name] = bytes(record)
+    return vectors, negatives
 
 
 def test_seat_output_role_has_its_own_broker_signature_domain(tmp_path: Path) -> None:
     proof = _require_crypto_proof()
+    vectors, negatives = _seat_controller_role_vectors()
     key = tmp_path / "seat-output-broker"
     generated = subprocess.run(
         ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
@@ -182,30 +216,16 @@ def test_seat_output_role_has_its_own_broker_signature_domain(tmp_path: Path) ->
             for item in (public_key, value, signature)
         )
 
-    for subpurpose in (1, 2, 3):
-        record = _seat_controller_role_record(subpurpose=subpurpose)
+    for record in vectors.values():
         signed = subprocess.run(signer, input=record, capture_output=True, check=False)
         assert signed.returncode == 0, signed.stderr.decode(errors="replace")
         accepted = subprocess.run(
             verifier, input=request(record, signed.stdout), capture_output=True, check=False
         )
         assert accepted.returncode == 0, accepted.stderr.decode(errors="replace")
-    for malformed in (
-        _seat_controller_role_record()[:-1],
-        _seat_controller_role_record() + b"x",
-        b"SRC\x01\xbb" + _seat_controller_role_record()[5:],
-        _seat_controller_role_record(subpurpose=4),
-        _seat_controller_role_record(subpurpose=1, ticket_tag=0),
-        _seat_controller_role_record(subpurpose=2, ticket_tag=1),
-        _seat_controller_role_record(subpurpose=3, ticket_tag=2),
-        _seat_controller_role_record(controller_uid=999),
-        _seat_controller_role_record(route_id=bytes(16)),
-        _seat_controller_role_record(grant_nonce=bytes(32)),
-        _seat_controller_role_record(request_id=bytes(16)),
-        _seat_controller_role_record(invocation_digest=bytes(32)),
-    ):
+    for malformed in negatives.values():
         assert subprocess.run(signer, input=malformed, capture_output=True, check=False).returncode != 0
-    record = _seat_controller_role_record()
+    record = vectors["requester_proof"]
     signed = subprocess.run(signer, input=record, capture_output=True, check=False)
     assert signed.returncode == 0
     assert subprocess.run(

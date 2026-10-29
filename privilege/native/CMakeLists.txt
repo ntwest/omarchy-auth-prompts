@@ -693,6 +693,49 @@ target_include_directories(omarchy_privilege_seat_controller_role PUBLIC "${CMAK
 target_compile_features(omarchy_privilege_seat_controller_role PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_seat_controller_role PROPERTIES CXX_EXTENSIONS OFF)
 
+set(seat_controller_role_source_dir "${CMAKE_CURRENT_SOURCE_DIR}")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_controller_role_false_gate.cpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/seat_controller_role_false_gate.cpp"
+    @ONLY
+)
+try_compile(OMARCHY_SEAT_CONTROLLER_ROLE_FALSE_GATE_REJECTED
+    "${CMAKE_CURRENT_BINARY_DIR}/seat-controller-role-false-gate"
+    SOURCES
+        "${CMAKE_CURRENT_BINARY_DIR}/seat_controller_role_false_gate.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/seat_controller_role.cpp"
+    CMAKE_FLAGS
+        "-DCMAKE_CXX_STANDARD=23"
+        "-DCMAKE_CXX_STANDARD_REQUIRED=ON"
+        "-DCMAKE_CXX_EXTENSIONS=OFF"
+)
+if(OMARCHY_SEAT_CONTROLLER_ROLE_FALSE_GATE_REJECTED)
+    message(FATAL_ERROR "seat controller role must not be constructible from a caller-defined gate")
+endif()
+
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../protocol-v2.json" seat_controller_role_protocol_json)
+foreach(vector_name requester_proof target_output_attach requester_output_attach)
+    string(JSON src_${vector_name}_hex GET "${seat_controller_role_protocol_json}"
+           seat_controller_role_record vectors ${vector_name})
+endforeach()
+string(JSON negative_vector_count LENGTH "${seat_controller_role_protocol_json}"
+       seat_controller_role_record negative_vectors)
+set(negative_vector_definitions "")
+math(EXPR negative_vector_last "${negative_vector_count} - 1")
+foreach(negative_vector_index RANGE ${negative_vector_last})
+    foreach(negative_vector_field name source operation offset value_hex)
+        string(JSON negative_vector_${negative_vector_field} GET
+               "${seat_controller_role_protocol_json}" seat_controller_role_record negative_vectors
+               ${negative_vector_index} ${negative_vector_field})
+    endforeach()
+    string(APPEND negative_vector_definitions
+        "    NegativeVector{\"${negative_vector_name}\", \"${negative_vector_source}\", \"${negative_vector_operation}\", ${negative_vector_offset}U, \"${negative_vector_value_hex}\"},\n")
+endforeach()
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/seat_controller_role_vectors.hpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/seat_controller_role_vectors.hpp"
+)
+
 add_library(omarchy_privilege_interactive_command_wire
     "${CMAKE_CURRENT_SOURCE_DIR}/interactive_command_wire.cpp"
 )
@@ -1302,6 +1345,7 @@ add_executable(privilege_seat_controller_role_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_controller_role_test.cpp"
 )
 target_link_libraries(privilege_seat_controller_role_test PRIVATE omarchy::privilege_seat_controller_role)
+target_include_directories(privilege_seat_controller_role_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 set_target_properties(privilege_seat_controller_role_test PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(privilege_queued_command_test
