@@ -6,6 +6,7 @@
 #include "origin_preflight.hpp"
 #include "policy_image.hpp"
 #include "protocol.hpp"
+#include "queued_command.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
@@ -40,6 +41,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
@@ -1957,6 +1959,20 @@ namespace {
            lease.owner.uid == peer.process().uid &&
            route_enrollment_allows(enrollment, peer.process().uid, lease.route.selected_key);
 }
+
+[[nodiscard]] auto same_process_identity(const ProcessIdentity &left,
+                                         const ProcessIdentity &right) noexcept -> bool {
+    return left.uid == right.uid && left.pid == right.pid &&
+           left.start_identity == right.start_identity;
+}
+
+[[nodiscard]] auto pidfd_is_live(const int pidfd) noexcept -> bool {
+    if (pidfd < 0) {
+        return false;
+    }
+    pollfd pending{.fd = pidfd, .events = POLLIN, .revents = 0};
+    return ::poll(&pending, 1U, 0) == 0;
+}
 } // namespace
 
 struct Broker::OriginPreflightRuntime final {
@@ -1998,6 +2014,11 @@ auto Broker::discard_expired(const std::chrono::steady_clock::time_point now) ->
     std::erase_if(leases_, [now](const auto &entry) {
         return entry.second.deadline <= now &&
                (!entry.second.scope.has_value() || entry.second.scope->state == ScopeState::closed);
+    });
+    std::erase_if(interactive_controllers_, [this](const auto &entry) {
+        const auto lease = leases_.find(entry.second.route_id.value);
+        return lease == leases_.end() || !lease->second.scope.has_value() ||
+               lease->second.scope->request_id.value != entry.second.scope_id.value;
     });
     std::erase_if(queued_commands_,
                   [now](const auto &entry) { return entry.second.deadline <= now; });
@@ -2498,10 +2519,15 @@ auto Broker::launch_interactive_internal(KernelPeer &peer, const RouteId &route_
     -> Result<PendingInteractiveScopeLaunch> {
     const std::size_t expected_descriptors =
         request.topology == InteractiveStdioTopology::pty ? 1U : 3U;
-    if (peer.transferred_descriptor_count() != expected_descriptors ||
+    if (peer.transferred_descriptor_count() != expected_descriptors || peer.pidfd() < 0 ||
         !local_peer_is_admitted(peer)) {
         return std::unexpected{Error::denied};
     }
+    const int controller_pidfd = ::fcntl(peer.pidfd(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (controller_pidfd < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    ReceivedFd retained_controller_pidfd{controller_pidfd};
     const auto snapshot = RootInteractivePolicyWitness::current();
     const auto account = interactive_account();
     const auto instance = current_interactive_broker_instance();
@@ -2548,6 +2574,19 @@ auto Broker::launch_interactive_internal(KernelPeer &peer, const RouteId &route_
         return std::unexpected{pending.error()};
     }
     found->second.scope = pending->scope();
+    const auto [unused, inserted] = interactive_controllers_.emplace(
+        pending->scope().request_id.value, InteractiveControllerBinding{
+                                               .route_id = route_id,
+                                               .scope_id = pending->scope().request_id,
+                                               .peer = peer.process(),
+                                               .peer_pidfd = std::move(retained_controller_pidfd),
+                                           });
+    (void)unused;
+    if (!inserted) {
+        const auto cancelled = pending->cancel();
+        found->second.scope.reset();
+        return std::unexpected{cancelled.has_value() ? Error::denied : cancelled.error()};
+    }
     return pending;
 }
 
@@ -2629,6 +2668,60 @@ auto Broker::enqueue_interactive_command_internal(KernelPeer &peer, const RouteI
     };
 }
 
+auto Broker::read_queued_interactive_command_internal(KernelPeer &peer, const RouteId &route_id)
+    -> Result<QueuedInteractiveCommandDispatch> {
+    if (::geteuid() != 0 || peer.pidfd() < 0 || peer.transferred_descriptor_count() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current = std::chrono::steady_clock::now();
+    std::scoped_lock const guard{mutex_};
+    discard_expired(current);
+    const auto lease = leases_.find(route_id.value);
+    const auto *const enrollment = policy_.find_route(route_id);
+    if (lease == leases_.end() || lease->second.deadline <= current || enrollment == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    const std::optional<Scope> &leased_scope = lease->second.scope;
+    if (!leased_scope.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const Scope &scope = *leased_scope;
+    const auto controller = interactive_controllers_.find(scope.request_id.value);
+    if (scope.state != ScopeState::active || scope.route_id.value != route_id.value ||
+        controller == interactive_controllers_.end() ||
+        controller->second.route_id.value != route_id.value ||
+        controller->second.scope_id.value != scope.request_id.value ||
+        !same_process_identity(controller->second.peer, peer.process()) ||
+        !pidfd_is_live(controller->second.peer_pidfd.get())) {
+        return std::unexpected{Error::denied};
+    }
+    const auto queued =
+        std::ranges::find_if(queued_commands_, [&route_id, &scope, current](const auto &entry) {
+            return entry.second.scope.route_id.value == route_id.value &&
+                   entry.second.scope.request_id.value == scope.request_id.value &&
+                   entry.second.deadline > current;
+        });
+    if (queued == queued_commands_.end()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(queued->second.deadline - current);
+    if (remaining <= std::chrono::nanoseconds::zero()) {
+        return std::unexpected{Error::denied};
+    }
+    return QueuedInteractiveCommandDispatch{
+        .request_id = {.value = queued->first},
+        .ticket = queued->second.ticket,
+        .route_id = route_id,
+        .canonical_invocation = queued->second.canonical_invocation,
+        .invocation_digest = queued->second.invocation_digest,
+        .target_broker = enrollment->target_broker,
+        .recipient_broker = enrollment->requester_broker,
+        .mode = queued->second.mode,
+        .remaining_lifetime = remaining,
+    };
+}
+
 auto Broker::retain_interactive_exit_internal(const Scope &scope, const int launcher_pidfd)
     -> Result<void> {
     std::scoped_lock const guard{mutex_};
@@ -2702,6 +2795,7 @@ auto Broker::revoke_interactive_internal(const RouteId &route_id, const RequestI
         return std::unexpected{closed.error()};
     }
     found->second.scope.reset();
+    interactive_controllers_.erase(scope_id.value);
     discard_queued_for_route(route_id);
     return {};
 }
@@ -2758,6 +2852,7 @@ auto Broker::enter_maintenance_internal() -> Result<void> {
         return std::unexpected{Error::denied};
     }
     queued_commands_.clear();
+    interactive_controllers_.clear();
     if (origin_preflight_ != nullptr) {
         for (auto active = origin_preflight_->active_routes.begin();
              active != origin_preflight_->active_routes.end();) {
@@ -2817,6 +2912,9 @@ auto Broker::close(KernelPeer &peer, const CloseRequest &request) -> Result<Resp
         }
     }
     RouteLease closed = std::move(found->second);
+    if (closed.scope.has_value()) {
+        interactive_controllers_.erase(closed.scope->request_id.value);
+    }
     discard_queued_for_route(request.route_id);
     leases_.erase(found);
     const auto reaped = reap_relay_capabilities();
@@ -2867,6 +2965,9 @@ auto Broker::close_internal(KernelPeer &peer, const CloseRequest &request,
         }
     }
     RouteLease closed = std::move(found->second);
+    if (closed.scope.has_value()) {
+        interactive_controllers_.erase(closed.scope->request_id.value);
+    }
     discard_queued_for_route(request.route_id);
     leases_.erase(found);
     const auto reaped = reap_relay_capabilities();

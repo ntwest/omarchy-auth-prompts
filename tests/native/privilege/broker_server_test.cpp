@@ -5,6 +5,7 @@
 #include "maintenance_wire.hpp"
 #include "policy_image.hpp"
 #include "protocol.hpp"
+#include "queued_command.hpp"
 #include "requester_proof_wire.hpp"
 #include "requester_status_proof_wire.hpp"
 #include "scope.hpp"
@@ -1670,6 +1671,34 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
            check((*server)->has_client(), "queue command refusal preserves the connection");
 }
 
+[[nodiscard]] auto queued_command_read_is_typed_refusal_without_route_runtime() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    const privilege::ReadQueuedInteractiveCommandRequest request{
+        .route_id = {.value = filled<16U>(0x51U)},
+    };
+    const auto packet = privilege::encode_read_queued_interactive_command_request(request);
+    const Descriptor client = connect_client(endpoint.path);
+    if (!check(directory.valid() && server.has_value() && packet.has_value() && client.get() >= 0,
+               "queued command read fixture creates") ||
+        !check((*server)->accept_client().has_value(), "queued command read client accepts") ||
+        !check(write_packet(client.get(), *packet), "queued command read sends PIRN") ||
+        !check((*server)->serve_request().has_value(),
+               "queued command read receives a typed refusal")) {
+        return false;
+    }
+    const auto response = privilege::decode_read_queued_interactive_command_reply(
+        read_response(client.get()), {.received_file_descriptors = 0U});
+    const auto *const refusal =
+        response.has_value() ? std::get_if<privilege::InteractiveCommandWireRefusal>(&*response)
+                             : nullptr;
+    return check(refusal != nullptr && refusal->error == privilege::Error::unsupported_operation,
+                 "unconfigured queued command read is a typed unsupported "
+                 "refusal") &&
+           check((*server)->has_client(), "queued command read refusal preserves the connection");
+}
+
 [[nodiscard]] auto origin_relay_is_typed_refusal_without_route_runtime() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -2571,6 +2600,7 @@ auto main() -> int {
         target_authentication_turn_is_typed_refusal_without_a_prepared_job() &&
         scoped_relay_is_typed_refusal_without_route_runtime() &&
         queue_command_is_typed_refusal_without_route_runtime() &&
+        queued_command_read_is_typed_refusal_without_route_runtime() &&
         origin_relay_is_typed_refusal_without_route_runtime() &&
         requester_proof_refuses_without_requester_runtime() &&
         requester_proof_rejects_malformed_and_descriptor_packets() &&

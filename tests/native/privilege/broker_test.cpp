@@ -2,6 +2,7 @@
 #include "launcher.hpp"
 #include "origin_preflight.hpp"
 #include "protocol.hpp"
+#include "queued_command.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
@@ -55,6 +56,64 @@ class BrokerTestAccess final {
     static auto remove_route_lease(Broker &broker, const RouteId &route_id) -> void {
         const std::scoped_lock guard{broker.mutex_};
         broker.leases_.erase(route_id.value);
+    }
+
+    static auto expire_route_lease(Broker &broker, const RouteId &route_id) -> void {
+        const std::scoped_lock guard{broker.mutex_};
+        const auto lease = broker.leases_.find(route_id.value);
+        if (lease != broker.leases_.end()) {
+            lease->second.deadline = std::chrono::steady_clock::now();
+        }
+    }
+
+    static auto
+    install_queued_read_fixture(Broker &broker, RouteLease lease, const KernelPeer &controller,
+                                const RequestId &queued_request, const QueueTicket &ticket,
+                                const InvocationDigest &digest, Bytes canonical_invocation)
+        -> Result<void> {
+        if (!lease.scope.has_value()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const int controller_pidfd =
+            ::fcntl(controller.pidfd(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (controller_pidfd < 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        const Scope scope = *lease.scope;
+        const std::scoped_lock guard{broker.mutex_};
+        const auto [controller_entry, controller_inserted] =
+            broker.interactive_controllers_.emplace(scope.request_id.value,
+                                                    Broker::InteractiveControllerBinding{
+                                                        .route_id = scope.route_id,
+                                                        .scope_id = scope.request_id,
+                                                        .peer = controller.process(),
+                                                        .peer_pidfd = ReceivedFd{controller_pidfd},
+                                                    });
+        (void)controller_entry;
+        if (!controller_inserted) {
+            return std::unexpected{Error::denied};
+        }
+        const auto [queued_entry, queued_inserted] = broker.queued_commands_.emplace(
+            queued_request.value,
+            Broker::QueuedInteractiveCommand{
+                .scope = scope,
+                .original_owner = {.uid = 1'000U, .pid = 9001, .start_identity = 7001U},
+                .original_cgroup = 12U,
+                .original_owner_pidfd = ReceivedFd{},
+                .ticket = ticket,
+                .invocation_digest = digest,
+                .canonical_invocation = std::move(canonical_invocation),
+                .mode = QueuedCommandMode::direct,
+                .writers = OutputWriterPair{ReceivedFd{}, ReceivedFd{}},
+                .deadline = lease.deadline,
+            });
+        (void)queued_entry;
+        if (!queued_inserted) {
+            broker.interactive_controllers_.erase(scope.request_id.value);
+            return std::unexpected{Error::denied};
+        }
+        broker.leases_.insert_or_assign(lease.route.id.value, std::move(lease));
+        return {};
     }
 };
 
@@ -417,7 +476,8 @@ extern "C" long wrapped_syscall(long number, ...) {
                      public_0407.has_value() &&
                      *public_0407 == synthetic_hardware_public_key(33U) &&
                      !unknown_public.has_value(),
-                 "selected key resolves only to its root-enrolled public wire blob");
+                 "selected key resolves only to its root-enrolled public wire "
+                 "blob");
 }
 
 [[nodiscard]] auto policy_refuses_invalid_enrollment() -> bool {
@@ -861,7 +921,8 @@ extern "C" long wrapped_syscall(long number, ...) {
         privilege::parse_root_policy_document(malformed_displayed_fingerprint);
     auto malformed_hardware_public_key = binary_identity_policy_text();
     const privilege::Bytes first_public_key =
-        bytes("AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd"
+        bytes("AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIAECAwQFBgcICQoLDA0ODx"
+              "AREhMUFRYXGBkaGxwd"
               "Hh8gAAAAB3NzaDpudHc=");
     const auto public_key_position =
         std::ranges::search(malformed_hardware_public_key, first_public_key);
@@ -871,7 +932,8 @@ extern "C" long wrapped_syscall(long number, ...) {
     const auto malformed_public_key =
         privilege::parse_root_policy_document(malformed_hardware_public_key);
     const privilege::Bytes second_public_key =
-        bytes("AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9"
+        bytes("AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICEiIyQlJicoKSorLC0uLz"
+              "AxMjM0NTY3ODk6Ozw9"
               "Pj9AAAAAB3NzaDpudHc=");
     auto mismatched_hardware_public_key = binary_identity_policy_text();
     const auto mismatch_position =
@@ -1477,7 +1539,8 @@ auto wait_for_child(const int child) -> void {
                      refused_cleanup.error() == privilege::Error::unavailable,
                  "controller cleanup failure refuses before lease removal") &&
            check(closed.has_value() && cleanup_called,
-                 "authenticated internal close runs controller cleanup then closes route");
+                 "authenticated internal close runs controller cleanup then "
+                 "closes route");
 }
 
 [[nodiscard]] auto broker_route_lifecycle_is_fail_closed() -> bool {
@@ -1785,8 +1848,9 @@ auto wait_for_child(const int child) -> void {
     const auto original_current =
         (*broker)->interactive_scope_is_current_internal(route, held_scope.request_id, launcher);
 
-    // Root closes the held scope before removing its lease. This fixture models that completed
-    // root-only teardown, then uses the ordinary broker open path for the replacement lease.
+    // Root closes the held scope before removing its lease. This fixture models
+    // that completed root-only teardown, then uses the ordinary broker open path
+    // for the replacement lease.
     privilege::BrokerTestAccess::remove_route_lease(**broker, route);
     const privilege::Request reopen{
         .operation = privilege::BrokerOperation::open,
@@ -1808,7 +1872,89 @@ auto wait_for_child(const int child) -> void {
                  "ordinary reopen records the replacement selected key") &&
            check(!current_after_reopen.has_value() &&
                      current_after_reopen.error() == privilege::Error::denied,
-                 "held interactive acknowledgement refuses the reopened route scope");
+                 "held interactive acknowledgement refuses the reopened route "
+                 "scope");
+}
+
+[[nodiscard]] auto queued_command_read_requires_the_saved_live_controller() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    auto controller = child_kernel_peer(1000U);
+    auto sibling = child_kernel_peer(1000U);
+    const privilege::RouteId route = route_id(std::byte{0x01});
+    const privilege::RouteEnrollment *const enrolled =
+        policy.has_value() ? policy->find_route(route) : nullptr;
+    if (!broker.has_value() || !controller.has_value() || !sibling.has_value() ||
+        enrolled == nullptr) {
+        return check(false, "queued command read fixture creates");
+    }
+    const privilege::Challenge challenge = challenge_for(*enrolled);
+    const auto canonical = privilege::encode_invocation_record(challenge.invocation);
+    const auto digest = privilege::invocation_digest(challenge.invocation);
+    privilege::InvocationDigest queued_digest;
+    if (digest.has_value() && digest->value.size() == queued_digest.value.size()) {
+        std::ranges::copy(digest->value, queued_digest.value.begin());
+    }
+    privilege::RequestId scope_id;
+    scope_id.value.front() = std::byte{0x51};
+    privilege::RequestId queued_request;
+    queued_request.value.front() = std::byte{0x52};
+    privilege::QueueTicket ticket;
+    ticket.value.front() = std::byte{0x53};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    const privilege::Scope scope{
+        .route_id = route,
+        .request_id = scope_id,
+        .launcher = controller->peer().process(),
+        .deadline =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()),
+    };
+    const auto installed =
+        canonical.has_value() && digest.has_value()
+            ? privilege::BrokerTestAccess::install_queued_read_fixture(
+                  **broker,
+                  {
+                      .route = enrolled->route,
+                      .owner = sibling->peer().process(),
+                      .deadline = deadline,
+                      .scope = scope,
+                  },
+                  controller->peer(), queued_request, ticket, queued_digest, *canonical)
+            : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const auto read =
+        installed.has_value()
+            ? (*broker)->read_queued_interactive_command_internal(controller->peer(), route)
+            : privilege::Result<privilege::QueuedInteractiveCommandDispatch>{
+                  std::unexpected{privilege::Error::denied}};
+    const auto sibling_read =
+        installed.has_value()
+            ? (*broker)->read_queued_interactive_command_internal(sibling->peer(), route)
+            : privilege::Result<privilege::QueuedInteractiveCommandDispatch>{
+                  std::unexpected{privilege::Error::denied}};
+    privilege::BrokerTestAccess::expire_route_lease(**broker, route);
+    const auto expired_read =
+        (*broker)->read_queued_interactive_command_internal(controller->peer(), route);
+    privilege::BrokerTestAccess::remove_route_lease(**broker, route);
+    const auto reopened_read =
+        (*broker)->read_queued_interactive_command_internal(controller->peer(), route);
+    return check(installed.has_value(), "queued command read fixture installs") &&
+           check(read.has_value() && read->request_id.value == queued_request.value &&
+                     read->ticket.value == ticket.value && read->route_id.value == route.value &&
+                     read->canonical_invocation == *canonical &&
+                     std::ranges::equal(read->invocation_digest.value, digest->value) &&
+                     read->target_broker.pinned_key == enrolled->target_broker.pinned_key &&
+                     read->recipient_broker.pinned_key == enrolled->requester_broker.pinned_key &&
+                     read->mode == privilege::QueuedCommandMode::direct &&
+                     read->remaining_lifetime > std::chrono::nanoseconds::zero(),
+                 "saved controller reads only immutable queued metadata") &&
+           check(!sibling_read.has_value() && sibling_read.error() == privilege::Error::denied,
+                 "same-UID sibling cannot read a queued command") &&
+           check(!expired_read.has_value() && expired_read.error() == privilege::Error::denied,
+                 "expired scope cannot read a queued command") &&
+           check(!reopened_read.has_value() && reopened_read.error() == privilege::Error::denied,
+                 "reopened route cannot reuse a saved controller binding");
 }
 
 [[nodiscard]] auto broker_operations_in_disabled_runtime() -> bool {
@@ -1818,7 +1964,8 @@ auto wait_for_child(const int child) -> void {
            broker_accepts_each_enrolled_key_for_each_route() &&
            broker_reclaims_routes_and_refuses_privileged_operations() &&
            broker_scope_launch_refuses_without_root_scope_environment() &&
-           interactive_scope_currentness_refuses_reopened_route_key();
+           interactive_scope_currentness_refuses_reopened_route_key() &&
+           queued_command_read_requires_the_saved_live_controller();
 }
 
 [[nodiscard]] auto isolated_disabled_runtime_broker_operations() -> bool {

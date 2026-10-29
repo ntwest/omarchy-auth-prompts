@@ -12,6 +12,7 @@
 #include "origin_preflight.hpp"
 #include "outcomes.hpp"
 #include "policy_image.hpp"
+#include "queued_command.hpp"
 #include "requester_origin_proof.hpp"
 #include "requester_proof_wire.hpp"
 #include "requester_status_proof.hpp"
@@ -1946,7 +1947,41 @@ struct BrokerStatusServer::Impl final {
                    : encode_broker_error_response(request->operation, handled.error());
     }
 
-    [[nodiscard]] auto serve_queue_interactive_command(KernelPeer &peer, const ByteView input)
+    [[nodiscard]] auto dispatch_packet(BrokerStatusServer &server, KernelPeer &peer,
+                                       const ByteView input, bool &close_after_response)
+        -> Result<Bytes> {
+        if (is_maintenance_wire_candidate(input)) {
+            return serve_maintenance_wire(peer, input);
+        }
+        if (is_status_wire_request(input)) {
+            return handle_status_wire(peer, input);
+        }
+        if (is_requester_status_proof_wire_request(input)) {
+            return serve_requester_status_proof(peer, input);
+        }
+        if (is_requester_proof_wire_request(input)) {
+            return serve_requester_proof(peer, input);
+        }
+        if (is_origin_relay_request(input)) {
+            close_after_response = true;
+            return serve_origin_relay(peer, input);
+        }
+        if (is_queue_interactive_command_request(input)) {
+            return serve_queue_interactive_command(peer, input);
+        }
+        if (is_read_queued_interactive_command_request(input)) {
+            return serve_read_queued_interactive_command(peer, input);
+        }
+        if (is_target_authentication_turn_wire_candidate(input)) {
+            return serve_target_authentication_turn(peer, input);
+        }
+        if (is_target_exchange_wire_request(input)) {
+            return serve_target_exchange(server, peer, input);
+        }
+        return serve_broker_packet(peer, input);
+    }
+
+    [[nodiscard]] auto serve_queue_interactive_command(KernelPeer &peer, const ByteView input) const
         -> Result<Bytes> {
         const BrokerPacketMetadata metadata{
             .received_file_descriptors = peer.transferred_descriptor_count(),
@@ -1984,6 +2019,37 @@ struct BrokerStatusServer::Impl final {
             queued.has_value() ? QueueInteractiveCommandReply{*queued}
                                : QueueInteractiveCommandReply{
                                      InteractiveCommandWireRefusal{.error = queued.error()}});
+    }
+
+    [[nodiscard]] auto serve_read_queued_interactive_command(KernelPeer &peer,
+                                                             const ByteView input) const
+        -> Result<Bytes> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_read_queued_interactive_command_request(input, metadata);
+        if (!request.has_value()) {
+            return encode_read_queued_interactive_command_reply(ReadQueuedInteractiveCommandReply{
+                InteractiveCommandWireRefusal{.error = request.error()}});
+        }
+        if (admission_closed || broker == nullptr) {
+            return encode_read_queued_interactive_command_reply(ReadQueuedInteractiveCommandReply{
+                InteractiveCommandWireRefusal{.error = Error::unsupported_operation}});
+        }
+        if (!interactive_controller.has_value() || !interactive_controller->released ||
+            !interactive_peer_matches(peer) ||
+            request->route_id.value != interactive_controller->route_id.value) {
+            return encode_read_queued_interactive_command_reply(ReadQueuedInteractiveCommandReply{
+                InteractiveCommandWireRefusal{.error = Error::denied}});
+        }
+        const auto dispatch =
+            broker->read_queued_interactive_command_internal(peer, request->route_id);
+        return encode_read_queued_interactive_command_reply(
+            dispatch.has_value() ? ReadQueuedInteractiveCommandReply{*dispatch}
+                                 : ReadQueuedInteractiveCommandReply{
+                                       InteractiveCommandWireRefusal{.error = dispatch.error()}});
     }
 
     [[nodiscard]] auto serve_maintenance_wire(KernelPeer &peer, const ByteView input)
@@ -2498,28 +2564,10 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
     if (interactive.has_value()) {
         return *interactive;
     }
-    if (is_maintenance_wire_candidate(input)) {
-        response = impl_->serve_maintenance_wire(peer, input);
-    } else if (is_status_wire_request(input)) {
-        response = impl_->handle_status_wire(peer, input);
-    } else if (is_requester_status_proof_wire_request(input)) {
-        response = impl_->serve_requester_status_proof(peer, input);
-    } else if (is_requester_proof_wire_request(input)) {
-        response = impl_->serve_requester_proof(peer, input);
-    } else if (is_origin_relay_request(input)) {
-        response = impl_->serve_origin_relay(peer, input);
-        close_after_response = true;
-    } else if (is_scoped_relay_launch_request(input)) {
+    if (is_scoped_relay_launch_request(input)) {
         return impl_->serve_scoped_relay(peer, input);
-    } else if (is_queue_interactive_command_request(input)) {
-        response = impl_->serve_queue_interactive_command(peer, input);
-    } else if (is_target_authentication_turn_wire_candidate(input)) {
-        response = impl_->serve_target_authentication_turn(peer, input);
-    } else if (is_target_exchange_wire_request(input)) {
-        response = impl_->serve_target_exchange(*this, peer, input);
-    } else {
-        response = impl_->serve_broker_packet(peer, input);
     }
+    response = impl_->dispatch_packet(*this, peer, input, close_after_response);
     if (!response.has_value() ||
         ::send(impl_->client.get(), response->data(), response->size(),
                MSG_NOSIGNAL | MSG_DONTWAIT) != static_cast<ssize_t>(response->size())) {

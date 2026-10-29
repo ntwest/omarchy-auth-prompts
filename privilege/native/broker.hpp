@@ -302,6 +302,11 @@ class Broker final {
     [[nodiscard]] auto enqueue_interactive_command_internal(
         KernelPeer &peer, const RouteId &route_id, const Invocation &invocation,
         QueuedCommandMode mode, OutputWriterPair writers) -> Result<QueueInteractiveCommandReceipt>;
+    // Root-internal only: returns immutable queued metadata to the exact live phase-one
+    // controller captured at PILS. It never exposes the retained original-owner or output FDs.
+    [[nodiscard]] auto read_queued_interactive_command_internal(KernelPeer &peer,
+                                                                const RouteId &route_id)
+        -> Result<QueuedInteractiveCommandDispatch>;
     [[nodiscard]] auto retain_interactive_exit_internal(const Scope &scope, int launcher_pidfd)
         -> Result<void>;
     // The server checks this immediately before releasing a held interactive child. It binds the
@@ -350,6 +355,13 @@ class Broker final {
         std::chrono::steady_clock::time_point deadline;
     };
 
+    struct InteractiveControllerBinding final {
+        RouteId route_id;
+        RequestId scope_id;
+        ProcessIdentity peer;
+        ReceivedFd peer_pidfd;
+    };
+
     struct OriginPreflightRuntime;
 
     auto discard_expired(std::chrono::steady_clock::time_point now) -> void;
@@ -383,6 +395,7 @@ class Broker final {
     std::map<std::array<std::byte, 16>, RouteLease> leases_;
     std::map<std::array<std::byte, 16>, RetainedRelay> relay_capabilities_;
     std::map<std::array<std::byte, 16>, QueuedInteractiveCommand> queued_commands_;
+    std::map<std::array<std::byte, 16>, InteractiveControllerBinding> interactive_controllers_;
     std::unique_ptr<InteractiveExitStore> interactive_exits_;
     std::map<std::array<std::byte, 16>, PendingAdmission> pending_requests_;
     std::unique_ptr<OriginPreflightRuntime> origin_preflight_;

@@ -3,6 +3,7 @@
 #include "scope.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <sys/types.h>
 #include <utility>
@@ -23,6 +24,17 @@ struct QueueInteractiveCommandReceipt final {
     RouteId route_id;
     InvocationDigest invocation_digest;
     QueuedCommandMode mode{QueuedCommandMode::direct};
+};
+struct QueuedInteractiveCommandDispatch final {
+    RequestId request_id;
+    QueueTicket ticket;
+    RouteId route_id;
+    Bytes canonical_invocation;
+    InvocationDigest invocation_digest;
+    MachineIdentity target_broker;
+    MachineIdentity recipient_broker;
+    QueuedCommandMode mode{QueuedCommandMode::direct};
+    std::chrono::nanoseconds remaining_lifetime{};
 };
 
 // The broker owns one descriptor for each PIRQ output role after admission. Both roles may refer

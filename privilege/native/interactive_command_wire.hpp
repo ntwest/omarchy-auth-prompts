@@ -5,7 +5,6 @@
 #include "seat_inbox_controller.hpp"
 #include "types.hpp"
 
-#include <chrono>
 #include <cstdint>
 #include <variant>
 
@@ -64,17 +63,6 @@ using QueueInteractiveCommandReply =
 
 struct ReadQueuedInteractiveCommandRequest final {
     RouteId route_id;
-};
-struct QueuedInteractiveCommandDispatch final {
-    RequestId request_id;
-    QueueTicket ticket;
-    RouteId route_id;
-    Bytes canonical_invocation;
-    InvocationDigest invocation_digest;
-    MachineIdentity target_broker;
-    MachineIdentity recipient_broker;
-    QueuedCommandMode mode{QueuedCommandMode::direct};
-    std::chrono::nanoseconds remaining_lifetime{};
 };
 using ReadQueuedInteractiveCommandReply =
     std::variant<QueuedInteractiveCommandDispatch, InteractiveCommandWireRefusal>;
