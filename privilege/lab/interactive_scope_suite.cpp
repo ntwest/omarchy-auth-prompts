@@ -433,8 +433,9 @@ route_for(const privilege::AuthorityInstance &instance, const privilege::ByteVie
         << R"json(","selected_key":")json" << wire_text(route.selected_key.value)
         << R"json(","allowed_keys":[")json" << wire_text(route.selected_key.value)
         << R"json(",")json" << wire_text(alternate_fingerprint->value)
-        << R"json("],"caller_uids":[1000],"administrator_uids":[0,1000],"route_seconds":120}]})json"
-        << '\n';
+        << R"json("],"caller_uids":[1000],"administrator_uids":[0,1000],"route_seconds":)json"
+        << std::chrono::duration_cast<std::chrono::seconds>(route.remaining_lifetime).count()
+        << R"json(}]})json" << '\n';
     output.close();
     return output.good() && ::chmod(policy_path, 0600) == 0;
 }
@@ -749,14 +750,17 @@ auto close_silent_slot_control(const SilentSlotControl &control) -> void {
            received == expected;
 }
 
-[[nodiscard]] auto read_control_byte(const int descriptor, const char expected) -> bool {
+[[nodiscard]] auto read_control_byte_for(const int descriptor, const char expected,
+                                         const std::chrono::milliseconds timeout) -> bool {
     pollfd state{
         .fd = descriptor,
         .events = static_cast<short>(POLLIN),
         .revents = 0,
     };
-    constexpr auto control_wait = std::chrono::seconds{2};
-    const int polled = ::poll(&state, 1U, static_cast<int>(control_wait.count() * 1'000));
+    if (timeout < std::chrono::milliseconds::zero() || !std::in_range<int>(timeout.count())) {
+        return false;
+    }
+    const int polled = ::poll(&state, 1U, static_cast<int>(timeout.count()));
     char received{};
     const auto returned_events = static_cast<unsigned short>(state.revents);
     const auto readable_event = static_cast<unsigned short>(POLLIN);
@@ -764,6 +768,10 @@ auto close_silent_slot_control(const SilentSlotControl &control) -> void {
            ::read(descriptor, &received, sizeof(received)) ==
                static_cast<ssize_t>(sizeof(received)) &&
            received == expected;
+}
+
+[[nodiscard]] auto read_control_byte(const int descriptor, const char expected) -> bool {
+    return read_control_byte_for(descriptor, expected, std::chrono::seconds{2});
 }
 
 [[nodiscard]] auto admit_silent_clients(privilege::BrokerStatusServer &server) -> bool {
@@ -1661,7 +1669,7 @@ cancel_queued_dispatch(const PreparedInteractiveClient &prepared, const privileg
     if (action == QueuedProofAction::drift_cgroup) {
         return read_control_byte(owner_control->cgroup_drifted, 'D');
     }
-    return read_control_byte(owner_control->expiry_elapsed, 'E') &&
+    return read_control_byte_for(owner_control->expiry_elapsed, 'E', std::chrono::seconds{6}) &&
            queued_owner_expiry_observed(prepared.pty_master);
 }
 

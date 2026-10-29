@@ -557,6 +557,7 @@ run_marked_native_suite() {
         exec 3>&-
         printf '%s native exit=%s\n' "$suite" "$native_status" >&2
         sed -n '1,32p' "$log" >&2
+        tail -n 32 "$log" >&2
         return 1
     fi
     if ! lab_relay_native_assertions "$suite" /proc/self/fd/3; then
