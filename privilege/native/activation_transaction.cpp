@@ -127,7 +127,10 @@ class Descriptor final {
         }
         position += static_cast<std::size_t>(count);
     }
-    if (::fsync(file.get()) != 0) {
+    struct stat metadata{};
+    if (::fstat(file.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != ::geteuid() || metadata.st_nlink != 1 ||
+        (metadata.st_mode & 0777U) != 0600U || ::fsync(file.get()) != 0) {
         (void)::unlinkat(directory, temporary->c_str(), 0);
         return std::unexpected{Error::unavailable};
     }
@@ -249,6 +252,37 @@ auto read_activation_transaction() -> Result<ActivationTransaction> {
                                 : Result<ActivationTransaction>{std::unexpected{contents.error()}};
 }
 
+auto begin_pending_activation_transaction() -> Result<ActivationTransaction> {
+    const auto lock = acquire_lifecycle_write_lock();
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    const auto published = read_published_current_policy_witness_with_lock(*lock);
+    const auto captured = capture_current_policy_witness_with_lock(*lock);
+    const auto refreshed = captured.has_value()
+                               ? capture_current_policy_witness_with_lock(*lock)
+                               : Result<CurrentPolicyWitness>{std::unexpected{captured.error()}};
+    if (!published.has_value() || !captured.has_value() || !refreshed.has_value() ||
+        !current_policy_witnesses_match(*published, *captured) ||
+        !current_policy_witnesses_match(*captured, *refreshed)) {
+        return std::unexpected{Error::denied};
+    }
+    const ActivationTransaction transaction{
+        .state = ActivationTransactionState::pending,
+        .witness = *refreshed,
+    };
+    const auto written = write_activation_transaction(transaction);
+    if (!written.has_value()) {
+        return std::unexpected{written.error()};
+    }
+    const auto reread = read_activation_transaction();
+    if (!reread.has_value() || reread->state != ActivationTransactionState::pending ||
+        !current_policy_witnesses_match(reread->witness, transaction.witness)) {
+        return std::unexpected{Error::denied};
+    }
+    return reread;
+}
+
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_RECORD_TEST_HARNESS
 auto LifecycleRecordTestAccess::write_transaction(const LifecycleRecordTestPaths &paths,
                                                   const ActivationTransaction &transaction)
@@ -287,6 +321,31 @@ auto LifecycleRecordTestAccess::read_transaction(const LifecycleRecordTestPaths 
         read_record(directory.get(), paths.transaction.filename().string(), ::geteuid());
     return contents.has_value() ? parse_activation_transaction(*contents)
                                 : Result<ActivationTransaction>{std::unexpected{contents.error()}};
+}
+
+auto LifecycleRecordTestAccess::begin_pending_transaction(const LifecycleRecordTestPaths &paths,
+                                                          const CurrentPolicyWitness &captured,
+                                                          const CurrentPolicyWitness &refreshed)
+    -> Result<ActivationTransaction> {
+    const auto published = read_witness(paths);
+    if (!published.has_value() || !current_policy_witnesses_match(*published, captured) ||
+        !current_policy_witnesses_match(captured, refreshed)) {
+        return std::unexpected{Error::denied};
+    }
+    const ActivationTransaction transaction{
+        .state = ActivationTransactionState::pending,
+        .witness = refreshed,
+    };
+    const auto written = write_transaction(paths, transaction);
+    if (!written.has_value()) {
+        return std::unexpected{written.error()};
+    }
+    const auto reread = read_transaction(paths);
+    if (!reread.has_value() || reread->state != ActivationTransactionState::pending ||
+        !current_policy_witnesses_match(reread->witness, transaction.witness)) {
+        return std::unexpected{Error::denied};
+    }
+    return reread;
 }
 #endif
 

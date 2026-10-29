@@ -509,6 +509,13 @@ target_include_directories(omarchy_privilege_lifecycle_records PUBLIC "${CMAKE_C
 target_compile_features(omarchy_privilege_lifecycle_records PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_lifecycle_records PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(omarchy_privilege_activation_transaction_begin
+    "${CMAKE_CURRENT_SOURCE_DIR}/activation_transaction_begin_main.cpp"
+)
+target_link_libraries(omarchy_privilege_activation_transaction_begin PRIVATE
+    omarchy::privilege_lifecycle_records)
+set_target_properties(omarchy_privilege_activation_transaction_begin PROPERTIES CXX_EXTENSIONS OFF)
+
 if(BUILD_TESTING)
     add_library(omarchy_privilege_lifecycle_records_test_harness
         "${CMAKE_CURRENT_SOURCE_DIR}/activation_transaction.cpp"
@@ -1323,6 +1330,13 @@ target_link_libraries(privilege_lifecycle_records_test PRIVATE
     omarchy_privilege_lifecycle_records_test_harness)
 set_target_properties(privilege_lifecycle_records_test PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_activation_transaction_begin_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/activation_transaction_begin_test.cpp"
+)
+target_link_libraries(privilege_activation_transaction_begin_test PRIVATE
+    omarchy_privilege_lifecycle_records_test_harness)
+set_target_properties(privilege_activation_transaction_begin_test PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_interactive_launch_wire_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/interactive_launch_wire_test.cpp"
 )
@@ -1526,6 +1540,8 @@ if(BUILD_TESTING)
     add_test(NAME privilege_broker_wire_test COMMAND privilege_broker_wire_test)
     add_test(NAME privilege_maintenance_wire_test COMMAND privilege_maintenance_wire_test)
     add_test(NAME privilege_lifecycle_records_test COMMAND privilege_lifecycle_records_test)
+    add_test(NAME privilege_activation_transaction_begin_test
+             COMMAND privilege_activation_transaction_begin_test)
     add_test(NAME privilege_interactive_launch_wire_test COMMAND privilege_interactive_launch_wire_test)
     add_test(NAME privilege_interactive_exit_test COMMAND privilege_interactive_exit_test)
     add_test(NAME privilege_interactive_command_wire_test COMMAND privilege_interactive_command_wire_test)

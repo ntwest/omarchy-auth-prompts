@@ -26,6 +26,9 @@ struct ActivationTransaction final {
 [[nodiscard]] auto write_activation_transaction(const ActivationTransaction &transaction)
     -> Result<void>;
 [[nodiscard]] auto read_activation_transaction() -> Result<ActivationTransaction>;
+// Writes only a fresh, fully matched pending record while retaining the root lifecycle lock. It
+// does not publish enabled mode, construct active runtime capabilities, or open admission.
+[[nodiscard]] auto begin_pending_activation_transaction() -> Result<ActivationTransaction>;
 
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_RECORD_TEST_HARNESS
 class LifecycleRecordTestAccess final {
@@ -43,6 +46,12 @@ class LifecycleRecordTestAccess final {
                                                 const ActivationTransaction &transaction)
         -> Result<void>;
     [[nodiscard]] static auto read_transaction(const LifecycleRecordTestPaths &paths)
+        -> Result<ActivationTransaction>;
+    // Uninstalled fixture seam for the production pending-write ordering: secure published
+    // witness read, two matching fresh captures, atomic write, then secure transaction reread.
+    [[nodiscard]] static auto begin_pending_transaction(const LifecycleRecordTestPaths &paths,
+                                                        const CurrentPolicyWitness &captured,
+                                                        const CurrentPolicyWitness &refreshed)
         -> Result<ActivationTransaction>;
 };
 #endif

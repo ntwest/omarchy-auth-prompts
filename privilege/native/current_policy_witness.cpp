@@ -436,6 +436,50 @@ class Descriptor final {
 
 } // namespace
 
+LifecycleWriteLock::LifecycleWriteLock(const int descriptor) noexcept : descriptor_{descriptor} {}
+
+LifecycleWriteLock::LifecycleWriteLock(LifecycleWriteLock &&other) noexcept
+    : descriptor_{std::exchange(other.descriptor_, -1)} {}
+
+auto LifecycleWriteLock::operator=(LifecycleWriteLock &&other) noexcept -> LifecycleWriteLock & {
+    if (this != &other) {
+        if (descriptor_ >= 0) {
+            (void)::close(descriptor_);
+        }
+        descriptor_ = std::exchange(other.descriptor_, -1);
+    }
+    return *this;
+}
+
+LifecycleWriteLock::~LifecycleWriteLock() {
+    if (descriptor_ >= 0) {
+        (void)::close(descriptor_);
+    }
+}
+
+auto LifecycleWriteLock::valid() const noexcept -> bool { return descriptor_ >= 0; }
+
+auto acquire_lifecycle_write_lock() -> Result<LifecycleWriteLock> {
+    const auto directory =
+        root_owned_directory(std::filesystem::path{lifecycle_lock_directory}, true);
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    Descriptor lock{::openat(directory->get(), std::string{lifecycle_lock_name}.c_str(),
+                             O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (lock.get() < 0 || ::fstat(lock.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != 0 || metadata.st_nlink != 1 || (metadata.st_mode & 0777U) != 0600U) {
+        return std::unexpected{Error::denied};
+    }
+    while (::flock(lock.get(), LOCK_EX) != 0) {
+        if (errno != EINTR) {
+            return std::unexpected{Error::unavailable};
+        }
+    }
+    return LifecycleWriteLock{lock.release()};
+}
+
 auto encode_current_policy_witness(const CurrentPolicyWitness &witness) -> Result<std::string> {
     if (!valid_witness(witness)) {
         return std::unexpected{Error::invalid_input};
@@ -529,6 +573,34 @@ auto capture_current_policy_witness() -> Result<CurrentPolicyWitness> {
         return std::unexpected{lock.error()};
     }
     return capture_current_policy_witness_locked();
+}
+
+auto capture_current_policy_witness_with_lock(const LifecycleWriteLock &lock)
+    -> Result<CurrentPolicyWitness> {
+    if (!lock.valid()) {
+        return std::unexpected{Error::denied};
+    }
+    return capture_current_policy_witness_locked();
+}
+
+auto read_published_current_policy_witness_with_lock(const LifecycleWriteLock &lock)
+    -> Result<CurrentPolicyWitness> {
+    if (!lock.valid()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto directory = root_owned_directory(std::filesystem::path{witness_directory}, false);
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    const auto contents =
+        read_regular(directory->get(), witness_name, maximum_record_bytes, 0U, true);
+    return contents.has_value() ? parse_current_policy_witness(*contents)
+                                : Result<CurrentPolicyWitness>{std::unexpected{contents.error()}};
+}
+
+auto current_policy_witnesses_match(const CurrentPolicyWitness &left,
+                                    const CurrentPolicyWitness &right) -> bool {
+    return same_witness(left, right);
 }
 
 auto publish_current_policy_witness() -> Result<void> {
