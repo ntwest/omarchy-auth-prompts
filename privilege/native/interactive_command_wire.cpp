@@ -23,6 +23,9 @@ constexpr std::array<std::byte, 5> pica{
 constexpr std::array<std::byte, 5> picq{
     std::byte{'P'}, std::byte{'I'}, std::byte{'C'}, std::byte{'Q'}, std::byte{1},
 };
+constexpr std::array<std::byte, 5> picd{
+    std::byte{'P'}, std::byte{'I'}, std::byte{'C'}, std::byte{'D'}, std::byte{1},
+};
 constexpr std::array<std::byte, 5> pics{
     std::byte{'P'}, std::byte{'I'}, std::byte{'C'}, std::byte{'S'}, std::byte{1},
 };
@@ -31,6 +34,9 @@ constexpr std::array<std::byte, 5> picv{
 };
 constexpr std::array<std::byte, 5> pirq{
     std::byte{'P'}, std::byte{'I'}, std::byte{'R'}, std::byte{'Q'}, std::byte{1},
+};
+constexpr std::array<std::byte, 5> pira{
+    std::byte{'P'}, std::byte{'I'}, std::byte{'R'}, std::byte{'A'}, std::byte{1},
 };
 constexpr std::size_t maximum_field{65'536U};
 
@@ -45,6 +51,13 @@ template <std::size_t N> [[nodiscard]] auto nonzero(const std::array<std::byte, 
                                const std::size_t descriptors = 0U) -> bool {
     return !metadata.packet_truncated && !metadata.control_truncated &&
            metadata.received_file_descriptors == descriptors;
+}
+template <std::size_t N>
+[[nodiscard]] auto valid_frame(const ByteView frame, const std::array<std::byte, N> &magic,
+                               const BrokerPacketMetadata &metadata,
+                               const std::size_t descriptors = 0U) -> bool {
+    return frame.size() <= Limits::maximum_frame_bytes && starts(frame, magic) &&
+           metadata_ok(metadata, descriptors);
 }
 [[nodiscard]] auto valid_error(const Error error) -> bool {
     return error <= Error::unknown_execution_outcome;
@@ -150,6 +163,15 @@ class Reader final {
         position_ += *n;
         return result;
     }
+    [[nodiscard]] auto bytes(const std::size_t length) -> Result<Bytes> {
+        if (length > value_.size() - position_) {
+            return std::unexpected{Error::invalid_input};
+        }
+        Bytes result(value_.begin() + static_cast<std::ptrdiff_t>(position_),
+                     value_.begin() + static_cast<std::ptrdiff_t>(position_ + length));
+        position_ += length;
+        return result;
+    }
 
   private:
     ByteView value_;
@@ -177,11 +199,21 @@ class Reader final {
 }
 } // namespace
 
-auto is_inbox_registration_request(ByteView frame) -> bool { return starts(frame, pich); }
-auto is_inbox_relay_query(ByteView frame) -> bool { return starts(frame, picq); }
-auto is_inbox_claim_submission(ByteView frame) -> bool { return starts(frame, pics); }
-auto is_inbox_registration_verification(ByteView frame) -> bool { return starts(frame, picv); }
-auto is_queue_interactive_command_request(ByteView frame) -> bool { return starts(frame, pirq); }
+auto is_inbox_registration_request(ByteView frame) -> bool {
+    return frame.size() <= Limits::maximum_frame_bytes && starts(frame, pich);
+}
+auto is_inbox_relay_query(ByteView frame) -> bool {
+    return frame.size() <= Limits::maximum_frame_bytes && starts(frame, picq);
+}
+auto is_inbox_claim_submission(ByteView frame) -> bool {
+    return frame.size() <= Limits::maximum_frame_bytes && starts(frame, pics);
+}
+auto is_inbox_registration_verification(ByteView frame) -> bool {
+    return frame.size() <= Limits::maximum_frame_bytes && starts(frame, picv);
+}
+auto is_queue_interactive_command_request(ByteView frame) -> bool {
+    return frame.size() <= Limits::maximum_frame_bytes && starts(frame, pirq);
+}
 auto encode_inbox_registration_request(const InboxRegistrationRequest &value) -> Result<Bytes> {
     if (!nonzero(value.route_id.value) || !nonzero(value.scope_id.value)) {
         return std::unexpected{Error::invalid_input};
@@ -194,7 +226,7 @@ auto encode_inbox_registration_request(const InboxRegistrationRequest &value) ->
 }
 auto decode_inbox_registration_request(ByteView frame, const BrokerPacketMetadata &metadata)
     -> Result<InboxRegistrationRequest> {
-    if (!starts(frame, pich) || !metadata_ok(metadata)) {
+    if (!valid_frame(frame, pich, metadata)) {
         return std::unexpected{Error::invalid_input};
     }
     Reader reader{frame.subspan(pich.size())};
@@ -228,7 +260,7 @@ auto encode_inbox_registration_reply(const InboxRegistrationReply &reply) -> Res
 }
 auto decode_inbox_registration_reply(ByteView frame, const BrokerPacketMetadata &metadata)
     -> Result<InboxRegistrationReply> {
-    if (!starts(frame, pica) || !metadata_ok(metadata)) {
+    if (!valid_frame(frame, pica, metadata)) {
         return std::unexpected{Error::invalid_input};
     }
     Reader reader{frame.subspan(pica.size())};
@@ -249,7 +281,7 @@ auto decode_inbox_registration_reply(ByteView frame, const BrokerPacketMetadata 
     if (!route || !scope || !inbox || !n || *n == 0U || *n > 512U) {
         return std::unexpected{Error::invalid_input};
     }
-    const auto key = reader.field(512U);
+    const auto key = reader.bytes(*n);
     const auto generation = reader.u64();
     if (!key || key->size() != *n || !generation || !reader.end() || !nonzero(*route) ||
         !nonzero(*scope) || !nonzero(*inbox) || *generation == 0U) {
@@ -275,7 +307,7 @@ auto encode_inbox_relay_query(const InboxRelayQuery &value) -> Result<Bytes> {
 }
 auto decode_inbox_relay_query(ByteView frame, const BrokerPacketMetadata &metadata)
     -> Result<InboxRelayQuery> {
-    if (!starts(frame, picq) || !metadata_ok(metadata)) {
+    if (!valid_frame(frame, picq, metadata)) {
         return std::unexpected{Error::invalid_input};
     }
     Reader reader{frame.subspan(picq.size())};
@@ -284,6 +316,74 @@ auto decode_inbox_relay_query(ByteView frame, const BrokerPacketMetadata &metada
         return std::unexpected{Error::invalid_input};
     }
     return InboxRelayQuery{.route_id = {.value = *route}};
+}
+auto encode_inbox_relay_discovery_reply(const InboxRelayDiscoveryReply &reply) -> Result<Bytes> {
+    Writer writer{picd};
+    if (const auto *refusal_value = std::get_if<InteractiveCommandWireRefusal>(&reply)) {
+        if (!refusal(writer, *refusal_value)) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return std::move(writer).release();
+    }
+    const auto &value = std::get<InboxRelayDiscovery>(reply);
+    if (!nonzero(value.route_id.value) || !nonzero(value.scope_id.value) ||
+        !nonzero(value.inbox_nonce.value) || !nonzero(value.relay_nonce.value) ||
+        value.selected_key.value.empty() || value.selected_key.value.size() > 512U ||
+        value.common_generation == 0U || value.requester_broker.pinned_key.empty() ||
+        value.requester_broker.pinned_key.size() > 512U || value.seat_broker.pinned_key.empty() ||
+        value.seat_broker.pinned_key.size() > 512U || !writer.byte(std::byte{0}) ||
+        !writer.bytes(value.route_id.value) || !writer.bytes(value.scope_id.value) ||
+        !writer.bytes(value.inbox_nonce.value) || !writer.bytes(value.relay_nonce.value) ||
+        !writer.u16(static_cast<std::uint16_t>(value.selected_key.value.size())) ||
+        !writer.bytes(value.selected_key.value) || !writer.u64(value.common_generation) ||
+        !writer.field(value.requester_broker.pinned_key) ||
+        !writer.field(value.seat_broker.pinned_key)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+auto decode_inbox_relay_discovery_reply(ByteView frame, const BrokerPacketMetadata &metadata)
+    -> Result<InboxRelayDiscoveryReply> {
+    if (!valid_frame(frame, picd, metadata)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(picd.size())};
+    const auto tag = reader.fixed<1U>();
+    if (!tag) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if ((*tag)[0] == std::byte{1}) {
+        return decode_refusal(reader);
+    }
+    if ((*tag)[0] != std::byte{0}) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto route = reader.fixed<16U>();
+    const auto scope = reader.fixed<16U>();
+    const auto inbox = reader.fixed<32U>();
+    const auto relay = reader.fixed<32U>();
+    const auto key_size = reader.u16();
+    if (!route || !scope || !inbox || !relay || !key_size || *key_size == 0U || *key_size > 512U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto key = reader.bytes(*key_size);
+    const auto generation = reader.u64();
+    const auto requester = reader.field(512U);
+    const auto seat = reader.field(512U);
+    if (!key || !generation || !requester || !seat || !reader.end() || !nonzero(*route) ||
+        !nonzero(*scope) || !nonzero(*inbox) || !nonzero(*relay) || *generation == 0U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return InboxRelayDiscovery{
+        .route_id = {.value = *route},
+        .scope_id = {.value = *scope},
+        .inbox_nonce = {.value = *inbox},
+        .relay_nonce = {.value = *relay},
+        .selected_key = {.value = *key},
+        .common_generation = *generation,
+        .requester_broker = {.pinned_key = *requester},
+        .seat_broker = {.pinned_key = *seat},
+    };
 }
 auto encode_inbox_claim_submission(const InboxClaimSubmission &value) -> Result<Bytes> {
     if (value.claim_record.empty() || value.signature.empty()) {
@@ -297,7 +397,7 @@ auto encode_inbox_claim_submission(const InboxClaimSubmission &value) -> Result<
 }
 auto decode_inbox_claim_submission(ByteView frame, const BrokerPacketMetadata &metadata)
     -> Result<InboxClaimSubmission> {
-    if (!starts(frame, pics) || !metadata_ok(metadata)) {
+    if (!valid_frame(frame, pics, metadata)) {
         return std::unexpected{Error::invalid_input};
     }
     Reader reader{frame.subspan(pics.size())};
@@ -323,10 +423,58 @@ auto encode_inbox_registration_verification(const InboxRegistrationVerification 
 }
 auto decode_inbox_registration_verification(ByteView frame, const BrokerPacketMetadata &metadata)
     -> Result<InboxRegistrationVerification> {
-    if (!starts(frame, picv) || !metadata_ok(metadata)) {
+    if (!valid_frame(frame, picv, metadata)) {
         return std::unexpected{Error::invalid_input};
     }
     Reader reader{frame.subspan(picv.size())};
+    const auto route = reader.fixed<16U>();
+    const auto scope = reader.fixed<16U>();
+    const auto inbox = reader.fixed<32U>();
+    if (!route || !scope || !inbox || !reader.end() || !nonzero(*route) || !nonzero(*scope) ||
+        !nonzero(*inbox)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return InboxRegistrationVerification{
+        .route_id = {.value = *route},
+        .scope_id = {.value = *scope},
+        .inbox_nonce = {.value = *inbox},
+    };
+}
+auto encode_inbox_registration_verification_reply(const InboxRegistrationVerificationReply &reply)
+    -> Result<Bytes> {
+    Writer writer{picv};
+    if (const auto *refusal_value = std::get_if<InteractiveCommandWireRefusal>(&reply)) {
+        if (!refusal(writer, *refusal_value)) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return std::move(writer).release();
+    }
+    const auto &value = std::get<InboxRegistrationVerification>(reply);
+    if (!nonzero(value.route_id.value) || !nonzero(value.scope_id.value) ||
+        !nonzero(value.inbox_nonce.value) || !writer.byte(std::byte{0}) ||
+        !writer.bytes(value.route_id.value) || !writer.bytes(value.scope_id.value) ||
+        !writer.bytes(value.inbox_nonce.value)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+auto decode_inbox_registration_verification_reply(ByteView frame,
+                                                  const BrokerPacketMetadata &metadata)
+    -> Result<InboxRegistrationVerificationReply> {
+    if (!valid_frame(frame, picv, metadata)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(picv.size())};
+    const auto tag = reader.fixed<1U>();
+    if (!tag) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if ((*tag)[0] == std::byte{1}) {
+        return decode_refusal(reader);
+    }
+    if ((*tag)[0] != std::byte{0}) {
+        return std::unexpected{Error::invalid_input};
+    }
     const auto route = reader.fixed<16U>();
     const auto scope = reader.fixed<16U>();
     const auto inbox = reader.fixed<32U>();
@@ -355,7 +503,7 @@ auto encode_queue_interactive_command_request(const QueueInteractiveCommandReque
 }
 auto decode_queue_interactive_command_request(ByteView frame, const BrokerPacketMetadata &metadata)
     -> Result<QueueInteractiveCommandRequest> {
-    if (!starts(frame, pirq) || !metadata_ok(metadata, 2U)) {
+    if (!valid_frame(frame, pirq, metadata, 2U)) {
         return std::unexpected{Error::invalid_input};
     }
     Reader reader{frame.subspan(pirq.size())};
@@ -372,6 +520,63 @@ auto decode_queue_interactive_command_request(ByteView frame, const BrokerPacket
     return QueueInteractiveCommandRequest{
         .route_id = {.value = *route},
         .canonical_invocation = *invocation,
+        .mode = parsed,
+    };
+}
+auto encode_queue_interactive_command_reply(const QueueInteractiveCommandReply &reply)
+    -> Result<Bytes> {
+    Writer writer{pira};
+    if (const auto *refusal_value = std::get_if<InteractiveCommandWireRefusal>(&reply)) {
+        if (!refusal(writer, *refusal_value)) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return std::move(writer).release();
+    }
+    const auto &value = std::get<QueueInteractiveCommandReceipt>(reply);
+    if (!nonzero(value.request_id.value) || !nonzero(value.ticket.value) ||
+        !nonzero(value.route_id.value) || !nonzero(value.invocation_digest.value) ||
+        !valid_mode(value.mode) || !writer.byte(std::byte{0}) ||
+        !writer.bytes(value.request_id.value) || !writer.bytes(value.ticket.value) ||
+        !writer.bytes(value.route_id.value) || !writer.bytes(value.invocation_digest.value) ||
+        !writer.byte(static_cast<std::byte>(value.mode))) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+auto decode_queue_interactive_command_reply(ByteView frame, const BrokerPacketMetadata &metadata)
+    -> Result<QueueInteractiveCommandReply> {
+    if (!valid_frame(frame, pira, metadata)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(pira.size())};
+    const auto tag = reader.fixed<1U>();
+    if (!tag) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if ((*tag)[0] == std::byte{1}) {
+        return decode_refusal(reader);
+    }
+    if ((*tag)[0] != std::byte{0}) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto request = reader.fixed<16U>();
+    const auto ticket = reader.fixed<32U>();
+    const auto route = reader.fixed<16U>();
+    const auto digest = reader.fixed<32U>();
+    const auto mode = reader.fixed<1U>();
+    if (!request || !ticket || !route || !digest || !mode || !reader.end() || !nonzero(*request) ||
+        !nonzero(*ticket) || !nonzero(*route) || !nonzero(*digest)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto parsed = static_cast<QueuedCommandMode>(std::to_integer<std::uint8_t>((*mode)[0]));
+    if (!valid_mode(parsed)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return QueueInteractiveCommandReceipt{
+        .request_id = {.value = *request},
+        .ticket = {.value = *ticket},
+        .route_id = {.value = *route},
+        .invocation_digest = {.value = *digest},
         .mode = parsed,
     };
 }
