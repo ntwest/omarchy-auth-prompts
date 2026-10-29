@@ -116,6 +116,8 @@ This is a coordination plan. It defines ownership, dependencies, contracts and a
 
 ## Task E: Finish maintenance, reactivation and rollback
 
+**Component plan:** [Lifecycle recovery](2026-10-29-privilege-lifecycle-recovery.md).
+
 **Owner:** Lifecycle worker in B's released slot. **Starts:** Wave 2 after B finishes. Its backend can develop independently of D.
 
 **Exclusive files:** `lib/privilege_root_lifecycle.py`, `privilege/packaging/lifecycle.py`, `privilege/packaging/policy-transition`, `privilege/packaging/broker-control.py`, `privilege/packaging/privilege-policy-maintenance.hook`, and focused lifecycle/maintenance tests. The child plan names any additional owned service asset.
