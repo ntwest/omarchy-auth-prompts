@@ -48,10 +48,12 @@ class LifecycleRecordTestAccess final {
     [[nodiscard]] static auto read_transaction(const LifecycleRecordTestPaths &paths)
         -> Result<ActivationTransaction>;
     // Uninstalled fixture seam for the production pending-write ordering: secure published
-    // witness read, two matching fresh captures, atomic write, then secure transaction reread.
+    // witness read, two matching fresh captures, a closed-broker proof, atomic write, then
+    // secure transaction reread.
     [[nodiscard]] static auto begin_pending_transaction(const LifecycleRecordTestPaths &paths,
                                                         const CurrentPolicyWitness &captured,
-                                                        const CurrentPolicyWitness &refreshed)
+                                                        const CurrentPolicyWitness &refreshed,
+                                                        const Result<void> &closed_broker)
         -> Result<ActivationTransaction>;
 };
 #endif

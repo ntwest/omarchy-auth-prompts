@@ -330,11 +330,12 @@ auto LifecycleRecordTestAccess::read_transaction(const LifecycleRecordTestPaths 
 
 auto LifecycleRecordTestAccess::begin_pending_transaction(const LifecycleRecordTestPaths &paths,
                                                           const CurrentPolicyWitness &captured,
-                                                          const CurrentPolicyWitness &refreshed)
+                                                          const CurrentPolicyWitness &refreshed,
+                                                          const Result<void> &closed_broker)
     -> Result<ActivationTransaction> {
     const auto published = read_witness(paths);
     if (!published.has_value() || !current_policy_witnesses_match(*published, captured) ||
-        !current_policy_witnesses_match(captured, refreshed)) {
+        !current_policy_witnesses_match(captured, refreshed) || !closed_broker.has_value()) {
         return std::unexpected{Error::denied};
     }
     const ActivationTransaction transaction{

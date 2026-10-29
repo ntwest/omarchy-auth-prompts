@@ -71,7 +71,7 @@ class TemporaryDirectory final {
     const auto published = privilege::LifecycleRecordTestAccess::write_witness(paths, witness());
     const auto begun = published.has_value()
                            ? privilege::LifecycleRecordTestAccess::begin_pending_transaction(
-                                 paths, witness(), witness())
+                                 paths, witness(), witness(), privilege::Result<void>{})
                            : privilege::Result<privilege::ActivationTransaction>{
                                  std::unexpected{published.error()}};
     const auto reread = privilege::LifecycleRecordTestAccess::read_transaction(paths);
@@ -103,18 +103,18 @@ class TemporaryDirectory final {
     changed_enrollment.public_enrollment_digest.front() ^= std::byte{0x01};
     const auto stale_boot = published.has_value() && written.has_value()
                                 ? privilege::LifecycleRecordTestAccess::begin_pending_transaction(
-                                      paths, changed_boot, witness())
+                                      paths, changed_boot, witness(), privilege::Result<void>{})
                                 : privilege::Result<privilege::ActivationTransaction>{
                                       std::unexpected{privilege::Error::unavailable}};
     const auto mismatch = published.has_value() && written.has_value()
                               ? privilege::LifecycleRecordTestAccess::begin_pending_transaction(
-                                    paths, changed_enrollment, witness())
+                                    paths, changed_enrollment, witness(), privilege::Result<void>{})
                               : privilege::Result<privilege::ActivationTransaction>{
                                     std::unexpected{privilege::Error::unavailable}};
     const bool removed_witness = std::filesystem::remove(paths.witness);
     const auto missing = removed_witness
                              ? privilege::LifecycleRecordTestAccess::begin_pending_transaction(
-                                   paths, witness(), witness())
+                                   paths, witness(), witness(), privilege::Result<void>{})
                              : privilege::Result<privilege::ActivationTransaction>{
                                    std::unexpected{privilege::Error::unavailable}};
     std::ofstream malformed_file{paths.witness};
@@ -123,14 +123,14 @@ class TemporaryDirectory final {
     const bool malformed_private = ::chmod(paths.witness.c_str(), 0600U) == 0;
     const auto malformed = malformed_private
                                ? privilege::LifecycleRecordTestAccess::begin_pending_transaction(
-                                     paths, witness(), witness())
+                                     paths, witness(), witness(), privilege::Result<void>{})
                                : privilege::Result<privilege::ActivationTransaction>{
                                      std::unexpected{privilege::Error::unavailable}};
     const auto restored = privilege::LifecycleRecordTestAccess::write_witness(paths, witness());
     const bool made_unsafe = restored.has_value() && ::chmod(paths.witness.c_str(), 0644U) == 0;
     const auto unsafe = made_unsafe
                             ? privilege::LifecycleRecordTestAccess::begin_pending_transaction(
-                                  paths, witness(), witness())
+                                  paths, witness(), witness(), privilege::Result<void>{})
                             : privilege::Result<privilege::ActivationTransaction>{
                                   std::unexpected{privilege::Error::unavailable}};
     const bool repaired = ::chmod(paths.witness.c_str(), 0600U) == 0;
@@ -139,7 +139,7 @@ class TemporaryDirectory final {
     const auto fifo_started = std::chrono::steady_clock::now();
     const auto fifo = fifo_created
                           ? privilege::LifecycleRecordTestAccess::begin_pending_transaction(
-                                paths, witness(), witness())
+                                paths, witness(), witness(), privilege::Result<void>{})
                           : privilege::Result<privilege::ActivationTransaction>{
                                 std::unexpected{privilege::Error::unavailable}};
     const auto fifo_elapsed = std::chrono::steady_clock::now() - fifo_started;

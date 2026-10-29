@@ -38,6 +38,8 @@ constexpr std::string_view root_broker_executable_path{
 };
 constexpr auto response_timeout{std::chrono::milliseconds{250}};
 constexpr std::size_t maximum_process_stat_bytes{4'096U};
+using SteadyClock = std::chrono::steady_clock;
+using Deadline = SteadyClock::time_point;
 
 class Descriptor final {
   public:
@@ -129,17 +131,71 @@ class Descriptor final {
     return ready == 0;
 }
 
-[[nodiscard]] auto wait_for_response(const int socket) -> bool {
-    pollfd pending{.fd = socket, .events = POLLIN, .revents = 0};
+[[nodiscard]] auto waits_for_socket_event(const int socket, const short event,
+                                          const Deadline deadline) -> bool {
     for (;;) {
-        const int ready = ::poll(&pending, 1U, static_cast<int>(response_timeout.count()));
-        if (ready > 0) {
-            return (static_cast<unsigned int>(pending.revents) &
-                    static_cast<unsigned int>(POLLERR | POLLHUP | POLLNVAL)) == 0U;
+        const auto remaining = deadline - SteadyClock::now();
+        if (remaining <= SteadyClock::duration::zero()) {
+            return false;
+        }
+        const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
+        if (milliseconds.count() <= 0) {
+            return false;
+        }
+        pollfd pending{.fd = socket, .events = event, .revents = 0};
+        const int ready = ::poll(&pending, 1U, static_cast<int>(milliseconds.count()));
+        if (ready == 1) {
+            const auto received = static_cast<unsigned int>(pending.revents);
+            const auto failure = static_cast<unsigned int>(POLLERR | POLLHUP | POLLNVAL);
+            return (received & failure) == 0U &&
+                   (received & static_cast<unsigned int>(event)) != 0U;
         }
         if (ready == 0 || errno != EINTR) {
             return false;
         }
+    }
+}
+
+[[nodiscard]] auto connects_before_deadline(const int socket, const sockaddr_un &address,
+                                            const Deadline deadline) -> bool {
+    for (;;) {
+        if (SteadyClock::now() >= deadline) {
+            return false;
+        }
+        if (::connect(socket,
+                      // INVARIANT: sockaddr_un begins with sa_family_t and address is initialized.
+                      reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0) {
+            return true;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        // EAGAIN on a nonblocking AF_UNIX socket means a full listener backlog. Do not treat a
+        // later SO_ERROR of zero as proof that this particular connection completed.
+        if (errno != EINPROGRESS || !waits_for_socket_event(socket, POLLOUT, deadline)) {
+            return false;
+        }
+        int connection_error{};
+        socklen_t error_size{sizeof(connection_error)};
+        return ::getsockopt(socket, SOL_SOCKET, SO_ERROR, &connection_error, &error_size) == 0 &&
+               error_size == sizeof(connection_error) && connection_error == 0;
+    }
+}
+
+[[nodiscard]] auto sends_request_before_deadline(const int socket, const ByteView request,
+                                                 const Deadline deadline) -> bool {
+    for (;;) {
+        if (SteadyClock::now() >= deadline) {
+            return false;
+        }
+        const ssize_t sent = ::send(socket, request.data(), request.size(), MSG_NOSIGNAL);
+        if (std::cmp_equal(sent, request.size())) {
+            return true;
+        }
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+        return false;
     }
 }
 
@@ -175,7 +231,7 @@ class Descriptor final {
         endpoint.string().size() >= sizeof(sockaddr_un::sun_path)) {
         return std::unexpected{Error::denied};
     }
-    const Descriptor socket{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+    const Descriptor socket{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)};
     if (socket.get() < 0) {
         return std::unexpected{Error::unavailable};
     }
@@ -184,9 +240,8 @@ class Descriptor final {
     const std::string endpoint_text = endpoint.string();
     // INVARIANT: endpoint_text fits sun_path and address is zero initialized.
     std::memcpy(address.sun_path, endpoint_text.data(), endpoint_text.size());
-    if (::connect(socket.get(),
-                  // INVARIANT: sockaddr_un begins with sa_family_t and address is initialized.
-                  reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0) {
+    const Deadline deadline = SteadyClock::now() + response_timeout;
+    if (!connects_before_deadline(socket.get(), address, deadline)) {
         return std::unexpected{Error::unavailable};
     }
     struct ucred credentials{};
@@ -207,10 +262,8 @@ class Descriptor final {
         return std::unexpected{Error::denied};
     }
     const auto request = encode_closed_status_wire_request();
-    if (!request.has_value() ||
-        ::send(socket.get(), request->data(), request->size(), MSG_NOSIGNAL) !=
-            static_cast<ssize_t>(request->size()) ||
-        !wait_for_response(socket.get())) {
+    if (!request.has_value() || !sends_request_before_deadline(socket.get(), *request, deadline) ||
+        !waits_for_socket_event(socket.get(), POLLIN, deadline)) {
         return std::unexpected{Error::unavailable};
     }
     std::array<std::byte, 64U> response{};

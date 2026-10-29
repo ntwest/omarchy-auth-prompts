@@ -514,6 +514,20 @@ target_include_directories(omarchy_privilege_closed_status_client PUBLIC "${CMAK
 target_compile_features(omarchy_privilege_closed_status_client PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_closed_status_client PROPERTIES CXX_EXTENSIONS OFF)
 
+if(BUILD_TESTING)
+    add_library(omarchy_privilege_closed_status_client_test_harness
+        "${CMAKE_CURRENT_SOURCE_DIR}/closed_status_client.cpp")
+    target_compile_definitions(omarchy_privilege_closed_status_client_test_harness
+        PUBLIC OMARCHY_PRIVILEGE_CLOSED_STATUS_CLIENT_TEST_HARNESS=1)
+    target_link_libraries(omarchy_privilege_closed_status_client_test_harness PUBLIC
+        omarchy::privilege_closed_status_wire)
+    target_include_directories(omarchy_privilege_closed_status_client_test_harness PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(omarchy_privilege_closed_status_client_test_harness PUBLIC cxx_std_23)
+    set_target_properties(omarchy_privilege_closed_status_client_test_harness PROPERTIES
+        CXX_EXTENSIONS OFF)
+endif()
+
 add_library(omarchy_privilege_lifecycle_records
     "${CMAKE_CURRENT_SOURCE_DIR}/activation_transaction.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/current_policy_witness.cpp"
@@ -540,25 +554,12 @@ if(BUILD_TESTING)
     target_compile_definitions(omarchy_privilege_lifecycle_records_test_harness
         PUBLIC OMARCHY_PRIVILEGE_LIFECYCLE_RECORD_TEST_HARNESS=1)
     target_link_libraries(omarchy_privilege_lifecycle_records_test_harness PUBLIC
-        omarchy::privilege_broker omarchy::privilege_policy omarchy::privilege_closed_status_client)
+        omarchy::privilege_broker omarchy::privilege_policy
+        omarchy_privilege_closed_status_client_test_harness)
     target_include_directories(omarchy_privilege_lifecycle_records_test_harness PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_features(omarchy_privilege_lifecycle_records_test_harness PUBLIC cxx_std_23)
     set_target_properties(omarchy_privilege_lifecycle_records_test_harness PROPERTIES
-        CXX_EXTENSIONS OFF)
-endif()
-
-if(BUILD_TESTING)
-    add_library(omarchy_privilege_closed_status_client_test_harness
-        "${CMAKE_CURRENT_SOURCE_DIR}/closed_status_client.cpp")
-    target_compile_definitions(omarchy_privilege_closed_status_client_test_harness
-        PUBLIC OMARCHY_PRIVILEGE_CLOSED_STATUS_CLIENT_TEST_HARNESS=1)
-    target_link_libraries(omarchy_privilege_closed_status_client_test_harness PUBLIC
-        omarchy::privilege_closed_status_wire)
-    target_include_directories(omarchy_privilege_closed_status_client_test_harness PUBLIC
-        "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_compile_features(omarchy_privilege_closed_status_client_test_harness PUBLIC cxx_std_23)
-    set_target_properties(omarchy_privilege_closed_status_client_test_harness PROPERTIES
         CXX_EXTENSIONS OFF)
 endif()
 
@@ -1365,7 +1366,7 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/closed_status_client_test.cpp"
     )
     target_link_libraries(privilege_closed_status_client_test PRIVATE
-        omarchy_privilege_closed_status_client_test_harness)
+        omarchy_privilege_lifecycle_records_test_harness)
     set_target_properties(privilege_closed_status_client_test PROPERTIES CXX_EXTENSIONS OFF)
 endif()
 

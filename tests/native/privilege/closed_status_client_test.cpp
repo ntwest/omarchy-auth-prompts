@@ -1,5 +1,7 @@
+#include "activation_transaction.hpp"
 #include "closed_status_client.hpp"
 #include "closed_status_wire.hpp"
+#include "current_policy_witness.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -26,6 +28,7 @@
 #include <system_error>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace privilege = omarchy::privilege;
 
@@ -49,6 +52,7 @@ class Descriptor final {
     ~Descriptor() { reset(); }
 
     [[nodiscard]] auto get() const noexcept -> int { return descriptor_; }
+    [[nodiscard]] auto release() noexcept -> int { return std::exchange(descriptor_, -1); }
 
   private:
     auto reset(const int replacement = -1) noexcept -> void {
@@ -72,8 +76,12 @@ class TemporaryDirectory final {
             std::error_code error;
             const auto candidate = base / (prefix + std::to_string(attempt));
             if (std::filesystem::create_directory(candidate, error)) {
-                std::filesystem::permissions(candidate, std::filesystem::perms::owner_all,
-                                             std::filesystem::perm_options::replace, error);
+                std::filesystem::permissions(
+                    candidate,
+                    std::filesystem::perms::owner_all | std::filesystem::perms::group_read |
+                        std::filesystem::perms::group_exec | std::filesystem::perms::others_read |
+                        std::filesystem::perms::others_exec,
+                    std::filesystem::perm_options::replace, error);
                 if (!error) {
                     path_ = candidate;
                 }
@@ -134,6 +142,22 @@ enum class ReplyKind {
 [[nodiscard]] auto notify_ready(const int descriptor) -> bool {
     constexpr std::array<char, 1U> ready{'R'};
     return ::write(descriptor, ready.data(), ready.size()) == static_cast<ssize_t>(ready.size());
+}
+
+[[nodiscard]] auto activation_witness() -> privilege::CurrentPolicyWitness {
+    const auto bytes = [](const std::byte value, const std::size_t size) -> privilege::Bytes {
+        return {size, value};
+    };
+    return {
+        .profile = {.value = bytes(std::byte{0x11}, 64U)},
+        .profile_epoch = 7U,
+        .authority_instance_generation = 7U,
+        .root_policy_generation = 7U,
+        .boot = {.value = bytes(std::byte{0x22}, 32U)},
+        .root_policy_digest = bytes(std::byte{0x33}, 32U),
+        .public_enrollment_digest = bytes(std::byte{0x44}, 32U),
+        .authority_record_digest = bytes(std::byte{0x55}, 32U),
+    };
 }
 
 auto serve_fixture(const std::filesystem::path &path, const ReplyKind kind,
@@ -203,6 +227,25 @@ auto serve_fixture(const std::filesystem::path &path, const ReplyKind kind,
               : 1);
 }
 
+auto serve_saturated_listener(const std::filesystem::path &path, const int readiness_descriptor,
+                              const int stop_descriptor) -> void {
+    const Descriptor listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+    const sockaddr_un address = address_for(path);
+    const bool bound = listener.get() >= 0 &&
+                       ::bind(listener.get(),
+                              // INVARIANT: sockaddr_un begins with sa_family_t.
+                              reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0 &&
+                       ::listen(listener.get(), 1) == 0 && notify_ready(readiness_descriptor);
+    (void)::close(readiness_descriptor);
+    if (!bound) {
+        _exit(1);
+    }
+    pollfd pending{.fd = stop_descriptor, .events = POLLIN, .revents = 0};
+    (void)::poll(&pending, 1U, static_cast<int>(fixture_timeout.count()));
+    (void)::close(stop_descriptor);
+    _exit(0);
+}
+
 [[nodiscard]] auto wait_for_child(const int child) -> bool {
     const Descriptor pidfd{static_cast<int>(::syscall(SYS_pidfd_open, child, 0U))};
     if (pidfd.get() < 0) {
@@ -257,6 +300,109 @@ auto serve_fixture(const std::filesystem::path &path, const ReplyKind kind,
     return wait_for_child(child) && result.has_value();
 }
 
+[[nodiscard]] auto fills_listener_backlog(const std::filesystem::path &path,
+                                          std::vector<Descriptor> &connections) -> bool {
+    const sockaddr_un address = address_for(path);
+    constexpr unsigned int maximum_connections{8U};
+    for (unsigned int attempt{}; attempt < maximum_connections; ++attempt) {
+        Descriptor connection{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)};
+        if (connection.get() < 0) {
+            return false;
+        }
+        if (::connect(connection.get(),
+                      // INVARIANT: address is initialized and sockaddr_un begins with sa_family_t.
+                      reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0) {
+            connections.emplace_back(std::move(connection));
+            continue;
+        }
+        return errno == EAGAIN && !connections.empty();
+    }
+    return false;
+}
+
+[[nodiscard]] auto reads_probe_outcome(const int descriptor, char &outcome) -> bool {
+    pollfd pending{.fd = descriptor, .events = POLLIN, .revents = 0};
+    const int ready = ::poll(&pending, 1U, static_cast<int>(fixture_timeout.count()));
+    return ready == 1 &&
+           (static_cast<unsigned int>(pending.revents) & static_cast<unsigned int>(POLLIN)) != 0U &&
+           ::read(descriptor, &outcome, 1U) == 1;
+}
+
+[[nodiscard]] auto
+saturated_backlog_refuses_before_pending_write(const std::filesystem::path &path,
+                                               const std::filesystem::path &executable) -> bool {
+    const privilege::LifecycleRecordTestPaths records{
+        .witness = path.parent_path() / "current-policy-witness-v1",
+        .transaction = path.parent_path() / "activation-transaction-v1",
+    };
+    const privilege::ActivationTransaction prior{
+        .state = privilege::ActivationTransactionState::acknowledged,
+        .witness = activation_witness(),
+    };
+    const auto published =
+        privilege::LifecycleRecordTestAccess::write_witness(records, activation_witness());
+    const auto written = privilege::LifecycleRecordTestAccess::write_transaction(records, prior);
+    int ready_pipe[2]{};
+    int stop_pipe[2]{};
+    if (!published.has_value() || !written.has_value() || ::pipe2(ready_pipe, O_CLOEXEC) != 0) {
+        return false;
+    }
+    const Descriptor ready_reader{ready_pipe[0]};
+    const int ready_writer = ready_pipe[1];
+    if (::pipe2(stop_pipe, O_CLOEXEC) != 0) {
+        (void)::close(ready_writer);
+        return false;
+    }
+    const int stop_reader = stop_pipe[0];
+    Descriptor stop_writer{stop_pipe[1]};
+    const int listener = ::fork();
+    if (listener < 0) {
+        (void)::close(ready_writer);
+        (void)::close(stop_reader);
+        return false;
+    }
+    if (listener == 0) {
+        (void)::close(stop_writer.get());
+        serve_saturated_listener(path, ready_writer, stop_reader);
+    }
+    (void)::close(ready_writer);
+    (void)::close(stop_reader);
+    std::array<char, 1U> ready{};
+    std::vector<Descriptor> connections;
+    const bool saturated = ::read(ready_reader.get(), ready.data(), ready.size()) ==
+                               static_cast<ssize_t>(ready.size()) &&
+                           fills_listener_backlog(path, connections);
+    int outcome_pipe[2]{};
+    const bool made_outcome_pipe = saturated && ::pipe2(outcome_pipe, O_CLOEXEC) == 0;
+    const Descriptor outcome_reader{made_outcome_pipe ? outcome_pipe[0] : -1};
+    const int outcome_writer = made_outcome_pipe ? outcome_pipe[1] : -1;
+    const int probe = made_outcome_pipe ? ::fork() : -1;
+    if (probe == 0) {
+        (void)::close(outcome_reader.get());
+        (void)::close(stop_writer.get());
+        const auto closed =
+            privilege::ClosedStatusClientTestAccess::prove_closed_broker(path, executable);
+        const auto begun = privilege::LifecycleRecordTestAccess::begin_pending_transaction(
+            records, activation_witness(), activation_witness(), closed);
+        const char outcome = !closed.has_value() && !begun.has_value() ? 'F' : 'S';
+        (void)::write(outcome_writer, &outcome, 1U);
+        _exit(0);
+    }
+    if (outcome_writer >= 0) {
+        (void)::close(outcome_writer);
+    }
+    char outcome{};
+    const bool refused = probe > 0 && reads_probe_outcome(outcome_reader.get(), outcome) &&
+                         wait_for_child(probe) && outcome == 'F';
+    connections.clear();
+    (void)::close(stop_writer.release());
+    const bool listener_stopped = wait_for_child(listener);
+    const auto reread = privilege::LifecycleRecordTestAccess::read_transaction(records);
+    return saturated && made_outcome_pipe && refused && listener_stopped && reread.has_value() &&
+           reread->state == privilege::ActivationTransactionState::acknowledged &&
+           reread->witness.authority_record_digest == prior.witness.authority_record_digest;
+}
+
 [[nodiscard]] auto fixture_cases_are_bounded_and_fail_closed() -> bool {
     const TemporaryDirectory directory;
     const auto executable = current_executable();
@@ -275,8 +421,10 @@ auto serve_fixture(const std::filesystem::path &path, const ReplyKind kind,
     const auto dead = run_fixture(directory.path() / "dead.sock", ReplyKind::dead, executable);
     const auto missing = privilege::ClosedStatusClientTestAccess::prove_closed_broker(
         directory.path() / "missing.sock", executable);
+    const auto saturated = saturated_backlog_refuses_before_pending_write(
+        directory.path() / "saturated.sock", executable);
     return positive && !wrong_peer && !open && !descriptor && !unresponsive && !dead &&
-           !missing.has_value();
+           !missing.has_value() && saturated;
 }
 
 } // namespace
