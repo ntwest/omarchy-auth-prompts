@@ -2724,6 +2724,7 @@ auto collect_pios_report(const QueuedOwnerPipes *const pipes, FairLoopState &sta
         const int waited =
             ::waitid(P_PID, static_cast<id_t>(child), &information, WEXITED | WNOHANG);
         if (waited != 0) {
+            std::cerr << "queued_por waitid errno=" << errno << '\n';
             return std::nullopt;
         }
         if (information.si_pid != 0) {
@@ -2746,6 +2747,7 @@ auto collect_pios_report(const QueuedOwnerPipes *const pipes, FairLoopState &sta
         }
         const auto step = server.serve_fair_once(std::chrono::milliseconds{50});
         if (!step.has_value() && step.error() != privilege::Error::unavailable) {
+            std::cerr << "queued_por serve error=" << static_cast<int>(step.error()) << '\n';
             return std::nullopt;
         }
         state.served = state.served || step.has_value();
