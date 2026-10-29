@@ -77,6 +77,13 @@ struct CancelQueuedInteractiveCommandReply final {
 };
 using CancelQueuedInteractiveCommandResult =
     std::variant<CancelQueuedInteractiveCommandReply, InteractiveCommandWireRefusal>;
+struct QueryQueuedInteractiveCommandRequest final {
+    RequestId request_id;
+    QueueTicket ticket;
+    RouteId route_id;
+};
+using QueryQueuedInteractiveCommandReply =
+    std::variant<QueuedInteractiveCommandTerminal, InteractiveCommandWireRefusal>;
 
 [[nodiscard]] auto is_inbox_registration_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_inbox_relay_query(ByteView frame) -> bool;
@@ -85,6 +92,7 @@ using CancelQueuedInteractiveCommandResult =
 [[nodiscard]] auto is_queue_interactive_command_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_read_queued_interactive_command_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_cancel_queued_interactive_command_request(ByteView frame) -> bool;
+[[nodiscard]] auto is_query_queued_interactive_command_request(ByteView frame) -> bool;
 
 [[nodiscard]] auto encode_inbox_registration_request(const InboxRegistrationRequest &value)
     -> Result<Bytes>;
@@ -156,5 +164,18 @@ encode_cancel_queued_interactive_command_reply(const CancelQueuedInteractiveComm
 [[nodiscard]] auto
 decode_cancel_queued_interactive_command_reply(ByteView frame, const BrokerPacketMetadata &metadata)
     -> Result<CancelQueuedInteractiveCommandResult>;
+[[nodiscard]] auto
+encode_query_queued_interactive_command_request(const QueryQueuedInteractiveCommandRequest &value)
+    -> Result<Bytes>;
+[[nodiscard]] auto
+decode_query_queued_interactive_command_request(ByteView frame,
+                                                const BrokerPacketMetadata &metadata)
+    -> Result<QueryQueuedInteractiveCommandRequest>;
+[[nodiscard]] auto
+encode_query_queued_interactive_command_reply(const QueryQueuedInteractiveCommandReply &reply)
+    -> Result<Bytes>;
+[[nodiscard]] auto
+decode_query_queued_interactive_command_reply(ByteView frame, const BrokerPacketMetadata &metadata)
+    -> Result<QueryQueuedInteractiveCommandReply>;
 
 } // namespace omarchy::privilege

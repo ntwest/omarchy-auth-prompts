@@ -2020,13 +2020,18 @@ auto Broker::discard_expired(const std::chrono::steady_clock::time_point now) ->
         return lease == leases_.end() || !lease->second.scope.has_value() ||
                lease->second.scope->request_id.value != entry.second.scope_id.value;
     });
-    std::erase_if(queued_commands_,
-                  [now](const auto &entry) { return entry.second.deadline <= now; });
+    std::erase_if(queued_commands_, [now](const auto &entry) {
+        return entry.second.deadline <= now &&
+               (entry.second.state == QueuedInteractiveCommand::State::queued ||
+                entry.second.state == QueuedInteractiveCommand::State::prepared);
+    });
 }
 
 auto Broker::discard_queued_for_route(const RouteId &route_id) noexcept -> void {
     std::erase_if(queued_commands_, [&route_id](const auto &entry) {
-        return entry.second.scope.route_id.value == route_id.value;
+        return entry.second.scope.route_id.value == route_id.value &&
+               (entry.second.state == QueuedInteractiveCommand::State::queued ||
+                entry.second.state == QueuedInteractiveCommand::State::prepared);
     });
 }
 
@@ -2656,6 +2661,7 @@ auto Broker::enqueue_interactive_command_internal(KernelPeer &peer, const RouteI
                               .deadline = found->second.deadline,
                               .delivered_to = {.uid = 0U, .pid = 0, .start_identity = 0U},
                               .state = QueuedInteractiveCommand::State::queued,
+                              .verified_result = std::nullopt,
                           });
     (void)stored;
     if (!inserted) {
@@ -2765,6 +2771,104 @@ auto Broker::cancel_queued_interactive_command_internal(KernelPeer &peer,
         return std::unexpected{Error::denied};
     }
     queued_commands_.erase(queued);
+    return {};
+}
+
+auto Broker::query_queued_interactive_terminal_internal(KernelPeer &peer,
+                                                        const RequestId &request_id,
+                                                        const QueueTicket &ticket,
+                                                        const RouteId &route_id)
+    -> Result<QueuedInteractiveCommandTerminal> {
+    if (::geteuid() != 0 || peer.pidfd() < 0 || !pidfd_is_live(peer.pidfd()) ||
+        peer.transferred_descriptor_count() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    std::scoped_lock const guard{mutex_};
+    discard_expired(std::chrono::steady_clock::now());
+    const auto queued = queued_commands_.find(request_id.value);
+    if (queued == queued_commands_.end() || queued->second.ticket.value != ticket.value ||
+        queued->second.scope.route_id.value != route_id.value ||
+        !same_process_identity(queued->second.original_owner, peer.process()) ||
+        queued->second.original_cgroup != peer.cgroup_identity() ||
+        !pidfd_is_live(queued->second.original_owner_pidfd.get())) {
+        return std::unexpected{Error::denied};
+    }
+
+    QueuedInteractiveCommandTerminal terminal{
+        .request_id = request_id,
+        .route_id = route_id,
+        .status = QueuedCommandStatus::unknown,
+        .code = std::nullopt,
+    };
+    if (queued->second.state == QueuedInteractiveCommand::State::queued ||
+        queued->second.state == QueuedInteractiveCommand::State::prepared) {
+        terminal.status = QueuedCommandStatus::pending;
+        return terminal;
+    }
+    if (!queued->second.verified_result.has_value() ||
+        queued->second.verified_result->request_id.value != request_id.value) {
+        return terminal;
+    }
+    const ExecutionOutcome &outcome = queued->second.verified_result->outcome;
+    if (std::holds_alternative<Committed>(outcome)) {
+        terminal.status = QueuedCommandStatus::committed;
+        return terminal;
+    }
+    if (std::holds_alternative<NotStarted>(outcome)) {
+        terminal.status = QueuedCommandStatus::not_started;
+        return terminal;
+    }
+    if (std::holds_alternative<Unknown>(outcome)) {
+        return terminal;
+    }
+    const auto *const finished = std::get_if<Finished>(&outcome);
+    if (finished == nullptr) {
+        return terminal;
+    }
+    const TerminalStatus &termination = finished->termination();
+    if (const auto *const exited = std::get_if<Exited>(&termination);
+        exited != nullptr && exited->status >= 0 && exited->status <= 255) {
+        terminal.status = QueuedCommandStatus::exited;
+        terminal.code = static_cast<std::uint8_t>(exited->status);
+        return terminal;
+    }
+    if (const auto *const signaled = std::get_if<Signaled>(&termination);
+        signaled != nullptr && signaled->signal > 0 && signaled->signal <= 255) {
+        terminal.status = QueuedCommandStatus::signaled;
+        terminal.code = static_cast<std::uint8_t>(signaled->signal);
+    }
+    return terminal;
+}
+
+auto Broker::record_verified_queued_target_result_internal(const RequestId &request_id,
+                                                           const RouteId &route_id,
+                                                           const ExecutionResult &result)
+    -> Result<void> {
+    if (::geteuid() != 0 || result.request_id.value != request_id.value) {
+        return std::unexpected{Error::denied};
+    }
+    std::scoped_lock const guard{mutex_};
+    const auto queued = queued_commands_.find(request_id.value);
+    if (queued == queued_commands_.end() || queued->second.scope.route_id.value != route_id.value) {
+        return std::unexpected{Error::denied};
+    }
+    const ExecutionOutcome &outcome = result.outcome;
+    const bool result_is_not_started = std::holds_alternative<NotStarted>(outcome);
+    const bool result_is_committed = std::holds_alternative<Committed>(outcome);
+    const bool result_is_terminal = std::holds_alternative<Finished>(outcome);
+    const bool result_is_unknown = std::holds_alternative<Unknown>(outcome);
+    if ((!result_is_not_started && !result_is_committed && !result_is_terminal &&
+         !result_is_unknown) ||
+        queued->second.state == QueuedInteractiveCommand::State::terminal ||
+        queued->second.state == QueuedInteractiveCommand::State::unknown ||
+        (queued->second.state == QueuedInteractiveCommand::State::committed &&
+         result_is_not_started)) {
+        return std::unexpected{Error::denied};
+    }
+    queued->second.state = result_is_committed ? QueuedInteractiveCommand::State::committed
+                           : result_is_unknown ? QueuedInteractiveCommand::State::unknown
+                                               : QueuedInteractiveCommand::State::terminal;
+    queued->second.verified_result = result;
     return {};
 }
 
@@ -2897,7 +3001,10 @@ auto Broker::enter_maintenance_internal() -> Result<void> {
     if (::geteuid() != 0) {
         return std::unexpected{Error::denied};
     }
-    queued_commands_.clear();
+    std::erase_if(queued_commands_, [](const auto &entry) {
+        return entry.second.state == QueuedInteractiveCommand::State::queued ||
+               entry.second.state == QueuedInteractiveCommand::State::prepared;
+    });
     interactive_controllers_.clear();
     if (origin_preflight_ != nullptr) {
         for (auto active = origin_preflight_->active_routes.begin();

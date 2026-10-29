@@ -313,6 +313,19 @@ class Broker final {
     cancel_queued_interactive_command_internal(KernelPeer &peer, const RequestId &request_id,
                                                const QueueTicket &ticket, const RouteId &route_id)
         -> Result<void>;
+    // Root-internal only: the original PIRQ wrapper may query its own native queue record.
+    // No caller-provided status is accepted.
+    [[nodiscard]] auto
+    query_queued_interactive_terminal_internal(KernelPeer &peer, const RequestId &request_id,
+                                               const QueueTicket &ticket, const RouteId &route_id)
+        -> Result<QueuedInteractiveCommandTerminal>;
+    // This has no wire opcode. The later direct binding may call it only after its native
+    // target/outcome association has verified the request and route; Python or a proxy cannot
+    // supply an outcome. Until that binding exists, queries remain pending or unknown.
+    [[nodiscard]] auto record_verified_queued_target_result_internal(const RequestId &request_id,
+                                                                     const RouteId &route_id,
+                                                                     const ExecutionResult &result)
+        -> Result<void>;
     [[nodiscard]] auto retain_interactive_exit_internal(const Scope &scope, int launcher_pidfd)
         -> Result<void>;
     // The server checks this immediately before releasing a held interactive child. It binds the
@@ -369,6 +382,7 @@ class Broker final {
         std::chrono::steady_clock::time_point deadline;
         ProcessIdentity delivered_to;
         State state{State::queued};
+        std::optional<ExecutionResult> verified_result;
     };
 
     struct InteractiveControllerBinding final {

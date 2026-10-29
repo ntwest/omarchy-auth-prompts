@@ -116,14 +116,38 @@ class BrokerTestAccess final {
         }
     }
 
+    static auto expire_queued_command(Broker &broker, const RequestId &request_id) -> void {
+        const std::scoped_lock guard{broker.mutex_};
+        const auto queued = broker.queued_commands_.find(request_id.value);
+        if (queued != broker.queued_commands_.end()) {
+            queued->second.deadline = std::chrono::steady_clock::now();
+        }
+    }
+
+    static auto invalidate_queued_owner_pidfd(Broker &broker, const RequestId &request_id) -> void {
+        const std::scoped_lock guard{broker.mutex_};
+        const auto queued = broker.queued_commands_.find(request_id.value);
+        if (queued != broker.queued_commands_.end()) {
+            const int owner_pidfd = queued->second.original_owner_pidfd.release();
+            if (owner_pidfd >= 0) {
+                (void)::close(owner_pidfd);
+            }
+        }
+    }
+
     static auto
     install_queued_read_fixture(Broker &broker, RouteLease lease, const KernelPeer &controller,
-                                const RequestId &queued_request, const QueueTicket &ticket,
-                                const InvocationDigest &digest, Bytes canonical_invocation)
-        -> Result<void> {
+                                const KernelPeer &original_owner, const RequestId &queued_request,
+                                const QueueTicket &ticket, const InvocationDigest &digest,
+                                Bytes canonical_invocation) -> Result<void> {
         if (!lease.scope.has_value()) {
             return std::unexpected{Error::invalid_input};
         }
+        const int owner_pidfd = ::fcntl(original_owner.pidfd(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (owner_pidfd < 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        ReceivedFd retained_owner_pidfd{owner_pidfd};
         const Scope scope = *lease.scope;
         const std::scoped_lock guard{broker.mutex_};
         auto controller_entry = broker.interactive_controllers_.find(scope.request_id.value);
@@ -153,21 +177,21 @@ class BrokerTestAccess final {
             return std::unexpected{Error::denied};
         }
         const auto [queued_entry, queued_inserted] = broker.queued_commands_.emplace(
-            queued_request.value,
-            Broker::QueuedInteractiveCommand{
-                .scope = scope,
-                .original_owner = {.uid = 1'000U, .pid = 9001, .start_identity = 7001U},
-                .original_cgroup = 12U,
-                .original_owner_pidfd = ReceivedFd{},
-                .ticket = ticket,
-                .invocation_digest = digest,
-                .canonical_invocation = std::move(canonical_invocation),
-                .mode = QueuedCommandMode::direct,
-                .writers = OutputWriterPair{ReceivedFd{}, ReceivedFd{}},
-                .deadline = lease.deadline,
-                .delivered_to = {.uid = 0U, .pid = 0, .start_identity = 0U},
-                .state = Broker::QueuedInteractiveCommand::State::queued,
-            });
+            queued_request.value, Broker::QueuedInteractiveCommand{
+                                      .scope = scope,
+                                      .original_owner = original_owner.process(),
+                                      .original_cgroup = original_owner.cgroup_identity(),
+                                      .original_owner_pidfd = std::move(retained_owner_pidfd),
+                                      .ticket = ticket,
+                                      .invocation_digest = digest,
+                                      .canonical_invocation = std::move(canonical_invocation),
+                                      .mode = QueuedCommandMode::direct,
+                                      .writers = OutputWriterPair{ReceivedFd{}, ReceivedFd{}},
+                                      .deadline = lease.deadline,
+                                      .delivered_to = {.uid = 0U, .pid = 0, .start_identity = 0U},
+                                      .state = Broker::QueuedInteractiveCommand::State::queued,
+                                      .verified_result = std::nullopt,
+                                  });
         (void)queued_entry;
         if (!queued_inserted) {
             if (controller_inserted) {
@@ -1974,18 +1998,18 @@ auto wait_for_child(const int child) -> void {
         .deadline =
             std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()),
     };
-    const auto installed =
-        canonical.has_value() && digest.has_value()
-            ? privilege::BrokerTestAccess::install_queued_read_fixture(
-                  **broker,
-                  {
-                      .route = enrolled->route,
-                      .owner = sibling->peer().process(),
-                      .deadline = deadline,
-                      .scope = scope,
-                  },
-                  controller->peer(), queued_request, ticket, queued_digest, *canonical)
-            : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const auto installed = canonical.has_value() && digest.has_value()
+                               ? privilege::BrokerTestAccess::install_queued_read_fixture(
+                                     **broker,
+                                     {
+                                         .route = enrolled->route,
+                                         .owner = sibling->peer().process(),
+                                         .deadline = deadline,
+                                         .scope = scope,
+                                     },
+                                     controller->peer(), sibling->peer(), queued_request, ticket,
+                                     queued_digest, *canonical)
+                               : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
     const auto read =
         installed.has_value()
             ? (*broker)->read_queued_interactive_command_internal(controller->peer(), route)
@@ -2055,18 +2079,18 @@ auto wait_for_child(const int child) -> void {
         .deadline =
             std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()),
     };
-    const auto installed =
-        canonical.has_value() && digest.has_value()
-            ? privilege::BrokerTestAccess::install_queued_read_fixture(
-                  **broker,
-                  {
-                      .route = enrolled->route,
-                      .owner = sibling->peer().process(),
-                      .deadline = deadline,
-                      .scope = scope,
-                  },
-                  controller->peer(), request_id, ticket, queued_digest, *canonical)
-            : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const auto installed = canonical.has_value() && digest.has_value()
+                               ? privilege::BrokerTestAccess::install_queued_read_fixture(
+                                     **broker,
+                                     {
+                                         .route = enrolled->route,
+                                         .owner = sibling->peer().process(),
+                                         .deadline = deadline,
+                                         .scope = scope,
+                                     },
+                                     controller->peer(), sibling->peer(), request_id, ticket,
+                                     queued_digest, *canonical)
+                               : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
     const auto before_delivery =
         installed.has_value() ? (*broker)->cancel_queued_interactive_command_internal(
                                     controller->peer(), request_id, ticket, route)
@@ -2105,8 +2129,8 @@ auto wait_for_child(const int child) -> void {
                                         .deadline = deadline,
                                         .scope = scope,
                                     },
-                                    controller->peer(), committed_request, committed_ticket,
-                                    queued_digest, *canonical)
+                                    controller->peer(), sibling->peer(), committed_request,
+                                    committed_ticket, queued_digest, *canonical)
                               : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
     const auto committed_dispatch =
         committed_installed.has_value()
@@ -2160,6 +2184,140 @@ auto wait_for_child(const int child) -> void {
                  "parent-close cancellation refuses");
 }
 
+[[nodiscard]] auto queued_command_query_requires_the_original_live_wrapper() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    auto controller = child_kernel_peer(1000U);
+    auto owner = child_kernel_peer(1000U);
+    auto sibling = child_kernel_peer(1000U);
+    const privilege::RouteId route = route_id(std::byte{0x01});
+    const privilege::RouteEnrollment *const enrolled =
+        policy.has_value() ? policy->find_route(route) : nullptr;
+    if (!broker.has_value() || !controller.has_value() || !owner.has_value() ||
+        !sibling.has_value() || enrolled == nullptr) {
+        return check(false, "queued command query fixture creates");
+    }
+    const auto canonical = privilege::encode_invocation_record(challenge_for(*enrolled).invocation);
+    const auto digest = privilege::invocation_digest(challenge_for(*enrolled).invocation);
+    privilege::InvocationDigest queued_digest;
+    if (digest.has_value()) {
+        std::ranges::copy(digest->value, queued_digest.value.begin());
+    }
+    privilege::RequestId scope_id;
+    scope_id.value.front() = std::byte{0x71};
+    privilege::RequestId request_id;
+    request_id.value.front() = std::byte{0x72};
+    privilege::QueueTicket ticket;
+    ticket.value.front() = std::byte{0x73};
+    privilege::RequestId signaled_request_id;
+    signaled_request_id.value.front() = std::byte{0x74};
+    privilege::QueueTicket signaled_ticket;
+    signaled_ticket.value.front() = std::byte{0x75};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    const privilege::Scope scope{
+        .route_id = route,
+        .request_id = scope_id,
+        .launcher = controller->peer().process(),
+        .deadline =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()),
+    };
+    const privilege::RouteLease lease{
+        .route = enrolled->route,
+        .owner = owner->peer().process(),
+        .deadline = deadline,
+        .scope = scope,
+    };
+    const auto installed = canonical.has_value() && digest.has_value()
+                               ? privilege::BrokerTestAccess::install_queued_read_fixture(
+                                     **broker, lease, controller->peer(), owner->peer(), request_id,
+                                     ticket, queued_digest, *canonical)
+                               : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const auto pending = (*broker)->query_queued_interactive_terminal_internal(
+        owner->peer(), request_id, ticket, route);
+    const auto signaled_installed =
+        installed.has_value() ? privilege::BrokerTestAccess::install_queued_read_fixture(
+                                    **broker, lease, controller->peer(), owner->peer(),
+                                    signaled_request_id, signaled_ticket, queued_digest, *canonical)
+                              : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const auto proxy = (*broker)->query_queued_interactive_terminal_internal(
+        controller->peer(), request_id, ticket, route);
+    const auto sibling_query = (*broker)->query_queued_interactive_terminal_internal(
+        sibling->peer(), request_id, ticket, route);
+    privilege::QueueTicket copied_ticket = ticket;
+    copied_ticket.value[1] = std::byte{0x74};
+    const auto copied_ticket_query = (*broker)->query_queued_interactive_terminal_internal(
+        owner->peer(), request_id, copied_ticket, route);
+    privilege::RouteId wrong_route = route;
+    wrong_route.value[1] = std::byte{0x75};
+    const auto wrong_route_query = (*broker)->query_queued_interactive_terminal_internal(
+        owner->peer(), request_id, ticket, wrong_route);
+    privilege::RequestId missing_request_id;
+    missing_request_id.value.front() = std::byte{0x76};
+    const auto missing_query = (*broker)->query_queued_interactive_terminal_internal(
+        owner->peer(), missing_request_id, ticket, route);
+    const auto committed = (*broker)->record_verified_queued_target_result_internal(
+        request_id, route, {.request_id = request_id, .outcome = privilege::Committed{}});
+    const auto committed_query = (*broker)->query_queued_interactive_terminal_internal(
+        owner->peer(), request_id, ticket, route);
+    const auto exited = (*broker)->record_verified_queued_target_result_internal(
+        request_id, route,
+        {.request_id = request_id,
+         .outcome = privilege::Finished{privilege::Exited{.status = 42}}});
+    const auto signaled = (*broker)->record_verified_queued_target_result_internal(
+        signaled_request_id, route,
+        {.request_id = signaled_request_id,
+         .outcome = privilege::Finished{privilege::Signaled{.signal = 15}}});
+    const auto signaled_query = (*broker)->query_queued_interactive_terminal_internal(
+        owner->peer(), signaled_request_id, signaled_ticket, route);
+    privilege::BrokerTestAccess::expire_queued_command(**broker, request_id);
+    const auto expired = (*broker)->query_queued_interactive_terminal_internal(
+        owner->peer(), request_id, ticket, route);
+    const auto parent_closed =
+        privilege::BrokerTestAccess::close_queued_parent(**broker, owner->peer(), route);
+    const auto closed = (*broker)->query_queued_interactive_terminal_internal(
+        owner->peer(), request_id, ticket, route);
+    const auto maintenance = (*broker)->enter_maintenance_internal();
+    const auto maintained = (*broker)->query_queued_interactive_terminal_internal(
+        owner->peer(), request_id, ticket, route);
+    privilege::BrokerTestAccess::invalidate_queued_owner_pidfd(**broker, request_id);
+    const auto stale = (*broker)->query_queued_interactive_terminal_internal(
+        owner->peer(), request_id, ticket, route);
+    return check(installed.has_value() && signaled_installed.has_value() && pending.has_value() &&
+                     pending->status == privilege::QueuedCommandStatus::pending,
+                 "original wrapper reads pending native queue state") &&
+           check(!proxy.has_value() && proxy.error() == privilege::Error::denied,
+                 "controller proxy cannot query original wrapper command") &&
+           check(!sibling_query.has_value() && sibling_query.error() == privilege::Error::denied,
+                 "same-UID sibling cannot query original wrapper command") &&
+           check(!copied_ticket_query.has_value() &&
+                     copied_ticket_query.error() == privilege::Error::denied &&
+                     !wrong_route_query.has_value() &&
+                     wrong_route_query.error() == privilege::Error::denied &&
+                     !missing_query.has_value() &&
+                     missing_query.error() == privilege::Error::denied,
+                 "copied ticket, wrong route, and missing record cannot query queued command") &&
+           check(committed.has_value() && committed_query.has_value() &&
+                     committed_query->status == privilege::QueuedCommandStatus::committed,
+                 "verified native commit projects as committed") &&
+           check(exited.has_value() && signaled.has_value() && expired.has_value() &&
+                     expired->status == privilege::QueuedCommandStatus::exited &&
+                     expired->code == std::optional<std::uint8_t>{42U} &&
+                     signaled_query.has_value() &&
+                     signaled_query->status == privilege::QueuedCommandStatus::signaled &&
+                     signaled_query->code == std::optional<std::uint8_t>{15U},
+                 "verified native terminal results project exactly") &&
+           check(parent_closed.has_value() && closed.has_value() &&
+                     closed->status == privilege::QueuedCommandStatus::exited,
+                 "parent close retains known terminal result") &&
+           check(maintenance.has_value() && maintained.has_value() &&
+                     maintained->status == privilege::QueuedCommandStatus::exited,
+                 "maintenance retains native known terminal result") &&
+           check(!stale.has_value() && stale.error() == privilege::Error::denied,
+                 "stale or reused wrapper identity cannot query retained result");
+}
+
 [[nodiscard]] auto broker_operations_in_disabled_runtime() -> bool {
     return broker_route_lifecycle_allows_later_enrolled_process() &&
            broker_internal_close_authenticates_before_controller_cleanup() &&
@@ -2169,7 +2327,8 @@ auto wait_for_child(const int child) -> void {
            broker_scope_launch_refuses_without_root_scope_environment() &&
            interactive_scope_currentness_refuses_reopened_route_key() &&
            queued_command_read_requires_the_saved_live_controller() &&
-           queued_command_cancel_requires_the_delivered_live_controller();
+           queued_command_cancel_requires_the_delivered_live_controller() &&
+           queued_command_query_requires_the_original_live_wrapper();
 }
 
 [[nodiscard]] auto isolated_disabled_runtime_broker_operations() -> bool {

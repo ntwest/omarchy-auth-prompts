@@ -1975,6 +1975,9 @@ struct BrokerStatusServer::Impl final {
         if (is_cancel_queued_interactive_command_request(input)) {
             return serve_cancel_queued_interactive_command(peer, input);
         }
+        if (is_query_queued_interactive_command_request(input)) {
+            return serve_query_queued_interactive_command(peer, input);
+        }
         if (is_target_authentication_turn_wire_candidate(input)) {
             return serve_target_authentication_turn(peer, input);
         }
@@ -2091,6 +2094,31 @@ struct BrokerStatusServer::Impl final {
                   }}
                 : CancelQueuedInteractiveCommandResult{
                       InteractiveCommandWireRefusal{.error = cancelled.error()}});
+    }
+
+    [[nodiscard]] auto serve_query_queued_interactive_command(KernelPeer &peer,
+                                                              const ByteView input) const
+        -> Result<Bytes> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_query_queued_interactive_command_request(input, metadata);
+        if (!request.has_value()) {
+            return encode_query_queued_interactive_command_reply(QueryQueuedInteractiveCommandReply{
+                InteractiveCommandWireRefusal{.error = request.error()}});
+        }
+        if (admission_closed || broker == nullptr) {
+            return encode_query_queued_interactive_command_reply(QueryQueuedInteractiveCommandReply{
+                InteractiveCommandWireRefusal{.error = Error::unsupported_operation}});
+        }
+        const auto queried = broker->query_queued_interactive_terminal_internal(
+            peer, request->request_id, request->ticket, request->route_id);
+        return encode_query_queued_interactive_command_reply(
+            queried.has_value() ? QueryQueuedInteractiveCommandReply{*queried}
+                                : QueryQueuedInteractiveCommandReply{
+                                      InteractiveCommandWireRefusal{.error = queried.error()}});
     }
 
     [[nodiscard]] auto serve_maintenance_wire(KernelPeer &peer, const ByteView input)

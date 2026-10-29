@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <sys/types.h>
 #include <utility>
 
@@ -35,6 +36,20 @@ struct QueuedInteractiveCommandDispatch final {
     MachineIdentity recipient_broker;
     QueuedCommandMode mode{QueuedCommandMode::direct};
     std::chrono::nanoseconds remaining_lifetime{};
+};
+enum class QueuedCommandStatus : std::uint8_t {
+    pending = 0U,
+    not_started = 1U,
+    committed = 2U,
+    exited = 3U,
+    signaled = 4U,
+    unknown = 5U,
+};
+struct QueuedInteractiveCommandTerminal final {
+    RequestId request_id;
+    RouteId route_id;
+    QueuedCommandStatus status{QueuedCommandStatus::unknown};
+    std::optional<std::uint8_t> code;
 };
 
 // The broker owns one descriptor for each PIRQ output role after admission. Both roles may refer
