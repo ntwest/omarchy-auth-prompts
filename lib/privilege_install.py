@@ -128,6 +128,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_test_remote_entrypoint": "user/bin/privilege-test-remote",
     "privilege_connection_entrypoint": "user/bin/privilege-connection",
     "privilege_connection": "user/lib/privilege_connection.py",
+    "privilege_entry_contracts": "user/lib/privilege_entry_contracts.py",
     "privilege_connection_cli": "user/lib/privilege_connection_cli.py",
     "privilege_broker_relay": "user/lib/privilege_broker_relay.py",
     "privilege_approval_turns": "user/lib/privilege_approval_turns.py",
