@@ -307,6 +307,12 @@ class Broker final {
     [[nodiscard]] auto read_queued_interactive_command_internal(KernelPeer &peer,
                                                                 const RouteId &route_id)
         -> Result<QueuedInteractiveCommandDispatch>;
+    // Root-internal only: the exact controller that received PIRD may discard one uncommitted
+    // command. It never changes the borrowed interactive parent's lifecycle.
+    [[nodiscard]] auto
+    cancel_queued_interactive_command_internal(KernelPeer &peer, const RequestId &request_id,
+                                               const QueueTicket &ticket, const RouteId &route_id)
+        -> Result<void>;
     [[nodiscard]] auto retain_interactive_exit_internal(const Scope &scope, int launcher_pidfd)
         -> Result<void>;
     // The server checks this immediately before releasing a held interactive child. It binds the
@@ -343,6 +349,14 @@ class Broker final {
     };
 
     struct QueuedInteractiveCommand final {
+        enum class State : std::uint8_t {
+            queued,
+            prepared,
+            committed,
+            terminal,
+            unknown,
+        };
+
         Scope scope;
         ProcessIdentity original_owner;
         CgroupIdentity original_cgroup{};
@@ -353,6 +367,8 @@ class Broker final {
         QueuedCommandMode mode{QueuedCommandMode::direct};
         OutputWriterPair writers;
         std::chrono::steady_clock::time_point deadline;
+        ProcessIdentity delivered_to;
+        State state{State::queued};
     };
 
     struct InteractiveControllerBinding final {

@@ -334,6 +334,12 @@ template <std::size_t Size>
                   "666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f00");
     const auto pira_refusal = hex_bytes("50495241010102");
     const auto pirn_literal = hex_bytes("5049524e010102030405060708090a0b0c0d0e0f10");
+    const auto pirc_literal =
+        hex_bytes("5049524301101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+                  "303132333435363738393a3b3c3d3e3f000102030405060708090a0b0c0d0e0f");
+    const auto picc_literal =
+        hex_bytes("504943430100101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f");
+    const auto picc_refusal = hex_bytes("50494343010102");
     const auto pird_literal =
         hex_bytes("504952440100101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
                   "303132333435363738393a3b3c3d3e3f000102030405060708090a0b0c0d0e0f0000002d504956"
@@ -341,6 +347,16 @@ template <std::size_t Size>
                   "03e8606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f00000002aabb"
                   "00000002ccdd000000000000000001");
     const privilege::ReadQueuedInteractiveCommandRequest read{.route_id = route()};
+    const privilege::CancelQueuedInteractiveCommandRequest cancel{
+        .request_id = receipt.request_id,
+        .ticket = receipt.ticket,
+        .route_id = receipt.route_id,
+    };
+    const privilege::CancelQueuedInteractiveCommandResult cancelled{
+        privilege::CancelQueuedInteractiveCommandReply{
+            .request_id = receipt.request_id,
+            .route_id = receipt.route_id,
+        }};
     const privilege::ReadQueuedInteractiveCommandReply dispatch{
         privilege::QueuedInteractiveCommandDispatch{
             .request_id = receipt.request_id,
@@ -366,8 +382,18 @@ template <std::size_t Size>
         privilege::decode_read_queued_interactive_command_request(pirn_literal, {});
     const auto decoded_pird =
         privilege::decode_read_queued_interactive_command_reply(pird_literal, {});
+    const auto encoded_pirc = privilege::encode_cancel_queued_interactive_command_request(cancel);
+    const auto encoded_picc = privilege::encode_cancel_queued_interactive_command_reply(cancelled);
+    const auto decoded_pirc =
+        privilege::decode_cancel_queued_interactive_command_request(pirc_literal, {});
+    const auto decoded_picc =
+        privilege::decode_cancel_queued_interactive_command_reply(picc_literal, {});
+    const auto decoded_picc_refusal =
+        privilege::decode_cancel_queued_interactive_command_reply(picc_refusal, {});
     privilege::Bytes truncated_pirq = pirq_literal;
     truncated_pirq.pop_back();
+    privilege::Bytes oversized_pirc = pirc_literal;
+    oversized_pirc.resize(privilege::Limits::maximum_frame_bytes + 1U);
     const auto noncanonical_piv = privilege::encode_queue_interactive_command_request({
         .route_id = route(),
         .canonical_invocation = {std::byte{0x01}},
@@ -397,6 +423,22 @@ template <std::size_t Size>
                      std::holds_alternative<privilege::QueuedInteractiveCommandDispatch>(
                          *decoded_pird),
                  "PIRD literal success decodes") &&
+           check(encoded_pirc.has_value() && *encoded_pirc == pirc_literal,
+                 "PIRC literal success vector") &&
+           check(encoded_picc.has_value() && *encoded_picc == picc_literal,
+                 "PICC literal success vector") &&
+           check(decoded_pirc.has_value() && decoded_pirc->ticket.value == receipt.ticket.value,
+                 "PIRC literal success decodes") &&
+           check(decoded_picc.has_value() &&
+                     std::holds_alternative<privilege::CancelQueuedInteractiveCommandReply>(
+                         *decoded_picc),
+                 "PICC literal success decodes") &&
+           check(decoded_picc_refusal.has_value() &&
+                     std::holds_alternative<privilege::InteractiveCommandWireRefusal>(
+                         *decoded_picc_refusal),
+                 "PICC literal refusal decodes") &&
+           check(!privilege::decode_cancel_queued_interactive_command_request(oversized_pirc, {}),
+                 "PIRC rejects oversized frame") &&
            check(!noncanonical_piv, "PIRQ rejects a noncanonical PIV record") &&
            check(!privilege::decode_queue_interactive_command_request(
                      truncated_pirq, {.received_file_descriptors = 2U}),
@@ -418,7 +460,14 @@ template <std::size_t Size>
            rejects_zero_descriptor_frame_negatives(
                pira_literal, privilege::decode_queue_interactive_command_reply, "PIRA") &&
            rejects_zero_descriptor_frame_negatives(
-               pira_refusal, privilege::decode_queue_interactive_command_reply, "PIRA refusal");
+               pira_refusal, privilege::decode_queue_interactive_command_reply, "PIRA refusal") &&
+           rejects_zero_descriptor_frame_negatives(
+               pirc_literal, privilege::decode_cancel_queued_interactive_command_request, "PIRC") &&
+           rejects_zero_descriptor_frame_negatives(
+               picc_literal, privilege::decode_cancel_queued_interactive_command_reply, "PICC") &&
+           rejects_zero_descriptor_frame_negatives(
+               picc_refusal, privilege::decode_cancel_queued_interactive_command_reply,
+               "PICC refusal");
 }
 
 [[nodiscard]] auto sic_is_canonical_and_bound() -> bool {

@@ -58,11 +58,61 @@ class BrokerTestAccess final {
         broker.leases_.erase(route_id.value);
     }
 
+    static auto close_queued_parent(Broker &broker, KernelPeer &owner, const RouteId &route_id)
+        -> Result<Response> {
+        {
+            const std::scoped_lock guard{broker.mutex_};
+            const auto lease = broker.leases_.find(route_id.value);
+            if (lease == broker.leases_.end()) {
+                return std::unexpected{Error::denied};
+            }
+            std::optional<Scope> &scope = lease->second.scope;
+            if (!scope.has_value()) {
+                return std::unexpected{Error::denied};
+            }
+            Scope &active_scope = *scope;
+            active_scope.state = ScopeState::closed;
+        }
+        return broker.close(owner, CloseRequest{.route_id = route_id});
+    }
+
     static auto expire_route_lease(Broker &broker, const RouteId &route_id) -> void {
         const std::scoped_lock guard{broker.mutex_};
         const auto lease = broker.leases_.find(route_id.value);
         if (lease != broker.leases_.end()) {
             lease->second.deadline = std::chrono::steady_clock::now();
+        }
+    }
+
+    static auto mark_queued_command_prepared(Broker &broker, const RequestId &request_id) -> void {
+        const std::scoped_lock guard{broker.mutex_};
+        const auto queued = broker.queued_commands_.find(request_id.value);
+        if (queued != broker.queued_commands_.end()) {
+            queued->second.state = Broker::QueuedInteractiveCommand::State::prepared;
+        }
+    }
+
+    static auto mark_queued_command_committed(Broker &broker, const RequestId &request_id) -> void {
+        const std::scoped_lock guard{broker.mutex_};
+        const auto queued = broker.queued_commands_.find(request_id.value);
+        if (queued != broker.queued_commands_.end()) {
+            queued->second.state = Broker::QueuedInteractiveCommand::State::committed;
+        }
+    }
+
+    static auto mark_queued_command_terminal(Broker &broker, const RequestId &request_id) -> void {
+        const std::scoped_lock guard{broker.mutex_};
+        const auto queued = broker.queued_commands_.find(request_id.value);
+        if (queued != broker.queued_commands_.end()) {
+            queued->second.state = Broker::QueuedInteractiveCommand::State::terminal;
+        }
+    }
+
+    static auto mark_queued_command_unknown(Broker &broker, const RequestId &request_id) -> void {
+        const std::scoped_lock guard{broker.mutex_};
+        const auto queued = broker.queued_commands_.find(request_id.value);
+        if (queued != broker.queued_commands_.end()) {
+            queued->second.state = Broker::QueuedInteractiveCommand::State::unknown;
         }
     }
 
@@ -74,23 +124,32 @@ class BrokerTestAccess final {
         if (!lease.scope.has_value()) {
             return std::unexpected{Error::invalid_input};
         }
-        const int controller_pidfd =
-            ::fcntl(controller.pidfd(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-        if (controller_pidfd < 0) {
-            return std::unexpected{Error::unavailable};
-        }
         const Scope scope = *lease.scope;
         const std::scoped_lock guard{broker.mutex_};
-        const auto [controller_entry, controller_inserted] =
-            broker.interactive_controllers_.emplace(scope.request_id.value,
-                                                    Broker::InteractiveControllerBinding{
-                                                        .route_id = scope.route_id,
-                                                        .scope_id = scope.request_id,
-                                                        .peer = controller.process(),
-                                                        .peer_pidfd = ReceivedFd{controller_pidfd},
-                                                    });
-        (void)controller_entry;
-        if (!controller_inserted) {
+        auto controller_entry = broker.interactive_controllers_.find(scope.request_id.value);
+        bool controller_inserted{};
+        if (controller_entry == broker.interactive_controllers_.end()) {
+            const int controller_pidfd =
+                ::fcntl(controller.pidfd(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            if (controller_pidfd < 0) {
+                return std::unexpected{Error::unavailable};
+            }
+            const auto inserted = broker.interactive_controllers_.emplace(
+                scope.request_id.value, Broker::InteractiveControllerBinding{
+                                            .route_id = scope.route_id,
+                                            .scope_id = scope.request_id,
+                                            .peer = controller.process(),
+                                            .peer_pidfd = ReceivedFd{controller_pidfd},
+                                        });
+            controller_entry = inserted.first;
+            controller_inserted = inserted.second;
+        }
+        if (!controller_inserted &&
+            (controller_entry->second.route_id.value != scope.route_id.value ||
+             controller_entry->second.scope_id.value != scope.request_id.value ||
+             controller_entry->second.peer.uid != controller.process().uid ||
+             controller_entry->second.peer.pid != controller.process().pid ||
+             controller_entry->second.peer.start_identity != controller.process().start_identity)) {
             return std::unexpected{Error::denied};
         }
         const auto [queued_entry, queued_inserted] = broker.queued_commands_.emplace(
@@ -106,10 +165,14 @@ class BrokerTestAccess final {
                 .mode = QueuedCommandMode::direct,
                 .writers = OutputWriterPair{ReceivedFd{}, ReceivedFd{}},
                 .deadline = lease.deadline,
+                .delivered_to = {.uid = 0U, .pid = 0, .start_identity = 0U},
+                .state = Broker::QueuedInteractiveCommand::State::queued,
             });
         (void)queued_entry;
         if (!queued_inserted) {
-            broker.interactive_controllers_.erase(scope.request_id.value);
+            if (controller_inserted) {
+                broker.interactive_controllers_.erase(scope.request_id.value);
+            }
             return std::unexpected{Error::denied};
         }
         broker.leases_.insert_or_assign(lease.route.id.value, std::move(lease));
@@ -1957,6 +2020,146 @@ auto wait_for_child(const int child) -> void {
                  "reopened route cannot reuse a saved controller binding");
 }
 
+[[nodiscard]] auto queued_command_cancel_requires_the_delivered_live_controller() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    auto controller = child_kernel_peer(1000U);
+    auto sibling = child_kernel_peer(1000U);
+    const privilege::RouteId route = route_id(std::byte{0x01});
+    const privilege::RouteEnrollment *const enrolled =
+        policy.has_value() ? policy->find_route(route) : nullptr;
+    if (!broker.has_value() || !controller.has_value() || !sibling.has_value() ||
+        enrolled == nullptr) {
+        return check(false, "queued command cancellation fixture creates");
+    }
+    const privilege::Challenge challenge = challenge_for(*enrolled);
+    const auto canonical = privilege::encode_invocation_record(challenge.invocation);
+    const auto digest = privilege::invocation_digest(challenge.invocation);
+    privilege::InvocationDigest queued_digest;
+    if (digest.has_value() && digest->value.size() == queued_digest.value.size()) {
+        std::ranges::copy(digest->value, queued_digest.value.begin());
+    }
+    privilege::RequestId scope_id;
+    scope_id.value.front() = std::byte{0x61};
+    privilege::RequestId request_id;
+    request_id.value.front() = std::byte{0x62};
+    privilege::QueueTicket ticket;
+    ticket.value.front() = std::byte{0x63};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    const privilege::Scope scope{
+        .route_id = route,
+        .request_id = scope_id,
+        .launcher = controller->peer().process(),
+        .deadline =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()),
+    };
+    const auto installed =
+        canonical.has_value() && digest.has_value()
+            ? privilege::BrokerTestAccess::install_queued_read_fixture(
+                  **broker,
+                  {
+                      .route = enrolled->route,
+                      .owner = sibling->peer().process(),
+                      .deadline = deadline,
+                      .scope = scope,
+                  },
+                  controller->peer(), request_id, ticket, queued_digest, *canonical)
+            : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const auto before_delivery =
+        installed.has_value() ? (*broker)->cancel_queued_interactive_command_internal(
+                                    controller->peer(), request_id, ticket, route)
+                              : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const auto dispatch =
+        installed.has_value()
+            ? (*broker)->read_queued_interactive_command_internal(controller->peer(), route)
+            : privilege::Result<privilege::QueuedInteractiveCommandDispatch>{
+                  std::unexpected{privilege::Error::denied}};
+    privilege::QueueTicket copied_ticket = ticket;
+    copied_ticket.value[1] = std::byte{0x64};
+    privilege::RouteId wrong_route = route;
+    wrong_route.value[1] = std::byte{0x65};
+    const auto copied_ticket_cancel = (*broker)->cancel_queued_interactive_command_internal(
+        controller->peer(), request_id, copied_ticket, route);
+    const auto wrong_scope_cancel = (*broker)->cancel_queued_interactive_command_internal(
+        controller->peer(), request_id, ticket, wrong_route);
+    const auto sibling_cancel = (*broker)->cancel_queued_interactive_command_internal(
+        sibling->peer(), request_id, ticket, route);
+    privilege::BrokerTestAccess::mark_queued_command_prepared(**broker, request_id);
+    const auto prepared_cancel = (*broker)->cancel_queued_interactive_command_internal(
+        controller->peer(), request_id, ticket, route);
+    const auto replay_cancel = (*broker)->cancel_queued_interactive_command_internal(
+        controller->peer(), request_id, ticket, route);
+
+    privilege::RequestId committed_request;
+    committed_request.value.front() = std::byte{0x66};
+    privilege::QueueTicket committed_ticket;
+    committed_ticket.value.front() = std::byte{0x67};
+    const auto committed_installed =
+        canonical.has_value() ? privilege::BrokerTestAccess::install_queued_read_fixture(
+                                    **broker,
+                                    {
+                                        .route = enrolled->route,
+                                        .owner = sibling->peer().process(),
+                                        .deadline = deadline,
+                                        .scope = scope,
+                                    },
+                                    controller->peer(), committed_request, committed_ticket,
+                                    queued_digest, *canonical)
+                              : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const auto committed_dispatch =
+        committed_installed.has_value()
+            ? (*broker)->read_queued_interactive_command_internal(controller->peer(), route)
+            : privilege::Result<privilege::QueuedInteractiveCommandDispatch>{
+                  std::unexpected{privilege::Error::denied}};
+    privilege::BrokerTestAccess::mark_queued_command_committed(**broker, committed_request);
+    const auto committed_cancel = (*broker)->cancel_queued_interactive_command_internal(
+        controller->peer(), committed_request, committed_ticket, route);
+    privilege::BrokerTestAccess::mark_queued_command_terminal(**broker, committed_request);
+    const auto terminal_cancel = (*broker)->cancel_queued_interactive_command_internal(
+        controller->peer(), committed_request, committed_ticket, route);
+    privilege::BrokerTestAccess::mark_queued_command_unknown(**broker, committed_request);
+    const auto unknown_cancel = (*broker)->cancel_queued_interactive_command_internal(
+        controller->peer(), committed_request, committed_ticket, route);
+    const auto parent_closed =
+        privilege::BrokerTestAccess::close_queued_parent(**broker, sibling->peer(), route);
+    const auto parent_closed_cancel = (*broker)->cancel_queued_interactive_command_internal(
+        controller->peer(), committed_request, committed_ticket, route);
+
+    return check(installed.has_value(), "queued command cancellation fixture installs") &&
+           check(!before_delivery.has_value() &&
+                     before_delivery.error() == privilege::Error::denied,
+                 "queued command cancellation requires PIRD delivery") &&
+           check(dispatch.has_value(), "controller receives queued command before cancellation") &&
+           check(!copied_ticket_cancel.has_value() &&
+                     copied_ticket_cancel.error() == privilege::Error::denied,
+                 "copied ticket cannot cancel queued command") &&
+           check(!wrong_scope_cancel.has_value() &&
+                     wrong_scope_cancel.error() == privilege::Error::denied,
+                 "wrong route scope cannot cancel queued command") &&
+           check(!sibling_cancel.has_value() && sibling_cancel.error() == privilege::Error::denied,
+                 "same-UID sibling cannot cancel queued command") &&
+           check(prepared_cancel.has_value(),
+                 "prepared uncommitted command cancellation succeeds") &&
+           check(!replay_cancel.has_value() && replay_cancel.error() == privilege::Error::denied,
+                 "queued command cancellation cannot replay") &&
+           check(committed_installed.has_value() && committed_dispatch.has_value(),
+                 "committed cancellation fixture receives PIRD delivery") &&
+           check(!committed_cancel.has_value() &&
+                     committed_cancel.error() == privilege::Error::denied,
+                 "committed command cannot be relabeled not-started") &&
+           check(!terminal_cancel.has_value() &&
+                     terminal_cancel.error() == privilege::Error::denied,
+                 "terminal command cannot be relabeled not-started") &&
+           check(!unknown_cancel.has_value() && unknown_cancel.error() == privilege::Error::denied,
+                 "unknown command cannot be relabeled not-started") &&
+           check(parent_closed.has_value(), "parent close discards its queued command records") &&
+           check(!parent_closed_cancel.has_value() &&
+                     parent_closed_cancel.error() == privilege::Error::denied,
+                 "parent-close cancellation refuses");
+}
+
 [[nodiscard]] auto broker_operations_in_disabled_runtime() -> bool {
     return broker_route_lifecycle_allows_later_enrolled_process() &&
            broker_internal_close_authenticates_before_controller_cleanup() &&
@@ -1965,7 +2168,8 @@ auto wait_for_child(const int child) -> void {
            broker_reclaims_routes_and_refuses_privileged_operations() &&
            broker_scope_launch_refuses_without_root_scope_environment() &&
            interactive_scope_currentness_refuses_reopened_route_key() &&
-           queued_command_read_requires_the_saved_live_controller();
+           queued_command_read_requires_the_saved_live_controller() &&
+           queued_command_cancel_requires_the_delivered_live_controller();
 }
 
 [[nodiscard]] auto isolated_disabled_runtime_broker_operations() -> bool {

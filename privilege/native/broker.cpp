@@ -2654,6 +2654,8 @@ auto Broker::enqueue_interactive_command_internal(KernelPeer &peer, const RouteI
                               .mode = mode,
                               .writers = std::move(writers),
                               .deadline = found->second.deadline,
+                              .delivered_to = {.uid = 0U, .pid = 0, .start_identity = 0U},
+                              .state = QueuedInteractiveCommand::State::queued,
                           });
     (void)stored;
     if (!inserted) {
@@ -2670,7 +2672,8 @@ auto Broker::enqueue_interactive_command_internal(KernelPeer &peer, const RouteI
 
 auto Broker::read_queued_interactive_command_internal(KernelPeer &peer, const RouteId &route_id)
     -> Result<QueuedInteractiveCommandDispatch> {
-    if (::geteuid() != 0 || peer.pidfd() < 0 || peer.transferred_descriptor_count() != 0U) {
+    if (::geteuid() != 0 || peer.pidfd() < 0 || !pidfd_is_live(peer.pidfd()) ||
+        peer.transferred_descriptor_count() != 0U) {
         return std::unexpected{Error::denied};
     }
     const auto current = std::chrono::steady_clock::now();
@@ -2699,7 +2702,8 @@ auto Broker::read_queued_interactive_command_internal(KernelPeer &peer, const Ro
         std::ranges::find_if(queued_commands_, [&route_id, &scope, current](const auto &entry) {
             return entry.second.scope.route_id.value == route_id.value &&
                    entry.second.scope.request_id.value == scope.request_id.value &&
-                   entry.second.deadline > current;
+                   entry.second.deadline > current &&
+                   entry.second.state == QueuedInteractiveCommand::State::queued;
         });
     if (queued == queued_commands_.end()) {
         return std::unexpected{Error::denied};
@@ -2709,6 +2713,7 @@ auto Broker::read_queued_interactive_command_internal(KernelPeer &peer, const Ro
     if (remaining <= std::chrono::nanoseconds::zero()) {
         return std::unexpected{Error::denied};
     }
+    queued->second.delivered_to = controller->second.peer;
     return QueuedInteractiveCommandDispatch{
         .request_id = {.value = queued->first},
         .ticket = queued->second.ticket,
@@ -2720,6 +2725,47 @@ auto Broker::read_queued_interactive_command_internal(KernelPeer &peer, const Ro
         .mode = queued->second.mode,
         .remaining_lifetime = remaining,
     };
+}
+
+auto Broker::cancel_queued_interactive_command_internal(KernelPeer &peer,
+                                                        const RequestId &request_id,
+                                                        const QueueTicket &ticket,
+                                                        const RouteId &route_id) -> Result<void> {
+    if (::geteuid() != 0 || peer.pidfd() < 0 || !pidfd_is_live(peer.pidfd()) ||
+        peer.transferred_descriptor_count() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current = std::chrono::steady_clock::now();
+    std::scoped_lock const guard{mutex_};
+    discard_expired(current);
+    const auto lease = leases_.find(route_id.value);
+    if (lease == leases_.end() || lease->second.deadline <= current) {
+        return std::unexpected{Error::denied};
+    }
+    const std::optional<Scope> &leased_scope = lease->second.scope;
+    if (!leased_scope.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const Scope &scope = *leased_scope;
+    const auto controller = interactive_controllers_.find(scope.request_id.value);
+    const auto queued = queued_commands_.find(request_id.value);
+    if (scope.state != ScopeState::active || scope.route_id.value != route_id.value ||
+        controller == interactive_controllers_.end() ||
+        controller->second.route_id.value != route_id.value ||
+        controller->second.scope_id.value != scope.request_id.value ||
+        !same_process_identity(controller->second.peer, peer.process()) ||
+        !pidfd_is_live(controller->second.peer_pidfd.get()) || queued == queued_commands_.end() ||
+        queued->second.ticket.value != ticket.value ||
+        queued->second.scope.route_id.value != route_id.value ||
+        queued->second.scope.request_id.value != scope.request_id.value ||
+        queued->second.deadline <= current ||
+        !same_process_identity(queued->second.delivered_to, controller->second.peer) ||
+        (queued->second.state != QueuedInteractiveCommand::State::queued &&
+         queued->second.state != QueuedInteractiveCommand::State::prepared)) {
+        return std::unexpected{Error::denied};
+    }
+    queued_commands_.erase(queued);
+    return {};
 }
 
 auto Broker::retain_interactive_exit_internal(const Scope &scope, const int launcher_pidfd)

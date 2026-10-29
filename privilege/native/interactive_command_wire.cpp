@@ -47,6 +47,12 @@ constexpr std::array<std::byte, 5> pirn{
 constexpr std::array<std::byte, 5> pird{
     std::byte{'P'}, std::byte{'I'}, std::byte{'R'}, std::byte{'D'}, std::byte{1},
 };
+constexpr std::array<std::byte, 5> pirc{
+    std::byte{'P'}, std::byte{'I'}, std::byte{'R'}, std::byte{'C'}, std::byte{1},
+};
+constexpr std::array<std::byte, 5> picc{
+    std::byte{'P'}, std::byte{'I'}, std::byte{'C'}, std::byte{'C'}, std::byte{1},
+};
 constexpr std::size_t maximum_field{65'536U};
 constexpr std::size_t maximum_key_or_pin{512U};
 constexpr std::size_t maximum_sic_record{4'096U};
@@ -246,6 +252,9 @@ auto is_queue_interactive_command_request(ByteView frame) -> bool {
 }
 auto is_read_queued_interactive_command_request(ByteView frame) -> bool {
     return frame.size() <= Limits::maximum_frame_bytes && starts(frame, pirn);
+}
+auto is_cancel_queued_interactive_command_request(ByteView frame) -> bool {
+    return frame.size() <= Limits::maximum_frame_bytes && starts(frame, pirc);
 }
 auto encode_inbox_registration_request(const InboxRegistrationRequest &value) -> Result<Bytes> {
     if (!nonzero(value.route_id.value) || !nonzero(value.scope_id.value)) {
@@ -732,6 +741,89 @@ auto decode_read_queued_interactive_command_reply(const ByteView frame,
         .recipient_broker = {.pinned_key = *recipient},
         .mode = parsed,
         .remaining_lifetime = std::chrono::nanoseconds{static_cast<std::int64_t>(*remaining)},
+    };
+}
+
+auto encode_cancel_queued_interactive_command_request(
+    const CancelQueuedInteractiveCommandRequest &value) -> Result<Bytes> {
+    if (!nonzero(value.request_id.value) || !nonzero(value.ticket.value) ||
+        !nonzero(value.route_id.value)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Writer writer{pirc};
+    if (!writer.bytes(value.request_id.value) || !writer.bytes(value.ticket.value) ||
+        !writer.bytes(value.route_id.value)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_cancel_queued_interactive_command_request(const ByteView frame,
+                                                      const BrokerPacketMetadata &metadata)
+    -> Result<CancelQueuedInteractiveCommandRequest> {
+    if (!valid_frame(frame, pirc, metadata)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(pirc.size())};
+    const auto request = reader.fixed<16U>();
+    const auto ticket = reader.fixed<32U>();
+    const auto route = reader.fixed<16U>();
+    if (!request || !ticket || !route || !reader.end() || !nonzero(*request) || !nonzero(*ticket) ||
+        !nonzero(*route)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return CancelQueuedInteractiveCommandRequest{
+        .request_id = {.value = *request},
+        .ticket = {.value = *ticket},
+        .route_id = {.value = *route},
+    };
+}
+
+auto encode_cancel_queued_interactive_command_reply(
+    const CancelQueuedInteractiveCommandResult &reply) -> Result<Bytes> {
+    Writer writer{picc};
+    if (const auto *const refused = std::get_if<InteractiveCommandWireRefusal>(&reply);
+        refused != nullptr) {
+        return refusal(writer, *refused) ? Result<Bytes>{std::move(writer).release()}
+                                         : Result<Bytes>{std::unexpected{Error::invalid_input}};
+    }
+    const auto &value = std::get<CancelQueuedInteractiveCommandReply>(reply);
+    if (!nonzero(value.request_id.value) || !nonzero(value.route_id.value) ||
+        !writer.byte(std::byte{0}) || !writer.bytes(value.request_id.value) ||
+        !writer.bytes(value.route_id.value)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_cancel_queued_interactive_command_reply(const ByteView frame,
+                                                    const BrokerPacketMetadata &metadata)
+    -> Result<CancelQueuedInteractiveCommandResult> {
+    if (!valid_frame(frame, picc, metadata)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(picc.size())};
+    const auto tag = reader.fixed<1U>();
+    if (!tag) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if ((*tag)[0] == std::byte{1}) {
+        const auto refused = decode_refusal(reader);
+        return refused
+                   ? Result<CancelQueuedInteractiveCommandResult>{*refused}
+                   : Result<CancelQueuedInteractiveCommandResult>{std::unexpected{refused.error()}};
+    }
+    if ((*tag)[0] != std::byte{0}) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto request = reader.fixed<16U>();
+    const auto route = reader.fixed<16U>();
+    if (!request || !route || !reader.end() || !nonzero(*request) || !nonzero(*route)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return CancelQueuedInteractiveCommandReply{
+        .request_id = {.value = *request},
+        .route_id = {.value = *route},
     };
 }
 

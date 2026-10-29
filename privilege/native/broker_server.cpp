@@ -1972,6 +1972,9 @@ struct BrokerStatusServer::Impl final {
         if (is_read_queued_interactive_command_request(input)) {
             return serve_read_queued_interactive_command(peer, input);
         }
+        if (is_cancel_queued_interactive_command_request(input)) {
+            return serve_cancel_queued_interactive_command(peer, input);
+        }
         if (is_target_authentication_turn_wire_candidate(input)) {
             return serve_target_authentication_turn(peer, input);
         }
@@ -2050,6 +2053,44 @@ struct BrokerStatusServer::Impl final {
             dispatch.has_value() ? ReadQueuedInteractiveCommandReply{*dispatch}
                                  : ReadQueuedInteractiveCommandReply{
                                        InteractiveCommandWireRefusal{.error = dispatch.error()}});
+    }
+
+    [[nodiscard]] auto serve_cancel_queued_interactive_command(KernelPeer &peer,
+                                                               const ByteView input) const
+        -> Result<Bytes> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_cancel_queued_interactive_command_request(input, metadata);
+        if (!request.has_value()) {
+            return encode_cancel_queued_interactive_command_reply(
+                CancelQueuedInteractiveCommandResult{
+                    InteractiveCommandWireRefusal{.error = request.error()}});
+        }
+        if (admission_closed || broker == nullptr) {
+            return encode_cancel_queued_interactive_command_reply(
+                CancelQueuedInteractiveCommandResult{
+                    InteractiveCommandWireRefusal{.error = Error::unsupported_operation}});
+        }
+        if (!interactive_controller.has_value() || !interactive_controller->released ||
+            !interactive_peer_matches(peer) ||
+            request->route_id.value != interactive_controller->route_id.value) {
+            return encode_cancel_queued_interactive_command_reply(
+                CancelQueuedInteractiveCommandResult{
+                    InteractiveCommandWireRefusal{.error = Error::denied}});
+        }
+        const auto cancelled = broker->cancel_queued_interactive_command_internal(
+            peer, request->request_id, request->ticket, request->route_id);
+        return encode_cancel_queued_interactive_command_reply(
+            cancelled.has_value()
+                ? CancelQueuedInteractiveCommandResult{CancelQueuedInteractiveCommandReply{
+                      .request_id = request->request_id,
+                      .route_id = request->route_id,
+                  }}
+                : CancelQueuedInteractiveCommandResult{
+                      InteractiveCommandWireRefusal{.error = cancelled.error()}});
     }
 
     [[nodiscard]] auto serve_maintenance_wire(KernelPeer &peer, const ByteView input)

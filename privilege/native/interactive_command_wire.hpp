@@ -84,6 +84,7 @@ using CancelQueuedInteractiveCommandResult =
 [[nodiscard]] auto is_inbox_registration_verification(ByteView frame) -> bool;
 [[nodiscard]] auto is_queue_interactive_command_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_read_queued_interactive_command_request(ByteView frame) -> bool;
+[[nodiscard]] auto is_cancel_queued_interactive_command_request(ByteView frame) -> bool;
 
 [[nodiscard]] auto encode_inbox_registration_request(const InboxRegistrationRequest &value)
     -> Result<Bytes>;
@@ -142,5 +143,18 @@ encode_read_queued_interactive_command_reply(const ReadQueuedInteractiveCommandR
 [[nodiscard]] auto
 decode_read_queued_interactive_command_reply(ByteView frame, const BrokerPacketMetadata &metadata)
     -> Result<ReadQueuedInteractiveCommandReply>;
+[[nodiscard]] auto
+encode_cancel_queued_interactive_command_request(const CancelQueuedInteractiveCommandRequest &value)
+    -> Result<Bytes>;
+[[nodiscard]] auto
+decode_cancel_queued_interactive_command_request(ByteView frame,
+                                                 const BrokerPacketMetadata &metadata)
+    -> Result<CancelQueuedInteractiveCommandRequest>;
+[[nodiscard]] auto
+encode_cancel_queued_interactive_command_reply(const CancelQueuedInteractiveCommandResult &reply)
+    -> Result<Bytes>;
+[[nodiscard]] auto
+decode_cancel_queued_interactive_command_reply(ByteView frame, const BrokerPacketMetadata &metadata)
+    -> Result<CancelQueuedInteractiveCommandResult>;
 
 } // namespace omarchy::privilege
