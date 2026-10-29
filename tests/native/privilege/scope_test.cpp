@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <stdlib.h> // NOLINT(modernize-deprecated-headers): POSIX PTY declarations have no C++ header.
 #include <string>
@@ -38,6 +39,10 @@ concept releases_interactive_scope =
     };
 
 static_assert(!std::is_default_constructible_v<privilege::RootInteractiveLaunchContext>);
+static_assert(!std::is_default_constructible_v<privilege::RootInteractivePolicyWitness>);
+static_assert(
+    !std::is_constructible_v<privilege::RootInteractivePolicyWitness,
+                             std::shared_ptr<const privilege::InteractivePolicySnapshotSource>>);
 static_assert(!std::is_default_constructible_v<privilege::RootValidatedInteractiveLaunch>);
 static_assert(!std::is_default_constructible_v<privilege::RootInteractiveLaunchAcknowledgement>);
 static_assert(!std::is_default_constructible_v<privilege::PendingInteractiveScopeLaunch>);
@@ -74,6 +79,10 @@ static_assert(!releases_interactive_scope<privilege::Nonce>);
         result.push_back(static_cast<std::byte>(character));
     }
     return result;
+}
+
+[[nodiscard]] auto interactive_policy_witness_refuses_without_server_installation() -> bool {
+    return !privilege::RootInteractivePolicyWitness::current().has_value();
 }
 
 [[nodiscard]] auto kernel_sender_identity_and_separate_rights() -> bool {
@@ -490,15 +499,17 @@ auto close_descriptor(const int descriptor) -> void {
 auto main() -> int {
     const bool kernel = kernel_sender_identity_and_separate_rights();
     const bool deadline = explicit_scope_deadline_never_renews_a_route_lease();
+    const bool policy_witness = interactive_policy_witness_refuses_without_server_installation();
     const bool interactive_stdio = interactive_stdio_accepts_a_pty_slave_or_ordered_pipes();
     const bool interactive_refusal = interactive_stdio_rejects_wrong_shape_and_unsafe_descriptors();
     const bool interactive_values = interactive_launch_values_are_bounded_and_allowlisted();
     const bool relay_stdio = relay_stdio_accepts_opposite_pipe_ends();
     const bool relay_path = relay_stdio_rejects_path_only_fifo();
     const bool relay_refusal = relay_stdio_rejects_wrong_type_direction_and_alias();
-    if (!kernel || !deadline || !interactive_stdio || !interactive_refusal || !interactive_values ||
-        !relay_stdio || !relay_path || !relay_refusal) {
+    if (!kernel || !deadline || !policy_witness || !interactive_stdio || !interactive_refusal ||
+        !interactive_values || !relay_stdio || !relay_path || !relay_refusal) {
         std::cerr << "scope validation failed: kernel=" << kernel << " deadline=" << deadline
+                  << " policy_witness=" << policy_witness
                   << " interactive_stdio=" << interactive_stdio
                   << " interactive_refusal=" << interactive_refusal
                   << " interactive_values=" << interactive_values << " relay_stdio=" << relay_stdio

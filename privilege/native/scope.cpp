@@ -20,6 +20,7 @@
 #include <fstream>
 #include <grp.h>
 #include <linux/prctl.h>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <poll.h>
@@ -135,6 +136,11 @@ struct ScopeRegistry final {
     std::unordered_map<std::string, HeldResources> held;
 };
 
+struct InteractivePolicyWitnessRegistry final {
+    std::mutex mutex;
+    std::shared_ptr<const InteractivePolicySnapshotSource> source;
+};
+
 struct OwnedBrokerListener final {
     Descriptor listener;
     dev_t device{};
@@ -152,6 +158,11 @@ struct BrokerListenerRegistry final {
 
 [[nodiscard]] auto scope_registry() -> ScopeRegistry & {
     static ScopeRegistry registry;
+    return registry;
+}
+
+[[nodiscard]] auto interactive_policy_witness_registry() -> InteractivePolicyWitnessRegistry & {
+    static InteractivePolicyWitnessRegistry registry;
     return registry;
 }
 
@@ -697,6 +708,45 @@ template <typename Id>
     return ProcessIdentity{.uid = *uid, .pid = pid, .start_identity = *start};
 }
 
+[[nodiscard]] auto wait_for_child_exit(ProcessId pid) -> bool;
+
+[[nodiscard]] auto pidfd_matches_launcher(const int descriptor, const ProcessIdentity &launcher)
+    -> bool {
+    if (descriptor < 0 || launcher.pid <= 0) {
+        return false;
+    }
+    std::ifstream input{"/proc/self/fdinfo/" + std::to_string(descriptor)};
+    std::string line;
+    bool matched{};
+    while (std::getline(input, line)) {
+        if (line.starts_with("Pid:\t")) {
+            const auto observed = numeric(std::string_view{line}.substr(5U));
+            matched = observed.has_value() && std::cmp_equal(*observed, launcher.pid);
+            break;
+        }
+    }
+    const auto observed = child_identity(launcher.pid);
+    return matched && observed.has_value() && observed->uid == launcher.uid &&
+           observed->pid == launcher.pid && observed->start_identity == launcher.start_identity;
+}
+
+[[nodiscard]] auto interactive_launcher_is_live(const int descriptor,
+                                                const ProcessIdentity &launcher) -> bool {
+    return pidfd_matches_launcher(descriptor, launcher) && pidfd_alive(descriptor, launcher.pid);
+}
+
+auto terminate_interactive_launcher(const int descriptor, const ProcessIdentity &launcher) -> bool {
+    if (!interactive_launcher_is_live(descriptor, launcher)) {
+        return false;
+    }
+    return ::syscall(SYS_pidfd_send_signal, descriptor, linux_sigkill, nullptr, 0U) == 0;
+}
+
+[[nodiscard]] auto wait_for_interactive_launcher(const int descriptor,
+                                                 const ProcessIdentity &launcher) -> bool {
+    return pidfd_matches_launcher(descriptor, launcher) && wait_for_child_exit(launcher.pid);
+}
+
 [[nodiscard]] auto pidfd(const ProcessId pid) -> Descriptor {
     const auto result = ::syscall(SYS_pidfd_open, pid, 0);
     if (result < 0 || result > INT32_MAX) {
@@ -737,6 +787,22 @@ auto terminate_process(const ProcessId pid) -> void {
     terminate_process(pid);
     (void)::waitpid(pid, nullptr, 0);
     return false;
+}
+
+[[nodiscard]] auto release_interactive_child(const int gate, const int launcher_pidfd,
+                                             const ProcessIdentity &launcher) -> bool {
+    if (!interactive_launcher_is_live(launcher_pidfd, launcher)) {
+        return false;
+    }
+    constexpr int linux_sigpipe{13};
+    const auto previous = std::signal(linux_sigpipe, SIG_IGN);
+    if (previous == SIG_ERR) {
+        return false;
+    }
+    const char release{'R'};
+    const bool released = ::write(gate, &release, 1U) == 1;
+    const bool restored = std::signal(linux_sigpipe, previous) != SIG_ERR;
+    return released && restored;
 }
 
 [[nodiscard]] auto held_scope_matches(const RequestId &request, const CgroupIdentity identity)
@@ -866,6 +932,20 @@ constexpr std::size_t maximum_interactive_environment_bytes{16'384U};
 constexpr std::size_t maximum_interactive_profile_bytes{64U};
 constexpr std::size_t maximum_interactive_path_bytes{4'096U};
 constexpr std::string_view interactive_path{"/home/ntw/.local/bin:/usr/bin:/bin"};
+
+[[nodiscard]] auto interactive_policy_matches(const ProfileId &profile,
+                                              const std::uint64_t profile_epoch,
+                                              const PolicyGeneration policy_generation) -> bool {
+    const auto current = RootInteractivePolicyWitness::current();
+    return current.has_value() && current->profile.value == profile.value &&
+           current->profile_epoch == profile_epoch &&
+           current->policy_generation == policy_generation;
+}
+
+[[nodiscard]] auto interactive_record_policy_is_current(const ScopeRecord &record) -> bool {
+    return !record.interactive || interactive_policy_matches(record.profile, record.profile_epoch,
+                                                             record.policy_generation);
+}
 
 [[nodiscard]] auto same_file(const struct stat &left, const struct stat &right) noexcept -> bool {
     return left.st_dev == right.st_dev && left.st_ino == right.st_ino;
@@ -1133,7 +1213,7 @@ struct InteractiveChildEnrollment final {
 };
 
 [[nodiscard]] auto enroll_interactive_child(
-    const ProcessId child, const int ready_read, const Descriptor &cgroup,
+    const ProcessId child, const int ready_read, Descriptor &release_gate, const Descriptor &cgroup,
     const struct stat &cgroup_metadata, const UserId requester_uid, const RequestId &request,
     const RouteId &route_id, const std::chrono::nanoseconds original_deadline,
     const std::string &launch_broker_instance, const ProfileId &profile,
@@ -1141,7 +1221,7 @@ struct InteractiveChildEnrollment final {
     -> Result<InteractiveChildEnrollment> {
     char ready_byte{};
     if (::read(ready_read, &ready_byte, 1U) != 1 || ready_byte != 'Y') {
-        terminate_process(child);
+        release_gate.reset();
         (void)::waitpid(child, nullptr, 0);
         return std::unexpected{Error::unavailable};
     }
@@ -1154,16 +1234,22 @@ struct InteractiveChildEnrollment final {
         procs.get() < 0 ||
         ::write(procs.get(), pid_text.data(), pid_text.size()) !=
             static_cast<ssize_t>(pid_text.size())) {
-        terminate_process(child);
-        (void)::waitpid(child, nullptr, 0);
+        release_gate.reset();
+        if (identity.has_value() && held_pidfd.get() >= 0) {
+            (void)terminate_interactive_launcher(held_pidfd.get(), *identity);
+            (void)wait_for_interactive_launcher(held_pidfd.get(), *identity);
+        } else {
+            (void)::waitpid(child, nullptr, 0);
+        }
         return std::unexpected{Error::unavailable};
     }
     const auto owner = child_identity(::getpid());
     const auto boot = boot_identity();
     if (!owner.has_value() || !boot.has_value() || now() >= original_deadline ||
         broker_instance() != launch_broker_instance) {
-        terminate_process(child);
-        (void)::waitpid(child, nullptr, 0);
+        release_gate.reset();
+        (void)terminate_interactive_launcher(held_pidfd.get(), *identity);
+        (void)wait_for_interactive_launcher(held_pidfd.get(), *identity);
         return std::unexpected{Error::expired};
     }
     Scope const scope{
@@ -1189,8 +1275,9 @@ struct InteractiveChildEnrollment final {
         .interactive = true,
     };
     if (!save_scope(record).has_value()) {
-        terminate_process(child);
-        (void)::waitpid(child, nullptr, 0);
+        release_gate.reset();
+        (void)terminate_interactive_launcher(held_pidfd.get(), *identity);
+        (void)wait_for_interactive_launcher(held_pidfd.get(), *identity);
         return std::unexpected{Error::unavailable};
     }
     return InteractiveChildEnrollment{.scope = scope, .held_pidfd = std::move(held_pidfd)};
@@ -1324,6 +1411,33 @@ auto BrokerListenerWitness::register_owned_listener(const int listener)
         .registration = registration,
     });
     return BrokerListenerWitness{registration, owner};
+}
+
+RootInteractivePolicyWitness::RootInteractivePolicyWitness(
+    std::shared_ptr<const InteractivePolicySnapshotSource> source) noexcept
+    : source_{std::move(source)} {}
+
+auto RootInteractivePolicyWitness::install(RootInteractivePolicyWitness witness) -> Result<void> {
+    if (::geteuid() != 0 || !witness.source_) {
+        return std::unexpected{Error::denied};
+    }
+    auto &registry = interactive_policy_witness_registry();
+    const std::scoped_lock lock{registry.mutex};
+    registry.source = std::move(witness.source_);
+    return {};
+}
+
+auto RootInteractivePolicyWitness::current() -> Result<InteractivePolicySnapshot> {
+    std::shared_ptr<const InteractivePolicySnapshotSource> source;
+    {
+        auto &registry = interactive_policy_witness_registry();
+        const std::scoped_lock lock{registry.mutex};
+        source = registry.source;
+    }
+    if (::geteuid() != 0 || !source) {
+        return std::unexpected{Error::denied};
+    }
+    return source->current_snapshot();
 }
 
 ReceivedFd::ReceivedFd(const int descriptor) noexcept : descriptor_{descriptor} {}
@@ -1832,7 +1946,9 @@ auto launch_interactive_scope(RootValidatedInteractiveLaunch launch)
         !validate_interactive_argv(launch.argv_).has_value() ||
         !valid_interactive_working_directory(launch.working_directory_) ||
         !validate_interactive_environment(launch.environment_).has_value() ||
-        broker_instance() != launch.broker_instance_) {
+        broker_instance() != launch.broker_instance_ ||
+        !interactive_policy_matches(launch.profile_, launch.profile_epoch_,
+                                    launch.policy_generation_)) {
         return std::unexpected{Error::denied};
     }
     auto retained = duplicate_interactive_streams(launch.stdio_);
@@ -1909,7 +2025,7 @@ auto launch_interactive_scope(RootValidatedInteractiveLaunch launch)
     gate_read.reset();
     ready_write.reset();
     auto enrollment = enroll_interactive_child(
-        child, ready_read.get(), cgroup, cgroup_metadata, requester->pw_uid, request,
+        child, ready_read.get(), gate_write, cgroup, cgroup_metadata, requester->pw_uid, request,
         launch.route_id_, launch.original_deadline_, launch.broker_instance_, launch.profile_,
         launch.profile_epoch_, launch.policy_generation_);
     if (!enrollment.has_value()) {
@@ -1918,8 +2034,11 @@ auto launch_interactive_scope(RootValidatedInteractiveLaunch launch)
     Descriptor delivered_pidfd{
         ::fcntl(enrollment->held_pidfd.get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1)};
     if (delivered_pidfd.get() < 0) {
-        terminate_process(child);
-        (void)::waitpid(child, nullptr, 0);
+        gate_write.reset();
+        (void)terminate_interactive_launcher(enrollment->held_pidfd.get(),
+                                             enrollment->scope.launcher);
+        (void)wait_for_interactive_launcher(enrollment->held_pidfd.get(),
+                                            enrollment->scope.launcher);
         const auto closed = close_scope(request);
         return std::unexpected{closed.has_value() ? Error::unavailable
                                                   : Error::unknown_execution_outcome};
@@ -1962,7 +2081,8 @@ auto verify_scope(const Scope &scope) -> Result<void> {
         record->launcher.pid != scope.launcher.pid ||
         record->launcher.start_identity != scope.launcher.start_identity ||
         record->owner.uid != owner->uid || record->owner.pid != owner->pid ||
-        record->owner.start_identity != owner->start_identity) {
+        record->owner.start_identity != owner->start_identity ||
+        !interactive_record_policy_is_current(*record)) {
         return std::unexpected{Error::denied};
     }
     auto cgroup =
@@ -2053,6 +2173,9 @@ auto classify_caller(const KernelPeer &peer) -> Result<ScopeClassification> {
         return result;
     }
     if (record->state != ScopeState::active) {
+        return result;
+    }
+    if (!interactive_record_policy_is_current(*record)) {
         return result;
     }
     if (!held_scope_matches(*request, record->cgroup)) {
@@ -2160,16 +2283,15 @@ auto PendingInteractiveScopeLaunch::release(RootInteractiveLaunchAcknowledgement
         acknowledgement.launcher_.start_identity != scope_.launcher.start_identity ||
         acknowledgement.route_id_.value != route_id_.value ||
         acknowledgement.broker_instance_ != broker_instance_ || now() >= original_deadline_ ||
-        broker_instance() != broker_instance_) {
+        broker_instance() != broker_instance_ ||
+        !interactive_policy_matches(profile_, profile_epoch_, policy_generation_)) {
         const auto cancelled = cancel();
         return std::unexpected{cancelled.has_value() ? Error::denied : cancelled.error()};
     }
-    if (!release_child(release_gate_.get(), scope_.launcher.pid)) {
-        release_gate_ = ReceivedFd{};
-        pending_ = false;
-        const auto closed = close_scope(scope_.request_id);
-        return std::unexpected{closed.has_value() ? Error::unknown_execution_outcome
-                                                  : closed.error()};
+    if (!release_interactive_child(release_gate_.get(), launcher_pidfd_.get(), scope_.launcher)) {
+        const auto cancelled = cancel();
+        return std::unexpected{cancelled.has_value() ? Error::unknown_execution_outcome
+                                                     : cancelled.error()};
     }
     release_gate_ = ReceivedFd{};
     pending_ = false;
@@ -2182,8 +2304,8 @@ auto PendingInteractiveScopeLaunch::cancel() -> Result<void> {
     }
     release_gate_ = ReceivedFd{};
     pending_ = false;
-    terminate_process(scope_.launcher.pid);
-    const bool reaped = wait_for_child_exit(scope_.launcher.pid);
+    (void)terminate_interactive_launcher(launcher_pidfd_.get(), scope_.launcher);
+    const bool reaped = wait_for_interactive_launcher(launcher_pidfd_.get(), scope_.launcher);
     const auto closed = close_scope(scope_.request_id);
     if (!reaped) {
         return std::unexpected{closed.has_value() ? Error::unknown_execution_outcome

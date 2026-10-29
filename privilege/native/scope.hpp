@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -102,6 +103,41 @@ struct InteractiveLaunchRequest final {
     Argv argv;
     std::string working_directory;
     std::vector<std::string> environment;
+};
+
+struct InteractivePolicySnapshot final {
+    ProfileId profile;
+    std::uint64_t profile_epoch{};
+    PolicyGeneration policy_generation{};
+};
+
+class InteractivePolicySnapshotSource {
+  public:
+    virtual ~InteractivePolicySnapshotSource() = default;
+    [[nodiscard]] virtual auto current_snapshot() const -> Result<InteractivePolicySnapshot> = 0;
+};
+
+// BrokerStatusServer alone installs this root-owned reader. Without a live reader, interactive
+// launches and classifications refuse rather than trusting a captured policy snapshot.
+class RootInteractivePolicyWitness final {
+  public:
+    RootInteractivePolicyWitness(const RootInteractivePolicyWitness &) = delete;
+    auto operator=(const RootInteractivePolicyWitness &) -> RootInteractivePolicyWitness & = delete;
+    RootInteractivePolicyWitness(RootInteractivePolicyWitness &&) noexcept = default;
+    auto operator=(RootInteractivePolicyWitness &&) noexcept
+        -> RootInteractivePolicyWitness & = default;
+    ~RootInteractivePolicyWitness() = default;
+
+    [[nodiscard]] static auto current() -> Result<InteractivePolicySnapshot>;
+
+  private:
+    explicit RootInteractivePolicyWitness(
+        std::shared_ptr<const InteractivePolicySnapshotSource> source) noexcept;
+    static auto install(RootInteractivePolicyWitness witness) -> Result<void>;
+
+    std::shared_ptr<const InteractivePolicySnapshotSource> source_;
+
+    friend class BrokerStatusServer;
 };
 
 // These validators are pure schema checks. The broker factory separately authenticates the peer,
