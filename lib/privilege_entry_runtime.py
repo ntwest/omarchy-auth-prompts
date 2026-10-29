@@ -166,17 +166,32 @@ class PrivilegeEntryRuntime:
             stderr=stderr,
             request_id=request_id,
         )
-        result = self._run_driver(driver, request_id=request_id, invocation=invocation)
-        expected_binding = self._expected_binding(
-            observer, scope=scope, request_id=request_id
-        )
-        command_exit_status = self._require_terminal_result(
-            result,
-            scope=scope,
-            request_id=request_id,
-            expected_binding=expected_binding,
-        )
-        completion = self._output_completion(observer, request_id=request_id, result=result)
+        try:
+            result = self._run_driver(
+                driver, request_id=request_id, invocation=invocation
+            )
+            expected_binding = self._expected_binding(
+                observer, scope=scope, request_id=request_id
+            )
+            command_exit_status = self._require_terminal_result(
+                result,
+                scope=scope,
+                request_id=request_id,
+                expected_binding=expected_binding,
+            )
+            completion = self._output_completion(
+                observer, request_id=request_id, result=result
+            )
+        except BaseException:
+            self._close_after_failure(observer)
+            raise
+        try:
+            observer.close()
+        except Exception:
+            completion = OutputCompletion(
+                output_complete=False,
+                diagnostic="authenticated output cleanup failed",
+            )
         client_exit_status = self._client_exit_status(command_exit_status, completion)
         return PrivilegeEntryResult(
             request_id=request_id,
@@ -187,7 +202,17 @@ class PrivilegeEntryRuntime:
             diagnostic=completion.diagnostic,
         )
 
-    def _require_checked_scope(self, selected_route: SelectedRoute) -> CheckedCommandScope:
+    @staticmethod
+    def _close_after_failure(observer: ReleasedOutputObserver) -> None:
+        try:
+            observer.close()
+        except BaseException:
+            # Preserve the already active unknown outcome or process-control exception.
+            return
+
+    def _require_checked_scope(
+        self, selected_route: SelectedRoute
+    ) -> CheckedCommandScope:
         try:
             scope = self._classifier.require_remote_command_scope(
                 selected_route=selected_route
@@ -200,7 +225,9 @@ class PrivilegeEntryRuntime:
                 now=self._finite_monotonic(self._monotonic_clock()),
             )
         except Exception as error:
-            raise EntryRefused("the remote command scope is unavailable or malformed") from error
+            raise EntryRefused(
+                "the remote command scope is unavailable or malformed"
+            ) from error
         return scope
 
     def _require_capability(
@@ -223,9 +250,13 @@ class PrivilegeEntryRuntime:
                 minimum_lifetime_seconds=_MINIMUM_LIFETIME_SECONDS,
             )
         except Exception as error:
-            raise EntryRefused("the checked private transport is unavailable") from error
+            raise EntryRefused(
+                "the checked private transport is unavailable"
+            ) from error
 
-    def _inspect(self, scope: CheckedCommandScope, argv: tuple[bytes, ...]) -> Invocation:
+    def _inspect(
+        self, scope: CheckedCommandScope, argv: tuple[bytes, ...]
+    ) -> Invocation:
         try:
             return self._invocation_inspector_factory(scope).inspect(argv)
         except Exception as error:
@@ -237,7 +268,9 @@ class PrivilegeEntryRuntime:
         try:
             request_id = self._request_id_factory()
         except Exception as error:
-            raise EntryRefused("the command request identifier is unavailable") from error
+            raise EntryRefused(
+                "the command request identifier is unavailable"
+            ) from error
         if len(request_id) != _REQUEST_ID_BYTES or not any(request_id):
             raise EntryRefused("the command request identifier is invalid")
         return request_id
@@ -261,7 +294,8 @@ class PrivilegeEntryRuntime:
             )
         except Exception as error:
             raise PrivilegeEntryUnknownOutcome(
-                "command setup ended without a final signed result", request_id=request_id
+                "command setup ended without a final signed result",
+                request_id=request_id,
             ) from error
 
     @staticmethod
@@ -313,10 +347,10 @@ class PrivilegeEntryRuntime:
     ) -> OutputCompletion:
         try:
             completion = observer.completion(request_id=request_id, result=result)
-        except Exception as error:
+        except Exception:
             return OutputCompletion(
                 output_complete=False,
-                diagnostic=f"authenticated output completion failed: {error}",
+                diagnostic="authenticated output completion failed",
             )
         return completion
 
@@ -340,7 +374,10 @@ class PrivilegeEntryRuntime:
             outcome = result.state.outcome
             binding_valid = (
                 result.state.operation
-                in {TargetExchangeOperation.APPROVE, TargetExchangeOperation.ACTIVE_RESULT}
+                in {
+                    TargetExchangeOperation.APPROVE,
+                    TargetExchangeOperation.ACTIVE_RESULT,
+                }
                 and outcome.request_id == expected_binding.request_id
                 and outcome.route_id == expected_binding.route_id == scope.route_id
                 and outcome.target_preflight_nonce
@@ -358,13 +395,17 @@ class PrivilegeEntryRuntime:
                 request_id=request_id,
             )
         code = outcome.code
-        if outcome.kind is TargetOutcomeKind.EXITED and _valid_code(
-            code, minimum=0, maximum=_MAX_EXIT_STATUS
-        ) and code is not None:
+        if (
+            outcome.kind is TargetOutcomeKind.EXITED
+            and _valid_code(code, minimum=0, maximum=_MAX_EXIT_STATUS)
+            and code is not None
+        ):
             return code
-        if outcome.kind is TargetOutcomeKind.SIGNALED and _valid_code(
-            code, minimum=1, maximum=_MAX_SIGNAL
-        ) and code is not None:
+        if (
+            outcome.kind is TargetOutcomeKind.SIGNALED
+            and _valid_code(code, minimum=1, maximum=_MAX_SIGNAL)
+            and code is not None
+        ):
             return 128 + code
         if outcome.kind is TargetOutcomeKind.NOT_STARTED and code is None:
             return None

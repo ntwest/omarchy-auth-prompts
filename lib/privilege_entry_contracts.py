@@ -84,6 +84,10 @@ class OutputCompletion:
 class ExecutionOutputPump(Protocol):
     def finished(self, *, result: SignedTargetExecutionResult) -> OutputCompletion: ...
 
+    def close(self) -> None:
+        """Close output resources only; never cancel execution or its parent."""
+        ...
+
 
 class AuthenticatedStdioCapability(Protocol):
     """A released output implementation; version-one command stdin stays closed."""
@@ -115,6 +119,10 @@ class ReleasedEntryDriver(Protocol):
 
 
 class ReleasedOutputObserver(Protocol):
+    def close(self) -> None:
+        """Idempotently close request-owned output, preserving execution outcomes."""
+        ...
+
     def expected_binding(self, *, request_id: bytes) -> ExpectedExecutionBinding: ...
 
     def completion(

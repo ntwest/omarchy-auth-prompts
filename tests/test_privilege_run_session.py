@@ -642,3 +642,11 @@ def test_rejected_challenge_never_reaches_observer(
     assert observer.challenge is None
     assert "output-prepared" not in events
     assert "seat-open" not in events
+
+
+# Public software-only fixtures shared by the output-composition suite.
+invocation_fixture = _invocation
+run_session_fixture = _session
+RelayFixture = _Relay
+SeatFixture = _Seat
+VerifierFixture = _Verifier

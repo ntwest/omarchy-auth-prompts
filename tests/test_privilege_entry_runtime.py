@@ -70,7 +70,8 @@ def _security_key_public(seed: int) -> tuple[str, str]:
     )
     return (
         f"{kind.decode()} {base64.b64encode(blob).decode()}",
-        "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("="),
+        "SHA256:"
+        + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("="),
     )
 
 
@@ -247,7 +248,9 @@ def test_missing_scope_refuses_before_verification_or_local_authentication(
             argv=(b"/usr/bin/true",),
             stdout=_Sink(),
             stderr=_Sink(),
-            report_request_id=lambda _request_id: pytest.fail("request ID was reported"),
+            report_request_id=lambda _request_id: pytest.fail(
+                "request ID was reported"
+            ),
         )
 
     assert caught.value.request_id is None
@@ -271,7 +274,9 @@ def test_missing_stdio_capability_refuses_before_inspection_or_request_preparati
             argv=(b"/usr/bin/true",),
             stdout=_Sink(),
             stderr=_Sink(),
-            report_request_id=lambda _request_id: pytest.fail("request ID was reported"),
+            report_request_id=lambda _request_id: pytest.fail(
+                "request ID was reported"
+            ),
         )
 
     assert caught.value.request_id is None
@@ -352,7 +357,9 @@ def test_short_transport_lease_refuses_before_inspection_or_request_preparation(
     scope = _scope(route, tmp_path)
     runtime = _runtime(
         classifier=_Classifier(
-            replace(scope, ssh_lease=replace(scope.ssh_lease, deadline_monotonic=219.0)),
+            replace(
+                scope, ssh_lease=replace(scope.ssh_lease, deadline_monotonic=219.0)
+            ),
             events,
         ),
         capability=_Capability(events),
@@ -365,13 +372,17 @@ def test_short_transport_lease_refuses_before_inspection_or_request_preparation(
             argv=(b"/usr/bin/true",),
             stdout=_Sink(),
             stderr=_Sink(),
-            report_request_id=lambda _request_id: pytest.fail("request ID was reported"),
+            report_request_id=lambda _request_id: pytest.fail(
+                "request ID was reported"
+            ),
         )
 
     assert events == ["classify", "preflight", "verify"]
 
 
-def test_stale_checked_scope_refuses_after_elapsed_parent_budget(tmp_path: Path) -> None:
+def test_stale_checked_scope_refuses_after_elapsed_parent_budget(
+    tmp_path: Path,
+) -> None:
     events: list[str] = []
     route = _route()
     runtime = _runtime(
@@ -387,7 +398,9 @@ def test_stale_checked_scope_refuses_after_elapsed_parent_budget(tmp_path: Path)
             argv=(b"/usr/bin/true",),
             stdout=_Sink(),
             stderr=_Sink(),
-            report_request_id=lambda _request_id: pytest.fail("request ID was reported"),
+            report_request_id=lambda _request_id: pytest.fail(
+                "request ID was reported"
+            ),
         )
 
     assert events == ["classify"]
@@ -430,7 +443,9 @@ def test_noninteger_or_out_of_policy_parent_budget_refuses_before_preflight(
             argv=(b"/usr/bin/true",),
             stdout=_Sink(),
             stderr=_Sink(),
-            report_request_id=lambda _request_id: pytest.fail("request ID was reported"),
+            report_request_id=lambda _request_id: pytest.fail(
+                "request ID was reported"
+            ),
         )
 
     assert events == ["classify"]
@@ -443,7 +458,9 @@ def test_wrong_scope_id_shape_refuses_before_preflight(
     events: list[str] = []
     route = _route()
     runtime = _runtime(
-        classifier=_Classifier(replace(_scope(route, tmp_path), scope_id=scope_id), events),
+        classifier=_Classifier(
+            replace(_scope(route, tmp_path), scope_id=scope_id), events
+        ),
         capability=_Capability(events),
         events=events,
     )
@@ -454,7 +471,9 @@ def test_wrong_scope_id_shape_refuses_before_preflight(
             argv=(b"/usr/bin/true",),
             stdout=_Sink(),
             stderr=_Sink(),
-            report_request_id=lambda _request_id: pytest.fail("request ID was reported"),
+            report_request_id=lambda _request_id: pytest.fail(
+                "request ID was reported"
+            ),
         )
 
     assert events == ["classify"]
@@ -468,7 +487,9 @@ def test_wrong_parent_key_refuses_before_preflight(tmp_path: Path) -> None:
         classifier=_Classifier(
             replace(
                 scope,
-                local_parent_lease=replace(scope.local_parent_lease, selected_key=b"wrong"),
+                local_parent_lease=replace(
+                    scope.local_parent_lease, selected_key=b"wrong"
+                ),
             ),
             events,
         ),
@@ -482,7 +503,9 @@ def test_wrong_parent_key_refuses_before_preflight(tmp_path: Path) -> None:
             argv=(b"/usr/bin/true",),
             stdout=_Sink(),
             stderr=_Sink(),
-            report_request_id=lambda _request_id: pytest.fail("request ID was reported"),
+            report_request_id=lambda _request_id: pytest.fail(
+                "request ID was reported"
+            ),
         )
 
     assert events == ["classify"]
@@ -574,6 +597,13 @@ class _Observer:
     expected_binding_calls: list[bytes]
     calls: list[bytes]
 
+    close_failure: BaseException | None = None
+
+    def close(self) -> None:
+        self.events.append("output-close")
+        if self.close_failure is not None:
+            raise self.close_failure
+
     def expected_binding(self, *, request_id: bytes) -> ExpectedExecutionBinding:
         self.events.append("expected-binding")
         self.expected_binding_calls.append(request_id)
@@ -600,6 +630,7 @@ class _ReleasedFactory:
     driver_calls: list[bytes]
     expected_binding_calls: list[bytes]
     completion_calls: list[bytes]
+    close_failure: BaseException | None = None
 
     def __call__(
         self,
@@ -617,13 +648,19 @@ class _ReleasedFactory:
         assert isinstance(seat, _Seat)
         self.events.append("driver")
         return (
-            _Driver(self.scope.selected_route, self.events, self.result_factory, self.driver_calls),
+            _Driver(
+                self.scope.selected_route,
+                self.events,
+                self.result_factory,
+                self.driver_calls,
+            ),
             _Observer(
                 self.events,
                 self.expected_binding_factory,
                 self.completion_factory,
                 self.expected_binding_calls,
                 self.completion_calls,
+                self.close_failure,
             ),
         )
 
@@ -644,9 +681,14 @@ def _live_runtime(
     *,
     events: list[str],
     request_ids: Callable[[], bytes],
+    close_failure: BaseException | None = None,
     result_factory: Callable[[bytes], SignedTargetExecutionResult],
-    expected_binding_factory: Callable[[bytes, SelectedRoute], ExpectedExecutionBinding] = _expected_binding,
-    completion_factory: Callable[[bytes, SignedTargetExecutionResult], OutputCompletion] = lambda _request_id, _result: OutputCompletion(True, None),
+    expected_binding_factory: Callable[
+        [bytes, SelectedRoute], ExpectedExecutionBinding
+    ] = _expected_binding,
+    completion_factory: Callable[
+        [bytes, SignedTargetExecutionResult], OutputCompletion
+    ] = lambda _request_id, _result: OutputCompletion(True, None),
 ) -> tuple[PrivilegeEntryRuntime, SelectedRoute, _ReleasedFactory, _Sink, _Sink]:
     route = _route()
     scope = _scope(route, tmp_path)
@@ -667,6 +709,7 @@ def _live_runtime(
         driver_calls=[],
         expected_binding_calls=[],
         completion_calls=[],
+        close_failure=close_failure,
     )
 
     def inspector_factory(scope: CheckedCommandScope) -> _Inspector:
@@ -745,6 +788,7 @@ def test_two_commands_borrow_one_parent_scope_without_parent_lifecycle(
         "run",
         "expected-binding",
         "completion",
+        "output-close",
         "classify",
         "preflight",
         "verify",
@@ -755,6 +799,7 @@ def test_two_commands_borrow_one_parent_scope_without_parent_lifecycle(
         "run",
         "expected-binding",
         "completion",
+        "output-close",
     ]
 
 
@@ -857,7 +902,9 @@ def test_signed_not_started_is_confirmed_nonexecution(tmp_path: Path) -> None:
     assert result.client_exit_status == 69
 
 
-@pytest.mark.parametrize("kind", [TargetOutcomeKind.UNKNOWN, TargetOutcomeKind.COMMITTED])
+@pytest.mark.parametrize(
+    "kind", [TargetOutcomeKind.UNKNOWN, TargetOutcomeKind.COMMITTED]
+)
 def test_uncertain_signed_outcome_remains_unknown(
     tmp_path: Path, kind: TargetOutcomeKind
 ) -> None:
@@ -866,7 +913,9 @@ def test_uncertain_signed_outcome_remains_unknown(
         tmp_path,
         events=events,
         request_ids=lambda: b"a" * 16,
-        result_factory=lambda request_id: _result(route, request_id, kind=kind, code=None),
+        result_factory=lambda request_id: _result(
+            route, request_id, kind=kind, code=None
+        ),
     )
     reported: list[bytes] = []
 
@@ -920,7 +969,9 @@ def test_wrong_signed_binding_remains_unknown(tmp_path: Path) -> None:
     assert factory.completion_calls == []
 
 
-def test_lost_result_after_commitment_never_retries_or_falls_back(tmp_path: Path) -> None:
+def test_lost_result_after_commitment_never_retries_or_falls_back(
+    tmp_path: Path,
+) -> None:
     events: list[str] = []
 
     def result_factory(_request_id: bytes) -> SignedTargetExecutionResult:
@@ -951,7 +1002,9 @@ def test_lost_result_after_commitment_never_retries_or_falls_back(tmp_path: Path
     assert events.count("seat") == 1
 
 
-def test_output_loss_after_signed_exit_retains_the_command_status(tmp_path: Path) -> None:
+def test_output_loss_after_signed_exit_retains_the_command_status(
+    tmp_path: Path,
+) -> None:
     events: list[str] = []
 
     def result_factory(request_id: bytes) -> SignedTargetExecutionResult:
@@ -980,3 +1033,104 @@ def test_output_loss_after_signed_exit_retains_the_command_status(tmp_path: Path
     assert not result.output_complete
     assert result.diagnostic == "request relay cleanup did not reach EOF"
     assert factory.completion_calls == [b"a" * 16]
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("driver lost"), KeyboardInterrupt()])
+def test_output_closes_once_after_driver_failure(
+    tmp_path: Path, failure: BaseException
+) -> None:
+    events: list[str] = []
+
+    def fail(_request_id: bytes) -> SignedTargetExecutionResult:
+        raise failure
+
+    runtime, route, _factory, stdout, stderr = _live_runtime(
+        tmp_path,
+        events=events,
+        request_ids=lambda: b"a" * 16,
+        result_factory=fail,
+        close_failure=RuntimeError("untrusted cleanup detail"),
+    )
+    expected = (
+        KeyboardInterrupt
+        if isinstance(failure, KeyboardInterrupt)
+        else PrivilegeEntryUnknownOutcome
+    )
+    with pytest.raises(expected):
+        runtime.run(
+            selected_route=route,
+            argv=(b"/usr/bin/true",),
+            stdout=stdout,
+            stderr=stderr,
+            report_request_id=lambda _request_id: None,
+        )
+    assert events[-1] == "output-close"
+    assert events.count("output-close") == 1
+    assert "completion" not in events
+
+
+def test_close_failure_preserves_signed_exit_and_follows_completion(
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+
+    def result_factory(request_id: bytes) -> SignedTargetExecutionResult:
+        return _result(route, request_id, code=17)
+
+    runtime, route, _factory, stdout, stderr = _live_runtime(
+        tmp_path,
+        events=events,
+        request_ids=lambda: b"a" * 16,
+        result_factory=result_factory,
+        close_failure=RuntimeError("sensitive untrusted cleanup detail"),
+    )
+    result = runtime.run(
+        selected_route=route,
+        argv=(b"/usr/bin/true",),
+        stdout=stdout,
+        stderr=stderr,
+        report_request_id=lambda _request_id: None,
+    )
+    assert result.command_exit_status == 17
+    assert result.result.state.outcome.code == 17
+    assert result.client_exit_status == 74
+    assert not result.output_complete
+    assert result.diagnostic is not None
+    assert "sensitive" not in result.diagnostic
+    assert events[-2:] == ["completion", "output-close"]
+
+
+def test_terminal_binding_failure_closes_output_without_draining(
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+    runtime, route, _factory, stdout, stderr = _live_runtime(
+        tmp_path,
+        events=events,
+        request_ids=lambda: b"a" * 16,
+        result_factory=lambda request_id: replace(
+            _result(route, request_id),
+            state=replace(
+                _result(route, request_id).state,
+                outcome=replace(
+                    _result(route, request_id).state.outcome,
+                    target_preflight_nonce=b"x" * 32,
+                ),
+            ),
+        ),
+    )
+    with pytest.raises(PrivilegeEntryUnknownOutcome):
+        runtime.run(
+            selected_route=route,
+            argv=(b"/usr/bin/true",),
+            stdout=stdout,
+            stderr=stderr,
+            report_request_id=lambda _request_id: None,
+        )
+    assert events[-1] == "output-close"
+    assert "completion" not in events
+
+
+# Reuse these software-only scope fixtures in output-composition tests.
+command_route_fixture = _route
+checked_command_scope_fixture = _scope
