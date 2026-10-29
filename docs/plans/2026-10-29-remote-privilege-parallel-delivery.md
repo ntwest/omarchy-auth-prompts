@@ -130,6 +130,8 @@ This is a coordination plan. It defines ownership, dependencies, contracts and a
 
 ## Task F: Integrate, validate and release
 
+**Component plan:** [Prepared output](2026-10-29-privilege-prepared-output.md).
+
 **Owner:** Integrator. Fixture preparation can run as worker slots free; physical execution is serial.
 
 **Reserved shared files:** `lib/privilege_entry_contracts.py`, `lib/privilege_run_driver.py`, `lib/privilege_run_session.py` and their tests; new `lib/privilege_scope_launch.py` and `tests/test_privilege_scope_launch.py`; `bin/privilege-seat`, `bin/pkexec-queued`, `lib/privilege_cli.py`, `lib/privilege_client.py`, `lib/privilege_router.py`, `lib/privilege_route_client.py`, `lib/privilege_install.py`, `install.py`, enrollment composition, `privilege/native/broker_main.cpp`, `privilege/native/broker_server.cpp`, native wire/build declarations, `privilege/packaging/install-root.py`, packaging manifests and machine notes.
