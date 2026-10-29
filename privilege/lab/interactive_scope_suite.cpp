@@ -114,6 +114,7 @@ constexpr char queued_submissions_path[]{
     "/run/omarchy-privilege-lab/queued-requester-submissions",
 };
 constexpr char broker_private_key_path[]{"/var/lib/omarchy-privilege-lab/crypto/broker-key"};
+constexpr char broker_public_key_path[]{"/var/lib/omarchy-privilege-lab/crypto/broker-key.blob"};
 
 enum class InteractiveCase : std::uint8_t {
     released_exit,
@@ -268,18 +269,12 @@ struct PtyPair final {
 }
 
 [[nodiscard]] auto enrolled_broker() -> privilege::MachineIdentity {
-    privilege::MachineIdentity result;
-    constexpr std::array<unsigned char, 19> header{
-        0U, 0U, 0U, 11U, 's', 's', 'h', '-', 'e', 'd', '2', '5', '5', '1', '9', 0U, 0U, 0U, 32U,
-    };
-    result.pinned_key.reserve(header.size() + 32U);
-    for (const unsigned char value : header) {
-        result.pinned_key.push_back(static_cast<std::byte>(value));
-    }
-    for (unsigned char value{}; value < 32U; ++value) {
-        result.pinned_key.push_back(static_cast<std::byte>(value + 1U));
-    }
-    return result;
+    std::ifstream input{broker_public_key_path, std::ios::binary};
+    const std::string encoded{std::istreambuf_iterator<char>{input},
+                              std::istreambuf_iterator<char>{}};
+    return input.is_open() && encoded.size() == 51U
+               ? privilege::MachineIdentity{.pinned_key = bytes(encoded)}
+               : privilege::MachineIdentity{};
 }
 
 [[nodiscard]] auto read_public_key() -> std::optional<privilege::Bytes> {
@@ -2393,6 +2388,34 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
         !write_policy(*authority, *route, *public_key)) {
         return false;
     }
+    privilege::RequestId signer_request{};
+    privilege::Nonce signer_nonce{};
+    const bool signer_ids_ready =
+        ::getrandom(signer_request.value.data(), signer_request.value.size(), 0) ==
+            static_cast<ssize_t>(signer_request.value.size()) &&
+        ::getrandom(signer_nonce.value.data(), signer_nonce.value.size(), 0) ==
+            static_cast<ssize_t>(signer_nonce.value.size());
+    const privilege::OriginAttestation signer_attestation{
+        .route_id = route->id,
+        .request_id = signer_request,
+        .target_nonce = signer_nonce,
+        .requester_caller = {.uid = 1000U, .pid = 1, .start_identity = 1U},
+        .invocation_digest = {.value = privilege::Bytes(32U, std::byte{0x31})},
+        .requester_broker = enrolled_broker(),
+        .signature = {},
+    };
+    const auto signer_preflight =
+        signer_ids_ready
+            ? privilege::sign_origin_attestation(*policy, {.attestation = signer_attestation,
+                                                           .private_key = broker_private_key_path})
+            : privilege::Result<privilege::OriginAttestation>{
+                  std::unexpected{privilege::Error::unavailable}};
+    std::cerr << "queued_por signer_preflight=" << signer_preflight.has_value()
+              << " signature_bytes="
+              << (signer_preflight.has_value() ? signer_preflight->signature.size() : 0U) << '\n';
+    if (!signer_preflight.has_value() || signer_preflight->signature.empty()) {
+        return false;
+    }
     std::error_code cleanup_error;
     std::filesystem::remove_all(queued_submissions_path, cleanup_error);
     if (cleanup_error ||
@@ -2423,11 +2446,13 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
             .requester_signing_key = broker_private_key_path,
         });
     if (!server.has_value()) {
+        std::cerr << "queued_por server_create error=" << static_cast<int>(server.error()) << '\n';
         return false;
     }
     const auto child =
         run_fair_interactive_client(**server, wheel->gr_gid, *route, interactive_case);
     if (!child.has_value()) {
+        std::cerr << "queued_por child_exchange unavailable\n";
         return false;
     }
     const bool exited_success =
