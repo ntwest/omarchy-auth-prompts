@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
-Operation = Literal["open", "run", "launch", "list", "status", "close"]
+Operation = Literal["open", "enter", "run", "launch", "list", "status", "close"]
 
 _MACHINE_NAMES = frozenset(("main", "laptop", "basement"))
 _REQUESTER_NAMES = frozenset(("main", "laptop"))
@@ -60,8 +60,11 @@ class ParsedRequest:
 
     ``on`` is the exact enrolled requester-machine name. The future transport
     derives the approval seat from root-owned enrollment, never from an
-    environment variable or this CLI. A missing ``target`` is normalized to
-    ``on`` for operations that execute or inspect a target.
+    environment variable or this CLI, except that ``enter`` explicitly names
+    an untrusted ``approval_seat`` for enrollment validation. For ``enter``,
+    the requester comes from local root enrollment and ``on`` remains absent.
+    A missing ``target`` is normalized to ``on`` for other operations that
+    execute or inspect a target.
     """
 
     operation: Operation
@@ -75,6 +78,7 @@ class ParsedRequest:
     request_id: str | None
     attach_existing: bool
     replace_route: bool
+    approval_seat: str | None = None
 
 
 class BrokerClient(Protocol):
@@ -105,19 +109,25 @@ def _value(tokens: tuple[str, ...], index: int, option: str) -> tuple[str, int]:
 
 def _machine(value: str, option: str) -> str:
     if value not in _MACHINE_NAMES:
-        raise CLIError(f"{option} must name exactly one enrolled machine: main, laptop, or basement")
+        raise CLIError(
+            f"{option} must name exactly one enrolled machine: main, laptop, or basement"
+        )
     return value
 
 
 def _requester(value: str, option: str) -> str:
     if value not in _REQUESTER_NAMES:
-        raise CLIError(f"{option} must name exactly one requester machine: main or laptop")
+        raise CLIError(
+            f"{option} must name exactly one requester machine: main or laptop"
+        )
     return value
 
 
 def _key(value: str) -> str:
     if value not in _KEY_LABELS:
-        raise CLIError("--key must name exactly one enrolled security key: 0406 or 0407")
+        raise CLIError(
+            "--key must name exactly one enrolled security key: 0406 or 0407"
+        )
     return value
 
 
@@ -129,7 +139,9 @@ def _ttl(value: str, option: str, maximum: int) -> int:
         or not digits.isdecimal()
         or len(digits) > len(str(maximum))
     ):
-        raise CLIError(f"{option} must be a positive number of seconds, for example 120s")
+        raise CLIError(
+            f"{option} must be a positive number of seconds, for example 120s"
+        )
     seconds = int(digits)
     if not 0 < seconds <= maximum:
         raise CLIError(f"{option} must be between 1s and {maximum}s")
@@ -169,11 +181,15 @@ def _command(argv: tuple[str, ...], operation: str) -> tuple[str, ...]:
         try:
             validate_pkexec_strings(encoded, display_limit=MAX_RENDERED_COMMAND_BYTES)
         except ProtocolError as exc:
-            raise CLIError("command cannot be presented safely for pkexec approval") from exc
+            raise CLIError(
+                "command cannot be presented safely for pkexec approval"
+            ) from exc
     return argv
 
 
-def _options_and_command(tokens: tuple[str, ...], operation: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _options_and_command(
+    tokens: tuple[str, ...], operation: str
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
     try:
         delimiter = tokens.index("--")
     except ValueError as exc:
@@ -241,7 +257,9 @@ def _parse_open(tokens: tuple[str, ...]) -> ParsedRequest:
     )
 
 
-def _parse_execution(tokens: tuple[str, ...], operation: Literal["run", "launch"]) -> ParsedRequest:
+def _parse_execution(
+    tokens: tuple[str, ...], operation: Literal["run", "launch"]
+) -> ParsedRequest:
     options, argv = _options_and_command(tokens, operation)
     on: str | None = None
     target: str | None = None
@@ -289,6 +307,45 @@ def _parse_execution(tokens: tuple[str, ...], operation: Literal["run", "launch"
     )
 
 
+def _parse_enter(tokens: tuple[str, ...]) -> ParsedRequest:
+    try:
+        delimiter = tokens.index("--")
+    except ValueError:
+        options, argv = tokens[1:], ()
+    else:
+        options = tokens[1:delimiter]
+        tail = tokens[delimiter + 1 :]
+        argv = _command(tail, "enter") if tail else ()
+    seat: str | None = None
+    key: str | None = None
+    seen: set[str] = set()
+    index = 0
+    while index < len(options):
+        option = options[index]
+        if option not in {"--seat", "--key"} or option in seen:
+            raise CLIError(f"unsupported enter option: {option}")
+        value, index = _value(options, index, option)
+        seen.add(option)
+        if option == "--seat":
+            seat = _requester(value, option)
+        else:
+            key = _key(value)
+    return ParsedRequest(
+        operation="enter",
+        on=None,
+        target=None,
+        allowed_targets=(),
+        selected_key=_required(key, "--key"),
+        route_ttl_seconds=None,
+        approval_ttl_seconds=None,
+        argv=argv,
+        request_id=None,
+        attach_existing=False,
+        replace_route=False,
+        approval_seat=_required(seat, "--seat"),
+    )
+
+
 def _parse_status(tokens: tuple[str, ...]) -> ParsedRequest:
     on: str | None = None
     target: str | None = None
@@ -309,7 +366,9 @@ def _parse_status(tokens: tuple[str, ...]) -> ParsedRequest:
             if len(value) != _REQUEST_ID_LENGTH or any(
                 character not in "0123456789abcdefABCDEF" for character in value
             ):
-                raise CLIError("--request must be a 128-bit hexadecimal request identifier")
+                raise CLIError(
+                    "--request must be a 128-bit hexadecimal request identifier"
+                )
             request_id = value.lower()
 
     requester = _required(on, "--on")
@@ -356,6 +415,8 @@ def parse_request(argv: Sequence[str]) -> ParsedRequest:
     match tokens[0]:
         case "open":
             return _parse_open(tokens)
+        case "enter":
+            return _parse_enter(tokens)
         case "run":
             return _parse_execution(tokens, "run")
         case "launch":
@@ -389,7 +450,9 @@ def dispatch(request: ParsedRequest, client: BrokerClient) -> object:
     return client.request(request)
 
 
-def main(argv: Sequence[str] | None = None, *, client: BrokerClient | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None, *, client: BrokerClient | None = None
+) -> int:
     """Parse and refuse by default until an enrolled transport is installed.
 
     ``client`` is an integration seam. It exists for the future transport and
@@ -399,7 +462,10 @@ def main(argv: Sequence[str] | None = None, *, client: BrokerClient | None = Non
     """
     arguments = tuple(sys.argv[1:] if argv is None else argv)
     try:
-        dispatch(parse_request(arguments), UnsupportedTransport() if client is None else client)
+        dispatch(
+            parse_request(arguments),
+            UnsupportedTransport() if client is None else client,
+        )
     except CLIError as exc:
         print(f"privilege-seat: {exc}", file=sys.stderr)
         return 69 if isinstance(exc, TransportUnavailable) else 64

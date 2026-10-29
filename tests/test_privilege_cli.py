@@ -15,12 +15,15 @@ if TYPE_CHECKING:
     from types import ModuleType
 
 
-_NON_ASCII_TTL = "\N{ARABIC-INDIC DIGIT ONE}\N{ARABIC-INDIC DIGIT TWO}\N{ARABIC-INDIC DIGIT ZERO}s"
+_NON_ASCII_TTL = (
+    "\N{ARABIC-INDIC DIGIT ONE}\N{ARABIC-INDIC DIGIT TWO}\N{ARABIC-INDIC DIGIT ZERO}s"
+)
 
 
 @runtime_checkable
 class _ParsedRequest(Protocol):
     operation: str
+    approval_seat: str | None
     on: str | None
     target: str | None
     allowed_targets: tuple[str, ...]
@@ -119,7 +122,9 @@ def test_run_defaults_to_its_requester_and_a_finite_approval_deadline() -> None:
     assert request.approval_ttl_seconds == 120
 
 
-def test_launch_starts_a_new_requester_scope_without_attaching_existing_processes() -> None:
+def test_launch_starts_a_new_requester_scope_without_attaching_existing_processes() -> (
+    None
+):
     request = _parse(("launch", "--on", "main", "--", "/usr/bin/bash", "-l"))
 
     assert request.operation == "launch"
@@ -131,7 +136,9 @@ def test_launch_starts_a_new_requester_scope_without_attaching_existing_processe
 
 def test_list_status_and_close_remain_separate_operations() -> None:
     listed = _parse(("list",))
-    status = _parse(("status", "--on", "main", "--to", "basement", "--request", "A" * 32))
+    status = _parse(
+        ("status", "--on", "main", "--to", "basement", "--request", "A" * 32)
+    )
     closed = _parse(("close", "--on", "main"))
 
     assert listed.operation == "list"
@@ -146,7 +153,17 @@ def test_list_status_and_close_remain_separate_operations() -> None:
     "argv",
     [
         ("open", "--on", "main", "--key", "0406", "--allow", "main"),
-        ("open", "--on", "main", "--key", "0406", "--allow", "laptop", "--allow", "laptop"),
+        (
+            "open",
+            "--on",
+            "main",
+            "--key",
+            "0406",
+            "--allow",
+            "laptop",
+            "--allow",
+            "laptop",
+        ),
         ("open", "--on", "main", "--key", "0406", "--replace", "--replace"),
         ("open", "--on", "main", "--key", "unknown"),
         ("run", "--on", "main", "--to", "main", "--", "/usr/bin/id"),
@@ -178,7 +195,9 @@ def test_unknown_or_ambiguous_route_fields_are_refused(argv: Sequence[str]) -> N
         ("launch", "--on", "main", "--", "/usr/bin/id", "\ud800"),
     ],
 )
-def test_invalid_deadlines_or_commands_stop_before_transport(argv: Sequence[str]) -> None:
+def test_invalid_deadlines_or_commands_stop_before_transport(
+    argv: Sequence[str],
+) -> None:
     with pytest.raises(_module().CLIError):
         _module().parse_request(argv)
 
@@ -192,7 +211,9 @@ def test_dispatch_uses_only_the_explicitly_injected_transport_once() -> None:
     assert transport.requests == [request]
 
 
-def test_main_refuses_by_default_without_opening_any_transport(capsys: pytest.CaptureFixture[str]) -> None:
+def test_main_refuses_by_default_without_opening_any_transport(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     exit_code = _module().main(("open", "--on", "main", "--key", "0406"))
 
     captured = capsys.readouterr()
@@ -221,3 +242,51 @@ def test_launcher_import_does_not_parse_arguments_or_construct_a_transport() -> 
     namespace = run_path(str(launcher), run_name="privilege_seat_test")
 
     assert callable(namespace["_main"])
+
+
+def test_enter_starts_a_new_local_scope_with_explicit_seat_and_key() -> None:
+    request = _parse(
+        ("enter", "--seat", "main", "--key", "0407", "--", "/bin/bash", "-l")
+    )
+    assert request.operation == "enter"
+    assert request.approval_seat == "main"
+    assert request.selected_key == "0407"
+    assert request.on is None
+    assert request.target is None
+    assert request.argv == ("/bin/bash", "-l")
+    assert request.attach_existing is False
+    assert request.route_ttl_seconds is None
+    assert request.approval_ttl_seconds is None
+
+
+def test_enter_default_shell_is_root_selected() -> None:
+    request = _parse(("enter", "--seat", "laptop", "--key", "0406"))
+    assert request.argv == ()
+    assert request.approval_seat == "laptop"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("enter", "--seat", "main"),
+        ("enter", "--key", "0407"),
+        ("enter", "--seat", "basement", "--key", "0407"),
+        ("enter", "--seat", "main", "--key", "0407", "--on", "laptop"),
+        ("enter", "--seat", "main", "--key", "0407", "--attach-existing"),
+        ("enter", "--seat", "main", "--key", "0407", "--seat", "laptop"),
+        ("enter", "--seat", "main", "--key", "0407", "--", "bash"),
+    ],
+)
+def test_enter_refuses_inference_or_existing_process_adoption(
+    arguments: tuple[str, ...],
+) -> None:
+    module = _module()
+    with pytest.raises(ValueError):
+        module.parse_request(arguments)
+
+
+def test_enter_default_dispatch_still_refuses_without_released_backend(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _module().main(("enter", "--seat", "main", "--key", "0407")) == 69
+    assert "refused before approval" in capsys.readouterr().err

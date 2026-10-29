@@ -15,24 +15,27 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from typing import TypeIs
 
 _ROOT: Final = Path("/var/lib/omarchy-privilege-staging")
 type RuntimeLifecycleOperation = Literal[
     "reactivate", "maintenance", "disable", "rollback", "recover-to-disabled"
 ]
-_RUNTIME_OPERATIONS: Final[dict[str, RuntimeLifecycleOperation]] = {
-    "activate-profile": "reactivate",
-    "reactivate": "reactivate",
-    "maintenance": "maintenance",
-    "disable": "disable",
-    "rollback": "rollback",
-    "recover-to-disabled": "recover-to-disabled",
-}
+_RUNTIME_OPERATIONS: Final[Mapping[str, RuntimeLifecycleOperation]] = MappingProxyType(
+    {
+        "activate-profile": "reactivate",
+        "reactivate": "reactivate",
+        "maintenance": "maintenance",
+        "disable": "disable",
+        "rollback": "rollback",
+        "recover-to-disabled": "recover-to-disabled",
+    }
+)
 _LIFECYCLE: Final = tuple(_RUNTIME_OPERATIONS)
 _MAX_ARTIFACT_BYTES: Final = 64 * 1024 * 1024
 _MAX_MANIFEST_BYTES: Final = 1_000_000
