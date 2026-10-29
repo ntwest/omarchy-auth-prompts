@@ -424,7 +424,7 @@ def test_activate_refuses_mismatched_inputs_before_polkit_restart(
         backend.epoch = replacement
 
     with pytest.raises(module.TransitionError):
-        module.Transition(backend, paths).activate(arguments)
+        module.Transition(backend, paths).prepare_activate(arguments)
 
     assert backend.writes[paths.mode] == b"maintenance\n"
     assert not any("restart polkit.service" in event for event in backend.events)
@@ -441,7 +441,7 @@ def test_activate_refuses_noncanonical_profile_before_polkit_restart(
     arguments[3] = "d" * 128
 
     with pytest.raises(module.TransitionError):
-        module.Transition(backend, paths).activate(arguments)
+        module.Transition(backend, paths).prepare_activate(arguments)
 
     assert backend.writes[paths.mode] == b"maintenance\n"
     assert not any("restart polkit.service" in event for event in backend.events)
@@ -455,7 +455,7 @@ def test_activate_binds_an_approved_installed_polkit_version_into_the_record(
     backend = _Backend(polkit_version=polkit_version)
     paths = _paths(module, tmp_path)
 
-    module.Transition(backend, paths).activate(_activate_arguments(paths, backend))
+    module.Transition(backend, paths).prepare_activate(_activate_arguments(paths, backend))
 
     lock_index = backend.events.index(f"lock:{paths.authentication_lock}")
     mount_index = backend.events.index(f"mount:{paths.image}:{paths.image_root}")
@@ -463,10 +463,8 @@ def test_activate_binds_an_approved_installed_polkit_version_into_the_record(
         "run:/usr/bin/systemctl restart polkit.service"
     )
     assert lock_index < mount_index < restart_index
-    assert backend.writes[paths.mode] == b"enabled\n"
-    assert backend.events.index(f"unlock:{paths.authentication_lock}") < backend.events.index(
-        f"write:{paths.mode}:644:enabled"
-    )
+    assert backend.writes[paths.mode] == b"maintenance\n"
+    assert backend.events[-1] == f"unlock:{paths.authentication_lock}"
     dropin = backend.writes[paths.dropin].decode("ascii")
     assert dropin.count("BindReadOnlyPaths=") == 8
     record = backend.writes[paths.instance].decode("ascii")
@@ -498,7 +496,7 @@ def test_activate_refuses_an_invalid_package_before_mount_or_restart(
     paths = _paths(module, tmp_path)
 
     with pytest.raises(module.TransitionError, match="polkit package"):
-        module.Transition(backend, paths).activate(_activate_arguments(paths, backend))
+        module.Transition(backend, paths).prepare_activate(_activate_arguments(paths, backend))
 
     assert backend.writes[paths.mode] == b"maintenance\n"
     assert not any(event.startswith("mount:") for event in backend.events)
@@ -524,7 +522,7 @@ def test_activate_refuses_a_package_change_without_enabling(
     paths = _paths(module, tmp_path)
 
     with pytest.raises(module.TransitionError, match=message):
-        module.Transition(backend, paths).activate(_activate_arguments(paths, backend))
+        module.Transition(backend, paths).prepare_activate(_activate_arguments(paths, backend))
 
     assert backend.writes[paths.mode] == b"maintenance\n"
     assert paths.instance not in backend.writes
@@ -561,7 +559,7 @@ def test_activate_restart_failure_leaves_persisted_maintenance_state(
     paths = _paths(module, tmp_path)
 
     with pytest.raises(RuntimeError, match="restart refused"):
-        module.Transition(backend, paths).activate(_activate_arguments(paths, backend))
+        module.Transition(backend, paths).prepare_activate(_activate_arguments(paths, backend))
 
     assert backend.writes[paths.mode] == b"maintenance\n"
     assert paths.instance not in backend.writes
@@ -582,3 +580,15 @@ def test_prepare_activation_keeps_maintenance_until_explicit_publish(tmp_path: P
     assert backend.writes[paths.mode] == b"maintenance\n"
     transition.publish_enabled(prepared)
     assert backend.writes[paths.mode] == b"enabled\n"
+
+
+def test_legacy_activate_refuses_without_publishing_enabled(tmp_path: Path) -> None:
+    """Restoring direct activation would bypass the lifecycle transaction and acknowledgement."""
+    module = _module()
+    backend = _Backend(epoch=2)
+    paths = _paths(module, tmp_path)
+
+    with pytest.raises(module.TransitionError, match="lifecycle transaction"):
+        module.Transition(backend, paths).activate(_activate_arguments(paths, backend))
+
+    assert paths.mode not in backend.writes

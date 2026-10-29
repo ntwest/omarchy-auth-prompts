@@ -29,6 +29,10 @@ class _Lifecycle(Protocol):
 
     def rollback(self) -> int: ...
 
+    def recover_to_disabled(self) -> int: ...
+
+    def boot_guard(self) -> int: ...
+
     def reactivate(self) -> None: ...
 
 
@@ -144,6 +148,8 @@ class _Module(Protocol):
 
     def Lifecycle(self, backend: object, paths: object = ...) -> _Lifecycle: ...
 
+    def main(self, arguments: Sequence[str] | None = None) -> int: ...
+
 
 def _is_module(value: ModuleType) -> TypeGuard[_Module]:
     return all(
@@ -178,6 +184,7 @@ class _Backend:
     services_active: bool = True
     broker: _BrokerStatus | None = None
     quiescence: _ReactivationQuiescence | None = None
+    fail_quiesce: bool = False
     transaction_state: str = "pending"
     witness_profile: str | None = None
     fail: str | None = None
@@ -309,6 +316,8 @@ class _Backend:
 
     def quiesce_for_reactivation(self) -> _ReactivationQuiescence:
         self.events.append("reactivation-quiesce")
+        if self.fail_quiesce:
+            raise self.module.LifecycleError("quiesce refused")
         if self.quiescence is not None:
             return self.quiescence
         return self.module.ReactivationQuiescence(
@@ -751,3 +760,89 @@ def test_reactivate_reenters_maintenance_when_witness_does_not_match_profile() -
 
     assert backend.mode == b"maintenance\n"
     assert "settle-broker" in backend.events
+
+
+def test_reactivate_settles_after_quiescer_failure() -> None:
+    """Letting a quiescer error escape would leave broker records unsettled in maintenance."""
+    module = _module()
+    backend = _Backend(
+        module,
+        runtime_absent=False,
+        epoch=b"2\n",
+        broker=module.BrokerStatus(True, True, 0),
+        fail_quiesce=True,
+    )
+
+    with pytest.raises(module.LifecycleError, match="quiesce refused"):
+        _lifecycle(module, backend).reactivate()
+
+    assert backend.mode == b"maintenance\n"
+    assert backend.events.index("reactivation-quiesce") < backend.events.index(
+        "settle-broker"
+    )
+
+
+@dataclass
+class _CliLifecycle:
+    calls: list[str] = field(default_factory=list)
+
+    def initial_activate(self) -> None:
+        self.calls.append("initial-activate")
+
+    def reactivate(self) -> None:
+        self.calls.append("reactivate")
+
+    def boot_guard(self) -> int:
+        self.calls.append("boot-guard")
+        return 1
+
+    def maintenance(self) -> int:
+        self.calls.append("maintenance")
+        return 2
+
+    def disable(self) -> int:
+        self.calls.append("disable")
+        return 3
+
+    def rollback(self) -> int:
+        self.calls.append("rollback")
+        return 4
+
+    def recover_to_disabled(self) -> int:
+        self.calls.append("recover-to-disabled")
+        return 5
+
+
+def test_main_dispatches_each_fixed_lifecycle_operation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Omitting a fixed operation would leave its installed root-helper spelling inert."""
+    module = _module()
+    lifecycle = _CliLifecycle()
+
+    def build_lifecycle(_backend: object) -> _CliLifecycle:
+        return lifecycle
+
+    monkeypatch.setattr(module, "SystemBackend", lambda: object())
+    monkeypatch.setattr(module, "Lifecycle", build_lifecycle)
+
+    for operation in (
+        "initial-activate",
+        "reactivate",
+        "boot-guard",
+        "maintenance",
+        "disable",
+        "rollback",
+        "recover-to-disabled",
+    ):
+        assert module.main([operation]) == 0
+
+    assert lifecycle.calls == [
+        "initial-activate",
+        "reactivate",
+        "boot-guard",
+        "maintenance",
+        "disable",
+        "rollback",
+        "recover-to-disabled",
+    ]

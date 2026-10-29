@@ -793,14 +793,14 @@ class Lifecycle:
         self.backend.require_execution_context()
         activation = self._validate_reactivation()
         self.backend.write_maintenance(self.paths.mode)
-        quiescence = self.backend.quiesce_for_reactivation()
-        if not quiescence.replacement_ready:
-            if quiescence.active_committed_jobs <= 0:
-                raise LifecycleError("reactivation quiesce result is invalid")
-            return
-        if quiescence.active_committed_jobs != 0:
-            raise LifecycleError("reactivation quiesce result is invalid")
         try:
+            quiescence = self.backend.quiesce_for_reactivation()
+            if not quiescence.replacement_ready:
+                if quiescence.active_committed_jobs <= 0:
+                    raise LifecycleError("reactivation quiesce result is invalid")
+                return
+            if quiescence.active_committed_jobs != 0:
+                raise LifecycleError("reactivation quiesce result is invalid")
             output = self.backend.run(
                 (
                     str(self.paths.preparer),
@@ -1026,13 +1026,31 @@ def main(arguments: Sequence[str] | None = None) -> int:
     """Run one fixed lifecycle transition with no environment or path configuration."""
     parser = argparse.ArgumentParser(prog="omarchy-privilege-lifecycle")
     parser.add_argument(
-        "operation", choices=("initial-activate", "maintenance", "disable")
+        "operation",
+        choices=(
+            "initial-activate",
+            "reactivate",
+            "boot-guard",
+            "maintenance",
+            "disable",
+            "rollback",
+            "recover-to-disabled",
+        ),
     )
     parsed = parser.parse_args(arguments)
     lifecycle = Lifecycle(SystemBackend())
     try:
         if parsed.operation == "initial-activate":
             lifecycle.initial_activate()
+        elif parsed.operation == "reactivate":
+            lifecycle.reactivate()
+        elif parsed.operation == "boot-guard":
+            print(
+                json.dumps(
+                    {"active_committed_jobs": lifecycle.boot_guard()},
+                    separators=(",", ":"),
+                )
+            )
         elif parsed.operation == "maintenance":
             print(
                 json.dumps(
@@ -1040,10 +1058,24 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     separators=(",", ":"),
                 )
             )
-        else:
+        elif parsed.operation == "disable":
             print(
                 json.dumps(
                     {"active_committed_jobs": lifecycle.disable()},
+                    separators=(",", ":"),
+                )
+            )
+        elif parsed.operation == "rollback":
+            print(
+                json.dumps(
+                    {"active_committed_jobs": lifecycle.rollback()},
+                    separators=(",", ":"),
+                )
+            )
+        else:
+            print(
+                json.dumps(
+                    {"active_committed_jobs": lifecycle.recover_to_disabled()},
                     separators=(",", ":"),
                 )
             )

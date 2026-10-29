@@ -331,13 +331,6 @@ def plan_lifecycle(*, operation: object, status: LifecycleStatus) -> LifecyclePl
         if status.state is not LifecycleState.MAINTENANCE:
             raise LifecyclePlanError("reactivation requires maintenance")
         return LifecyclePlan(operation=operation, actions=())
-    if (
-        status.state is not LifecycleState.ENABLED
-        or status.routing is not RoutingDecision.REMOTE
-    ):
-        raise LifecyclePlanError(
-            "lifecycle operation requires an admitted enabled lifecycle"
-        )
     actions: tuple[LifecycleAction, ...] = (
         LifecycleAction.PERSIST_MAINTENANCE_REFUSAL,
         LifecycleAction.CLOSE_SCOPES,
@@ -346,6 +339,20 @@ def plan_lifecycle(*, operation: object, status: LifecycleStatus) -> LifecyclePl
         LifecycleAction.REMOVE_POLICY_BINDS,
         LifecycleAction.RESTART_STOCK_POLKIT,
     )
+    if operation is LifecycleOperation.RECOVER_TO_DISABLED:
+        if status.state not in {LifecycleState.MAINTENANCE, LifecycleState.ENABLED}:
+            raise LifecyclePlanError("recovery requires maintenance or an enabled lifecycle")
+        return LifecyclePlan(
+            operation=operation,
+            actions=(*actions, LifecycleAction.WRITE_DISABLED_AFTER_CLOSURE),
+        )
+    if (
+        status.state is not LifecycleState.ENABLED
+        or status.routing is not RoutingDecision.REMOTE
+    ):
+        raise LifecyclePlanError(
+            "lifecycle operation requires an admitted enabled lifecycle"
+        )
     if operation is LifecycleOperation.MAINTENANCE:
         return LifecyclePlan(operation=operation, actions=actions)
     actions += (LifecycleAction.WRITE_DISABLED_AFTER_CLOSURE,)

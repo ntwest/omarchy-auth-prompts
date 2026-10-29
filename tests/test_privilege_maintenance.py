@@ -327,3 +327,20 @@ def test_recovery_plan_settles_outcomes_before_unbinding_policy(tmp_path: Path) 
         "restart_stock_polkit",
         "write_disabled_after_closure",
     )
+
+
+def test_recovery_plan_accepts_a_valid_maintenance_control_state(tmp_path: Path) -> None:
+    """Refusing maintenance would make the inputless recovery operation unusable after a crash."""
+    _install(tmp_path, "maintenance")
+    status = privilege_root_lifecycle.check_lifecycle(
+        root=tmp_path,
+        proof=_proof(tmp_path),
+        confirmation=None,
+    )
+
+    plan = privilege_root_lifecycle.plan_lifecycle(
+        operation=privilege_root_lifecycle.LifecycleOperation.RECOVER_TO_DISABLED,
+        status=status,
+    )
+
+    assert tuple(action.value for action in plan.actions)[-1] == "write_disabled_after_closure"

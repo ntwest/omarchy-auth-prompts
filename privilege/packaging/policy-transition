@@ -587,8 +587,9 @@ class Transition:
         self.backend.write_atomic(self.paths.mode, b"enabled\n", mode=0o644)
 
     def activate(self, arguments: Sequence[str]) -> None:
-        """Compatibility operation for callers that do not use activation handoff."""
-        self.publish_enabled(self.prepare_activate(arguments))
+        """Refuse the legacy public operation that could bypass admission handoff."""
+        del arguments
+        raise TransitionError("activate requires the lifecycle transaction handoff")
 
     def maintenance(self) -> None:
         self._maintenance_mode()
