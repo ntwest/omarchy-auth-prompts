@@ -1,6 +1,7 @@
 #include "authority_instance.hpp"
 #include "policy_image.hpp"
 #include "types.hpp"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
