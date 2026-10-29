@@ -103,6 +103,12 @@ namespace {
     };
     const auto witness_write =
         privilege::LifecycleRecordTestAccess::write_witness(paths, witness());
+    auto changed_witness = witness();
+    changed_witness.profile_epoch = 8U;
+    changed_witness.authority_instance_generation = 8U;
+    changed_witness.root_policy_generation = 8U;
+    const auto stale_publication = privilege::LifecycleRecordTestAccess::publish_witness_if_current(
+        paths, witness(), changed_witness);
     const auto transaction_write =
         privilege::LifecycleRecordTestAccess::write_transaction(paths, transaction);
     struct stat witness_metadata{};
@@ -121,8 +127,10 @@ namespace {
     const bool removed = std::filesystem::remove(witness_path) &&
                          std::filesystem::remove(transaction_path) &&
                          std::filesystem::remove(directory);
-    return witness_write.has_value() && transaction_write.has_value() && metadata &&
-           witness_read.has_value() && transaction_read.has_value() && removed;
+    return witness_write.has_value() && !stale_publication.has_value() &&
+           stale_publication.error() == privilege::Error::denied && transaction_write.has_value() &&
+           metadata && witness_read.has_value() && witness_read->profile_epoch == 7U &&
+           transaction_read.has_value() && removed;
 }
 
 } // namespace

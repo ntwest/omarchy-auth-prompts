@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -33,6 +34,8 @@ constexpr std::size_t maximum_record_bytes{4'096U};
 constexpr std::size_t maximum_policy_input_bytes{1'048'576U};
 constexpr std::string_view witness_directory{"/run/omarchy-privilege-broker"};
 constexpr std::string_view witness_name{"current-policy-witness-v1"};
+constexpr std::string_view lifecycle_lock_directory{"/run/omarchy-privilege"};
+constexpr std::string_view lifecycle_lock_name{"authentication.lock"};
 constexpr std::string_view root_policy_path{"/etc/omarchy-privilege/root-policy-v1.json"};
 constexpr std::string_view public_enrollment_path{
     "/etc/omarchy-privilege/public-enrollment-v2.json"};
@@ -127,6 +130,17 @@ class Descriptor final {
            witness.authority_record_digest.size() == 32U && witness.profile_epoch != 0U &&
            witness.profile_epoch == witness.authority_instance_generation &&
            witness.profile_epoch == witness.root_policy_generation;
+}
+
+[[nodiscard]] auto same_witness(const CurrentPolicyWitness &left,
+                                const CurrentPolicyWitness &right) noexcept -> bool {
+    return left.profile.value == right.profile.value && left.profile_epoch == right.profile_epoch &&
+           left.authority_instance_generation == right.authority_instance_generation &&
+           left.root_policy_generation == right.root_policy_generation &&
+           left.boot.value == right.boot.value &&
+           left.root_policy_digest == right.root_policy_digest &&
+           left.public_enrollment_digest == right.public_enrollment_digest &&
+           left.authority_record_digest == right.authority_record_digest;
 }
 
 [[nodiscard]] auto next_value(const std::string_view contents, std::size_t &offset,
@@ -263,6 +277,27 @@ class Descriptor final {
     return read_regular(directory->get(), path.filename().string(), maximum_bytes, 0U, false);
 }
 
+[[nodiscard]] auto acquire_lifecycle_read_lock() -> Result<Descriptor> {
+    const auto directory =
+        root_owned_directory(std::filesystem::path{lifecycle_lock_directory}, true);
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    Descriptor lock{::openat(directory->get(), std::string{lifecycle_lock_name}.c_str(),
+                             O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (lock.get() < 0 || ::fstat(lock.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != 0 || metadata.st_nlink != 1 || (metadata.st_mode & 0777U) != 0600U) {
+        return std::unexpected{Error::denied};
+    }
+    while (::flock(lock.get(), LOCK_SH) != 0) {
+        if (errno != EINTR) {
+            return std::unexpected{Error::unavailable};
+        }
+    }
+    return lock;
+}
+
 [[nodiscard]] auto temporary_name() -> Result<std::string> {
     std::array<std::uint8_t, 16U> random{};
     if (::getrandom(random.data(), random.size(), 0) != static_cast<ssize_t>(random.size())) {
@@ -318,6 +353,20 @@ class Descriptor final {
     return {};
 }
 
+[[nodiscard]] auto publish_witness_if_current(const int directory, const std::string_view name,
+                                              const CurrentPolicyWitness &captured,
+                                              const CurrentPolicyWitness &refreshed)
+    -> Result<void> {
+    if (!same_witness(captured, refreshed)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto encoded = encode_current_policy_witness(refreshed);
+    if (!encoded.has_value()) {
+        return std::unexpected{encoded.error()};
+    }
+    return write_regular(directory, name, *encoded);
+}
+
 [[nodiscard]] auto policy_from_raw_root_policy(const std::string &raw) -> Result<RootPolicy> {
     Bytes document;
     document.reserve(raw.size());
@@ -367,10 +416,9 @@ auto parse_current_policy_witness(const std::string_view contents) -> Result<Cur
     return witness;
 }
 
-auto capture_current_policy_witness() -> Result<CurrentPolicyWitness> {
-    if (::geteuid() != 0) {
-        return std::unexpected{Error::denied};
-    }
+namespace {
+
+[[nodiscard]] auto capture_current_policy_witness_locked() -> Result<CurrentPolicyWitness> {
     const auto prepared = load_prepared_instance();
     if (!prepared.has_value() || !verify_prepared_instance(*prepared).has_value()) {
         return std::unexpected{Error::denied};
@@ -415,17 +463,33 @@ auto capture_current_policy_witness() -> Result<CurrentPolicyWitness> {
     };
 }
 
+} // namespace
+
+auto capture_current_policy_witness() -> Result<CurrentPolicyWitness> {
+    const auto lock = acquire_lifecycle_read_lock();
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    return capture_current_policy_witness_locked();
+}
+
 auto publish_current_policy_witness() -> Result<void> {
-    const auto witness = capture_current_policy_witness();
-    if (!witness.has_value()) {
-        return std::unexpected{witness.error()};
+    const auto lock = acquire_lifecycle_read_lock();
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
     }
-    const auto encoded = encode_current_policy_witness(*witness);
+    const auto captured = capture_current_policy_witness_locked();
+    const auto refreshed = captured.has_value()
+                               ? capture_current_policy_witness_locked()
+                               : Result<CurrentPolicyWitness>{std::unexpected{captured.error()}};
+    if (!captured.has_value() || !refreshed.has_value()) {
+        return std::unexpected{captured.has_value() ? refreshed.error() : captured.error()};
+    }
     const auto directory = root_owned_directory(std::filesystem::path{witness_directory}, false);
-    if (!encoded.has_value() || !directory.has_value()) {
-        return std::unexpected{encoded.has_value() ? directory.error() : encoded.error()};
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
     }
-    return write_regular(directory->get(), witness_name, *encoded);
+    return publish_witness_if_current(directory->get(), witness_name, *captured, *refreshed);
 }
 
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_RECORD_TEST_HARNESS
@@ -457,6 +521,22 @@ auto LifecycleRecordTestAccess::read_witness(const LifecycleRecordTestPaths &pat
                                        maximum_record_bytes, ::geteuid(), true);
     return contents.has_value() ? parse_current_policy_witness(*contents)
                                 : Result<CurrentPolicyWitness>{std::unexpected{contents.error()}};
+}
+
+auto LifecycleRecordTestAccess::publish_witness_if_current(const LifecycleRecordTestPaths &paths,
+                                                           const CurrentPolicyWitness &captured,
+                                                           const CurrentPolicyWitness &refreshed)
+    -> Result<void> {
+    if (paths.witness.filename().empty()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const Descriptor directory{::open(paths.witness.parent_path().c_str(),
+                                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (directory.get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return ::omarchy::privilege::publish_witness_if_current(
+        directory.get(), paths.witness.filename().string(), captured, refreshed);
 }
 #endif
 

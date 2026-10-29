@@ -34,6 +34,11 @@ class LifecycleRecordTestAccess final {
                                             const CurrentPolicyWitness &witness) -> Result<void>;
     [[nodiscard]] static auto read_witness(const LifecycleRecordTestPaths &paths)
         -> Result<CurrentPolicyWitness>;
+    // Fixture-only publication check that models a complete evidence refresh before rename.
+    [[nodiscard]] static auto publish_witness_if_current(const LifecycleRecordTestPaths &paths,
+                                                         const CurrentPolicyWitness &captured,
+                                                         const CurrentPolicyWitness &refreshed)
+        -> Result<void>;
     [[nodiscard]] static auto write_transaction(const LifecycleRecordTestPaths &paths,
                                                 const ActivationTransaction &transaction)
         -> Result<void>;
