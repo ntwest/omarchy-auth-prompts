@@ -190,6 +190,9 @@ readonly seat_inbox_controller="${source_dir}/seat_inbox_controller.cpp"
 readonly interactive_command_wire_header="${source_dir}/interactive_command_wire.hpp"
 readonly interactive_command_wire="${source_dir}/interactive_command_wire.cpp"
 readonly interactive_command_wire_test="${repository_dir}/tests/native/privilege/interactive_command_wire_test.cpp"
+readonly queued_command_header="${source_dir}/queued_command.hpp"
+readonly queued_command="${source_dir}/queued_command.cpp"
+readonly queued_command_test="${repository_dir}/tests/native/privilege/queued_command_test.cpp"
 readonly interactive_broker_factory_test="${repository_dir}/tests/native/privilege/interactive_broker_factory_test.cpp"
 readonly broker_server_header="${source_dir}/broker_server.hpp"
 readonly broker_server="${source_dir}/broker_server.cpp"
@@ -270,6 +273,7 @@ run_format() {
         "${interactive_exit_header}" "${interactive_exit}" "${interactive_exit_test}" \
         "${seat_inbox_controller_header}" "${seat_inbox_controller}" \
         "${interactive_command_wire_header}" "${interactive_command_wire}" "${interactive_command_wire_test}" \
+        "${queued_command_header}" "${queued_command}" "${queued_command_test}" \
         "${interactive_broker_factory_test}" \
         "${broker_server_header}" "${broker_server}" "${broker_main}" "${policy_check_header}" "${policy_check_main}" "${policy_check_entry}" "${policy_check_test}" "${broker_server_test}" \
         "${broker_executor_header}" "${broker_executor}" "${broker_executor_test}"
@@ -331,6 +335,7 @@ run_lint() {
         "${interactive_launch_wire}" "${interactive_launch_wire_test}" \
         "${interactive_exit}" "${interactive_exit_test}" "${interactive_broker_factory_test}" \
         "${seat_inbox_controller}" "${interactive_command_wire}" "${interactive_command_wire_test}" \
+        "${queued_command}" "${queued_command_test}" \
         "${broker_server}" "${broker_main}" "${policy_check_main}" "${policy_check_entry}" "${policy_check_test}" "${broker_server_test}" \
         "${broker_executor}" "${broker_executor_test}"
 }
