@@ -133,6 +133,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_prepared_output": "user/lib/privilege_prepared_output.py",
     "privilege_scope_launch": "user/lib/privilege_scope_launch.py",
     "privilege_scope_client": "user/lib/privilege_scope_client.py",
+    "privilege_terminal_proxy": "user/lib/privilege_terminal_proxy.py",
     "privilege_status_native": "user/lib/privilege_status_native.py",
     "privilege_status_transport": "user/lib/privilege_status_transport.py",
     "privilege_requester_status_proof_wire": "user/lib/privilege_requester_status_proof_wire.py",

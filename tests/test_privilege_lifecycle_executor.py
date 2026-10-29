@@ -629,7 +629,7 @@ def test_system_backend_writes_disabled_mode_0644_with_a_restrictive_umask(
     def allow_ancestors(_path: Path) -> bool:
         return True
 
-    monkeypatch.setattr(module, "_secure_ancestors", allow_ancestors)
+    monkeypatch.setattr(module, "secure_ancestors", allow_ancestors)
     previous = os.umask(0o077)
     try:
         backend.write_disabled(mode)
