@@ -3,6 +3,7 @@
 #include "origin_preflight.hpp"
 #include "protocol.hpp"
 #include "queued_command.hpp"
+#include "requester_origin_proof.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
@@ -2129,6 +2130,33 @@ auto wait_for_child(const int child) -> void {
             ? (*broker)->read_queued_interactive_command_internal(controller->peer(), route)
             : privilege::Result<privilege::QueuedInteractiveCommandDispatch>{
                   std::unexpected{privilege::Error::denied}};
+    const privilege::OriginPreflightNotice origin_notice{
+        .request_id = queued_request,
+        .route_id = route,
+        .target_nonce = {.value =
+                             [] {
+                                 std::array<std::byte, 32> value{};
+                                 value.front() = std::byte{1};
+                                 return value;
+                             }()},
+        .target_boot_identity = {.value = privilege::Bytes(32U, std::byte{2})},
+        .target_policy_generation = policy->policy_generation(),
+        .invocation_digest = {.value = privilege::Bytes(queued_digest.value.begin(),
+                                                        queued_digest.value.end())},
+    };
+    const auto queued_claim = (*broker)->claim_queued_original_owner_internal(
+        controller->peer(), queued_request, ticket, route, origin_notice);
+    const auto replayed_claim = (*broker)->claim_queued_original_owner_internal(
+        controller->peer(), queued_request, ticket, route, origin_notice);
+    const auto sibling_claim = (*broker)->claim_queued_original_owner_internal(
+        sibling->peer(), second_request, second_ticket, route,
+        privilege::OriginPreflightNotice{.request_id = second_request,
+                                         .route_id = route,
+                                         .target_nonce = origin_notice.target_nonce,
+                                         .target_boot_identity = origin_notice.target_boot_identity,
+                                         .target_policy_generation =
+                                             origin_notice.target_policy_generation,
+                                         .invocation_digest = origin_notice.invocation_digest});
     privilege::BrokerTestAccess::expire_active_scope(**broker, route);
     const auto expired_scope_current = (*broker)->interactive_scope_is_current_internal(
         route, scope_id, controller->peer().process());
@@ -2159,6 +2187,9 @@ auto wait_for_child(const int child) -> void {
            check(second_read.has_value() && second_read->request_id.value == second_request.value &&
                      second_read->ticket.value == second_ticket.value,
                  "same controller reads each queued command only once") &&
+           check(queued_claim.has_value() && !replayed_claim.has_value() &&
+                     !sibling_claim.has_value(),
+                 "only the delivered controller claims one queued original-owner delegate") &&
            check(!expired_scope_current.has_value() &&
                      expired_scope_current.error() == privilege::Error::denied,
                  "expired active child scope refuses acknowledgement currentness") &&
