@@ -89,6 +89,94 @@ def _seat_boot_proof_record(*, seat_boot: bytes = b"B" * 32) -> bytes:
     )
 
 
+def _seat_inbox_controller_record(
+    *,
+    controller_uid: int = 1_000,
+    executable_digest: bytes = b"E" * 32,
+) -> bytes:
+    def field(value: bytes) -> bytes:
+        return len(value).to_bytes(4, "big") + value
+
+    return (
+        b"SIC\x01\xbb"
+        + b"R" * 16
+        + b"S" * 16
+        + b"I" * 32
+        + b"N" * 32
+        + len(b"0407").to_bytes(2, "big")
+        + b"0407"
+        + (9).to_bytes(8, "big")
+        + field(b"requester-broker")
+        + field(b"seat-broker")
+        + controller_uid.to_bytes(4, "big")
+        + (1001).to_bytes(4, "big")
+        + (2).to_bytes(8, "big")
+        + executable_digest
+    )
+
+
+def test_seat_inbox_controller_has_its_own_broker_signature_domain(
+    tmp_path: Path,
+) -> None:
+    proof = _require_crypto_proof()
+    key = tmp_path / "seat-broker"
+    generated = subprocess.run(
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        capture_output=True,
+        check=False,
+    )
+    assert generated.returncode == 0, generated.stderr.decode(errors="replace")
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1])
+    record = _seat_inbox_controller_record()
+    signer = [
+        str(proof / "privilege-broker-sign"),
+        "--purpose",
+        "seat-inbox-controller-v1",
+        "--key",
+        str(key),
+    ]
+    signed = subprocess.run(signer, input=record, capture_output=True, check=False)
+    assert signed.returncode == 0, signed.stderr.decode(errors="replace")
+
+    def request(value: bytes, signature: bytes, purpose: int = 0xBB) -> bytes:
+        return b"PVRQ\x01" + bytes((purpose,)) + b"".join(
+            len(item).to_bytes(4, "big") + item
+            for item in (public_key, value, signature)
+        )
+
+    verifier = [
+        str(proof / "privilege-verify"),
+        "--role",
+        "broker",
+        "--purpose",
+        "seat-inbox-controller-v1",
+    ]
+    accepted = subprocess.run(
+        verifier, input=request(record, signed.stdout), capture_output=True, check=False
+    )
+    assert accepted.returncode == 0, accepted.stderr.decode(errors="replace")
+    for malformed in (
+        record[:-1],
+        record + b"x",
+        b"SIC\x01\xba" + record[5:],
+        _seat_inbox_controller_record(controller_uid=999),
+        _seat_inbox_controller_record(executable_digest=bytes(32)),
+    ):
+        assert subprocess.run(signer, input=malformed, capture_output=True, check=False).returncode != 0
+    assert subprocess.run(
+        verifier,
+        input=request(record, signed.stdout, 0xBA),
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+    assert subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "approval", "--purpose", "seat-inbox-controller-v1"],
+        input=request(record, signed.stdout),
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+
+
 def test_seat_boot_proof_has_its_own_broker_signature_domain(tmp_path: Path) -> None:
     proof = _require_crypto_proof()
     key = tmp_path / "seat-broker"

@@ -37,6 +37,8 @@ run_proof_check modified_bound_invocation_refused \
     test_broker_signer_binds_the_software_role_and_exact_namespace
 run_proof_check broker_role_and_purpose_separated \
     test_broker_signer_binds_the_software_role_and_exact_namespace
+run_proof_check seat_inbox_controller_software_key_vectors \
+    test_seat_inbox_controller_has_its_own_broker_signature_domain
 run_proof_check proof_provider_manifest_accepted \
     test_proof_provider_is_never_a_production_artifact
 
