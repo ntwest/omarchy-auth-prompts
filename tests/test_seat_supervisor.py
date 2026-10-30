@@ -48,6 +48,23 @@ def event(
     ).encode()
 
 
+
+def _dead_soon(pid: int) -> bool:
+    """True once pid is gone or a zombie, within 2 s.
+
+    stop() waits only for the group leader. The rest of the group has SIGKILL pending and can no
+    longer run its own code, but the kernel finishes its exit asynchronously; under load /proc can
+    still show it running for a moment.
+    """
+    until = time.monotonic() + 2
+    while True:
+        entry = procs.stat(pid)
+        if entry is None or entry.state == "Z":
+            return True
+        if time.monotonic() >= until:
+            return False
+        time.sleep(0.01)
+
 def test_canonical_frames_reject_all_suffixes_and_decimal_forms() -> None:
     raw = event(hosts=("one", "two"))
     assert decode_event(raw).agent_pid == 123
@@ -377,14 +394,7 @@ def test_cleanup_kills_descendants_when_leader_exits(tmp_path: Path) -> None:
     assert marker.exists()
     child = int(marker.read_text())
     owned.stop()
-    until = time.monotonic() + 2
-    while time.monotonic() < until:
-        entry = procs.stat(child)
-        if entry is None or entry.state == "Z":
-            break
-        time.sleep(0.01)
-    entry = procs.stat(child)
-    assert entry is None or entry.state == "Z"
+    assert _dead_soon(child)
 
 
 def test_expiry_is_rechecked_after_admission_hook(tmp_path: Path) -> None:
@@ -588,8 +598,7 @@ def test_slow_context_client_cannot_delay_active_prompt_cleanup(
     assert hooks.released == [False]
     assert transport.process is not None
     assert transport.process.returncode is not None
-    entry = procs.stat(int(prompt_marker.read_text()))
-    assert entry is None or entry.state == "Z"
+    assert _dead_soon(int(prompt_marker.read_text()))
     assert transport.runtime is not None
     assert not transport.runtime.exists()
 
