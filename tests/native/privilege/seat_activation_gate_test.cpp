@@ -3,6 +3,7 @@
 #include "activation_transaction.hpp"
 #include "current_policy_witness.hpp"
 
+#include <cstddef>
 #include <iostream>
 #include <string_view>
 

@@ -145,6 +145,51 @@ install_activate_stage_pairs=(
     "privilege/lab/install-image-fixture.py|install-image-fixture.py"
 )
 
+activation_handoff_input_paths=(
+    "${install_activate_input_paths[@]}"
+    "privilege/lab/guest-run.sh"
+    "privilege/lab/activation-handoff-guest.sh"
+    "privilege/lab/activation-handoff-observe.py"
+    "privilege/lab/activation-handoff-log.py"
+    "tests/test_activation_handoff_lab.py"
+    "tests/test_activation_handoff_log.py"
+    "privilege/native/CMakeLists.txt"
+    "privilege/native/gate.sh"
+)
+# Capture every native compilation unit and header, including newly registered files.
+for activation_handoff_source in "${BASH_SOURCE[0]%/*}"/../native/*.cpp "${BASH_SOURCE[0]%/*}"/../native/*.hpp; do
+    activation_handoff_input_paths+=("privilege/native/${activation_handoff_source##*/}")
+done
+for activation_handoff_test_source in "${BASH_SOURCE[0]%/*}"/../../tests/native/privilege/*.cpp; do
+    activation_handoff_input_paths+=("tests/native/privilege/${activation_handoff_test_source##*/}")
+done
+activation_handoff_stage_pairs=(
+    "${install_activate_stage_pairs[@]}"
+    "privilege/lab/activation-handoff-guest.sh|activation-handoff-guest.sh"
+    "privilege/lab/activation-handoff-observe.py|activation-handoff-observe.py"
+    "privilege/lab/activation-handoff-log.py|activation-handoff-log.py"
+    "privilege/packaging/lifecycle.py|privilege/packaging/lifecycle.py"
+)
+activation_handoff_record_seed() (
+    set -euo pipefail
+    cd -- "$1"
+    local path
+    for path in activation-handoff-guest.sh activation-handoff-observe.py activation-handoff-log.py privilege/packaging/lifecycle.py meta-data user-data; do
+        test -f "$path" && test ! -L "$path"
+    done
+    # Retain the complete candidate inventory and every reused enrollment driver.
+    install_activate_record_seed "$1" "$2"
+    sha256sum -- activation-handoff-guest.sh activation-handoff-observe.py activation-handoff-log.py privilege/packaging/lifecycle.py meta-data user-data >>"$2"
+)
+activation_handoff_verify_seed() (
+    set -euo pipefail
+    local directory=$1 manifest=$2 actual
+    actual=$(mktemp "$directory/.activation-handoff-seed.XXXXXXXX")
+    trap 'rm -f -- "$actual"' EXIT
+    activation_handoff_record_seed "$directory" "$actual"
+    cmp --silent -- "$manifest" "$actual"
+)
+
 install_disable_input_paths=(
     "privilege/lab/run.sh"
     "privilege/lab/prepare.sh"
@@ -765,6 +810,7 @@ lab_record_inputs() (
         install-prepare) paths=("${install_prepare_input_paths[@]}") ;;
         install-image) paths=("${install_image_input_paths[@]}") ;;
         install-enroll) paths=("${install_enroll_input_paths[@]}") ;;
+        activation-handoff-*) paths=("${activation_handoff_input_paths[@]}") ;;
         install-activate) paths=("${install_activate_input_paths[@]}") ;;
         install-disable) paths=("${install_disable_input_paths[@]}") ;;
         install-activate-diagnostic) paths=("${install_activate_diagnostic_input_paths[@]}") ;;
@@ -805,6 +851,7 @@ lab_verify_inputs() (
         install-prepare) paths=("${install_prepare_input_paths[@]}") ;;
         install-image) paths=("${install_image_input_paths[@]}") ;;
         install-enroll) paths=("${install_enroll_input_paths[@]}") ;;
+        activation-handoff-*) paths=("${activation_handoff_input_paths[@]}") ;;
         install-activate) paths=("${install_activate_input_paths[@]}") ;;
         install-disable) paths=("${install_disable_input_paths[@]}") ;;
         install-activate-diagnostic) paths=("${install_activate_diagnostic_input_paths[@]}") ;;
@@ -845,6 +892,7 @@ lab_record_seed() (
         install-prepare) install_prepare_record_seed "$directory" "$output"; exit 0 ;;
         install-image) install_image_record_seed "$directory" "$output"; exit 0 ;;
         install-enroll) install_enroll_record_seed "$directory" "$output"; exit 0 ;;
+        activation-handoff-*) activation_handoff_record_seed "$directory" "$output"; exit 0 ;;
         install-activate) install_activate_record_seed "$directory" "$output"; exit 0 ;;
         install-disable) install_disable_record_seed "$directory" "$output"; exit 0 ;;
         install-activate-diagnostic) install_activate_diagnostic_record_seed "$directory" "$output"; exit 0 ;;
@@ -880,6 +928,7 @@ lab_verify_seed() (
         install-prepare) install_prepare_verify_seed "$directory" "$manifest"; exit 0 ;;
         install-image) install_image_verify_seed "$directory" "$manifest"; exit 0 ;;
         install-enroll) install_enroll_verify_seed "$directory" "$manifest"; exit 0 ;;
+        activation-handoff-*) activation_handoff_verify_seed "$directory" "$manifest"; exit 0 ;;
         install-activate) install_activate_verify_seed "$directory" "$manifest"; exit 0 ;;
         install-disable) install_disable_verify_seed "$directory" "$manifest"; exit 0 ;;
         install-activate-diagnostic) install_activate_diagnostic_verify_seed "$directory" "$manifest"; exit 0 ;;
@@ -915,6 +964,7 @@ lab_verify_staged() (
         install-prepare) pairs=("${install_prepare_stage_pairs[@]}") ;;
         install-image) pairs=("${install_image_stage_pairs[@]}") ;;
         install-enroll) pairs=("${install_enroll_stage_pairs[@]}") ;;
+        activation-handoff-*) pairs=("${activation_handoff_stage_pairs[@]}") ;;
         install-activate) pairs=("${install_activate_stage_pairs[@]}") ;;
         install-disable) pairs=("${install_disable_stage_pairs[@]}") ;;
         install-activate-diagnostic) pairs=("${install_activate_diagnostic_stage_pairs[@]}") ;;
@@ -986,6 +1036,11 @@ guest_record_count() {
 
 native_assertion_count() {
     guest_record_count "$1" "native_assertion $2"
+}
+
+# Decode only canonical, bounded frames from the original trusted service PID.
+activation_handoff_observer_log() {
+    /usr/bin/python3 -I "${BASH_SOURCE[0]%/*}/activation-handoff-log.py" decode "$1"
 }
 
 guest_hash_value() {

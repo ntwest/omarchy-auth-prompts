@@ -8,7 +8,7 @@ readonly source_dir
 repository_dir="$(cd -- "${source_dir}/../.." && pwd)"
 readonly repository_dir
 readonly build_dir="${repository_dir}/.privilege-build/native"
-readonly tidy_config="/home/ntw/.codex/plugins/cache/agent-plugins-local/writing-cpp/0.1.0+local.65f4a9fdaf870b4d/skills/writing-cpp/strict-tidy.yaml"
+readonly tidy_config="/mnt/work/projects/agent-plugins/marketplace/plugins/writing-cpp/skills/writing-cpp/strict-tidy.yaml"
 readonly types_test="${repository_dir}/tests/native/privilege/types_test.cpp"
 readonly policy_test="${repository_dir}/tests/native/privilege/policy_image_test.cpp"
 readonly policy_suite="${repository_dir}/privilege/lab/policy_suite.cpp"
@@ -16,6 +16,11 @@ readonly pending_auth_agent="${repository_dir}/privilege/lab/pending_auth_agent.
 readonly policy_image="${source_dir}/policy_image.cpp"
 readonly authority_instance="${source_dir}/authority_instance.cpp"
 readonly authority_instance_version_test="${repository_dir}/tests/native/privilege/authority_instance_version_test.cpp"
+readonly lifecycle_lock_test="${repository_dir}/tests/native/privilege/lifecycle_lock_test.cpp"
+readonly admission_handoff_wire_header="${source_dir}/admission_handoff_wire.hpp"
+readonly admission_handoff_wire="${source_dir}/admission_handoff_wire.cpp"
+readonly admission_handoff_main="${source_dir}/admission_handoff_main.cpp"
+readonly admission_handoff_wire_test="${repository_dir}/tests/native/privilege/admission_handoff_wire_test.cpp"
 readonly profile_preparer_header="${source_dir}/profile_preparer.hpp"
 readonly profile_preparer="${source_dir}/profile_preparer.cpp"
 readonly profile_preparer_main="${source_dir}/profile_preparer_main.cpp"
@@ -191,6 +196,9 @@ readonly closed_status_wire_test="${repository_dir}/tests/native/privilege/close
 readonly closed_status_client_header="${source_dir}/closed_status_client.hpp"
 readonly closed_status_client="${source_dir}/closed_status_client.cpp"
 readonly closed_status_client_test="${repository_dir}/tests/native/privilege/closed_status_client_test.cpp"
+readonly admission_handoff_client_header="${source_dir}/admission_handoff_client.hpp"
+readonly admission_handoff_client="${source_dir}/admission_handoff_main.cpp"
+readonly admission_handoff_client_test="${repository_dir}/tests/native/privilege/admission_handoff_client_test.cpp"
 readonly activation_transaction_header="${source_dir}/activation_transaction.hpp"
 readonly activation_transaction="${source_dir}/activation_transaction.cpp"
 readonly activation_transaction_begin_test="${repository_dir}/tests/native/privilege/activation_transaction_begin_test.cpp"
@@ -242,6 +250,8 @@ run_format() {
         "${source_dir}/types.hpp" "${source_dir}/policy_image.hpp" \
         "${source_dir}/authority_instance.hpp" "${policy_image}" "${authority_instance}" \
         "${authority_instance_version_test}" \
+        "${admission_handoff_wire_header}" "${admission_handoff_wire}" "${admission_handoff_main}" \
+        "${admission_handoff_wire_test}" \
         "${policy_suite}" "${pending_auth_agent}" \
         "${source_dir}/protocol.hpp" "${protocol}" "${source_dir}/status_protocol.hpp" \
         "${status_protocol}" "${status_protocol_test}" "${status_wire_header}" "${status_wire}" \
@@ -295,8 +305,9 @@ run_format() {
         "${maintenance_wire_header}" "${maintenance_wire}" "${maintenance_wire_test}" \
         "${closed_status_wire_header}" "${closed_status_wire}" "${closed_status_wire_test}" \
         "${closed_status_client_header}" "${closed_status_client}" "${closed_status_client_test}" \
+        "${admission_handoff_client_header}" "${admission_handoff_client}" "${admission_handoff_client_test}" \
         "${activation_transaction_header}" "${activation_transaction}" \
-        "${activation_transaction_begin_test}" "${current_policy_witness_header}" "${current_policy_witness}" "${lifecycle_lock_header}" "${lifecycle_lock}" "${lifecycle_records_test}" \
+        "${activation_transaction_begin_test}" "${current_policy_witness_header}" "${current_policy_witness}" "${lifecycle_lock_header}" "${lifecycle_lock}" "${lifecycle_lock_test}" "${lifecycle_records_test}" \
         "${interactive_launch_wire_header}" "${interactive_launch_wire}" "${interactive_launch_wire_test}" \
         "${interactive_exit_header}" "${interactive_exit}" "${interactive_exit_test}" \
         "${seat_inbox_controller_header}" "${seat_inbox_controller}" \
@@ -315,6 +326,7 @@ run_lint() {
     run-clang-tidy -p "${build_dir}" -quiet -config-file "${tidy_config}" \
         -warnings-as-errors='*' "${policy_image}" "${authority_instance}" \
         "${authority_instance_version_test}" "${profile_preparer}" "${profile_preparer_main}" \
+        "${admission_handoff_wire}" "${admission_handoff_main}" "${admission_handoff_wire_test}" \
         "${profile_preparer_test}" "${types_test}" "${invocation_inspect}" \
         "${invocation_inspect_main}" "${invocation_inspect_test}" \
         "${policy_test}" "${policy_suite}" "${pending_auth_agent}" "${protocol}" \
@@ -365,7 +377,8 @@ run_lint() {
         "${maintenance_wire}" "${maintenance_wire_test}" \
         "${closed_status_wire}" "${closed_status_wire_test}" \
         "${closed_status_client}" "${closed_status_client_test}" \
-        "${activation_transaction}" "${activation_transaction_begin_test}" "${current_policy_witness}" "${lifecycle_lock}" "${lifecycle_records_test}" \
+        "${admission_handoff_client}" "${admission_handoff_client_test}" \
+        "${activation_transaction}" "${activation_transaction_begin_test}" "${current_policy_witness}" "${lifecycle_lock}" "${lifecycle_lock_test}" "${lifecycle_records_test}" \
         "${interactive_launch_wire}" "${interactive_launch_wire_test}" \
         "${interactive_exit}" "${interactive_exit_test}" "${interactive_broker_factory_test}" \
         "${seat_inbox_controller}" "${seat_controller_role}" "${seat_controller_role_test}" \

@@ -81,7 +81,8 @@ class BrokerStatusServer final {
     // maintenance-verified prepared authority evidence and never constructs active runtime
     // dependencies.
     [[nodiscard]] static auto create_closed(const BrokerSocketEndpoint &endpoint, RootPolicy policy,
-                                            PreparedAuthorityInstance prepared)
+                                            PreparedAuthorityInstance prepared,
+                                            BrokerRuntimePaths runtime_paths = {})
         -> Result<std::unique_ptr<BrokerStatusServer>>;
 
     BrokerStatusServer(const BrokerStatusServer &) = delete;
@@ -168,9 +169,15 @@ class BrokerStatusServer final {
         const ClosedRuntimeTestBinding &binding, const CurrentPolicyWitness &witness) -> bool;
     static auto install_closed_runtime_evidence_for_test(ClosedRuntimeTestEvidence evidence)
         -> void;
+    [[nodiscard]] auto quiesce_after_admission_handoff_failure_for_test()
+        -> Result<BrokerMaintenanceStatus>;
 
     friend class BrokerStatusServerTestAccess;
 #endif
+    // The fixed PAHT dispatch is the sole caller. Keeping this private ensures that active
+    // dependencies cannot be installed and admission opened without the PAHA response path that
+    // retains the broker dispatch mutex through its write.
+    [[nodiscard]] auto admission_handoff_internal() -> Result<void>;
     std::unique_ptr<Impl> impl_;
 };
 

@@ -19,6 +19,11 @@ class ClosedStatusClientTestAccess final {
     [[nodiscard]] static auto prove_closed_broker(const std::filesystem::path &endpoint,
                                                   const std::filesystem::path &executable)
         -> Result<void>;
+    // The fixture-only handshake proves its accepted connection is closed before the client
+    // starts its readable-event poll. Neither descriptor is available in production builds.
+    [[nodiscard]] static auto prove_closed_broker_after_peer_closes(
+        const std::filesystem::path &endpoint, const std::filesystem::path &executable,
+        int ready_to_poll_descriptor, int peer_closed_descriptor) -> Result<void>;
 };
 #endif
 

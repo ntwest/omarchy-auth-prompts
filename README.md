@@ -1,10 +1,15 @@
 ---
 kind: process
 status: active
-last_verified: 2026-10-28
+last_verified: 2026-10-31
 ---
 
 # omarchy-auth-prompts
+
+Current delivery status and remaining work are in the [roadmap](plans/README.md). The
+[architecture](docs/architecture.md) covers local turns, delegated SSH signing, remote privilege
+approval and planned boot unlock. This coordinator carries the remote-privilege integration;
+consult those documents before preparing a release.
 
 The YubiKey and authentication-prompt work for the user's two Omarchy towers: the custom polkit
 dialog, the SSH askpass dialog, the guards that keep two programs off the key at once, and the
@@ -37,17 +42,17 @@ The [parallel delivery plan](docs/plans/2026-10-29-remote-privilege-parallel-del
 
 | Path | What |
 |---|---|
-| [`polkit-dialog/`](polkit-dialog/) | `ntw.polkit`, a clone of Omarchy's `omarchy.polkit` shell plugin: YubiKey touch/PIN states, orphan and contention detection, optional reversed label. Plus the helpers it ships with (`security-key-status.py`, `fido_locks.py`, `pam-u2f-trace.py`) and the root-side guards (`fido-wait-free`, `fido-contention-watch`) |
-| [`ssh-askpass/`](ssh-askpass/) | `ntw.ssh-askpass` shell plugin, `omarchy-ssh-askpass` and `yk-ssh`: YubiKey PIN and touch prompts for ssh in a polkit-style dialog, so a session without a terminal can open a YubiKey login |
-| [`plans/`](plans/) | Design notes and investigations (device contention, the dialog, remote SSH auth, LUKS, ...) |
-| [`skills/security-keys/`](skills/security-keys/) | The agent skill: rules for working near a pending authentication |
+| `polkit-dialog/` | `ntw.polkit`, a clone of Omarchy's `omarchy.polkit` shell plugin: YubiKey touch/PIN states, orphan and contention detection, optional reversed label. Plus the helpers it ships with (`security-key-status.py`, `fido_locks.py`, `pam-u2f-trace.py`) and the root-side guards (`fido-wait-free`, `fido-contention-watch`) |
+| `ssh-askpass/` | `ntw.ssh-askpass` shell plugin, `omarchy-ssh-askpass` and `yk-ssh`: YubiKey PIN and touch prompts for ssh in a polkit-style dialog, so a session without a terminal can open a YubiKey login |
+| `plans/` | Design notes and investigations (device contention, the dialog, remote SSH auth, LUKS, ...) |
+| `skills/security-keys/` | The agent skill: rules for working near a pending authentication |
 | [`install-yubikey-auth.sh`](install-yubikey-auth.sh) | pam_u2f setup for polkit and sudo |
 | [`install.py`](install.py) | Release install for this user: `make install` / `make uninstall`. Nothing installed points into the repo; `uninstall` restores what it replaced |
-| [`lib/`](lib/) | The turn list (`turns.py`), the ssh gate (`gate.py`), the watchdog that holds and releases an ssh's turn, and the Python askpass (`askpass.py`), with their helpers |
-| [`ssh/`](ssh/) | `omarchy-auth-prompts.conf.in`, the `Match exec` block installed as `~/.ssh/omarchy-auth-prompts.conf` |
-| [`bin/`](bin/) | Entry points: `auth-turn`, `omarchy-ssh-askpass`, `yk-has-cred`, and `pkexec-queued` (`pkexec` through the turn list; works around Quickshell 0.3.1 dropping overlapping polkit requests). Tests: `tests/test-pkexec-queued.sh` |
-| [`tools/`](tools/) | `contact_sheet.py`: every dialog state rendered on a plain backdrop (see below) |
-| [`handoffs/`](handoffs/) | Tasks for other agents, e.g. the local Quickshell patch (nothing sent upstream) |
+| `lib/` | The turn list (`turns.py`), the ssh gate (`gate.py`), the watchdog that holds and releases an ssh's turn, and the Python askpass (`askpass.py`), with their helpers |
+| `ssh/` | `omarchy-auth-prompts.conf.in`, the `Match exec` block installed as `~/.ssh/omarchy-auth-prompts.conf` |
+| `bin/` | Entry points: `auth-turn`, `omarchy-ssh-askpass`, `yk-has-cred`, and `pkexec-queued` (`pkexec` through the turn list; works around Quickshell 0.3.1 dropping overlapping polkit requests). Tests: `tests/test-pkexec-queued.sh` |
+| `tools/` | `contact_sheet.py`: every dialog state rendered on a plain backdrop (see below) |
+| `handoffs/` | Tasks for other agents, e.g. the local Quickshell patch (nothing sent upstream) |
 
 History before 2026-10-05 is the old tower's `yubikey/` and `skills/security-keys/`, carried over
 from `ntwest/machine-configuration-omarchy-tower` with `git filter-repo`.
@@ -155,8 +160,9 @@ can approve the wrong request, and concurrent access wedges the FIDO applet for 
 - **Typing into the PIN card.** It wants the YubiKey PIN, not the account password: a wrong one
   costs a PIN try (three in a row need a replug). ssh asks once per key per login, and a wrong PIN
   fails the login. The card shows the tries left.
-- **Not yet (C2):** the wrong-PIN notification, polkit waiting behind an ssh login's key use, and
-  the root PAM waiter in front of `pam_u2f` come with project C2 and are not installed.
+- **C2 is implemented:** wrong-PIN reporting, polkit coordination and the root PAM waiter are
+  source features. Installed state varies by machine; see the [roadmap](plans/README.md) and
+  machine records rather than this earlier C1 description.
 - **Requests cancelled while the screen is locked** (deliberate: a touch at the lock screen would
   approve an unseen request) should be impossible to miss afterwards.
 - **Polkit vs polkit is NOT serial in Quickshell 0.3.1.** It activates a second request at once,

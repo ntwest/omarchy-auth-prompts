@@ -108,6 +108,7 @@ class TemporaryDirectory final {
 
 enum class ReplyKind {
     closed,
+    closed_then_disconnect,
     open,
     with_descriptor,
     unresponsive,
@@ -155,7 +156,8 @@ enum class ReplyKind {
             return false;
         }
         if (::connect(connection.get(),
-                      // INVARIANT: address is initialized and sockaddr_un begins with sa_family_t.
+                      // INVARIANT: address is initialized and sockaddr_un begins
+                      // with sa_family_t.
                       reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0) {
             connections.emplace_back(std::move(connection));
             continue;
@@ -188,8 +190,61 @@ enum class ReplyKind {
     return ready == 1 && (static_cast<unsigned int>(pending.revents) & stop_events) != 0U;
 }
 
+[[nodiscard]] auto reads_fixture_signal(const int descriptor, const char expected) -> bool {
+    pollfd pending{.fd = descriptor, .events = POLLIN, .revents = 0};
+    const int ready = ::poll(&pending, 1U, static_cast<int>(fixture_timeout.count()));
+    char observed{};
+    return ready == 1 &&
+           (static_cast<unsigned int>(pending.revents) & static_cast<unsigned int>(POLLIN)) != 0U &&
+           ::read(descriptor, &observed, 1U) == 1 && observed == expected;
+}
+
+[[nodiscard]] auto writes_fixture_signal(const int descriptor, const char signal) -> bool {
+    return ::write(descriptor, &signal, 1U) == 1;
+}
+
+[[nodiscard]] auto waits_for_peer_close_signal(const ReplyKind kind, const int descriptor) -> bool {
+    return kind != ReplyKind::closed_then_disconnect || reads_fixture_signal(descriptor, 'P');
+}
+
+[[nodiscard]] auto sends_fixture_response(const Descriptor &client, const ReplyKind kind,
+                                          privilege::Bytes &response) -> bool {
+    if (kind != ReplyKind::with_descriptor) {
+        return ::send(client.get(), response.data(), response.size(), MSG_NOSIGNAL) ==
+               static_cast<ssize_t>(response.size());
+    }
+    const Descriptor transferred{::open("/dev/null", O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(int))> control{};
+    iovec payload{.iov_base = response.data(), .iov_len = response.size()};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1U;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    cmsghdr *const header = CMSG_FIRSTHDR(&message);
+    if (transferred.get() < 0 || header == nullptr) {
+        return false;
+    }
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(int));
+    const int transferred_descriptor = transferred.get();
+    // INVARIANT: control reserves one checked int descriptor payload.
+    std::memcpy(CMSG_DATA(header), &transferred_descriptor, sizeof(transferred_descriptor));
+    return ::sendmsg(client.get(), &message, MSG_NOSIGNAL) == static_cast<ssize_t>(response.size());
+}
+
+[[nodiscard]] auto completes_peer_close(Descriptor &client, const ReplyKind kind,
+                                        const int descriptor) -> bool {
+    if (kind != ReplyKind::closed_then_disconnect) {
+        return true;
+    }
+    return ::close(client.release()) == 0 && writes_fixture_signal(descriptor, 'C');
+}
+
 auto serve_fixture(const std::filesystem::path &path, const ReplyKind kind,
-                   const int readiness_descriptor, const int stop_descriptor) -> void {
+                   const int readiness_descriptor, const int stop_descriptor,
+                   const int ready_to_poll_descriptor, const int peer_closed_descriptor) -> void {
     const Descriptor listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
     const sockaddr_un address = address_for(path);
     const bool bound = listener.get() >= 0 &&
@@ -202,7 +257,7 @@ auto serve_fixture(const std::filesystem::path &path, const ReplyKind kind,
         (void)::close(stop_descriptor);
         _exit(bound && kind == ReplyKind::dead ? 0 : 1);
     }
-    const Descriptor client{::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC)};
+    Descriptor client{::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC)};
     std::array<std::byte, 16U> request{};
     const ssize_t received = ::recv(client.get(), request.data(), request.size(), 0);
     const auto expected = privilege::encode_closed_status_wire_request();
@@ -214,7 +269,7 @@ auto serve_fixture(const std::filesystem::path &path, const ReplyKind kind,
         _exit(1);
     }
     auto response =
-        kind == ReplyKind::closed
+        kind == ReplyKind::closed || kind == ReplyKind::closed_then_disconnect
             ? privilege::encode_closed_status_wire_response(privilege::ClosedStatusWireProof{})
             : privilege::encode_closed_status_wire_response(privilege::ClosedStatusWireRefusal{
                   .error = privilege::Error::denied,
@@ -228,37 +283,14 @@ auto serve_fixture(const std::filesystem::path &path, const ReplyKind kind,
         (void)::close(stop_descriptor);
         _exit(stopped ? 0 : 1);
     }
-    if (kind != ReplyKind::with_descriptor &&
-        ::send(client.get(), response->data(), response->size(), MSG_NOSIGNAL) !=
-            static_cast<ssize_t>(response->size())) {
+    if (!waits_for_peer_close_signal(kind, ready_to_poll_descriptor)) {
         (void)::close(stop_descriptor);
         _exit(1);
     }
-    if (kind == ReplyKind::with_descriptor) {
-        const Descriptor transferred{::open("/dev/null", O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
-        alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(int))> control{};
-        iovec payload{.iov_base = response->data(), .iov_len = response->size()};
-        msghdr message{};
-        message.msg_iov = &payload;
-        message.msg_iovlen = 1U;
-        message.msg_control = control.data();
-        message.msg_controllen = control.size();
-        cmsghdr *const header = CMSG_FIRSTHDR(&message);
-        if (transferred.get() < 0 || header == nullptr) {
-            (void)::close(stop_descriptor);
-            _exit(1);
-        }
-        header->cmsg_level = SOL_SOCKET;
-        header->cmsg_type = SCM_RIGHTS;
-        header->cmsg_len = CMSG_LEN(sizeof(int));
-        const int transferred_descriptor = transferred.get();
-        // INVARIANT: control reserves one checked int descriptor payload.
-        std::memcpy(CMSG_DATA(header), &transferred_descriptor, sizeof(transferred_descriptor));
-        if (::sendmsg(client.get(), &message, MSG_NOSIGNAL) !=
-            static_cast<ssize_t>(response->size())) {
-            (void)::close(stop_descriptor);
-            _exit(1);
-        }
+    if (!sends_fixture_response(client, kind, *response) ||
+        !completes_peer_close(client, kind, peer_closed_descriptor)) {
+        (void)::close(stop_descriptor);
+        _exit(1);
     }
     const bool stopped = waits_for_parent_stop(stop_descriptor);
     (void)::close(stop_descriptor);
@@ -313,29 +345,38 @@ auto serve_saturated_listener(const std::filesystem::path &path, const int readi
                : std::filesystem::path{};
 }
 
+auto closes_pipe(const int (&pipe)[2]) -> void {
+    for (const int descriptor : pipe) {
+        if (descriptor >= 0) {
+            (void)::close(descriptor);
+        }
+    }
+}
+
 [[nodiscard]] auto run_fixture(const std::filesystem::path &path, const ReplyKind kind,
                                const std::filesystem::path &expected_executable) -> bool {
     int ready_pipe[2]{-1, -1};
     int stop_pipe[2]{-1, -1};
-    if (::pipe2(ready_pipe, O_CLOEXEC) != 0 || ::pipe2(stop_pipe, O_CLOEXEC) != 0) {
-        if (ready_pipe[0] >= 0) {
-            (void)::close(ready_pipe[0]);
-        }
-        if (ready_pipe[1] >= 0) {
-            (void)::close(ready_pipe[1]);
-        }
-        if (stop_pipe[0] >= 0) {
-            (void)::close(stop_pipe[0]);
-        }
-        if (stop_pipe[1] >= 0) {
-            (void)::close(stop_pipe[1]);
-        }
+    int ready_to_poll_pipe[2]{-1, -1};
+    int peer_closed_pipe[2]{-1, -1};
+    const bool synchronizes_peer_close = kind == ReplyKind::closed_then_disconnect;
+    if (::pipe2(ready_pipe, O_CLOEXEC) != 0 || ::pipe2(stop_pipe, O_CLOEXEC) != 0 ||
+        (synchronizes_peer_close && (::pipe2(ready_to_poll_pipe, O_CLOEXEC) != 0 ||
+                                     ::pipe2(peer_closed_pipe, O_CLOEXEC) != 0))) {
+        closes_pipe(ready_pipe);
+        closes_pipe(stop_pipe);
+        closes_pipe(ready_to_poll_pipe);
+        closes_pipe(peer_closed_pipe);
         return false;
     }
     const Descriptor reader{ready_pipe[0]};
     const int ready_writer = ready_pipe[1];
     const int stop_reader = stop_pipe[0];
     Descriptor stop_writer{stop_pipe[1]};
+    const int ready_to_poll_reader = ready_to_poll_pipe[0];
+    Descriptor ready_to_poll_writer{ready_to_poll_pipe[1]};
+    Descriptor peer_closed_reader{peer_closed_pipe[0]};
+    const int peer_closed_writer = peer_closed_pipe[1];
     const int child = ::fork();
     if (child < 0) {
         (void)::close(ready_writer);
@@ -344,17 +385,25 @@ auto serve_saturated_listener(const std::filesystem::path &path, const int readi
     }
     if (child == 0) {
         (void)::close(stop_writer.release());
-        serve_fixture(path, kind, ready_writer, stop_reader);
+        (void)::close(ready_to_poll_writer.release());
+        (void)::close(peer_closed_reader.release());
+        serve_fixture(path, kind, ready_writer, stop_reader, ready_to_poll_reader,
+                      peer_closed_writer);
     }
     (void)::close(ready_writer);
     (void)::close(stop_reader);
+    (void)::close(ready_to_poll_reader);
+    (void)::close(peer_closed_writer);
     std::array<char, 1U> ready{};
     const bool listening =
         ::read(reader.get(), ready.data(), ready.size()) == static_cast<ssize_t>(ready.size());
     const auto result =
-        listening ? privilege::ClosedStatusClientTestAccess::prove_closed_broker(
-                        path, expected_executable)
-                  : privilege::Result<void>{std::unexpected{privilege::Error::unavailable}};
+        !listening ? privilege::Result<void>{std::unexpected{privilege::Error::unavailable}}
+        : synchronizes_peer_close
+            ? privilege::ClosedStatusClientTestAccess::prove_closed_broker_after_peer_closes(
+                  path, expected_executable, ready_to_poll_writer.get(), peer_closed_reader.get())
+            : privilege::ClosedStatusClientTestAccess::prove_closed_broker(path,
+                                                                           expected_executable);
     (void)::close(stop_writer.release());
     const bool child_succeeded = wait_for_child(child);
     return listening && result.has_value() && child_succeeded;
@@ -463,6 +512,8 @@ saturated_backlog_refuses_before_pending_write(const std::filesystem::path &path
     }
     const auto positive =
         run_fixture(directory.path() / "closed.sock", ReplyKind::closed, executable);
+    const auto closed_then_disconnect = run_fixture(directory.path() / "closed-disconnect.sock",
+                                                    ReplyKind::closed_then_disconnect, executable);
     const auto wrong_peer = run_fixture(directory.path() / "wrong.sock", ReplyKind::closed,
                                         directory.path() / "not-the-broker");
     const auto open = run_fixture(directory.path() / "open.sock", ReplyKind::open, executable);
@@ -476,6 +527,8 @@ saturated_backlog_refuses_before_pending_write(const std::filesystem::path &path
     const auto saturated = saturated_backlog_refuses_before_pending_write(
         directory.path() / "saturated.sock", executable);
     return check_fixture_condition(positive, "closed proof accepted") &&
+           check_fixture_condition(closed_then_disconnect,
+                                   "queued closed proof accepted after peer disconnect") &&
            check_fixture_condition(!wrong_peer, "wrong executable refused") &&
            check_fixture_condition(!open, "open proof refused") &&
            check_fixture_condition(!descriptor, "descriptor reply refused") &&

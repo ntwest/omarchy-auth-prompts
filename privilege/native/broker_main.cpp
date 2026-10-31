@@ -16,6 +16,14 @@
 
 namespace {
 constexpr char policy_path[]{"/etc/omarchy-privilege/root-policy-v1.json"};
+constexpr char outcomes_path[]{"/var/lib/omarchy-privilege/outcomes"};
+constexpr char administrator_enrollment_path[]{
+    "/etc/omarchy-privilege/administrator-enrollment-v1",
+};
+constexpr char broker_signing_key_path[]{
+    "/var/lib/omarchy-privilege/identity/target-broker-ed25519",
+};
+constexpr char requester_submissions_path[]{"/var/lib/omarchy-privilege/requester-submissions"};
 constexpr char socket_directory[]{"/run/omarchy-privilege-broker"};
 constexpr char socket_path[]{"/run/omarchy-privilege-broker/broker.sock"};
 
@@ -81,7 +89,17 @@ auto main() -> int {
     }
     auto server = omarchy::privilege::BrokerStatusServer::create_closed(
         {.path = socket_path, .owner = 0, .group = wheel->gr_gid, .mode = 0660U}, *policy,
-        std::move(*prepared));
+        std::move(*prepared),
+        {
+            .policy = policy_path,
+            .outcomes = outcomes_path,
+            .administrator_enrollment = administrator_enrollment_path,
+            .status_signing_key = broker_signing_key_path,
+            .target_challenge_signing_key = broker_signing_key_path,
+            .requester_submissions = requester_submissions_path,
+            .requester_signing_key = broker_signing_key_path,
+            .requester_status_signing_key = broker_signing_key_path,
+        });
     if (!server.has_value()) {
         report_startup_failure("server", server.error());
         return 1;

@@ -23,6 +23,17 @@ target_include_directories(omarchy_privilege_types INTERFACE "${CMAKE_CURRENT_SO
 target_compile_features(omarchy_privilege_types INTERFACE cxx_std_23)
 set_target_properties(omarchy_privilege_types PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(omarchy_privilege_admission_handoff_wire
+    "${CMAKE_CURRENT_SOURCE_DIR}/admission_handoff_wire.cpp"
+)
+add_library(omarchy::privilege_admission_handoff_wire ALIAS
+    omarchy_privilege_admission_handoff_wire)
+target_link_libraries(omarchy_privilege_admission_handoff_wire PUBLIC omarchy::privilege_types)
+target_include_directories(omarchy_privilege_admission_handoff_wire PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_admission_handoff_wire PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_admission_handoff_wire PROPERTIES CXX_EXTENSIONS OFF)
+
 add_library(omarchy_privilege_lifecycle_lock
     "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle_lock.cpp"
 )
@@ -31,6 +42,27 @@ target_link_libraries(omarchy_privilege_lifecycle_lock PUBLIC omarchy::privilege
 target_include_directories(omarchy_privilege_lifecycle_lock PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_lifecycle_lock PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_lifecycle_lock PROPERTIES CXX_EXTENSIONS OFF)
+
+if(BUILD_TESTING)
+#This distinct, uninstalled target exposes fixture metadata validation only; it cannot acquire a
+#lifecycle lock or construct a production capability from a caller-selected path.
+    add_library(omarchy_privilege_lifecycle_lock_test_harness
+        "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle_lock.cpp"
+    )
+    target_compile_definitions(omarchy_privilege_lifecycle_lock_test_harness PUBLIC
+        OMARCHY_PRIVILEGE_LIFECYCLE_LOCK_TEST_HARNESS=1
+    )
+    target_link_libraries(omarchy_privilege_lifecycle_lock_test_harness PUBLIC
+        omarchy::privilege_types
+    )
+    target_include_directories(omarchy_privilege_lifecycle_lock_test_harness PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    target_compile_features(omarchy_privilege_lifecycle_lock_test_harness PUBLIC cxx_std_23)
+    set_target_properties(omarchy_privilege_lifecycle_lock_test_harness PROPERTIES
+        CXX_EXTENSIONS OFF
+    )
+endif()
 
 add_library(omarchy_privilege_policy
     "${CMAKE_CURRENT_SOURCE_DIR}/authority_instance.cpp"
@@ -616,6 +648,35 @@ target_link_libraries(omarchy_privilege_activation_transaction_begin PRIVATE
     omarchy::privilege_lifecycle_records)
 set_target_properties(omarchy_privilege_activation_transaction_begin PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(omarchy_privilege_admission_handoff
+    "${CMAKE_CURRENT_SOURCE_DIR}/admission_handoff_main.cpp"
+)
+target_link_libraries(omarchy_privilege_admission_handoff PRIVATE
+    omarchy::privilege_admission_handoff_wire)
+set_target_properties(omarchy_privilege_admission_handoff PROPERTIES
+    CXX_EXTENSIONS OFF
+    OUTPUT_NAME privilege-admission-handoff
+)
+
+if(BUILD_TESTING)
+    add_library(omarchy_privilege_admission_handoff_test_harness
+        "${CMAKE_CURRENT_SOURCE_DIR}/admission_handoff_main.cpp"
+    )
+    target_compile_definitions(omarchy_privilege_admission_handoff_test_harness
+        PUBLIC OMARCHY_PRIVILEGE_ADMISSION_HANDOFF_TEST_HARNESS=1
+    )
+    target_link_libraries(omarchy_privilege_admission_handoff_test_harness PUBLIC
+        omarchy::privilege_admission_handoff_wire
+    )
+    target_include_directories(omarchy_privilege_admission_handoff_test_harness PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    target_compile_features(omarchy_privilege_admission_handoff_test_harness PUBLIC cxx_std_23)
+    set_target_properties(omarchy_privilege_admission_handoff_test_harness PROPERTIES
+        CXX_EXTENSIONS OFF
+    )
+endif()
+
 
 if(BUILD_TESTING)
     add_library(omarchy_privilege_lifecycle_records_test_harness
@@ -638,6 +699,8 @@ add_library(omarchy_privilege_broker_server "${CMAKE_CURRENT_SOURCE_DIR}/broker_
 add_library(omarchy::privilege_broker_server ALIAS omarchy_privilege_broker_server)
 target_link_libraries(omarchy_privilege_broker_server PUBLIC omarchy::privilege_broker_wire
     omarchy::privilege_maintenance_wire omarchy::privilege_closed_status_wire
+
+    omarchy::privilege_admission_handoff_wire
 
     omarchy::privilege_lifecycle_records
     omarchy::privilege_authentication_settlement
@@ -666,6 +729,7 @@ if(BUILD_TESTING)
     target_link_libraries(omarchy_privilege_broker_server_test_harness PUBLIC
         omarchy::privilege_broker_wire omarchy::privilege_maintenance_wire
         omarchy::privilege_closed_status_wire
+        omarchy::privilege_admission_handoff_wire
         omarchy::privilege_lifecycle_records omarchy::privilege_authentication_settlement
         omarchy::privilege_interactive_command_wire omarchy::privilege_scope omarchy::privilege_status_runtime
         omarchy::privilege_status_wire omarchy::privilege_requester_origin_proof
@@ -952,7 +1016,7 @@ target_link_libraries(omarchy_privilege_recovery_client PRIVATE omarchy::privile
 set_target_properties(omarchy_privilege_recovery_client PROPERTIES
     CXX_EXTENSIONS OFF OUTPUT_NAME "privilege-recover")
 
-# This uninstalled library exposes only recovery fixture paths and captured-peer probes.
+#This uninstalled library exposes only recovery fixture paths and captured - peer probes.
 add_library(omarchy_privilege_recovery_test_harness
     "${CMAKE_CURRENT_SOURCE_DIR}/scope.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/offline_scope_admission.cpp"
@@ -972,8 +1036,8 @@ target_link_libraries(privilege_recovery_admission_test PRIVATE
     omarchy_privilege_recovery_test_harness)
 set_target_properties(privilege_recovery_admission_test PROPERTIES CXX_EXTENSIONS OFF)
 
-# This target exists only for the disposable-guest cgroup-v2 proof. It uses the recovery
-# implementation through the existing test-access harness and is not installed by the service.
+#This target exists only for the disposable - guest cgroup - v2 proof.It uses the recovery
+#implementation through the existing test - access harness and is not installed by the service.
 add_executable(privilege_recovery_scope_suite
     "${CMAKE_CURRENT_SOURCE_DIR}/../lab/recovery_scope_suite.cpp")
 target_link_libraries(privilege_recovery_scope_suite PRIVATE omarchy_privilege_recovery_test_harness)
@@ -1472,12 +1536,38 @@ target_link_libraries(privilege_lifecycle_records_test PRIVATE
     omarchy_privilege_lifecycle_records_test_harness)
 set_target_properties(privilege_lifecycle_records_test PROPERTIES CXX_EXTENSIONS OFF)
 
+if(BUILD_TESTING)
+    add_executable(privilege_lifecycle_lock_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/lifecycle_lock_test.cpp"
+    )
+    target_link_libraries(privilege_lifecycle_lock_test PRIVATE
+        omarchy_privilege_lifecycle_lock_test_harness)
+    set_target_properties(privilege_lifecycle_lock_test PROPERTIES CXX_EXTENSIONS OFF)
+endif()
+
 add_executable(privilege_activation_transaction_begin_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/activation_transaction_begin_test.cpp"
 )
 target_link_libraries(privilege_activation_transaction_begin_test PRIVATE
     omarchy_privilege_lifecycle_records_test_harness)
 set_target_properties(privilege_activation_transaction_begin_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_admission_handoff_wire_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/admission_handoff_wire_test.cpp"
+)
+target_link_libraries(privilege_admission_handoff_wire_test PRIVATE
+    omarchy::privilege_admission_handoff_wire)
+set_target_properties(privilege_admission_handoff_wire_test PROPERTIES CXX_EXTENSIONS OFF)
+
+if(BUILD_TESTING)
+    add_executable(privilege_admission_handoff_client_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/admission_handoff_client_test.cpp"
+    )
+    target_link_libraries(privilege_admission_handoff_client_test PRIVATE
+        omarchy_privilege_admission_handoff_test_harness
+    )
+    set_target_properties(privilege_admission_handoff_client_test PROPERTIES CXX_EXTENSIONS OFF)
+endif()
 
 add_executable(privilege_interactive_launch_wire_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/interactive_launch_wire_test.cpp"
@@ -1566,12 +1656,15 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
             -Wcast-align
         )
     endforeach()
-    foreach(target omarchy_privilege_lifecycle_lock omarchy_privilege_authentication_settlement
+    foreach(target omarchy_privilege_lifecycle_lock omarchy_privilege_lifecycle_lock_test_harness omarchy_privilege_authentication_settlement
                    omarchy_privilege_authentication_settlement_test_harness
                    omarchy_privilege_seat_activation_gate
                    omarchy_privilege_seat_activation_gate_test_harness
-                   privilege_authentication_settlement_test
-                   privilege_seat_activation_gate_test)
+                   privilege_authentication_settlement_test privilege_lifecycle_lock_test
+                   privilege_seat_activation_gate_test omarchy_privilege_admission_handoff_wire
+                   omarchy_privilege_admission_handoff privilege_admission_handoff_wire_test
+                   omarchy_privilege_admission_handoff_test_harness
+                   privilege_admission_handoff_client_test)
         target_compile_options(${target} PRIVATE
             -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wold-style-cast
             -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion
@@ -1623,12 +1716,15 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
                    privilege_broker_executor_test privilege_interactive_launch_wire_test privilege_interactive_exit_test privilege_interactive_command_wire_test privilege_seat_controller_role_test privilege_queued_command_test privilege_interactive_broker_factory_test)
         target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)
     endforeach()
-    foreach(target omarchy_privilege_lifecycle_lock omarchy_privilege_authentication_settlement
+    foreach(target omarchy_privilege_lifecycle_lock omarchy_privilege_lifecycle_lock_test_harness omarchy_privilege_authentication_settlement
                    omarchy_privilege_authentication_settlement_test_harness
                    omarchy_privilege_seat_activation_gate
                    omarchy_privilege_seat_activation_gate_test_harness
-                   privilege_authentication_settlement_test
-                   privilege_seat_activation_gate_test)
+                   privilege_authentication_settlement_test privilege_lifecycle_lock_test
+                   privilege_seat_activation_gate_test omarchy_privilege_admission_handoff_wire
+                   omarchy_privilege_admission_handoff privilege_admission_handoff_wire_test
+                   omarchy_privilege_admission_handoff_test_harness
+                   privilege_admission_handoff_client_test)
         target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)
     endforeach()
     if(BUILD_TESTING)
@@ -1712,8 +1808,11 @@ if(BUILD_TESTING)
     add_test(NAME privilege_closed_status_wire_test COMMAND privilege_closed_status_wire_test)
     add_test(NAME privilege_closed_status_client_test COMMAND privilege_closed_status_client_test)
     add_test(NAME privilege_lifecycle_records_test COMMAND privilege_lifecycle_records_test)
+    add_test(NAME privilege_lifecycle_lock_test COMMAND privilege_lifecycle_lock_test)
     add_test(NAME privilege_activation_transaction_begin_test
              COMMAND privilege_activation_transaction_begin_test)
+    add_test(NAME privilege_admission_handoff_wire_test COMMAND privilege_admission_handoff_wire_test)
+    add_test(NAME privilege_admission_handoff_client_test COMMAND privilege_admission_handoff_client_test)
     add_test(NAME privilege_interactive_launch_wire_test COMMAND privilege_interactive_launch_wire_test)
     add_test(NAME privilege_interactive_exit_test COMMAND privilege_interactive_exit_test)
     add_test(NAME privilege_interactive_command_wire_test COMMAND privilege_interactive_command_wire_test)

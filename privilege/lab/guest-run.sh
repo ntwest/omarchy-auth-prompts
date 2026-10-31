@@ -72,7 +72,7 @@ prepare() {
     emit "package_signer $package_signer"
     pacman --upgrade --noconfirm "$package"
     test "$(pacman -Q polkit | awk '{print $2}')" = "128-1"
-    pacman --sync --noconfirm gcc libfido2 make patch fsverity-utils python-pytest squashfs-tools
+    pacman --sync --noconfirm gcc libfido2 make patch fsverity-utils python-pytest squashfs-tools strace
     command -v fsverity >/dev/null
     command -v mksquashfs >/dev/null
     systemctl mask systemd-networkd-wait-online.service systemd-time-wait-sync.service
@@ -175,6 +175,24 @@ bootstrap_from_seed() {
         emit "proof_seed mount_failed device=$seed_device"
         trap - ERR
         return 1
+    fi
+    local activation_suite="" activation_case activation_count=0
+    for activation_case in success root public authority send-failure; do
+        if test -f "$seed_mount/omarchy-privilege-lab-activation-handoff-$activation_case"; then
+            activation_suite="activation-handoff-$activation_case"
+            activation_count=$((activation_count + 1))
+        fi
+    done
+    if [[ $activation_count -ne 0 ]]; then
+        test "$activation_count" = 1
+        (cd "$seed_mount" && sha256sum --check --status "$activation_suite-seed.sha256")
+        local activation_driver=/run/omarchy-privilege-lab-handoff-driver.sh
+        install --mode 0700 "$seed_mount/activation-handoff-guest.sh" "$activation_driver"
+        cmp -- "$seed_mount/activation-handoff-guest.sh" "$activation_driver"
+        emit "activation_handoff_trusted_case=$activation_suite"
+        umount "$seed_mount"
+        # Preserve the original service PID and journal stream used by guest_record_count.
+        exec /usr/bin/bash "$activation_driver" "$activation_suite"
     fi
     if test -f "$seed_mount/omarchy-privilege-lab-bootstrap"; then
         suite=bootstrap

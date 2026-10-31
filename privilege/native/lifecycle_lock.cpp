@@ -5,9 +5,11 @@
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <iterator>
 #include <string_view>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include <utility>
 
@@ -45,26 +47,45 @@ class Descriptor final {
     int descriptor_;
 };
 
-[[nodiscard]] auto root_owned_lock_directory() -> Result<Descriptor> {
-    if (::geteuid() != 0) {
+[[nodiscard]] auto directory_metadata_is_safe(const struct stat &metadata,
+                                              const uid_t expected_owner,
+                                              const bool is_lock_directory) -> bool {
+    return S_ISDIR(metadata.st_mode) && metadata.st_uid == expected_owner &&
+           (is_lock_directory ? (metadata.st_mode & 0777U) == 0700U
+                              : (metadata.st_mode & 0022U) == 0U);
+}
+
+[[nodiscard]] auto root_owned_lock_directory(Descriptor current,
+                                             const std::filesystem::path &relative_path,
+                                             const uid_t expected_owner) -> Result<Descriptor> {
+    struct stat metadata{};
+    if (::fstat(current.get(), &metadata) != 0 ||
+        !directory_metadata_is_safe(metadata, expected_owner, false)) {
         return std::unexpected{Error::denied};
     }
-    const std::filesystem::path path{std::string{lock_directory}};
-    Descriptor current{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
-    if (current.get() < 0) {
-        return std::unexpected{Error::unavailable};
-    }
-    for (const std::filesystem::path &component : path.relative_path()) {
-        Descriptor next{::openat(current.get(), component.c_str(),
+    for (auto component = relative_path.begin(); component != relative_path.end(); ++component) {
+        Descriptor next{::openat(current.get(), component->c_str(),
                                  O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
-        struct stat metadata{};
-        if (next.get() < 0 || ::fstat(next.get(), &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
-            metadata.st_uid != 0 || (metadata.st_mode & 0777U) != 0700U) {
+        const bool is_lock_directory = std::next(component) == relative_path.end();
+        if (next.get() < 0 || ::fstat(next.get(), &metadata) != 0 ||
+            !directory_metadata_is_safe(metadata, expected_owner, is_lock_directory)) {
             return std::unexpected{Error::denied};
         }
         current = std::move(next);
     }
     return current;
+}
+
+[[nodiscard]] auto root_owned_lock_directory() -> Result<Descriptor> {
+    if (::geteuid() != 0) {
+        return std::unexpected{Error::denied};
+    }
+    Descriptor root{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (root.get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return root_owned_lock_directory(
+        std::move(root), std::filesystem::path{std::string{lock_directory}}.relative_path(), 0);
 }
 
 } // namespace
@@ -111,5 +132,21 @@ auto acquire_lifecycle_write_lock() -> Result<LifecycleWriteLock> {
     }
     return LifecycleWriteLock{lock.release()};
 }
+
+#ifdef OMARCHY_PRIVILEGE_LIFECYCLE_LOCK_TEST_HARNESS
+auto LifecycleLockTestAccess::directory_is_safe_for_test(const std::filesystem::path &root,
+                                                         const std::filesystem::path &relative)
+    -> bool {
+    if (relative.empty() || relative.is_absolute()) {
+        return false;
+    }
+    Descriptor root_descriptor{
+        ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (root_descriptor.get() < 0) {
+        return false;
+    }
+    return root_owned_lock_directory(std::move(root_descriptor), relative, ::geteuid()).has_value();
+}
+#endif
 
 } // namespace omarchy::privilege

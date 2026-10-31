@@ -3,7 +3,20 @@
 set -euo pipefail
 
 suite=${1:-${SUITE:-bootstrap}}
-if [[ $suite != bootstrap && $suite != proof && $suite != policy && $suite != crypto && $suite != install-prepare && $suite != install-image && $suite != install-enroll && $suite != install-activate && $suite != install-disable && $suite != install-activate-diagnostic && $suite != scope && $suite != scope-attacks && $suite != authority && $suite != authority-one && $suite != interactive-scope && $suite != recovery-scope && $suite != authority-callbacks && $suite != authority-admission && $suite != authority-lifecycle && $suite != authority-timing && $suite != authority-seat-loss && $suite != authority-multiple && $suite != authority-seat-death && $suite != authority-reverse ]]; then
+if [[ $suite == activation-handoff ]]; then
+    [[ ${OMARCHY_PRIVILEGE_LAB:-} == 1 ]] || exit 69
+    aggregate_status=0
+    for activation_case in success root public authority send-failure; do
+        if "${BASH_SOURCE[0]}" "activation-handoff-$activation_case"; then
+            :
+        else
+            # A shared bootstrap/prepare failure must not launch every remaining guest.
+            exit 70
+        fi
+    done
+    exit "$aggregate_status"
+fi
+if [[ $suite != activation-handoff-success && $suite != activation-handoff-root && $suite != activation-handoff-public && $suite != activation-handoff-authority && $suite != activation-handoff-send-failure && $suite != bootstrap && $suite != proof && $suite != policy && $suite != crypto && $suite != install-prepare && $suite != install-image && $suite != install-enroll && $suite != install-activate && $suite != install-disable && $suite != install-activate-diagnostic && $suite != scope && $suite != scope-attacks && $suite != authority && $suite != authority-one && $suite != interactive-scope && $suite != recovery-scope && $suite != authority-callbacks && $suite != authority-admission && $suite != authority-lifecycle && $suite != authority-timing && $suite != authority-seat-loss && $suite != authority-multiple && $suite != authority-seat-death && $suite != authority-reverse ]]; then
     printf 'unsupported privilege lab suite: %s\n' "$suite" >&2
     exit 64
 fi
@@ -28,6 +41,19 @@ make_private_dir() {
 }
 
 make_private_dir "$build/reports"
+if [[ $suite == activation-handoff-* ]]; then
+    activation_archive="$build/resume-20261031/activation-attempts/$suite/$(date --utc +%Y%m%dT%H%M%S%N)"
+    make_private_dir "$activation_archive"
+    for previous in \
+        "$build/serial/$suite.log" "$build/reports/$suite.json" \
+        "$build/reports/$suite-inputs.sha256" "$build/reports/$suite-seed.sha256" \
+        "$build/reports/$suite-candidate.json" "$build/reports/$suite-observer.log" "$build/seed/$suite.iso"; do
+        if [[ -e $previous || -L $previous ]]; then
+            [[ -f $previous && ! -L $previous ]] || exit 70
+            mv -- "$previous" "$activation_archive/"
+        fi
+    done
+fi
 if [[ $suite == authority-admission ]]; then
     make --no-print-directory -C "$repo" build-privilege-root-relay >/dev/null
 fi
@@ -48,8 +74,8 @@ elif [[ $suite == install-activate ]]; then
     rm -f -- "$build/reports/install-activate-inputs.sha256" "$build/reports/install-activate-seed.sha256"
 elif [[ $suite == install-disable ]]; then
     rm -f -- "$build/reports/install-disable-inputs.sha256" "$build/reports/install-disable-seed.sha256"
-elif [[ $suite == install-activate-diagnostic ]]; then
-    rm -f -- "$build/reports/install-activate-diagnostic-inputs.sha256" "$build/reports/install-activate-diagnostic-seed.sha256"
+elif [[ $suite == install-activate-diagnostic || $suite == activation-handoff-* ]]; then
+    rm -f -- "$build/reports/$suite-inputs.sha256" "$build/reports/$suite-seed.sha256"
 elif [[ $suite == policy ]]; then
     rm -f -- "$build/reports/policy-inputs.sha256" "$build/reports/policy-seed.sha256"
 elif [[ $suite == crypto ]]; then
@@ -60,7 +86,7 @@ fi
 make_private_dir "$build/seed"
 seed_dir=$(mktemp --directory "$build/seed/$suite.XXXXXX")
 trap 'rm -rf -- "$seed_dir"' EXIT
-if [[ $suite == install-prepare || $suite == install-image || $suite == install-enroll || $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic ]]; then
+if [[ $suite == install-prepare || $suite == install-image || $suite == install-enroll || $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic || $suite == activation-handoff-* ]]; then
     input_manifest="$seed_dir/$suite-inputs.sha256"
     lab_record_inputs "$suite" "$repo" "$input_manifest"
     chmod 0400 "$input_manifest"
@@ -98,7 +124,7 @@ if [[ $suite == policy ]]; then
         exit 70
     }
 fi
-if [[ $suite == install-image || $suite == install-enroll || $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic ]]; then
+if [[ $suite == install-image || $suite == install-enroll || $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic || $suite == activation-handoff-* ]]; then
     lab_verify_inputs "$suite" "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" || {
         printf '%s input changed during preparation; refusing stale proof\n' "$suite" >&2
         exit 70
@@ -221,7 +247,7 @@ EOF
     cmp -- "$input_manifest" "$seed_dir/install-enroll-source.sha256"
     seed_manifest_hash=$(sha256sum "$seed_dir/install-enroll-seed.sha256" | awk '{print $1}')
 fi
-if [[ $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic ]]; then
+if [[ $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic || $suite == activation-handoff-* ]]; then
     candidate="$seed_dir/candidate"
     /usr/bin/python3 -I "$repo/privilege/packaging/build-production-candidate.py" "$candidate"
     test -d "$candidate" && test ! -L "$candidate"
@@ -231,6 +257,7 @@ if [[ $suite == install-activate || $suite == install-disable || $suite == insta
     install_guest=$lab/install-activate-guest.sh
     if [[ $suite == install-disable ]]; then install_guest=$lab/install-disable-guest.sh; fi
     if [[ $suite == install-activate-diagnostic ]]; then install_guest=$lab/install-activate-diagnostic-guest.sh; fi
+    if [[ $suite == activation-handoff-* ]]; then install_guest=$lab/activation-handoff-guest.sh; fi
     install_guest_base64=$(base64 --wrap=0 "$install_guest")
     cat >"$seed_dir/user-data" <<EOF
 #cloud-config
@@ -240,9 +267,16 @@ write_files:
     encoding: b64
     content: $install_guest_base64
 runcmd:
-  - [ /usr/local/libexec/omarchy-privilege-lab-$suite ]
+  - [ /usr/local/libexec/omarchy-privilege-lab-$suite, "$suite" ]
 EOF
     cp -- "$lab/install-activate-guest.sh" "$lab/install-activate-diagnostic-guest.sh" "$lab/install-activate-fixture.py" "$lab/install-enroll-guest.sh" "$lab/install-enroll-fixture.py" "$lab/install-image-fixture.py" "$seed_dir/"
+    if [[ $suite == activation-handoff-* ]]; then
+        # The prepared trusted guest service owns execution and its attestation stream.
+        printf '#cloud-config\nssh_deletekeys: false\nssh_genkeytypes: []\n' >"$seed_dir/user-data"
+        cp -- "$lab/activation-handoff-guest.sh" "$lab/activation-handoff-observe.py" "$lab/activation-handoff-log.py" "$seed_dir/"
+        install --directory --mode 0700 "$seed_dir/privilege/packaging"
+        cp -- "$repo/privilege/packaging/lifecycle.py" "$seed_dir/privilege/packaging/"
+    fi
     if [[ $suite == install-disable ]]; then
         cp -- "$lab/install-disable-guest.sh" "$seed_dir/"
         chmod 0700 "$seed_dir/install-disable-guest.sh"
@@ -270,6 +304,12 @@ EOF
     cp -- "$input_manifest" "$seed_dir/$suite-source.sha256"
     cmp -- "$input_manifest" "$seed_dir/$suite-source.sha256"
     seed_manifest_hash=$(sha256sum "$seed_dir/$suite-seed.sha256" | awk '{print $1}')
+    if [[ $suite == activation-handoff-* ]]; then
+        # Preserve identities even when boot, cleanup, or final validation fails.
+        cp -- "$input_manifest" "$build/reports/$suite-inputs.sha256"
+        cp -- "$seed_dir/$suite-seed.sha256" "$build/reports/$suite-seed.sha256"
+        cp -- "$seed_dir/candidate/manifest.json" "$build/reports/$suite-candidate.json"
+    fi
 fi
 if [[ $suite == crypto ]]; then
     crypto_source="$repo/.seat-agent-build/upstream/openssh-10.6p1"
@@ -396,6 +436,15 @@ if [[ $suite == install-disable ]]; then
     )
     wrapper_manifest_hash=$(sha256sum "$seed_dir/install-disable-wrapper.sha256" | awk '{print $1}')
 fi
+activation_handoff_seed_inputs=()
+if [[ $suite == activation-handoff-* ]]; then
+    activation_handoff_seed_inputs=(
+        "activation-handoff-guest.sh=$seed_dir/activation-handoff-guest.sh"
+        "activation-handoff-observe.py=$seed_dir/activation-handoff-observe.py"
+        "activation-handoff-log.py=$seed_dir/activation-handoff-log.py"
+        "privilege=$seed_dir/privilege"
+    )
+fi
 touch "$seed_dir/omarchy-privilege-lab-$suite"
 seed="$build/seed/$suite.iso"
 if [[ $suite == install-prepare ]]; then
@@ -428,12 +477,13 @@ elif [[ $suite == install-enroll ]]; then
         "install-enroll-source.sha256=$seed_dir/install-enroll-source.sha256" \
         "install-enroll-seed.sha256=$seed_dir/install-enroll-seed.sha256" \
         "omarchy-privilege-lab-$suite=$seed_dir/omarchy-privilege-lab-$suite"
-elif [[ $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic ]]; then
+elif [[ $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic || $suite == activation-handoff-* ]]; then
     xorriso -as mkisofs -quiet -graft-points -volid cidata -joliet -rock -output "$seed" \
         "meta-data=$seed_dir/meta-data" "user-data=$seed_dir/user-data" \
         "candidate=$seed_dir/candidate" \
         "candidate-manifest.sha256=$seed_dir/candidate-manifest.sha256" \
         "${install_disable_seed_inputs[@]}" \
+        "${activation_handoff_seed_inputs[@]}" \
         "install-activate-guest.sh=$seed_dir/install-activate-guest.sh" \
         "install-activate-diagnostic-guest.sh=$seed_dir/install-activate-diagnostic-guest.sh" \
         "install-activate-fixture.py=$seed_dir/install-activate-fixture.py" \
@@ -542,7 +592,7 @@ elif [[ $suite == install-enroll ]]; then
         printf 'install-enroll input or seed changed before guest boot; refusing stale proof\n' >&2
         exit 70
     }
-elif [[ $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic ]]; then
+elif [[ $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic || $suite == activation-handoff-* ]]; then
     seed_iso_hash=$(sha256sum "$seed" | awk '{print $1}')
     lab_verify_inputs "$suite" "$repo" "$input_manifest" &&
         lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" &&
@@ -590,7 +640,7 @@ verify_proof_inputs() {
     elif [[ $suite == install-enroll ]]; then
         lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
         lab_verify_seed "$suite" "$seed_dir" "$seed_dir/install-enroll-seed.sha256" || return 1
-    elif [[ $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic ]]; then
+    elif [[ $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic || $suite == activation-handoff-* ]]; then
         lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
         lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" || return 1
     elif [[ $suite == policy ]]; then
@@ -681,6 +731,47 @@ qemu_hash=$(sha256sum "$(command -v qemu-system-x86_64)" | awk '{print $1}')
 qemu_package_hash=$(sha256sum "$build/downloads/qemu-img-11.1.2-1-x86_64.pkg.tar.zst" | awk '{print $1}')
 package_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB package_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$build/serial/prepare.log" | head -n 1)
 package_signer=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB package_signer \([0-9A-F]\{40\}\).*/\1/p' "$build/serial/prepare.log" | head -n 1)
+if [[ $suite == activation-handoff-* ]]; then
+    verify_proof_inputs || exit 70
+    cmp -- "$input_manifest" "$build/reports/$suite-inputs.sha256"
+    cmp -- "$seed_dir/$suite-seed.sha256" "$build/reports/$suite-seed.sha256"
+    cmp -- "$seed_dir/candidate/manifest.json" "$build/reports/$suite-candidate.json"
+    handoff_checks=(captured_enrolled_live_sources_equal production_prepare closed_witness_pending enabled_stays_closed)
+    case $suite in
+        activation-handoff-success) handoff_checks+=(root_peer_success sequential_duplicate) ;;
+        activation-handoff-root) handoff_checks+=(drift_root) ;;
+        activation-handoff-public) handoff_checks+=(drift_public) ;;
+        activation-handoff-authority) handoff_checks+=(drift_authority) ;;
+        activation-handoff-send-failure) handoff_checks+=(send_failure_native_recovery) ;;
+    esac
+    handoff_passed=true
+    handoff_json=''
+    for check in "${handoff_checks[@]}"; do
+        value=false
+        if [[ $(guest_record_count "$serial" "handoff_check $check passed") -eq 1 ]]; then value=true; fi
+        if [[ $value != true ]]; then handoff_passed=false; fi
+        if [[ -n $handoff_json ]]; then handoff_json+=','; fi
+        handoff_json+="\"$check\":$value"
+    done
+    if [[ $(guest_record_count "$serial" "$suite passed") -ne 1 ]]; then handoff_passed=false; fi
+    if [[ $(guest_record_count "$serial" "activation_handoff_trusted_case=$suite") -ne 1 ]]; then handoff_passed=false; fi
+    observer_log_hash=$(guest_hash_value "$serial" handoff_observer_log_sha256)
+    if [[ $observer_log_hash =~ ^[0-9a-f]{64}$ ]]; then
+        if activation_handoff_observer_log "$serial" >"$build/reports/$suite-observer.log"; then
+            if [[ $observer_log_hash != "$(sha256sum "$build/reports/$suite-observer.log" | awk '{print $1}')" ]]; then handoff_passed=false; fi
+        else
+            handoff_passed=false
+        fi
+    else
+        handoff_passed=false
+    fi
+    printf '{"version":1,"passed":%s,"checks":{%s},"evidence":{"source_manifest_sha256":"%s","seed_manifest_sha256":"%s","seed_iso_sha256":"%s","candidate_manifest_sha256":"%s","image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","polkit_package_sha256":"%s","polkit_package_signature_status":"verified","polkit_package_signer":"%s","observer_log_sha256":"%s"},"limitations":["sequential duplicate only; concurrent handoff serialization unproved","no observation of internal success-send unlock order","no committed jobs created"]}\n' \
+        "$handoff_passed" "$handoff_json" "$input_hash" "$seed_manifest_hash" "$seed_iso_hash" \
+        "$candidate_manifest_hash" "$image_hash" "$source_hash" "$qemu_hash" "$package_hash" "$package_signer" "$observer_log_hash" \
+        >"$build/reports/$suite.json"
+    [[ $handoff_passed == true ]] || exit 70
+    exit 0
+fi
 if [[ $suite == install-prepare ]]; then
     lab_verify_inputs "$suite" "$repo" "$input_manifest" &&
         test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" &&

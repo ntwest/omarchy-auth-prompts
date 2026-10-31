@@ -408,25 +408,27 @@ struct Record final {
 }
 
 [[nodiscard]] auto initialized_marker_is_valid(const int directory) -> Result<void> {
-    Descriptor marker{::openat(directory, initialized_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    const Descriptor marker{
+        ::openat(directory, initialized_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
     struct stat metadata{};
     if (marker.get() < 0 || ::fstat(marker.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
         metadata.st_uid != 0U || metadata.st_nlink != 1 ||
         (metadata.st_mode & 07777U) != record_mode ||
-        metadata.st_size != static_cast<off_t>(initialized_contents.size())) {
+        std::cmp_not_equal(metadata.st_size, initialized_contents.size())) {
         return std::unexpected{Error::denied};
     }
     std::array<char, initialized_contents.size()> contents{};
     const ssize_t read = ::read(marker.get(), contents.data(), contents.size());
-    return read == static_cast<ssize_t>(contents.size()) &&
+    return std::cmp_equal(read, contents.size()) &&
                    std::string_view{contents.data(), contents.size()} == initialized_contents
                ? Result<void>{}
                : Result<void>{std::unexpected{Error::denied}};
 }
 
 [[nodiscard]] auto write_initialized_marker(const int directory) -> Result<void> {
-    Descriptor marker{::openat(directory, initialized_name,
-                               O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, record_mode)};
+    const Descriptor marker{::openat(directory, initialized_name,
+                                     O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                                     record_mode)};
     if (marker.get() < 0) {
         return std::unexpected{errno == EEXIST ? Error::denied : Error::unavailable};
     }
@@ -584,6 +586,18 @@ struct Record final {
     }
 }
 
+[[nodiscard]] auto next_directory_entry(DIR *const directory)
+    -> Result<std::optional<std::string_view>> {
+    errno = 0;
+    const dirent *const entry = ::readdir(directory);
+    if (entry == nullptr) {
+        return errno == 0
+                   ? Result<std::optional<std::string_view>>{std::nullopt}
+                   : Result<std::optional<std::string_view>>{std::unexpected{Error::unavailable}};
+    }
+    return std::string_view{entry->d_name};
+}
+
 [[nodiscard]] auto retire_historical_records(const int directory, const BootIdentity &boot,
                                              const PolicyGeneration profile_epoch,
                                              const PolicyGeneration policy_generation)
@@ -611,15 +625,14 @@ struct Record final {
     } const opened{raw};
     std::vector<std::string> retired;
     for (;;) {
-        errno = 0;
-        dirent *const entry = ::readdir(raw);
-        if (entry == nullptr) {
-            if (errno != 0) {
-                return std::unexpected{Error::unavailable};
-            }
+        const auto entry = next_directory_entry(raw);
+        if (!entry.has_value()) {
+            return std::unexpected{entry.error()};
+        }
+        if (!entry->has_value()) {
             break;
         }
-        const std::string_view name{entry->d_name};
+        const std::string_view name{**entry};
         if (name == "." || name == ".." || name == ".nobackup" || name == initialized_name) {
             continue;
         }

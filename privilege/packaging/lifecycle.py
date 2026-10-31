@@ -11,6 +11,7 @@ import secrets
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Protocol
@@ -35,6 +36,9 @@ _ACTIVATION_BEGIN: Final = (
 )
 _ADMISSION_HANDOFF: Final = "/usr/libexec/omarchy-privilege/privilege-admission-handoff"
 _SYSTEMCTL: Final = "/usr/bin/systemctl"
+_STARTUP_READY_TIMEOUT: Final = 10.0
+_STARTUP_READY_POLL_INTERVAL: Final = 0.1
+_STARTUP_READY_STATUS_TIMEOUT: Final = 1.0
 _CURRENT_POLICY_WITNESS: Final = Path(
     "/run/omarchy-privilege-broker/current-policy-witness-v1"
 )
@@ -497,7 +501,7 @@ def _cgroup2_root_mount() -> bool:
 
 @dataclass(slots=True)
 class SystemBackend:
-    """Production implementation with fixed commands, an empty environment, and no retries."""
+    """Production implementation with fixed commands and bounded broker-start readiness polling."""
 
     def require_execution_context(self) -> None:
         if os.getuid() != 0 or os.geteuid() != 0:
@@ -834,6 +838,8 @@ class SystemBackend:
         if unit not in {_BROKER_UNIT, _SEAT_UNIT}:
             raise LifecycleError("service is not approved")
         self._run((_SYSTEMCTL, "start", unit))
+        if unit == _BROKER_UNIT:
+            self._wait_for_closed_broker()
 
     def stop(self, unit: str) -> None:
         if unit != _SEAT_UNIT:
@@ -862,6 +868,12 @@ class SystemBackend:
         self._run((_SYSTEMCTL, "is-enabled", "--quiet", _BOOT_GUARD_UNIT))
 
     def broker_status(self) -> BrokerStatus | None:
+        try:
+            return self._broker_status(timeout=240.0)
+        except subprocess.TimeoutExpired as error:
+            raise LifecycleError("broker control command failed") from error
+
+    def _broker_status(self, *, timeout: float) -> BrokerStatus | None:
         self.secure_regular(Path(_BROKER_CONTROL))
         try:
             completed = subprocess.run(
@@ -870,8 +882,10 @@ class SystemBackend:
                 capture_output=True,
                 env={},
                 text=True,
-                timeout=240,
+                timeout=timeout,
             )
+        except subprocess.TimeoutExpired:
+            raise
         except (OSError, subprocess.SubprocessError) as error:
             raise LifecycleError("broker control command failed") from error
         if completed.returncode != 0:
@@ -903,6 +917,27 @@ class SystemBackend:
         if jobs < 0 or jobs > 16:
             raise LifecycleError("broker control output is invalid")
         return BrokerStatus(admission, scopes, jobs)
+
+    def _wait_for_closed_broker(self) -> None:
+        deadline = time.monotonic() + _STARTUP_READY_TIMEOUT
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LifecycleError("started broker did not become ready")
+            try:
+                status = self._broker_status(
+                    timeout=min(_STARTUP_READY_STATUS_TIMEOUT, remaining)
+                )
+            except subprocess.TimeoutExpired:
+                status = None
+            if status is not None:
+                if not status.admission_closed:
+                    raise LifecycleError("started broker admission is open")
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LifecycleError("started broker did not become ready")
+            time.sleep(min(_STARTUP_READY_POLL_INTERVAL, remaining))
 
     def settle_broker(self) -> BrokerSettlement:
         output = self._run((_SETTLER,))

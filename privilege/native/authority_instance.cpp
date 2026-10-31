@@ -1,14 +1,16 @@
-#include "authority_instance.hpp"
+#include <cstdio>
+
 #include "authentication_settlement.hpp"
+#include "authority_instance.hpp"
 #include "lifecycle_lock.hpp"
 #include "policy_image.hpp"
 #include "types.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <expected>
 #include <fcntl.h>
@@ -18,7 +20,10 @@
 #include <string>
 #include <string_view>
 #include <sys/ioctl.h>
+#include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <unistd.h>
@@ -86,6 +91,10 @@ auto secure_root_ancestors(const std::filesystem::path &path) -> bool {
     return false;
 }
 
+[[nodiscard]] auto admission_handoff_mode_permissions_are_safe(const mode_t permissions) -> bool {
+    return permissions == 0600U || permissions == 0644U;
+}
+
 auto read_pinned_regular_file(const std::filesystem::path &path, const bool root_owned)
     -> Result<std::string> {
     struct stat metadata{};
@@ -132,6 +141,52 @@ auto read_pinned_regular_file(const std::filesystem::path &path, const bool root
 
 auto read_root_file(const std::filesystem::path &path) -> Result<std::string> {
     return read_pinned_regular_file(path, true);
+}
+
+[[nodiscard]] auto write_all(const int descriptor, const std::string_view contents) -> bool {
+    std::size_t offset{};
+    while (offset < contents.size()) {
+        const auto written =
+            ::write(descriptor, contents.data() + offset, contents.size() - offset);
+        if (written < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (written == 0) {
+            return false;
+        }
+        offset += static_cast<std::size_t>(written);
+    }
+    return true;
+}
+
+[[nodiscard]] auto temporary_mode_name() -> Result<std::string> {
+    std::array<std::byte, 16U> nonce{};
+    std::size_t offset{};
+    while (offset < nonce.size()) {
+        const auto count = ::getrandom(nonce.data() + offset, nonce.size() - offset, 0U);
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::unexpected{Error::unavailable};
+        }
+        if (count == 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::string name{".mode.handoff."};
+    name.reserve(name.size() + nonce.size() * 2U);
+    for (const std::byte byte : nonce) {
+        const auto value = std::to_integer<unsigned int>(byte);
+        name.push_back(digits[value >> 4U]);
+        name.push_back(digits[value & 0x0fU]);
+    }
+    return name;
 }
 
 auto read_proc_file(const ProcessId pid, const std::string_view leaf) -> Result<std::string> {
@@ -1188,6 +1243,24 @@ auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
     return verify_instance_for_mode(instance, "enabled\n");
 }
 
+auto active_authority_record_digest_matches_published(const Bytes &current_digest,
+                                                      const Bytes &published_digest) -> bool {
+    return current_digest.size() == 32U && published_digest.size() == 32U &&
+           current_digest == published_digest;
+}
+
+auto verify_active_instance_record_digest(const AuthorityInstance &instance,
+                                          const Bytes &published_digest) -> Result<void> {
+    auto record = current_record();
+    if (!record.has_value() || !record_matches_instance(*record, instance) ||
+        !active_authority_record_digest_matches_published(record->serialized_digest,
+                                                          published_digest)) {
+        report_stage("verify_active_record_digest");
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
 auto verify_prepared_instance(const PreparedAuthorityInstance &instance) -> Result<void> {
     auto verified = verify_instance_for_mode(instance.instance_, "maintenance\n");
     if (!verified.has_value()) {
@@ -1229,7 +1302,73 @@ auto AuthorityInstanceTestAccess::record_digest_matches_for_test(const std::stri
     const auto calculated = authority_record_digest(record);
     return calculated.has_value() && *calculated == digest;
 }
+
+auto AuthorityInstanceTestAccess::admission_handoff_mode_permissions_are_safe_for_test(
+    const unsigned int permissions) -> bool {
+    return admission_handoff_mode_permissions_are_safe(static_cast<mode_t>(permissions));
+}
 #endif
+
+auto persist_maintenance_after_admission_handoff_failure() -> Result<void> {
+    if (::geteuid() != 0 || !secure_root_ancestors(std::filesystem::path{mode_path})) {
+        return std::unexpected{Error::denied};
+    }
+    const std::filesystem::path path{mode_path};
+    const std::filesystem::path parent_path = path.parent_path();
+    const std::string name = path.filename().string();
+    const int directory =
+        ::open(parent_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (directory < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    const auto close_directory = [&directory] noexcept { (void)::close(directory); };
+    struct stat parent{};
+    struct stat current{};
+    if (::fstat(directory, &parent) != 0 || !S_ISDIR(parent.st_mode) || parent.st_uid != 0 ||
+        (parent.st_mode & 0022U) != 0U ||
+        ::fstatat(directory, name.c_str(), &current, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISREG(current.st_mode) || current.st_uid != 0 ||
+        !admission_handoff_mode_permissions_are_safe(current.st_mode & 0777U)) {
+        close_directory();
+        return std::unexpected{Error::denied};
+    }
+    const auto current_mode = read_root_file(path);
+    if (!current_mode.has_value() || *current_mode != "enabled\n") {
+        close_directory();
+        return std::unexpected{Error::denied};
+    }
+    const auto temporary_name = temporary_mode_name();
+    if (!temporary_name.has_value()) {
+        close_directory();
+        return std::unexpected{temporary_name.error()};
+    }
+    const mode_t mode_permissions = current.st_mode & 0777U;
+    const int temporary = ::openat(directory, temporary_name->c_str(),
+                                   O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode_permissions);
+    if (temporary < 0) {
+        close_directory();
+        return std::unexpected{Error::unavailable};
+    }
+    const auto remove_temporary = [&directory, &temporary_name] noexcept {
+        (void)::unlinkat(directory, temporary_name->c_str(), 0);
+    };
+    struct stat written{};
+    const bool completed =
+        write_all(temporary, "maintenance\n") && ::fchmod(temporary, mode_permissions) == 0 &&
+        ::fsync(temporary) == 0 && ::fstat(temporary, &written) == 0 && S_ISREG(written.st_mode) &&
+        written.st_uid == 0 && (written.st_mode & 0777U) == mode_permissions &&
+        ::close(temporary) == 0 &&
+        ::syscall(SYS_renameat, directory, temporary_name->c_str(), directory, name.c_str()) == 0 &&
+        ::fsync(directory) == 0;
+    if (!completed) {
+        (void)::close(temporary);
+        remove_temporary();
+        close_directory();
+        return std::unexpected{Error::unavailable};
+    }
+    close_directory();
+    return {};
+}
 
 auto enter_maintenance() -> Result<void> {
     if (::geteuid() != 0) {

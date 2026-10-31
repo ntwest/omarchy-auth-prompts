@@ -67,6 +67,9 @@ _ROOT_PAYLOADS = {
     "native_activation_begin": (
         "/usr/libexec/omarchy-privilege/privilege-activation-transaction-begin"
     ),
+    "native_admission_handoff": (
+        "/usr/libexec/omarchy-privilege/privilege-admission-handoff"
+    ),
     "privilege_popup_verify": "/usr/libexec/omarchy-privilege/privilege-popup-verify",
     "privilege_popup_reply": "/usr/libexec/omarchy-privilege/privilege-popup-reply",
     "root_seat_popup_service": (
@@ -86,6 +89,7 @@ _EXECUTABLE_ROLES = frozenset(
         "native_recovery_service",
         "native_recovery_client",
         "native_activation_begin",
+        "native_admission_handoff",
         "root_scoped_relay",
         "root_scoped_relay_launch",
         "root_broker_relay",
@@ -359,6 +363,7 @@ def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> Non
         "native_recovery_service": "native/privilege-recovery-service",
         "native_recovery_client": "native/privilege-recover",
         "native_activation_begin": "native/privilege-activation-transaction-begin",
+        "native_admission_handoff": "native/privilege-admission-handoff",
         "root_recovery_socket": "packaging/omarchy-privilege-recovery.socket",
         "root_recovery_unit": "packaging/omarchy-privilege-recovery.service",
         "root_recovery_policy": "packaging/org.omarchy.privilege.recovery.policy",
@@ -409,17 +414,38 @@ def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> Non
         == privilege_install.PRODUCTION_ARTIFACT_ROLES
     )
     assert privilege_install.PRODUCTION_ARTIFACT_MODES["root_broker_relay"] == 0o755
-    assert privilege_install.PRODUCTION_ARTIFACT_OWNERS["native_activation_begin"] == "root"
-    assert privilege_install.PRODUCTION_ARTIFACT_MODES["native_activation_begin"] == 0o755
-    assert privilege_install.PRODUCTION_ARTIFACT_PAYLOADS["native_activation_begin"] == (
-        "/usr/libexec/omarchy-privilege/privilege-activation-transaction-begin"
+    assert (
+        privilege_install.PRODUCTION_ARTIFACT_OWNERS["native_activation_begin"]
+        == "root"
     )
+    assert (
+        privilege_install.PRODUCTION_ARTIFACT_MODES["native_activation_begin"] == 0o755
+    )
+    assert privilege_install.PRODUCTION_ARTIFACT_PAYLOADS[
+        "native_activation_begin"
+    ] == ("/usr/libexec/omarchy-privilege/privilege-activation-transaction-begin")
+    assert (
+        privilege_install.PRODUCTION_ARTIFACT_OWNERS["native_admission_handoff"]
+        == "root"
+    )
+    assert (
+        privilege_install.PRODUCTION_ARTIFACT_MODES["native_admission_handoff"] == 0o755
+    )
+    assert privilege_install.PRODUCTION_ARTIFACT_PAYLOADS[
+        "native_admission_handoff"
+    ] == ("/usr/libexec/omarchy-privilege/privilege-admission-handoff")
     installer = runpy.run_path(
-        str(Path(__file__).resolve().parent.parent / "privilege/packaging/install-root.py")
+        str(
+            Path(__file__).resolve().parent.parent
+            / "privilege/packaging/install-root.py"
+        )
     )
     destinations = cast("Mapping[str, str]", installer["_RUNTIME_DESTINATIONS"])
     assert destinations["native_activation_begin"] == (
         "/usr/libexec/omarchy-privilege/privilege-activation-transaction-begin"
+    )
+    assert destinations["native_admission_handoff"] == (
+        "/usr/libexec/omarchy-privilege/privilege-admission-handoff"
     )
 
 

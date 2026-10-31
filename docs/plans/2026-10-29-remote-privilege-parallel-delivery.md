@@ -1,7 +1,7 @@
 ---
 kind: plan
 status: active
-last_verified: 2026-10-29
+last_verified: 2026-10-31
 ---
 
 # Remote privilege parallel delivery implementation plan
@@ -17,6 +17,8 @@ last_verified: 2026-10-29
 **Spec:** [Remote approval design](../../plans/remote-privilege-approval-design.md), [verified rollout](../_archive/handoff/2026-10-29-085836-reusable-connection-live-verified.md), and [connection implementation](../superpowers/plans/2026-10-28-reusable-privilege-connection.md).
 
 This is a coordination plan. It defines ownership, dependencies, contracts and acceptance. Each track needs a reviewed implementation plan with exact new signatures and tests before product code starts. The ordinary-SSH entry proposal also needs a design amendment; the current design explicitly excludes plain SSH scope propagation.
+
+The owner resumed source integration on October 31. The [active handoff](../handoff/2026-10-31-203512-activation-prerequisites-integrated.md) records the reviewed activation prerequisites, exact evidence and remaining work. Task F remains unfinished. Older unchecked task boxes preserve task detail; they do not establish that accepted component code is missing.
 
 ## Global Constraints
 

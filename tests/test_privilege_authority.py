@@ -41,8 +41,8 @@ def test_authority_image_matches_transition_helper_admission() -> None:
     )[0]
     authority_image = re.search(r"local image=(/var/lib/omarchy-privilege/[^\s]+)", authority)
     accepted = re.search(
-        r"case \$image in\n\s*(/mnt/omarchy-privilege-lab-data/[^|\s]+)\|"
-        r"(/var/lib/omarchy-privilege/[^)\s]+)\) ;;",
+        r"case \$image in\n\s*(/mnt/omarchy-privilege-lab-data/[^|\s]+)\s*\|\s*"
+        r"(/var/lib/omarchy-privilege/[^)\s]+)\)\s*;;",
         transition,
     )
     native_image = re.search(

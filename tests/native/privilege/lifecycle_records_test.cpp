@@ -1,5 +1,7 @@
 #include "activation_transaction.hpp"
+#include "authority_instance.hpp"
 #include "current_policy_witness.hpp"
+#include "policy_image.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -71,6 +73,21 @@ namespace {
     return std::ranges::all_of(rejected, [](const std::string_view contents) {
         return !privilege::parse_current_policy_witness(contents).has_value();
     });
+}
+
+[[nodiscard]] auto active_authority_record_binds_exact_current_bytes() -> bool {
+    constexpr std::string_view canonical_record{"authority-instance-v1\n"};
+    const auto canonical_digest = privilege::authority_record_digest(canonical_record);
+    const auto altered_digest =
+        privilege::authority_record_digest(std::string{canonical_record} + '\n');
+    const privilege::Bytes malformed_digest(31U, std::byte{0x55});
+    return canonical_digest.has_value() && altered_digest.has_value() &&
+           privilege::active_authority_record_digest_matches_published(*canonical_digest,
+                                                                       *canonical_digest) &&
+           !privilege::active_authority_record_digest_matches_published(*altered_digest,
+                                                                        *canonical_digest) &&
+           !privilege::active_authority_record_digest_matches_published(*canonical_digest,
+                                                                        malformed_digest);
 }
 
 [[nodiscard]] auto parses_only_the_canonical_transaction() -> bool {
@@ -158,6 +175,7 @@ namespace {
 
 auto main() -> int {
     return parses_only_the_canonical_witness() && rejects_noncanonical_or_divergent_witnesses() &&
+                   active_authority_record_binds_exact_current_bytes() &&
                    parses_only_the_canonical_transaction() &&
                    publishes_secure_records_in_a_test_directory()
                ? 0

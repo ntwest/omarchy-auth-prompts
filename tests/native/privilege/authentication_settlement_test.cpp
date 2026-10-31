@@ -1,17 +1,22 @@
+#include <sys/wait.h>
+
 #include "authentication_settlement.hpp"
+#include "types.hpp"
 
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <iostream>
+#include <string>
 #include <string_view>
 #include <sys/poll.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
+#include <system_error>
 #include <unistd.h>
 
 namespace privilege = omarchy::privilege;
@@ -168,9 +173,16 @@ class Descriptor final {
         ::pipe2(first_start, O_CLOEXEC) == 0 && ::pipe2(second_start, O_CLOEXEC) == 0 &&
         ::pipe2(first_result, O_CLOEXEC) == 0 && ::pipe2(second_result, O_CLOEXEC) == 0;
     if (!piped) {
-        for (const int descriptor :
-             {first_start[0], first_start[1], second_start[0], second_start[1], first_result[0],
-              first_result[1], second_result[0], second_result[1]}) {
+        for (const int descriptor : {
+                 first_start[0],
+                 first_start[1],
+                 second_start[0],
+                 second_start[1],
+                 first_result[0],
+                 first_result[1],
+                 second_result[0],
+                 second_result[1],
+             }) {
             if (descriptor >= 0) {
                 static_cast<void>(::close(descriptor));
             }
@@ -182,14 +194,15 @@ class Descriptor final {
     Descriptor first_start_writer{first_start[1]};
     Descriptor second_start_reader{second_start[0]};
     Descriptor second_start_writer{second_start[1]};
-    Descriptor first_result_reader{first_result[0]};
+    const Descriptor first_result_reader{first_result[0]};
     Descriptor first_result_writer{first_result[1]};
-    Descriptor second_result_reader{second_result[0]};
+    const Descriptor second_result_reader{second_result[0]};
     Descriptor second_result_writer{second_result[1]};
-    const std::array descriptors{first_start_reader.get(),   first_start_writer.get(),
-                                 second_start_reader.get(),  second_start_writer.get(),
-                                 first_result_reader.get(),  first_result_writer.get(),
-                                 second_result_reader.get(), second_result_writer.get()};
+    const std::array descriptors{
+        first_start_reader.get(),   first_start_writer.get(),   second_start_reader.get(),
+        second_start_writer.get(),  first_result_reader.get(),  first_result_writer.get(),
+        second_result_reader.get(), second_result_writer.get(),
+    };
     const pid_t first_child = spawn_prepared_writer(descriptors, first_start_reader.get(),
                                                     first_result_writer.get(), paths, first);
     const pid_t second_child = spawn_prepared_writer(descriptors, second_start_reader.get(),

@@ -146,9 +146,13 @@ class Descriptor final {
         const int ready = ::poll(&pending, 1U, static_cast<int>(milliseconds.count()));
         if (ready == 1) {
             const auto received = static_cast<unsigned int>(pending.revents);
-            const auto failure = static_cast<unsigned int>(POLLERR | POLLHUP | POLLNVAL);
-            return (received & failure) == 0U &&
-                   (received & static_cast<unsigned int>(event)) != 0U;
+            const auto fatal = static_cast<unsigned int>(POLLERR | POLLNVAL);
+            if ((received & fatal) != 0U || (received & static_cast<unsigned int>(event)) == 0U) {
+                return false;
+            }
+            // A fair broker closes a noninteractive connection after queuing its reply. POLLIN
+            // still requires recvmsg to validate that queued packet; HUP alone never suffices.
+            return event == POLLIN || (received & static_cast<unsigned int>(POLLHUP)) == 0U;
         }
         if (ready == 0 || errno != EINTR) {
             return false;
@@ -199,6 +203,35 @@ class Descriptor final {
     }
 }
 
+#ifdef OMARCHY_PRIVILEGE_CLOSED_STATUS_CLIENT_TEST_HARNESS
+[[nodiscard]] auto synchronizes_test_peer_close(const int ready_to_poll_descriptor,
+                                                const int peer_closed_descriptor,
+                                                const Deadline deadline) -> bool {
+    constexpr std::array<char, 1U> ready_to_poll{'P'};
+    for (;;) {
+        if (SteadyClock::now() >= deadline) {
+            return false;
+        }
+        const ssize_t written =
+            ::write(ready_to_poll_descriptor, ready_to_poll.data(), ready_to_poll.size());
+        if (std::cmp_equal(written, ready_to_poll.size())) {
+            break;
+        }
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+    if (!waits_for_socket_event(peer_closed_descriptor, POLLIN, deadline)) {
+        return false;
+    }
+    std::array<char, 1U> peer_closed{};
+    return ::read(peer_closed_descriptor, peer_closed.data(), peer_closed.size()) ==
+               static_cast<ssize_t>(peer_closed.size()) &&
+           peer_closed.front() == 'C';
+}
+#endif
+
 [[nodiscard]] auto closes_received_descriptors(msghdr &message) -> bool {
     if (message.msg_controllen == 0U) {
         return true;
@@ -226,7 +259,13 @@ class Descriptor final {
 }
 
 [[nodiscard]] auto prove_closed_broker(const std::filesystem::path &endpoint,
-                                       const std::filesystem::path &executable) -> Result<void> {
+                                       const std::filesystem::path &executable
+#ifdef OMARCHY_PRIVILEGE_CLOSED_STATUS_CLIENT_TEST_HARNESS
+                                       ,
+                                       const int ready_to_poll_descriptor = -1,
+                                       const int peer_closed_descriptor = -1
+#endif
+                                       ) -> Result<void> {
     if (::getuid() != 0 || ::geteuid() != 0 || !endpoint.is_absolute() ||
         endpoint.string().size() >= sizeof(sockaddr_un::sun_path)) {
         return std::unexpected{Error::denied};
@@ -262,8 +301,14 @@ class Descriptor final {
         return std::unexpected{Error::denied};
     }
     const auto request = encode_closed_status_wire_request();
-    if (!request.has_value() || !sends_request_before_deadline(socket.get(), *request, deadline) ||
-        !waits_for_socket_event(socket.get(), POLLIN, deadline)) {
+    if (!request.has_value() || !sends_request_before_deadline(socket.get(), *request, deadline)
+#ifdef OMARCHY_PRIVILEGE_CLOSED_STATUS_CLIENT_TEST_HARNESS
+        || ((ready_to_poll_descriptor >= 0 || peer_closed_descriptor >= 0) &&
+            (ready_to_poll_descriptor < 0 || peer_closed_descriptor < 0 ||
+             !synchronizes_test_peer_close(ready_to_poll_descriptor, peer_closed_descriptor,
+                                           deadline)))
+#endif
+        || !waits_for_socket_event(socket.get(), POLLIN, deadline)) {
         return std::unexpected{Error::unavailable};
     }
     std::array<std::byte, 64U> response{};
@@ -301,6 +346,13 @@ auto ClosedStatusClientTestAccess::prove_closed_broker(const std::filesystem::pa
                                                        const std::filesystem::path &executable)
     -> Result<void> {
     return ::omarchy::privilege::prove_closed_broker(endpoint, executable);
+}
+
+auto ClosedStatusClientTestAccess::prove_closed_broker_after_peer_closes(
+    const std::filesystem::path &endpoint, const std::filesystem::path &executable,
+    const int ready_to_poll_descriptor, const int peer_closed_descriptor) -> Result<void> {
+    return ::omarchy::privilege::prove_closed_broker(endpoint, executable, ready_to_poll_descriptor,
+                                                     peer_closed_descriptor);
 }
 #endif
 

@@ -544,7 +544,7 @@ class VerifiedDirectQueuedPrepare final {
                                 std::shared_ptr<QueuedOriginalOwnerGuard> guard,
                                 SignedChallengeV2 challenge, OwnedJob job) noexcept
         : request_id_{request_id}, ticket_{ticket}, route_id_{route_id}, guard_{std::move(guard)},
-          challenge_{std::move(challenge)}, job_{std::move(job)} {}
+          challenge_{std::move(challenge)}, job_{job} {}
 
     RequestId request_id_;
     QueueTicket ticket_;

@@ -2,6 +2,7 @@
 
 #include "activation_transaction.hpp"
 #include "current_policy_witness.hpp"
+#include "lifecycle_lock.hpp"
 #include "types.hpp"
 
 #include <expected>

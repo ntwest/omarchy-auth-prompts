@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from importlib.machinery import SourceFileLoader
@@ -146,6 +147,22 @@ class _SystemBackend(Protocol):
 
     def run(self, argv: Sequence[str]) -> str: ...
 
+    def start(self, unit: str) -> None: ...
+
+    def broker_status(self) -> _BrokerStatus | None: ...
+
+
+class _SubprocessModule(Protocol):
+    def run(
+        self, args: Sequence[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]: ...
+
+
+class _TimeModule(Protocol):
+    def monotonic(self) -> float: ...
+
+    def sleep(self, seconds: float) -> None: ...
+
 
 class _Module(Protocol):
     LifecycleError: type[Exception]
@@ -157,6 +174,8 @@ class _Module(Protocol):
     ActivationTransaction: _ActivationTransactionFactory
     parse_prepared_activation: _PreparedActivationParser
     SystemBackend: Callable[[], _SystemBackend]
+    subprocess: _SubprocessModule
+    time: _TimeModule
 
     def Lifecycle(self, backend: object, paths: object = ...) -> _Lifecycle: ...
 
@@ -172,6 +191,8 @@ def _is_module(value: ModuleType) -> TypeGuard[_Module]:
             "Paths",
             "BrokerStatus",
             "parse_prepared_activation",
+            "subprocess",
+            "time",
         )
     )
 
@@ -796,6 +817,302 @@ def test_system_backend_rejects_an_arbitrary_systemctl_enable_unit() -> None:
         backend.run(
             ("/usr/bin/systemctl", "enable", "omarchy-privilege-broker.service")
         )
+
+
+def test_system_backend_waits_for_closed_broker_before_returning_from_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+    calls: list[tuple[tuple[str, ...], float]] = []
+    clock_values = iter((0.0, 0.0, 0.0, 0.1, 0.1))
+    pauses: list[float] = []
+
+    def secure_regular(_self: _SystemBackend, _path: Path) -> None:
+        return None
+
+    def monotonic() -> float:
+        return next(clock_values)
+
+    def sleep(seconds: float) -> None:
+        pauses.append(seconds)
+
+    def run(
+        argv: Sequence[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        timeout = kwargs["timeout"]
+        assert isinstance(timeout, float | int)
+        command = tuple(argv)
+        calls.append((command, float(timeout)))
+        if command == ("/usr/bin/systemctl", "start", "omarchy-privilege-broker.service"):
+            return subprocess.CompletedProcess(command, 0, "", "")
+        assert command == ("/usr/libexec/omarchy-privilege/broker-control.py",)
+        if len(calls) == 2:
+            return subprocess.CompletedProcess(
+                command,
+                1,
+                "",
+                "broker-control: broker socket is unavailable\n",
+            )
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            '{"admission_closed":true,"scopes_closed":false,"active_committed_jobs":0}',
+            "",
+        )
+
+    monkeypatch.setattr(module.SystemBackend, "secure_regular", secure_regular)
+    monkeypatch.setattr(module.subprocess, "run", run)
+    monkeypatch.setattr(module.time, "monotonic", monotonic)
+    monkeypatch.setattr(module.time, "sleep", sleep)
+
+    backend.start("omarchy-privilege-broker.service")
+
+    assert calls == [
+        (("/usr/bin/systemctl", "start", "omarchy-privilege-broker.service"), 240.0),
+        (("/usr/libexec/omarchy-privilege/broker-control.py",), 1.0),
+        (("/usr/libexec/omarchy-privilege/broker-control.py",), 1.0),
+    ]
+    assert pauses == [0.1]
+
+
+def test_system_backend_refuses_when_broker_startup_never_becomes_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+    clock = [0.0]
+    calls: list[tuple[str, ...]] = []
+    pauses: list[float] = []
+
+    def secure_regular(_self: _SystemBackend, _path: Path) -> None:
+        return None
+
+    def monotonic() -> float:
+        return clock[0]
+
+    def sleep(seconds: float) -> None:
+        pauses.append(seconds)
+        clock[0] = 9.5 if len(pauses) == 1 else 10.0
+
+    def run(
+        argv: Sequence[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        command = tuple(argv)
+        timeout = kwargs["timeout"]
+        assert isinstance(timeout, float | int)
+        calls.append((*command, str(float(timeout))))
+        if command == ("/usr/bin/systemctl", "start", "omarchy-privilege-broker.service"):
+            return subprocess.CompletedProcess(command, 0, "", "")
+        assert command == ("/usr/libexec/omarchy-privilege/broker-control.py",)
+        return subprocess.CompletedProcess(
+            command,
+            1,
+            "",
+            "broker-control: broker socket is unavailable\n",
+        )
+
+    monkeypatch.setattr(module.SystemBackend, "secure_regular", secure_regular)
+    monkeypatch.setattr(module.subprocess, "run", run)
+    monkeypatch.setattr(module.time, "monotonic", monotonic)
+    monkeypatch.setattr(module.time, "sleep", sleep)
+
+    with pytest.raises(module.LifecycleError, match="did not become ready"):
+        backend.start("omarchy-privilege-broker.service")
+
+    assert calls == [
+        (
+            "/usr/bin/systemctl",
+            "start",
+            "omarchy-privilege-broker.service",
+            "240.0",
+        ),
+        ("/usr/libexec/omarchy-privilege/broker-control.py", "1.0"),
+        ("/usr/libexec/omarchy-privilege/broker-control.py", "0.5"),
+    ]
+    assert pauses == [0.1, 0.1]
+
+
+def test_system_backend_retries_a_bounded_broker_status_timeout_during_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+    calls: list[tuple[str, ...]] = []
+    clock_values = iter((0.0, 0.0, 0.0, 0.1, 0.1))
+    pauses: list[float] = []
+
+    def secure_regular(_self: _SystemBackend, _path: Path) -> None:
+        return None
+
+    def monotonic() -> float:
+        return next(clock_values)
+
+    def sleep(seconds: float) -> None:
+        pauses.append(seconds)
+
+    def run(
+        argv: Sequence[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        command = tuple(argv)
+        calls.append(command)
+        if command == ("/usr/bin/systemctl", "start", "omarchy-privilege-broker.service"):
+            return subprocess.CompletedProcess(command, 0, "", "")
+        assert command == ("/usr/libexec/omarchy-privilege/broker-control.py",)
+        if len(calls) == 2:
+            raise subprocess.TimeoutExpired(command, 1.0)
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            '{"admission_closed":true,"scopes_closed":false,"active_committed_jobs":0}',
+            "",
+        )
+
+    monkeypatch.setattr(module.SystemBackend, "secure_regular", secure_regular)
+    monkeypatch.setattr(module.subprocess, "run", run)
+    monkeypatch.setattr(module.time, "monotonic", monotonic)
+    monkeypatch.setattr(module.time, "sleep", sleep)
+
+    backend.start("omarchy-privilege-broker.service")
+
+    assert calls == [
+        ("/usr/bin/systemctl", "start", "omarchy-privilege-broker.service"),
+        ("/usr/libexec/omarchy-privilege/broker-control.py",),
+        ("/usr/libexec/omarchy-privilege/broker-control.py",),
+    ]
+    assert pauses == [0.1]
+
+
+@pytest.mark.parametrize(
+    ("stdout", "message"),
+    [
+        (
+            '{"admission_closed":false,"scopes_closed":false,"active_committed_jobs":0}',
+            "admission is open",
+        ),
+        ("{", "broker control output is invalid"),
+    ],
+)
+def test_system_backend_refuses_open_or_malformed_broker_startup_status(
+    monkeypatch: pytest.MonkeyPatch, stdout: str, message: str
+) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+    calls: list[tuple[str, ...]] = []
+
+    def secure_regular(_self: _SystemBackend, _path: Path) -> None:
+        return None
+
+    def run(
+        argv: Sequence[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        command = tuple(argv)
+        calls.append(command)
+        if command == ("/usr/bin/systemctl", "start", "omarchy-privilege-broker.service"):
+            return subprocess.CompletedProcess(command, 0, "", "")
+        assert command == ("/usr/libexec/omarchy-privilege/broker-control.py",)
+        return subprocess.CompletedProcess(command, 0, stdout, "")
+
+    monkeypatch.setattr(module.SystemBackend, "secure_regular", secure_regular)
+    monkeypatch.setattr(module.subprocess, "run", run)
+
+    with pytest.raises(module.LifecycleError, match=message):
+        backend.start("omarchy-privilege-broker.service")
+
+    assert calls == [
+        ("/usr/bin/systemctl", "start", "omarchy-privilege-broker.service"),
+        ("/usr/libexec/omarchy-privilege/broker-control.py",),
+    ]
+
+
+def test_system_backend_propagates_unsafe_broker_status_during_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+    calls: list[tuple[str, ...]] = []
+
+    def secure_regular(_self: _SystemBackend, path: Path) -> None:
+        if path.name == "broker-control.py":
+            raise module.LifecycleError("root-owned runtime file is unsafe")
+
+    def run(
+        argv: Sequence[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        command = tuple(argv)
+        calls.append(command)
+        assert command == (
+            "/usr/bin/systemctl",
+            "start",
+            "omarchy-privilege-broker.service",
+        )
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(module.SystemBackend, "secure_regular", secure_regular)
+    monkeypatch.setattr(module.subprocess, "run", run)
+
+    with pytest.raises(module.LifecycleError, match="unsafe"):
+        backend.start("omarchy-privilege-broker.service")
+
+    assert calls == [
+        ("/usr/bin/systemctl", "start", "omarchy-privilege-broker.service"),
+    ]
+
+
+def test_system_backend_does_not_probe_broker_when_starting_seat_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+    calls: list[tuple[str, ...]] = []
+
+    def secure_regular(_self: _SystemBackend, _path: Path) -> None:
+        return None
+
+    def run(
+        argv: Sequence[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        command = tuple(argv)
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(module.SystemBackend, "secure_regular", secure_regular)
+    monkeypatch.setattr(module.subprocess, "run", run)
+
+    backend.start("omarchy-privilege-seat.service")
+
+    assert calls == [("/usr/bin/systemctl", "start", "omarchy-privilege-seat.service")]
+
+
+def test_system_backend_keeps_ordinary_broker_status_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+    timeouts: list[float] = []
+
+    def secure_regular(_self: _SystemBackend, _path: Path) -> None:
+        return None
+
+    def run(
+        argv: Sequence[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        assert tuple(argv) == ("/usr/libexec/omarchy-privilege/broker-control.py",)
+        timeout = kwargs["timeout"]
+        assert isinstance(timeout, float | int)
+        timeouts.append(float(timeout))
+        return subprocess.CompletedProcess(
+            tuple(argv),
+            0,
+            '{"admission_closed":true,"scopes_closed":false,"active_committed_jobs":0}',
+            "",
+        )
+
+    monkeypatch.setattr(module.SystemBackend, "secure_regular", secure_regular)
+    monkeypatch.setattr(module.subprocess, "run", run)
+
+    assert backend.broker_status() is not None
+    assert timeouts == [240.0]
 
 
 def test_system_backend_writes_disabled_mode_0644_with_a_restrictive_umask(

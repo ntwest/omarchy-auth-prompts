@@ -1,3 +1,4 @@
+#include "admission_handoff_wire.hpp"
 #include "broker.hpp"
 #include "broker_server.hpp"
 #include "broker_wire.hpp"
@@ -109,6 +110,11 @@ class BrokerStatusServerTestAccess final {
 
     static auto install_closed_evidence(ClosedRuntimeTestEvidence evidence) -> void {
         BrokerStatusServer::install_closed_runtime_evidence_for_test(std::move(evidence));
+    }
+
+    [[nodiscard]] static auto quiesce_after_admission_handoff_failure(BrokerStatusServer &server)
+        -> Result<BrokerMaintenanceStatus> {
+        return server.quiesce_after_admission_handoff_failure_for_test();
     }
 };
 
@@ -2733,6 +2739,23 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                  "maintenance closes admission before an idempotent empty cleanup");
 }
 
+[[nodiscard]] auto admission_handoff_failure_closes_without_regular_maintenance_transition()
+    -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!directory.valid() || !server.has_value()) {
+        return false;
+    }
+    const auto quiesced =
+        privilege::BrokerStatusServerTestAccess::quiesce_after_admission_handoff_failure(**server);
+    const auto status = (*server)->maintenance_status_internal();
+    return check(quiesced.has_value() && quiesced->admission_closed && quiesced->scopes_closed &&
+                     quiesced->active_committed_jobs == 0U && status.admission_closed &&
+                     status.scopes_closed && status.active_committed_jobs == 0U,
+                 "admission-handoff failure closes without regular maintenance transition");
+}
+
 [[nodiscard]] auto maintenance_wire_refuses_nonroot_without_latching() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -2917,6 +2940,27 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
     }
     return check(wait_for_owned_child_for(child, std::chrono::seconds{2}),
                  "closed runtime accepts root maintenance in its user namespace");
+}
+
+[[nodiscard]] auto closed_runtime_refuses_nonroot_admission_handoff() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = create_closed_runtime_fixture(endpoint);
+    const auto handoff = privilege::encode_admission_handoff_wire_request();
+    const Descriptor client = connect_client(endpoint.path);
+    if (!directory.valid() || !server.has_value() || !handoff.has_value() || client.get() < 0 ||
+        !write_packet(client.get(), *handoff) ||
+        !(*server)->serve_fair_once(std::chrono::seconds{1}).has_value() ||
+        !(*server)->serve_fair_once(std::chrono::seconds{1}).has_value()) {
+        return false;
+    }
+    const privilege::Bytes response =
+        read_response_for(client.get(), std::chrono::milliseconds{500});
+    const auto reply = privilege::decode_admission_handoff_wire_response(response, {});
+    const auto *const refusal =
+        reply.has_value() ? std::get_if<privilege::AdmissionHandoffWireRefusal>(&*reply) : nullptr;
+    return check(refusal != nullptr && refusal->error == privilege::Error::denied,
+                 "closed runtime refuses nonroot admission handoff");
 }
 
 [[nodiscard]] auto closed_runtime_rejects_changed_prepared_or_root_evidence() -> bool {
@@ -3201,9 +3245,11 @@ auto main() -> int {
         bounded_accept_does_not_wait_for_an_absent_client() &&
         unread_client_cannot_block_response() &&
         maintenance_status_latches_admission_before_empty_cleanup() &&
+        admission_handoff_failure_closes_without_regular_maintenance_transition() &&
         maintenance_wire_refuses_nonroot_without_latching() &&
         closed_runtime_starts_closed_and_refuses_public_frames() &&
         closed_runtime_allows_root_maintenance_in_user_namespace() &&
+        closed_runtime_refuses_nonroot_admission_handoff() &&
         closed_runtime_rejects_changed_prepared_or_root_evidence() &&
         reviewed_profile_mapping_allows_only_the_exact_program();
     return passed ? 0 : 1;

@@ -77,10 +77,23 @@ class PreparedAuthorityInstance final {
 // Recover only the currently enabled, root-recorded stock-polkit instance after broker restart.
 [[nodiscard]] auto load_active_instance() -> Result<AuthorityInstance>;
 [[nodiscard]] auto verify_instance(const AuthorityInstance &instance) -> Result<void>;
+// Checks exact current enabled authority-record bytes against the digest published by the
+// closed-runtime witness. The caller holds the lifecycle write lock and has verified instance.
+[[nodiscard]] auto verify_active_instance_record_digest(const AuthorityInstance &instance,
+                                                        const Bytes &published_digest)
+    -> Result<void>;
+// This exact-byte comparison is the production authority-record binding used by active handoff
+// verification. Both digests must be complete SHA-256 values.
+[[nodiscard]] auto active_authority_record_digest_matches_published(const Bytes &current_digest,
+                                                                    const Bytes &published_digest)
+    -> bool;
 // Recover and verify only a root-recorded maintenance instance for a closed runtime.
 [[nodiscard]] auto load_prepared_instance() -> Result<PreparedAuthorityInstance>;
 [[nodiscard]] auto verify_prepared_instance(const PreparedAuthorityInstance &instance)
     -> Result<void>;
+// Closes only the durable lifecycle marker after a post-acknowledgement handoff failure. It does
+// not run a policy transition or change the profile epoch.
+[[nodiscard]] auto persist_maintenance_after_admission_handoff_failure() -> Result<void>;
 [[nodiscard]] auto enter_maintenance() -> Result<void>;
 
 #ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
@@ -97,6 +110,8 @@ class AuthorityInstanceTestAccess final {
                                                                 const Bytes &record_digest) -> bool;
     [[nodiscard]] static auto record_digest_matches_for_test(std::string_view record,
                                                              const Bytes &digest) -> bool;
+    [[nodiscard]] static auto
+    admission_handoff_mode_permissions_are_safe_for_test(unsigned int permissions) -> bool;
 };
 #endif
 

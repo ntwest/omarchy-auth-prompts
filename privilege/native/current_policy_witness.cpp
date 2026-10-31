@@ -5,6 +5,7 @@
 #endif
 #include "authority_instance.hpp"
 #include "broker.hpp"
+#include "lifecycle_lock.hpp"
 #include "policy_image.hpp"
 #include "types.hpp"
 
@@ -574,6 +575,8 @@ auto verify_published_witness_for_active_handoff_with_lock(const LifecycleWriteL
     if (!published.has_value() || !active.has_value() || !raw_policy.has_value() ||
         !raw_enrollment.has_value() || !loaded_policy.has_value() || !parsed_policy.has_value() ||
         !boot.has_value() || !epoch.has_value() || !verify_instance(*active).has_value() ||
+        !verify_active_instance_record_digest(*active, published->authority_record_digest)
+             .has_value() ||
         !same_root_policy(*loaded_policy, *parsed_policy)) {
         return std::unexpected{Error::denied};
     }

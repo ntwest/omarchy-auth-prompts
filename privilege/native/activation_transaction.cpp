@@ -1,6 +1,7 @@
 #include "activation_transaction.hpp"
 #include "closed_status_client.hpp"
 #include "current_policy_witness.hpp"
+#include "lifecycle_lock.hpp"
 #include "types.hpp"
 
 #include <array>

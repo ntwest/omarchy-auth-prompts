@@ -172,6 +172,14 @@ auto repeated_hex(const char value, const std::size_t count) -> std::string {
                                                                                   *digest) &&
            !privilege::AuthorityInstanceTestAccess::record_digest_matches_for_test(
                record, privilege::Bytes(32U, std::byte{0x00})) &&
+           privilege::AuthorityInstanceTestAccess::
+               admission_handoff_mode_permissions_are_safe_for_test(0600U) &&
+           privilege::AuthorityInstanceTestAccess::
+               admission_handoff_mode_permissions_are_safe_for_test(0644U) &&
+           !privilege::AuthorityInstanceTestAccess::
+               admission_handoff_mode_permissions_are_safe_for_test(0640U) &&
+           !privilege::AuthorityInstanceTestAccess::
+               admission_handoff_mode_permissions_are_safe_for_test(0660U) &&
            privilege::AuthorityInstanceTestAccess::prepared_receipt_matches_for_test(
                receipt, instance.profile, instance.policy_generation, receipt_digest) &&
            !privilege::AuthorityInstanceTestAccess::prepared_receipt_matches_for_test(

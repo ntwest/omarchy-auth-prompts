@@ -98,7 +98,7 @@ def test_candidate_is_deterministic_inventory_with_only_local_roles_unavailable(
 
 def test_candidate_refuses_missing_required_native_artifact(tmp_path: Path) -> None:
     native, crypto = _build_inputs(tmp_path)
-    (native / "omarchy_privilege_broker_service").unlink()
+    (native / "privilege-admission-handoff").unlink(missing_ok=True)
     builder = ProductionCandidateBuilder(
         source_root=Path(__file__).resolve().parent.parent,
         native_build=native,
@@ -106,7 +106,7 @@ def test_candidate_refuses_missing_required_native_artifact(tmp_path: Path) -> N
         relay_builder=_RelayBuilder(),
     )
     with pytest.raises(
-        CandidateBuildError, match="missing candidate source: native_broker"
+        CandidateBuildError, match="missing candidate source: native_admission_handoff"
     ):
         builder.build(tmp_path / "candidate")
 

@@ -67,6 +67,9 @@ _RUNTIME_DESTINATIONS: Final = {
     "native_activation_begin": (
         "/usr/libexec/omarchy-privilege/privilege-activation-transaction-begin"
     ),
+    "native_admission_handoff": (
+        "/usr/libexec/omarchy-privilege/privilege-admission-handoff"
+    ),
     "native_protocol": "/usr/share/omarchy-privilege/protocol-v2.json",
     "root_scoped_relay": "/usr/libexec/omarchy-privilege/privilege-scoped-relay",
     "root_scoped_relay_launch": "/usr/libexec/omarchy-privilege/privilege-scoped-relay-launch",

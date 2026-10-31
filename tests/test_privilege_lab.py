@@ -910,7 +910,8 @@ blkid() {
 blockdev() { printf '%s\n' "$SEED_RO"; }
 test() {
     case "$1" in
-        -b|-f) return 0 ;;
+        -b) return 0 ;;
+        -f) [[ $2 == */omarchy-privilege-lab-bootstrap ]] ;;
         *) builtin test "$@" ;;
     esac
 }

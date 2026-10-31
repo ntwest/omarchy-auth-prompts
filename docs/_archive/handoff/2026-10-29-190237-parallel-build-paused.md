@@ -1,7 +1,6 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-10-29"
+kind: archive
+status: retired
 created_at: "2026-10-29T19:02:36Z"
 owner: "ntw"
 branch: "ssh-seat-signing-design"
@@ -11,7 +10,12 @@ base_commit: "c6ec99c6d24a802392cc5640c5807bd3a5ae8cdf"
 supersedes: "2026-10-29-085836-reusable-connection-live-verified.md"
 handoff_reason: "user_requested"
 host: "codex"
+created: "2026-10-29"
+last_verified: "2026-10-31"
 ---
+
+> **Retired — superseded by `docs/handoff/2026-10-31-203512-activation-prerequisites-integrated.md`.**
+
 
 # Parallel privilege build paused with committed components
 

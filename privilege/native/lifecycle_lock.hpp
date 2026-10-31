@@ -2,6 +2,10 @@
 
 #include "types.hpp"
 
+#ifdef OMARCHY_PRIVILEGE_LIFECYCLE_LOCK_TEST_HARNESS
+#include <filesystem>
+#endif
+
 namespace omarchy::privilege {
 
 // Owns the fixed root lifecycle lock. A caller holding this lock may subsequently acquire a
@@ -25,5 +29,16 @@ class LifecycleWriteLock final {
 };
 
 [[nodiscard]] auto acquire_lifecycle_write_lock() -> Result<LifecycleWriteLock>;
+
+#ifdef OMARCHY_PRIVILEGE_LIFECYCLE_LOCK_TEST_HARNESS
+// This uninstalled seam validates fixture directory metadata only. It cannot acquire a lock or
+// construct an authority capability from the fixture path.
+class LifecycleLockTestAccess final {
+  public:
+    [[nodiscard]] static auto directory_is_safe_for_test(const std::filesystem::path &root,
+                                                         const std::filesystem::path &relative)
+        -> bool;
+};
+#endif
 
 } // namespace omarchy::privilege

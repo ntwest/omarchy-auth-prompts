@@ -44,6 +44,7 @@ NATIVE_SOURCES = {
     "native_recovery_service": "privilege-recovery-service",
     "native_recovery_client": "privilege-recover",
     "native_activation_begin": "omarchy_privilege_activation_transaction_begin",
+    "native_admission_handoff": "privilege-admission-handoff",
     "root_seat_popup_service": "omarchy_privilege_seat_service",
     "policy_image_preparer": "policy-image-preparer",
     "native_invocation_inspector": "privilege-invocation-inspect",
