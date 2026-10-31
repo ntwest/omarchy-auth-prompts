@@ -1,0 +1,4 @@
+Retained authored ignored task/review records before removing merged worktrees.
+c1-superpowers.tar.gz: c1-ssh-turns .superpowers directory.
+c2-superpowers.tar.gz: c2-key-busy-turns .superpowers directory.
+Original contents were compared byte-for-byte before archival; SHA256 inventory retained.
