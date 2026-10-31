@@ -67,7 +67,7 @@ Worktree: `/mnt/work/worktrees/omarchy-auth-prompts/ssh-seat-signing-design`; br
 
 The primary master checkout contains user edits plus the requested staged roadmap/architecture updates. Do not sweep those files into coordinator commits. The pre-existing untracked `privilege/native/build/` remains untouched.
 
-Four clean, master-merged cleanup candidates are `c1-ssh-turns`, `c2-key-busy-turns`, `c2-live-fixes` and `m4-boot-unlock`. C1/C2 contain authored ignored records. Verified generated archive copies exist, but they are not a durable backup or removal clearance. Originals remain. Active ownership is unverified; no worktree or branch was deleted.
+On the owner's later cleanup request, the guarded tool removed the four master-merged worktrees and branches `c1-ssh-turns`, `c2-key-busy-turns`, `c2-live-fixes` and `m4-boot-unlock`. No live herdr pane used those paths. C1/C2 authored ignored records were preserved first in verified archives committed at `7d48cb4`, under `docs/_archive/worktree-records/`. The repository now has 84 branches and 84 worktrees. All 11 known dirty worktrees remain; no dirty or unmerged worktree was removed.
 
 ## Verification
 
