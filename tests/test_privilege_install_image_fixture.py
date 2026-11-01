@@ -33,12 +33,22 @@ _OUTPUT_PROOF_RULE = b"""polkit.addRule(function(action, subject) {
     }
 });
 """
+_POSTCOMMIT_PROOF_RULE_NAME = "52-omarchy-privilege-lab-postcommit-proof.rules"
+_POSTCOMMIT_PROOF_RULE = b"""polkit.addRule(function(action, subject) {
+    if (action.id == \"org.freedesktop.policykit.exec\" &&
+        action.lookup(\"program\") == \"/usr/bin/sleep\") {
+        return polkit.Result.AUTH_ADMIN;
+    }
+});
+"""
 
 
 class _FixtureModule(Protocol):
     FixtureError: type[Exception]
 
-    def install(self, *, output_proof: bool = False) -> None: ...
+    def install(
+        self, *, output_proof: bool = False, postcommit_proof: bool = False
+    ) -> None: ...
 
     def review(
         self,
@@ -46,6 +56,7 @@ class _FixtureModule(Protocol):
         root: Path,
         source_sha256: str,
         output_proof: bool = False,
+        postcommit_proof: bool = False,
     ) -> str: ...
 
 
@@ -57,7 +68,10 @@ def _is_fixture_module(value: ModuleType) -> TypeGuard[_FixtureModule]:
 
 
 def _fixture_module() -> _FixtureModule:
-    path = Path(__file__).resolve().parent.parent / "privilege/lab/install-image-fixture.py"
+    path = (
+        Path(__file__).resolve().parent.parent
+        / "privilege/lab/install-image-fixture.py"
+    )
     loader = SourceFileLoader("privilege_install_image_fixture", str(path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     assert spec is not None
@@ -141,7 +155,9 @@ def test_install_output_proof_rule_requires_the_explicit_opt_in(
     monkeypatch.setattr(module, "_FIXTURE_RULE_DIRECTORY", default_directory)
     module.install()
 
-    assert sorted(path.name for path in default_directory.iterdir()) == [_TRUE_RULE_NAME]
+    assert sorted(path.name for path in default_directory.iterdir()) == [
+        _TRUE_RULE_NAME
+    ]
     assert (default_directory / _TRUE_RULE_NAME).read_bytes() == _TRUE_RULE
 
     monkeypatch.setattr(module, "_FIXTURE_RULE_DIRECTORY", output_proof_directory)
@@ -151,7 +167,9 @@ def test_install_output_proof_rule_requires_the_explicit_opt_in(
         _TRUE_RULE_NAME,
         _OUTPUT_PROOF_RULE_NAME,
     ]
-    assert (output_proof_directory / _OUTPUT_PROOF_RULE_NAME).read_bytes() == _OUTPUT_PROOF_RULE
+    assert (
+        output_proof_directory / _OUTPUT_PROOF_RULE_NAME
+    ).read_bytes() == _OUTPUT_PROOF_RULE
 
 
 def test_output_proof_review_binds_the_fixed_ls_record_and_mapping(
@@ -164,7 +182,9 @@ def test_output_proof_review_binds_the_fixed_ls_record_and_mapping(
     _frozen_policy(
         tmp_path,
         source_sha256,
-        output_records=[_record(f"1/{_OUTPUT_PROOF_RULE_NAME}", _OUTPUT_PROOF_RULE, gid)],
+        output_records=[
+            _record(f"1/{_OUTPUT_PROOF_RULE_NAME}", _OUTPUT_PROOF_RULE, gid)
+        ],
         gid=gid,
     )
     monkeypatch.setattr(module, "_require_lab_guest", lambda: None)
@@ -191,6 +211,96 @@ def test_output_proof_review_binds_the_fixed_ls_record_and_mapping(
     ]
 
 
+def test_postcommit_proof_requires_output_proof_and_binds_sleep_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The post-commit fixture adds only its exact reviewed sleep rule."""
+    module = _fixture_module()
+    source_sha256 = "e" * 64
+    gid = os.getgid()
+    rules_directory = tmp_path / "postcommit-proof-rules"
+    rules_directory.mkdir(mode=0o750)
+    _frozen_policy(
+        tmp_path,
+        source_sha256,
+        output_records=[
+            _record(f"1/{_OUTPUT_PROOF_RULE_NAME}", _OUTPUT_PROOF_RULE, gid),
+            _record(f"1/{_POSTCOMMIT_PROOF_RULE_NAME}", _POSTCOMMIT_PROOF_RULE, gid),
+        ],
+        gid=gid,
+    )
+    monkeypatch.setattr(module, "_require_lab_guest", lambda: None)
+    monkeypatch.setattr(module, "_polkit_gid", lambda: gid)
+    monkeypatch.setattr(module, "_safe_directory", _no_safe_directory)
+    monkeypatch.setattr(module, "_FIXTURE_RULE_DIRECTORY", rules_directory)
+    monkeypatch.setattr(os, "fchown", _no_chown)
+    monkeypatch.setattr(os, "chown", _no_chown)
+
+    with pytest.raises(module.FixtureError):
+        module.install(postcommit_proof=True)
+    with pytest.raises(module.FixtureError):
+        module.review(root=tmp_path, source_sha256=source_sha256, postcommit_proof=True)
+
+    module.install(output_proof=True, postcommit_proof=True)
+    review_sha256 = module.review(
+        root=tmp_path,
+        source_sha256=source_sha256,
+        output_proof=True,
+        postcommit_proof=True,
+    )
+
+    assert sorted(path.name for path in rules_directory.iterdir()) == [
+        _TRUE_RULE_NAME,
+        _OUTPUT_PROOF_RULE_NAME,
+        _POSTCOMMIT_PROOF_RULE_NAME,
+    ]
+    assert (
+        rules_directory / _POSTCOMMIT_PROOF_RULE_NAME
+    ).read_bytes() == _POSTCOMMIT_PROOF_RULE
+    assert _review_document(tmp_path, review_sha256)["reviewed_mappings"] == [
+        {
+            "executable_path": "/usr/bin/true",
+            "action_id": "org.freedesktop.policykit.exec",
+            "argv1": "/usr/bin/true",
+        },
+        {
+            "executable_path": "/usr/bin/ls",
+            "action_id": "org.freedesktop.policykit.exec",
+            "argv1": "/usr/bin/ls",
+        },
+        {
+            "executable_path": "/usr/bin/sleep",
+            "action_id": "org.freedesktop.policykit.exec",
+            "argv1": "/usr/bin/sleep",
+        },
+    ]
+
+
+def test_postcommit_proof_rule_cannot_be_reviewed_as_output_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sleep policy record is refused without its post-commit review flag."""
+    module = _fixture_module()
+    source_sha256 = "f" * 64
+    gid = os.getgid()
+    _frozen_policy(
+        tmp_path,
+        source_sha256,
+        output_records=[
+            _record(f"1/{_OUTPUT_PROOF_RULE_NAME}", _OUTPUT_PROOF_RULE, gid),
+            _record(f"1/{_POSTCOMMIT_PROOF_RULE_NAME}", _POSTCOMMIT_PROOF_RULE, gid),
+        ],
+        gid=gid,
+    )
+    monkeypatch.setattr(module, "_require_lab_guest", lambda: None)
+    monkeypatch.setattr(module, "_polkit_gid", lambda: gid)
+
+    with pytest.raises(module.FixtureError):
+        module.review(root=tmp_path, source_sha256=source_sha256, output_proof=True)
+
+    assert not (tmp_path / "policy-reviews").exists()
+
+
 def test_output_proof_rule_requires_the_explicit_review_opt_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -201,7 +311,9 @@ def test_output_proof_rule_requires_the_explicit_review_opt_in(
     _frozen_policy(
         tmp_path,
         source_sha256,
-        output_records=[_record(f"1/{_OUTPUT_PROOF_RULE_NAME}", _OUTPUT_PROOF_RULE, gid)],
+        output_records=[
+            _record(f"1/{_OUTPUT_PROOF_RULE_NAME}", _OUTPUT_PROOF_RULE, gid)
+        ],
         gid=gid,
     )
     monkeypatch.setattr(module, "_require_lab_guest", lambda: None)
@@ -228,7 +340,9 @@ def test_default_review_preserves_the_true_only_review_bytes(
 
     review_sha256 = module.review(root=tmp_path, source_sha256=source_sha256)
 
-    inventory = (tmp_path / "policy" / "main" / source_sha256 / "inventory.json").read_bytes()
+    inventory = (
+        tmp_path / "policy" / "main" / source_sha256 / "inventory.json"
+    ).read_bytes()
     expected = (
         b'{"complete_dependency_review":true,"inventory_sha256":"'
         + hashlib.sha256(inventory).hexdigest().encode("ascii")

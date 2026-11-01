@@ -37,12 +37,25 @@ _OUTPUT_PROOF_RULE: Final = b"""polkit.addRule(function(action, subject) {
     }
 });
 """
-_BASELINE_RULE_SHA256: Final = "70ce5234ed51d04321b3d313f1eaa3e9c8893a76f0b76c04744b1e07879ae5d4"
+_POSTCOMMIT_PROOF_RULE_NAME: Final = "52-omarchy-privilege-lab-postcommit-proof.rules"
+_POSTCOMMIT_PROOF_RULE: Final = b"""polkit.addRule(function(action, subject) {
+    if (action.id == \"org.freedesktop.policykit.exec\" &&
+        action.lookup(\"program\") == \"/usr/bin/sleep\") {
+        return polkit.Result.AUTH_ADMIN;
+    }
+});
+"""
+_BASELINE_RULE_SHA256: Final = (
+    "70ce5234ed51d04321b3d313f1eaa3e9c8893a76f0b76c04744b1e07879ae5d4"
+)
 _KNOWN_REVIEWED_RULES: Final = {
     "1/00-usb-drive-power.rules": "5b6f7fc5f266f4d8a7ef6e5f9db94a5e076c0e0810ea8fa694636d2a21f6c4c6",
     "1/49-omarchy-privilege-lab.rules": _BASELINE_RULE_SHA256,
     f"1/{_FIXTURE_RULE_NAME}": hashlib.sha256(_FIXTURE_RULE).hexdigest(),
     f"1/{_OUTPUT_PROOF_RULE_NAME}": hashlib.sha256(_OUTPUT_PROOF_RULE).hexdigest(),
+    f"1/{_POSTCOMMIT_PROOF_RULE_NAME}": hashlib.sha256(
+        _POSTCOMMIT_PROOF_RULE
+    ).hexdigest(),
     "7/50-default.rules": "4192b104907809623aa7ca4c58e1527da19710bae6278abe96f88d9f2d6430e9",
     "7/empower.rules": "d9a62ab1ec477a4be1657769dfd194c75d1a07a4357e7717aa19ad5c07c3fc26",
     "7/fwupd-refresh.rules": "e5a07ce6d5f2736060dfadf99639aab316e4580ef8e83fc95ce18eaefcf6f3b9",
@@ -77,7 +90,9 @@ def _decode_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def _canonical(value: object) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+    return (
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+    )
 
 
 def _polkit_gid() -> int:
@@ -92,7 +107,9 @@ def _require_lab_guest() -> None:
         raise FixtureError("fixture operation requires root")
     try:
         marker = Path("/etc/omarchy-privilege-lab-guest").read_text(encoding="utf-8")
-        product_name = Path("/sys/class/dmi/id/product_name").read_text(encoding="utf-8")
+        product_name = Path("/sys/class/dmi/id/product_name").read_text(
+            encoding="utf-8"
+        )
         serial = Path("/sys/class/dmi/id/product_serial").read_text(encoding="utf-8")
     except OSError as error:
         raise FixtureError("fixture operation requires the disposable guest") from error
@@ -120,14 +137,22 @@ def _safe_directory(path: Path, *, gid: int) -> None:
         raise FixtureError("fixture rules directory is unsafe")
 
 
-def install(*, output_proof: bool = False) -> None:
+def _verify_proof_options(*, output_proof: bool, postcommit_proof: bool) -> None:
+    if postcommit_proof and not output_proof:
+        raise FixtureError("post-commit proof requires output proof")
+
+
+def install(*, output_proof: bool = False, postcommit_proof: bool = False) -> None:
     """Install the reviewed-only rules into the disposable live source set."""
+    _verify_proof_options(output_proof=output_proof, postcommit_proof=postcommit_proof)
     _require_lab_guest()
     gid = _polkit_gid()
     _safe_directory(_FIXTURE_RULE_DIRECTORY, gid=gid)
     rules = ((_FIXTURE_RULE_NAME, _FIXTURE_RULE),)
     if output_proof:
         rules += ((_OUTPUT_PROOF_RULE_NAME, _OUTPUT_PROOF_RULE),)
+    if postcommit_proof:
+        rules += ((_POSTCOMMIT_PROOF_RULE_NAME, _POSTCOMMIT_PROOF_RULE),)
     for rule_name, contents in rules:
         rule = _FIXTURE_RULE_DIRECTORY / rule_name
         try:
@@ -153,7 +178,13 @@ def install(*, output_proof: bool = False) -> None:
             os.close(descriptor)
 
 
-def _read_inventory(path: Path, source_sha256: str, *, output_proof: bool) -> bytes:
+def _read_inventory(
+    path: Path,
+    source_sha256: str,
+    *,
+    output_proof: bool,
+    postcommit_proof: bool,
+) -> bytes:
     try:
         contents = path.read_bytes()
     except OSError as error:
@@ -184,23 +215,41 @@ def _read_inventory(path: Path, source_sha256: str, *, output_proof: bool) -> by
             fixture_records += 1
     if fixture_records != 1:
         raise FixtureError("collected inventory does not bind the fixture rule")
-    output_records = [
+    optional_rule_names = {
+        _OUTPUT_PROOF_RULE_NAME,
+        _POSTCOMMIT_PROOF_RULE_NAME,
+    }
+    optional_records = [
         item
         for item in files
-        if _is_object(item) and item.get("path") == f"1/{_OUTPUT_PROOF_RULE_NAME}"
+        if _is_object(item)
+        and item.get("path") in {f"1/{name}" for name in optional_rule_names}
     ]
+    expected_optional_records: list[dict[str, object]] = []
     if output_proof:
-        output_record = {
-            "path": f"1/{_OUTPUT_PROOF_RULE_NAME}",
-            "sha256": hashlib.sha256(_OUTPUT_PROOF_RULE).hexdigest(),
-            "mode": 0o640,
-            "gid": _polkit_gid(),
-            "content": _OUTPUT_PROOF_RULE.decode("utf-8"),
-        }
-        if output_records != [output_record]:
-            raise FixtureError("collected inventory does not bind the output proof rule")
-    elif output_records:
-        raise FixtureError("collected inventory has output proof rule without opt-in")
+        expected_optional_records.append(
+            {
+                "path": f"1/{_OUTPUT_PROOF_RULE_NAME}",
+                "sha256": hashlib.sha256(_OUTPUT_PROOF_RULE).hexdigest(),
+                "mode": 0o640,
+                "gid": _polkit_gid(),
+                "content": _OUTPUT_PROOF_RULE.decode("utf-8"),
+            }
+        )
+    if postcommit_proof:
+        expected_optional_records.append(
+            {
+                "path": f"1/{_POSTCOMMIT_PROOF_RULE_NAME}",
+                "sha256": hashlib.sha256(_POSTCOMMIT_PROOF_RULE).hexdigest(),
+                "mode": 0o640,
+                "gid": _polkit_gid(),
+                "content": _POSTCOMMIT_PROOF_RULE.decode("utf-8"),
+            }
+        )
+    if optional_records != expected_optional_records:
+        raise FixtureError(
+            "collected inventory does not bind the requested proof rules"
+        )
     for item in files:
         if not _is_object(item):
             raise FixtureError("collected inventory has an invalid JavaScript record")
@@ -208,11 +257,15 @@ def _read_inventory(path: Path, source_sha256: str, *, output_proof: bool) -> by
         digest = item.get("sha256")
         if not isinstance(path_value, str) or not path_value.endswith(".rules"):
             continue
-        if not isinstance(digest, str) or _KNOWN_REVIEWED_RULES.get(path_value) != digest:
-            raise FixtureError(
-                f"unknown reviewed JavaScript {path_value}:{digest!s}"
-            )
-    if _KNOWN_REVIEWED_RULES["1/49-omarchy-privilege-lab.rules"] != _BASELINE_RULE_SHA256:
+        if (
+            not isinstance(digest, str)
+            or _KNOWN_REVIEWED_RULES.get(path_value) != digest
+        ):
+            raise FixtureError(f"unknown reviewed JavaScript {path_value}:{digest!s}")
+    if (
+        _KNOWN_REVIEWED_RULES["1/49-omarchy-privilege-lab.rules"]
+        != _BASELINE_RULE_SHA256
+    ):
         raise FixtureError("fixture baseline JavaScript digest is inconsistent")
     return contents
 
@@ -242,21 +295,30 @@ def _verify_generic_action(frozen: Path) -> None:
         b"org.freedesktop.policykit.exec.path" in generic
         or b"org.freedesktop.policykit.exec.argv1" in generic
         or b"/usr/bin/true" in generic
+        or b"/usr/bin/ls" in generic
+        or b"/usr/bin/sleep" in generic
     ):
         raise FixtureError("generic policy action encodes the fixture mapping")
 
 
-def review(*, root: Path, source_sha256: str, output_proof: bool = False) -> str:
+def review(
+    *,
+    root: Path,
+    source_sha256: str,
+    output_proof: bool = False,
+    postcommit_proof: bool = False,
+) -> str:
     """Write review evidence after the staged collector has frozen live sources."""
-    if (
-        _SHA256.fullmatch(source_sha256) is None
-        or not root.is_absolute()
-    ):
+    if _SHA256.fullmatch(source_sha256) is None or not root.is_absolute():
         raise FixtureError("fixture review inputs are invalid")
+    _verify_proof_options(output_proof=output_proof, postcommit_proof=postcommit_proof)
     _require_lab_guest()
     frozen = root / "policy" / "main" / source_sha256
     inventory = _read_inventory(
-        frozen / "inventory.json", source_sha256, output_proof=output_proof
+        frozen / "inventory.json",
+        source_sha256,
+        output_proof=output_proof,
+        postcommit_proof=postcommit_proof,
     )
     _verify_generic_action(frozen)
     mappings = [
@@ -272,6 +334,14 @@ def review(*, root: Path, source_sha256: str, output_proof: bool = False) -> str
                 "executable_path": "/usr/bin/ls",
                 "action_id": "org.freedesktop.policykit.exec",
                 "argv1": "/usr/bin/ls",
+            }
+        )
+    if postcommit_proof:
+        mappings.append(
+            {
+                "executable_path": "/usr/bin/sleep",
+                "action_id": "org.freedesktop.policykit.exec",
+                "argv1": "/usr/bin/sleep",
             }
         )
     review = _canonical(
@@ -306,19 +376,25 @@ def main(arguments: Sequence[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     install_parser = commands.add_parser("install")
     install_parser.add_argument("--output-proof", action="store_true")
+    install_parser.add_argument("--postcommit-proof", action="store_true")
     review_parser = commands.add_parser("review")
     review_parser.add_argument("--root", type=Path, required=True)
     review_parser.add_argument("--source-sha256", required=True)
     review_parser.add_argument("--output-proof", action="store_true")
+    review_parser.add_argument("--postcommit-proof", action="store_true")
     parsed = parser.parse_args(arguments)
     try:
         if parsed.command == "install":
-            install(output_proof=parsed.output_proof)
+            install(
+                output_proof=parsed.output_proof,
+                postcommit_proof=parsed.postcommit_proof,
+            )
         else:
             review_sha256 = review(
                 root=parsed.root,
                 source_sha256=parsed.source_sha256,
                 output_proof=parsed.output_proof,
+                postcommit_proof=parsed.postcommit_proof,
             )
             print(f"review_sha256={review_sha256}")
     except FixtureError as error:

@@ -5,10 +5,13 @@ umask 077
 set -E
 
 direct_rewrite_enrollment() {
-	local source=$1 destination=$2 temporary
+	local source=$1 destination=$2 proof_case=${3:-true} temporary postcommit=0
 	test -f "$source" && test ! -L "$source" || return 65
+	if [[ $proof_case == frontend-postcommit-loss ]]; then
+		postcommit=1
+	fi
 	temporary=$(mktemp "${destination}.XXXXXXXX") || return 1
-	if ! awk '
+	if ! awk -v postcommit="$postcommit" '
 		BEGIN {
 			quote = sprintf("%c", 39)
 			identity = "    test \"$source_hash\" = \"$(sha256sum \"$0\" | awk " quote "{print $1}" quote ")\""
@@ -38,13 +41,13 @@ direct_rewrite_enrollment() {
 		$0 == "    /usr/bin/python3 -I \"$mount/install-image-fixture.py\" install" {
 			install_count++
 			print "    bootstrap_recovery_policy stage \"$candidate_hash\""
-			print $0 " --output-proof"
+			print $0 " --output-proof" (postcommit ? " --postcommit-proof" : "")
 			next
 		}
 		/^    fixture_output=/ {
 			if (index($0, "install-image-fixture.py\" review --root ") == 0) exit 65
 			review_count++
-			sub(/review --root /, "review --output-proof --root ")
+			sub(/review --root /, "review --output-proof" (postcommit ? " --postcommit-proof" : "") " --root ")
 		}
 		/^    plan_sha=/ {
 			if (index($0, "install-enroll-fixture.py\" \"$candidate_hash\" \"$profile_dir\"") == 0) exit 65
@@ -92,8 +95,8 @@ bootstrap_recovery_policy() {
 }
 
 direct_prepare_enrollment() {
-	local mount=/run/omarchy-privilege-lab-direct-seed runtime=/run/omarchy-privilege-lab-direct-enrollment.sh
-	direct_rewrite_enrollment "$mount/install-enroll-guest.sh" "$runtime"
+	local proof_case=${1:-true} mount=/run/omarchy-privilege-lab-direct-seed runtime=/run/omarchy-privilege-lab-direct-enrollment.sh
+	direct_rewrite_enrollment "$mount/install-enroll-guest.sh" "$runtime" "$proof_case"
 	# The checked rewrite defines the existing enrollment main without its boot footer.
 	# shellcheck source=/dev/null
 	source "$runtime"
@@ -187,7 +190,7 @@ direct_main() {
 	chmod 0600 /root/omarchy-privilege-output-proof/present
 	test ! -e /root/omarchy-privilege-output-proof/absent
 	/usr/bin/python3 -B -I "$mount/direct-queued-output-fixture.py"
-	direct_prepare_enrollment
+	direct_prepare_enrollment "$proof_case"
 	plan_sha=$(sha256sum /var/lib/omarchy-privilege/enrollment-plan.json | awk '{print $1}')
 	[[ $plan_sha =~ ^[0-9a-f]{64}$ ]]
 	/usr/bin/python3 -B -I /usr/libexec/omarchy-privilege/lifecycle.py initial-activate

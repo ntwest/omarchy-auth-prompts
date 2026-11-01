@@ -78,16 +78,19 @@ def test_guest_user_runtime_refuses_symlinks(tmp_path: Path, component: str) -> 
     assert list(outside.iterdir()) == []
 
 
-def _rewrite(source: Path, destination: Path) -> subprocess.CompletedProcess[str]:
+def _rewrite(
+    source: Path, destination: Path, *, case: str = "true"
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         (
             "/usr/bin/bash",
             "-c",
-            'source "$1"; direct_rewrite_enrollment "$2" "$3"',
+            'source "$1"; direct_rewrite_enrollment "$2" "$3" "$4"',
             "rewrite-test",
             str(_WRAPPER),
             str(source),
             str(destination),
+            case,
         ),
         capture_output=True,
         text=True,
@@ -164,6 +167,25 @@ def test_direct_enrollment_opts_in_before_inventory_capture(tmp_path: Path) -> N
     )
 
 
+def test_postcommit_enrollment_opts_in_sleep_before_inventory_capture(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".nobackup").touch()
+    destination = tmp_path / "enrollment.sh"
+    result = _rewrite(_ENROLLMENT, destination, case="frontend-postcommit-loss")
+    assert result.returncode == 0, result.stderr
+    rewritten = destination.read_text()
+    install = 'install-image-fixture.py" install --output-proof --postcommit-proof'
+    review = 'install-image-fixture.py" review --output-proof --postcommit-proof'
+    assert rewritten.count(install) == 1
+    assert rewritten.count(review) == 1
+    assert (
+        rewritten.index(install)
+        < rewritten.index("collect --candidate-sha256")
+        < rewritten.index(review)
+    )
+
+
 def test_output_fixture_capture_precedes_enrollment() -> None:
     """Policy capture must follow the retained root filesystem observation."""
     wrapper = _WRAPPER.read_text()
@@ -171,7 +193,7 @@ def test_output_fixture_capture_precedes_enrollment() -> None:
     assert (
         wrapper.index("test ! -e /root/omarchy-privilege-output-proof/absent")
         < wrapper.index(capture)
-        < wrapper.index("\n\tdirect_prepare_enrollment\n")
+        < wrapper.index('\n\tdirect_prepare_enrollment "$proof_case"\n')
     )
     assert (
         "install --owner root --group root --mode 0644 "
