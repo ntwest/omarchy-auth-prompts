@@ -297,6 +297,7 @@ run_format() {
         "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${interactive_scope_suite}" "${scope_test}" \
         "${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
         "${source_dir}/launcher.hpp" "${launcher}" "${offline_verifier}" "${launcher_test}" \
+        "${repository_dir}/tests/native/privilege/launcher_authentication_settlement_test.cpp" \
         "${target_controller_header}" "${target_controller}" "${target_controller_test}" \
         "${target_seat_state_header}" "${target_seat_state}" "${target_seat_state_test}" \
         "${source_dir}/polkit_agent.hpp" "${polkit_agent}" "${polkit_agent_test}" \
@@ -370,7 +371,9 @@ run_lint() {
         "${outcomes_test}" "${scope}" "${scope_suite}" "${interactive_scope_suite}" \
         "${scope_test}" "${authority_suite}" "${callback_suite}" "${authority_marker_test}" \
         "${scope_outcome_marker_test}" \
-        "${launcher}" "${offline_verifier}" "${launcher_test}" "${polkit_agent}" "${polkit_agent_test}" \
+        "${launcher}" "${offline_verifier}" "${launcher_test}" \
+        "${repository_dir}/tests/native/privilege/launcher_authentication_settlement_test.cpp" \
+        "${polkit_agent}" "${polkit_agent_test}" \
         "${target_controller}" "${target_controller_test}" \
         "${target_seat_state}" "${target_seat_state_test}" \
         "${broker}" "${broker_test}" "${broker_wire}" "${broker_wire_test}" \

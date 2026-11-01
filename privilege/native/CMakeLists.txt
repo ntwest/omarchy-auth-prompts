@@ -1085,6 +1085,35 @@ target_compile_features(omarchy_privilege_launcher PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_launcher PROPERTIES CXX_EXTENSIONS OFF)
 target_link_libraries(omarchy_privilege_launcher PUBLIC omarchy::privilege_queued_command)
 
+if(BUILD_TESTING)
+# This separate, uninstalled target exercises only the launcher-owned ordering around a
+# disposable authentication-settlement ledger. It cannot construct a production capability.
+    add_library(omarchy_privilege_launcher_authentication_settlement_test_harness
+        "${CMAKE_CURRENT_SOURCE_DIR}/launcher.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/offline_verifier.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/polkit_agent.cpp"
+    )
+    target_compile_definitions(omarchy_privilege_launcher_authentication_settlement_test_harness
+        PRIVATE OMARCHY_PRIVILEGE_LAUNCHER_AUTHENTICATION_SETTLEMENT_TEST_HARNESS=1
+        OMARCHY_PRIVILEGE_AUTHENTICATION_SETTLEMENT_TEST_HARNESS=1
+    )
+    target_link_libraries(omarchy_privilege_launcher_authentication_settlement_test_harness
+        PUBLIC omarchy::privilege_types omarchy::privilege_policy omarchy::privilege_protocol
+        omarchy::privilege_outcomes omarchy::privilege_scope omarchy::privilege_queued_command
+        omarchy_privilege_authentication_settlement_test_harness
+        PRIVATE PkgConfig::SYSTEMD OpenSSL::Crypto
+    )
+    target_include_directories(omarchy_privilege_launcher_authentication_settlement_test_harness
+        PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    target_compile_features(omarchy_privilege_launcher_authentication_settlement_test_harness
+        PUBLIC cxx_std_23
+    )
+    set_target_properties(omarchy_privilege_launcher_authentication_settlement_test_harness
+        PROPERTIES CXX_EXTENSIONS OFF
+    )
+endif()
+
 add_library(omarchy_privilege_invocation_inspect_core
     "${CMAKE_CURRENT_SOURCE_DIR}/invocation_inspect.cpp"
 )
@@ -1466,6 +1495,21 @@ add_executable(privilege_launcher_test
 target_link_libraries(privilege_launcher_test PRIVATE omarchy::privilege_launcher)
 set_target_properties(privilege_launcher_test PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_launcher_authentication_settlement_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/launcher_authentication_settlement_test.cpp"
+)
+target_compile_definitions(privilege_launcher_authentication_settlement_test PRIVATE
+    OMARCHY_PRIVILEGE_LAUNCHER_AUTHENTICATION_SETTLEMENT_TEST_HARNESS=1
+    OMARCHY_PRIVILEGE_AUTHENTICATION_SETTLEMENT_TEST_HARNESS=1
+)
+target_link_libraries(privilege_launcher_authentication_settlement_test PRIVATE
+    omarchy_privilege_launcher_authentication_settlement_test_harness
+    omarchy_privilege_authentication_settlement_test_harness
+)
+set_target_properties(privilege_launcher_authentication_settlement_test PROPERTIES
+    CXX_EXTENSIONS OFF
+)
+
 add_executable(privilege_target_controller_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/target_controller_test.cpp"
 )
@@ -1798,6 +1842,8 @@ if(BUILD_TESTING)
     add_test(NAME privilege_scope_test COMMAND privilege_scope_test)
     add_test(NAME privilege_recovery_admission_test COMMAND privilege_recovery_admission_test)
     add_test(NAME privilege_launcher_test COMMAND privilege_launcher_test)
+    add_test(NAME privilege_launcher_authentication_settlement_test
+             COMMAND privilege_launcher_authentication_settlement_test)
     add_test(NAME privilege_target_controller_test COMMAND privilege_target_controller_test)
     add_test(NAME privilege_target_seat_state_test COMMAND privilege_target_seat_state_test)
     add_test(NAME privilege_polkit_agent_test COMMAND privilege_polkit_agent_test)

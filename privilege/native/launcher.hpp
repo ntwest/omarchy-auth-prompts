@@ -17,6 +17,7 @@ class OfflineApprovalVerifier;
 class Broker;
 class OutputWriterPair;
 class VerifiedRuntimeEligibility;
+struct AuthenticationSettlementEvidence;
 struct VerifiedOriginPreflight;
 struct SignedChallengeV2;
 
@@ -268,5 +269,46 @@ class Launcher final {
     friend class Broker;
     std::unique_ptr<Impl> impl_;
 };
+
+#ifdef OMARCHY_PRIVILEGE_LAUNCHER_AUTHENTICATION_SETTLEMENT_TEST_HARNESS
+// This uninstalled seam accepts only a disposable ledger directory. It cannot create an
+// authority, a job, or a production authentication capability.
+class LauncherAuthenticationSettlementTestAccess final {
+  public:
+    [[nodiscard]] static auto
+    write_prepared_before_exposure(const std::filesystem::path &directory,
+                                   const AuthenticationSettlementEvidence &evidence)
+        -> Result<bool>;
+    [[nodiscard]] static auto
+    write_authenticating_before_registration(const std::filesystem::path &directory,
+                                             const RequestId &request_id) -> Result<bool>;
+    [[nodiscard]] static auto settle_after_receipt(const std::filesystem::path &directory,
+                                                   const RequestId &request_id) -> Result<bool>;
+    [[nodiscard]] static auto settle_after_identity_refusal(const std::filesystem::path &directory,
+                                                            const RequestId &request_id)
+        -> Result<bool>;
+    [[nodiscard]] static auto
+    retain_unresolved_after_ambiguous_poll(const std::filesystem::path &directory,
+                                           const RequestId &request_id) -> Result<bool>;
+    [[nodiscard]] static auto
+    retain_unresolved_after_unavailable_poll(const std::filesystem::path &directory,
+                                             const RequestId &request_id) -> Result<bool>;
+    [[nodiscard]] static auto
+    retain_unresolved_after_idle_poll(const std::filesystem::path &directory,
+                                      const RequestId &request_id) -> Result<bool>;
+    [[nodiscard]] static auto
+    retain_unresolved_after_unconfirmed_success(const std::filesystem::path &directory,
+                                                const RequestId &request_id) -> Result<bool>;
+    [[nodiscard]] static auto dispatch_terminal_receipt(const std::filesystem::path &directory,
+                                                        const RequestId &request_id)
+        -> Result<bool>;
+    [[nodiscard]] static auto
+    dispatch_terminal_identity_refusal(const std::filesystem::path &directory,
+                                       const RequestId &request_id) -> Result<bool>;
+    [[nodiscard]] static auto
+    dispatch_terminal_ambiguous_poll(const std::filesystem::path &directory,
+                                     const RequestId &request_id) -> Result<bool>;
+};
+#endif
 
 } // namespace omarchy::privilege

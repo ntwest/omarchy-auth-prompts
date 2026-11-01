@@ -1,5 +1,6 @@
 #include "launcher.hpp"
 
+#include "authentication_settlement.hpp"
 #include "authority_instance.hpp"
 #include "origin_preflight.hpp"
 #include "outcomes.hpp"
@@ -51,6 +52,7 @@
 #include <sys/xattr.h>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 #include <variant>
@@ -100,6 +102,7 @@ class Descriptor final {
 };
 
 struct JobRecord final {
+    RequestId request_id;
     Invocation invocation;
     Challenge challenge;
     std::optional<ChallengeV2> challenge_v2;
@@ -123,6 +126,7 @@ struct JobRecord final {
     std::unique_ptr<PolkitAgent> agent;
     std::atomic<bool> stop_authentication;
     std::atomic<bool> command_started;
+    bool authentication_settled{};
     bool committed{};
 };
 
@@ -217,6 +221,74 @@ auto process_start(const ProcessId pid) -> ProcessStartIdentity {
     }
     return result;
 }
+
+[[nodiscard]] auto
+authentication_settlement_evidence(const AuthorityInstance &instance, const Route &route,
+                                   const Scope &scope, const RequestId &request_id,
+                                   const UserId caller_uid, const ProcessIdentity original_caller)
+    -> Result<AuthenticationSettlementEvidence> {
+    const auto epoch = current_profile_epoch();
+    const auto raw_self = ::getpid();
+    const auto maximum_process_id =
+        static_cast<decltype(raw_self)>(std::numeric_limits<ProcessId>::max());
+    if (!epoch.has_value() || *epoch != instance.policy_generation ||
+        route.policy_generation != instance.policy_generation || raw_self <= 0 ||
+        raw_self > maximum_process_id) {
+        return std::unexpected{Error::denied};
+    }
+    const auto self = static_cast<ProcessId>(raw_self);
+    const auto self_start = process_start(self);
+    if (self_start == 0U) {
+        return std::unexpected{Error::unavailable};
+    }
+    return AuthenticationSettlementEvidence{
+        .request_id = request_id,
+        .route_id = route.id,
+        .scope_id = scope.request_id,
+        .caller_uid = caller_uid,
+        .caller_pid = original_caller.pid,
+        .caller_start_identity = original_caller.start_identity,
+        .caller_cgroup = scope.cgroup_identity,
+        .broker_pid = self,
+        .broker_start_identity = self_start,
+        .boot = instance.broker_boot_identity,
+        .profile_epoch = *epoch,
+        .policy_generation = route.policy_generation,
+    };
+}
+
+enum class AuthenticationPollObservation;
+
+template <typename DurableWrite, typename Continuation>
+auto durable_before_continuation(DurableWrite &&write, Continuation &&continuation)
+    -> std::invoke_result_t<Continuation> {
+    const auto durable = std::forward<DurableWrite>(write)();
+    if (!durable.has_value()) {
+        return std::unexpected{durable.error()};
+    }
+    return std::forward<Continuation>(continuation)();
+}
+
+#ifdef OMARCHY_PRIVILEGE_LAUNCHER_AUTHENTICATION_SETTLEMENT_TEST_HARNESS
+class FixtureAuthenticationSettlementLedger final {
+  public:
+    explicit FixtureAuthenticationSettlementLedger(const std::filesystem::path &directory)
+        : paths_{.directory = directory} {}
+
+    [[nodiscard]] auto write_prepared(const AuthenticationSettlementEvidence &evidence)
+        -> Result<void> {
+        return AuthenticationSettlementTestAccess::write_prepared(paths_, evidence);
+    }
+
+    [[nodiscard]] auto transition(const RequestId &request_id,
+                                  const AuthenticationSettlementState state) -> Result<void> {
+        return AuthenticationSettlementTestAccess::transition(paths_, request_id, state);
+    }
+
+  private:
+    AuthenticationSettlementTestPaths paths_;
+};
+#endif
 
 auto process_executable_is(const ProcessId pid, const std::string_view expected) -> bool {
     std::array<char, 4096> buffer{};
@@ -924,7 +996,68 @@ enum class StatusChannelState { pending, complete, lost };
     return terminal_from_linux_wait_status(status);
 }
 
-auto drive_active_committed_job(JobRecord &record) -> void {
+[[nodiscard]] auto settle_authenticated_record(JobRecord &record) -> Result<void> {
+    if (record.authentication_settled) {
+        return {};
+    }
+    const auto settled = AuthenticationSettlementLedger::transition(
+        record.request_id, AuthenticationSettlementState::settled);
+    if (!settled.has_value()) {
+        return std::unexpected{settled.error()};
+    }
+    record.authentication_settled = true;
+    return {};
+}
+
+enum class AuthenticationPollObservation {
+    receipt,
+    identity_refusal,
+    ambiguous,
+    unavailable,
+    idle,
+};
+
+[[nodiscard]] auto settlement_proven(const AuthenticationPollObservation observation) noexcept
+    -> bool {
+    return observation == AuthenticationPollObservation::receipt ||
+           observation == AuthenticationPollObservation::identity_refusal;
+}
+
+[[nodiscard]] auto observe_authentication_poll(const Result<bool> &authentication,
+                                               const bool authenticated,
+                                               const bool identity_refused)
+    -> AuthenticationPollObservation {
+    if (!authentication.has_value()) {
+        return authentication.error() == Error::denied && identity_refused
+                   ? AuthenticationPollObservation::identity_refusal
+               : authentication.error() == Error::unavailable
+                   ? AuthenticationPollObservation::unavailable
+                   : AuthenticationPollObservation::ambiguous;
+    }
+    if (*authentication && authenticated) {
+        return AuthenticationPollObservation::receipt;
+    }
+    return *authentication ? AuthenticationPollObservation::ambiguous
+                           : AuthenticationPollObservation::idle;
+}
+
+template <typename Settler>
+auto dispatch_authentication_poll(const Result<bool> &authentication, const bool authenticated,
+                                  const bool identity_refused, Settler &&settler)
+    -> Result<AuthenticationPollObservation> {
+    const auto observation =
+        observe_authentication_poll(authentication, authenticated, identity_refused);
+    if (settlement_proven(observation)) {
+        const auto settled = std::forward<Settler>(settler)();
+        if (!settled.has_value()) {
+            return std::unexpected{settled.error()};
+        }
+    }
+    return observation;
+}
+
+[[nodiscard]] auto drive_active_committed_job(JobRecord &record, const bool terminal_poll)
+    -> Result<void> {
     if (process_executable_is(record.child.pid, text_of(record.invocation.executable.path))) {
         record.command_started.store(true);
     }
@@ -934,10 +1067,21 @@ auto drive_active_committed_job(JobRecord &record) -> void {
             kill_pidfd(record.child_pidfd.get());
         }
     }
-    if (!record.stop_authentication.load() && record.agent != nullptr &&
-        !record.agent->poll(std::chrono::milliseconds{0}).has_value()) {
+    if ((record.stop_authentication.load() && !terminal_poll) || record.agent == nullptr) {
+        return {};
+    }
+    const auto authentication = record.agent->poll(std::chrono::milliseconds{0});
+    const auto observation = dispatch_authentication_poll(
+        authentication, record.agent->authenticated(), record.agent->identity_refused(),
+        [&record] { return settle_authenticated_record(record); });
+    if (!observation.has_value()) {
+        return std::unexpected{observation.error()};
+    }
+    if (*observation != AuthenticationPollObservation::receipt &&
+        *observation != AuthenticationPollObservation::idle) {
         record.stop_authentication.store(true);
     }
+    return {};
 }
 
 [[nodiscard]] auto durable_outcome(OutcomeStore &outcomes, const RequestId &request_id)
@@ -1348,6 +1492,7 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
         return std::unexpected{Error::denied};
     }
     auto record = std::make_shared<JobRecord>();
+    record->request_id = job_request_id;
     record->invocation = invocation;
     auto wire_boot = canonical_v1_wire_boot_identity(impl_->instance.broker_boot_identity);
     if (!wire_boot.has_value()) {
@@ -1390,11 +1535,26 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
     record->scope = scope;
     record->deadline = *deadline;
     record->executable = std::move(executable);
-    impl_->jobs.emplace(job_request_id.value, record);
+    const auto evidence =
+        authentication_settlement_evidence(impl_->instance, impl_->route, scope, job_request_id,
+                                           owner.owner_.caller_uid, owner.owner_.original_caller);
+    if (!evidence.has_value()) {
+        return std::unexpected{evidence.error()};
+    }
     const auto prepared = impl_->outcomes.record_prepared(job_request_id, owner);
     if (!prepared.has_value()) {
-        impl_->jobs.erase(job_request_id.value);
         return std::unexpected{prepared.error()};
+    }
+    const auto durable_prepared = durable_before_continuation(
+        [&evidence] { return AuthenticationSettlementLedger::write_prepared(*evidence); },
+        [this, &job_request_id, &record] -> Result<void> {
+            impl_->jobs.emplace(job_request_id.value, record);
+            return {};
+        });
+    if (!durable_prepared.has_value()) {
+        const auto cancelled = impl_->outcomes.cancel(job_request_id);
+        return cancelled.has_value() ? Result<OwnedJob>{std::unexpected{durable_prepared.error()}}
+                                     : Result<OwnedJob>{std::unexpected{cancelled.error()}};
     }
     const ProcessIdentity empty_process{};
     return OwnedJob{
@@ -1517,6 +1677,7 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
         return std::unexpected{Error::denied};
     }
     auto record = std::make_shared<JobRecord>();
+    record->request_id = origin.request_id;
     record->invocation = invocation;
     record->challenge_v2 = std::move(challenge_v2);
     record->origin_proof = OriginProofSidecar{
@@ -1526,11 +1687,26 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
     record->scope = scope;
     record->deadline = *deadline;
     record->executable = std::move(executable);
-    impl_->jobs.emplace(origin.request_id.value, record);
+    const auto evidence =
+        authentication_settlement_evidence(impl_->instance, impl_->route, scope, origin.request_id,
+                                           owner.owner_.caller_uid, owner.owner_.original_caller);
+    if (!evidence.has_value()) {
+        return std::unexpected{evidence.error()};
+    }
     const auto prepared = impl_->outcomes.record_prepared(origin.request_id, owner);
     if (!prepared.has_value()) {
-        impl_->jobs.erase(origin.request_id.value);
         return std::unexpected{prepared.error()};
+    }
+    const auto durable_prepared = durable_before_continuation(
+        [&evidence] { return AuthenticationSettlementLedger::write_prepared(*evidence); },
+        [this, &origin, &record] -> Result<void> {
+            impl_->jobs.emplace(origin.request_id.value, record);
+            return {};
+        });
+    if (!durable_prepared.has_value()) {
+        const auto cancelled = impl_->outcomes.cancel(origin.request_id);
+        return cancelled.has_value() ? Result<OwnedJob>{std::unexpected{durable_prepared.error()}}
+                                     : Result<OwnedJob>{std::unexpected{cancelled.error()}};
     }
     const ProcessIdentity empty_process{};
     return OwnedJob{
@@ -1741,12 +1917,17 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
             .coordinator_mutex = &impl_->mutex,
             .stop_authentication = &record->stop_authentication,
         };
-        auto agent = PolkitAgent::register_parent(impl_->instance, binding);
+        auto agent = durable_before_continuation(
+            [&job] {
+                return AuthenticationSettlementLedger::transition(
+                    job.request_id, AuthenticationSettlementState::authenticating);
+            },
+            [this, &binding] { return PolkitAgent::register_parent(impl_->instance, binding); });
         if (!agent.has_value()) {
             kill_pidfd(record->child_pidfd.get());
             kill_pidfd(record->parent_pidfd.get());
             const auto refused = refuse_precommit(impl_->outcomes, job.request_id, agent.error());
-            report_launcher_commit_stage("polkit_agent", agent.error());
+            report_launcher_commit_stage("authentication_ledger_or_polkit", agent.error());
             impl_->jobs.erase(found);
             return refused;
         }
@@ -1814,8 +1995,12 @@ auto Launcher::poll_committed_job(OwnedJob &job) -> Result<std::optional<Executi
         }
     }
 
-    if (pidfd_alive(record->child_pidfd.get())) {
-        drive_active_committed_job(*record);
+    const bool child_alive = pidfd_alive(record->child_pidfd.get());
+    const auto active = drive_active_committed_job(*record, !child_alive);
+    if (!active.has_value()) {
+        return std::unexpected{active.error()};
+    }
+    if (child_alive) {
         return std::nullopt;
     }
     const auto outcome = resolve_stopped_committed_job(*record, impl_->outcomes, job.request_id);
@@ -1991,6 +2176,103 @@ auto Launcher::identity_refusal_observed(const RequestId &request_id) -> Result<
     }
     return found->second;
 }
+
+#ifdef OMARCHY_PRIVILEGE_LAUNCHER_AUTHENTICATION_SETTLEMENT_TEST_HARNESS
+auto LauncherAuthenticationSettlementTestAccess::write_prepared_before_exposure(
+    const std::filesystem::path &directory, const AuthenticationSettlementEvidence &evidence)
+    -> Result<bool> {
+    FixtureAuthenticationSettlementLedger ledger{directory};
+    return durable_before_continuation(
+        [&ledger, &evidence] { return ledger.write_prepared(evidence); },
+        [&evidence] -> Result<bool> {
+            std::map<std::array<std::byte, 16>, bool> visible_jobs;
+            const bool exposed = visible_jobs.emplace(evidence.request_id.value, true).second;
+            return exposed && visible_jobs.contains(evidence.request_id.value);
+        });
+}
+
+auto LauncherAuthenticationSettlementTestAccess::write_authenticating_before_registration(
+    const std::filesystem::path &directory, const RequestId &request_id) -> Result<bool> {
+    FixtureAuthenticationSettlementLedger ledger{directory};
+    return durable_before_continuation(
+        [&ledger, &request_id] {
+            return ledger.transition(request_id, AuthenticationSettlementState::authenticating);
+        },
+        [] -> Result<bool> {
+            bool registration_dispatched{};
+            registration_dispatched = true;
+            return registration_dispatched;
+        });
+}
+
+namespace {
+[[nodiscard]] auto dispatch_fixture_after_poll(const std::filesystem::path &directory,
+                                               const RequestId &request_id,
+                                               const Result<bool> &authentication,
+                                               const bool authenticated,
+                                               const bool identity_refused) -> Result<bool> {
+    FixtureAuthenticationSettlementLedger ledger{directory};
+    const auto observation = dispatch_authentication_poll(
+        authentication, authenticated, identity_refused, [&ledger, &request_id] {
+            return ledger.transition(request_id, AuthenticationSettlementState::settled);
+        });
+    if (!observation.has_value()) {
+        return std::unexpected{observation.error()};
+    }
+    return settlement_proven(*observation);
+}
+} // namespace
+
+auto LauncherAuthenticationSettlementTestAccess::settle_after_receipt(
+    const std::filesystem::path &directory, const RequestId &request_id) -> Result<bool> {
+    return dispatch_fixture_after_poll(directory, request_id, Result<bool>{true}, true, false);
+}
+
+auto LauncherAuthenticationSettlementTestAccess::settle_after_identity_refusal(
+    const std::filesystem::path &directory, const RequestId &request_id) -> Result<bool> {
+    return dispatch_fixture_after_poll(directory, request_id,
+                                       Result<bool>{std::unexpected{Error::denied}}, false, true);
+}
+
+auto LauncherAuthenticationSettlementTestAccess::retain_unresolved_after_ambiguous_poll(
+    const std::filesystem::path &directory, const RequestId &request_id) -> Result<bool> {
+    return dispatch_fixture_after_poll(directory, request_id,
+                                       Result<bool>{std::unexpected{Error::denied}}, false, false);
+}
+
+auto LauncherAuthenticationSettlementTestAccess::retain_unresolved_after_unavailable_poll(
+    const std::filesystem::path &directory, const RequestId &request_id) -> Result<bool> {
+    return dispatch_fixture_after_poll(
+        directory, request_id, Result<bool>{std::unexpected{Error::unavailable}}, false, false);
+}
+
+auto LauncherAuthenticationSettlementTestAccess::retain_unresolved_after_idle_poll(
+    const std::filesystem::path &directory, const RequestId &request_id) -> Result<bool> {
+    return dispatch_fixture_after_poll(directory, request_id, Result<bool>{false}, false, false);
+}
+
+auto LauncherAuthenticationSettlementTestAccess::retain_unresolved_after_unconfirmed_success(
+    const std::filesystem::path &directory, const RequestId &request_id) -> Result<bool> {
+    return dispatch_fixture_after_poll(directory, request_id, Result<bool>{true}, false, false);
+}
+
+auto LauncherAuthenticationSettlementTestAccess::dispatch_terminal_receipt(
+    const std::filesystem::path &directory, const RequestId &request_id) -> Result<bool> {
+    return dispatch_fixture_after_poll(directory, request_id, Result<bool>{true}, true, false);
+}
+
+auto LauncherAuthenticationSettlementTestAccess::dispatch_terminal_identity_refusal(
+    const std::filesystem::path &directory, const RequestId &request_id) -> Result<bool> {
+    return dispatch_fixture_after_poll(directory, request_id,
+                                       Result<bool>{std::unexpected{Error::denied}}, false, true);
+}
+
+auto LauncherAuthenticationSettlementTestAccess::dispatch_terminal_ambiguous_poll(
+    const std::filesystem::path &directory, const RequestId &request_id) -> Result<bool> {
+    return dispatch_fixture_after_poll(directory, request_id,
+                                       Result<bool>{std::unexpected{Error::denied}}, false, false);
+}
+#endif
 
 auto validate_invocation_form(const Invocation &invocation) -> Result<void> {
     if (invocation.argv.empty() || invocation.argv.size() > Limits::maximum_arguments ||

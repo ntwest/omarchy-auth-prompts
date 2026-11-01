@@ -44,7 +44,11 @@ Lifecycle activation separates the enabled marker from command admission. Servic
 
 The October 31 source work ports the PAHT activation handoff and registers its required packaged helper. Lifecycle locking now permits safe root-owned `/run` ancestors while retaining stricter permissions on the private runtime leaf and lock. Broker startup waits for a bounded closed-status response before the unchanged witness checks. Both native reply clients validate queued replies even when the broker has closed that connection.
 
-These repairs passed scoped gates and independent reviews. The latest native gate passed strict lint across 155 files and all 74 tests.
+These activation repairs passed scoped gates and independent reviews. Their native gate passed strict lint across 155 files and all 74 tests.
+
+Launcher now writes authentication evidence before exposing a challenge and persists the authenticating state before registering with polkit. It settles only a confirmed receipt or verified identity refusal. Uncertain exchanges remain unresolved. Polling precedes terminal child cleanup, so a failed settlement write can be retried after the child exits. The existing outcome commit still precedes child release.
+
+The hook tests use shared production ordering and polling functions with real temporary ledger files. The revised native gate passed strict lint across 156 inputs and all 75 tests. A real Launcher/polkit guest proof remains outstanding. Its existing `authority-one` fixture must initialize the ledger through the proper lifecycle prerequisite; Launcher continues to refuse a missing ledger.
 
 Five fresh guests on one frozen candidate passed activation and sequential duplicate refusal. They also passed root-policy, public-enrollment and authority-drift refusals, plus actual reply-write failure recovery. That recovery preserves the native epoch and acknowledgement and leaves admission closed.
 
