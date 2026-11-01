@@ -11,12 +11,14 @@ from dataclasses import dataclass, field, replace
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import ModuleType
+from typing import TYPE_CHECKING
 
 import pytest
 from privilege_direct_queued_controller import (
     DirectQueuedControllerClient,
     DirectQueuedControllerRoute,
     DirectQueuedControllerUnknownOutcome,
+    PreparedDirectQueuedCommand,
 )
 from privilege_direct_queued_wire import (
     PreparedCommandBinding,
@@ -69,6 +71,9 @@ from privilege_target_exchange import (
     encode_target_exchange_response,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 _REPOSITORY = Path(__file__).resolve().parents[1]
 _DRIVER_PATH = _REPOSITORY / "privilege/lab/direct-queued-proof.py"
 _EXCHANGE_PREFIXES = (b"PIRN\x01", b"PRAQ\x01", b"PIRO\x01", b"PTXQ\x01", b"PIPB\x01")
@@ -119,8 +124,10 @@ class _Verifier:
 class _Signer:
     proof: SignedSeatBootProof
     boot_requests: list[SeatSigningBootProofRequest] = field(default_factory=list)
+    events: list[str] = field(default_factory=list)
 
     def boot_proof(self, request: SeatSigningBootProofRequest) -> SignedSeatBootProof:
+        self.events.append("seat boot")
         self.boot_requests.append(request)
         return self.proof
 
@@ -379,12 +386,21 @@ def _open_verified_seat_approval(
     controller: DirectQueuedControllerClient,
     session: SeatApprovalSession,
     target: TargetExchangeClient,
+    *,
+    after_prepare: Callable[[PreparedDirectQueuedCommand], None] | None = None,
 ) -> SeatApprovalOperation:
     driver = _load_driver()
     entrypoint = driver.__dict__.get("open_verified_seat_approval")
     if not callable(entrypoint):
         pytest.fail("direct queued guest-proof driver lacks its approval entrypoint")
-    operation = entrypoint(controller=controller, session=session, target=target)
+    arguments: dict[str, object] = {
+        "controller": controller,
+        "session": session,
+        "target": target,
+    }
+    if after_prepare is not None:
+        arguments["after_prepare"] = after_prepare
+    operation = entrypoint(**arguments)
     if not isinstance(operation, SeatApprovalOperation):
         pytest.fail("direct queued guest-proof driver returned no seat approval operation")
     return operation
@@ -439,6 +455,106 @@ def test_driver_opens_seat_approval_with_the_exact_verified_origin_sidecar() -> 
     assert fixture.challenge.origin_signer == fixture.route.requester_broker_pin
     assert decode_direct_queued_prepare_bind_request(channel.sent[4])[3] == fixture.challenge
     assert [packet[:5] for packet in channel.sent[:5]] == list(_EXCHANGE_PREFIXES)
+
+
+def test_driver_runs_turn_barrier_after_pipb_before_opening_the_seat() -> None:
+    """Moving the leaf turn barrier before PIPB or after seat open is unsafe."""
+    fixture = _fixture()
+    proof = _seat_proof(fixture.challenge)
+    first_freshness = _freshness(proof, sequence=1)
+    responses = _prepare_responses(fixture, fixture.challenge)
+    responses.extend(
+        (
+            encode_target_exchange_response(TargetSeatBootProofSuccess(first_freshness)),
+            encode_target_exchange_response(
+                TargetSeatObservationSuccess(_freshness(proof, sequence=2))
+            ),
+        )
+    )
+    channel = _Channel(responses)
+    controller, target = _controller(fixture, channel)
+    events: list[str] = []
+    signer = _Signer(proof, events=events)
+    seat_controller = _SeatController(
+        ApprovalV2(
+            approval_record=encode_approval_record_v2(
+                approval_record_v2_for_challenge(fixture.challenge.challenge)
+            ),
+            signature=b"fixture-pap2-signature",
+        )
+    )
+    session = SeatApprovalSession(
+        signer=signer,
+        controller=seat_controller,
+        observation_interval_seconds=1.0,
+    )
+    prepared_values: list[PreparedDirectQueuedCommand] = []
+
+    def attach_turn(prepared: PreparedDirectQueuedCommand) -> None:
+        events.append("turn attached")
+        prepared_values.append(prepared)
+        assert [packet[:5] for packet in channel.sent] == list(_EXCHANGE_PREFIXES)
+
+    operation = _open_verified_seat_approval(
+        controller,
+        session,
+        target,
+        after_prepare=attach_turn,
+    )
+    try:
+        operation.approve()
+    finally:
+        operation.close_before_commit()
+
+    assert prepared_values == [
+        PreparedDirectQueuedCommand(
+            request_id=fixture.dispatch.request_id,
+            route_id=fixture.route.route_id,
+            target_preflight_nonce=fixture.notice.target_nonce,
+            challenge_digest=approval_record_v2_for_challenge(
+                fixture.challenge.challenge
+            ).challenge_digest,
+            challenge=fixture.challenge,
+        )
+    ]
+    assert events == ["turn attached", "seat boot"]
+
+
+def test_driver_consumes_preparation_when_turn_barrier_refuses() -> None:
+    """A failed original-owner acknowledgement may not open the seat or retry PIPB."""
+    fixture = _fixture()
+    channel = _Channel(_prepare_responses(fixture, fixture.challenge))
+    controller, target = _controller(fixture, channel)
+    signer = _Signer(_seat_proof(fixture.challenge))
+    session = SeatApprovalSession(
+        signer=signer,
+        controller=_SeatController(
+            ApprovalV2(
+                approval_record=encode_approval_record_v2(
+                    approval_record_v2_for_challenge(fixture.challenge.challenge)
+                ),
+                signature=b"fixture-pap2-signature",
+            )
+        ),
+    )
+
+    def refuse_turn(prepared: PreparedDirectQueuedCommand) -> None:
+        assert prepared.request_id == fixture.dispatch.request_id
+        raise RuntimeError("original requester did not attach its turn")
+
+    with pytest.raises(RuntimeError, match="did not attach"):
+        _open_verified_seat_approval(
+            controller,
+            session,
+            target,
+            after_prepare=refuse_turn,
+        )
+
+    assert [packet[:5] for packet in channel.sent] == list(_EXCHANGE_PREFIXES)
+    assert signer.boot_requests == []
+    with pytest.raises(DirectQueuedControllerUnknownOutcome):
+        _open_verified_seat_approval(controller, session, target)
+    assert [packet[:5] for packet in channel.sent] == list(_EXCHANGE_PREFIXES)
 
 
 @pytest.mark.parametrize("change", ["record", "signature", "signer"])
