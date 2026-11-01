@@ -20,6 +20,8 @@ This is a coordination plan. It defines ownership, dependencies, contracts and a
 
 The owner resumed source integration on October 31. The [active handoff](../handoff/2026-11-01-100130-native-direct-execution-next.md) records the accepted source slices, exact evidence and remaining native execution work. Task F remains unfinished. Older unchecked task boxes preserve task detail; they do not establish that accepted component code is missing.
 
+The [direct queued execution plan](2026-11-01-direct-queued-execution-bridge.md) defines the next native bridge.
+
 ## Global Constraints
 
 - The installed main release `df471d8` is the working baseline. Only the direct laptop true path has this live acceptance, with main approval and key 0407.
