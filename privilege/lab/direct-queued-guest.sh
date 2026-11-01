@@ -124,6 +124,20 @@ direct_stage_runtime() {
 	install --owner root --group root --mode 0755 "$mount/sk-dummy.so" "$runtime/crypto/regress/misc/sk-dummy/sk-dummy.so"
 }
 
+direct_prepare_user_runtime() {
+	local parent=${1:-/run/user} directory
+	for directory in "$parent" "$parent/1000" "$parent/1000/omarchy-auth-prompts"; do
+		if [[ -L $directory || (-e $directory && ! -d $directory) ]]; then
+			printf 'Unsafe guest user runtime directory: %s\n' "$directory" >&2
+			return 65
+		fi
+	done
+	install --directory --mode 0755 "$parent"
+	install --directory --owner 1000 --group 1000 --mode 0700 \
+		"$parent/1000" "$parent/1000/omarchy-auth-prompts"
+	# The original leaf creates and acquires the shared authentication-turn lock itself.
+}
+
 direct_failed() {
 	local line=$1 status=$2
 	trap - ERR
@@ -165,6 +179,7 @@ direct_main() {
 	/usr/bin/python3 -B -I /usr/libexec/omarchy-privilege/lifecycle.py initial-activate
 	systemctl is-active --quiet omarchy-privilege-broker.service
 	direct_stage_runtime "$mount" "$runtime"
+	direct_prepare_user_runtime
 	report=/run/omarchy-privilege-lab-direct-report.json
 	test ! -e "$report" && test ! -L "$report"
 	/usr/bin/python3 -B -I -c \

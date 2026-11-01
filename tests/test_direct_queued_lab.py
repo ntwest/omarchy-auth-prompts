@@ -14,6 +14,64 @@ _WRAPPER = _ROOT / "privilege/lab/direct-queued-guest.sh"
 _ENROLLMENT = _ROOT / "privilege/lab/install-enroll-guest.sh"
 
 
+def _prepare_user_runtime(directory: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        (
+            "/usr/bin/bash",
+            "-c",
+            'source "$1"; direct_prepare_user_runtime "$2"',
+            "runtime-test",
+            str(_WRAPPER),
+            str(directory),
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+
+
+def test_guest_prepares_private_user_directories_without_issuing_a_turn(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".nobackup").touch()
+    parent = tmp_path / "user"
+    result = _prepare_user_runtime(parent)
+    assert result.returncode == 0, result.stderr
+    assert parent.stat().st_mode & 0o777 == 0o755
+    for path in (parent / "1000", parent / "1000/omarchy-auth-prompts"):
+        metadata = path.stat()
+        assert (metadata.st_uid, metadata.st_gid, metadata.st_mode & 0o777) == (
+            1000,
+            1000,
+            0o700,
+        )
+    assert not (parent / "1000/omarchy-auth-prompts/pkexec.lock").exists()
+
+
+@pytest.mark.parametrize("component", ["parent", "user", "application"])
+def test_guest_user_runtime_refuses_symlinks(tmp_path: Path, component: str) -> None:
+    (tmp_path / ".nobackup").touch()
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o750)
+    parent = tmp_path / "user"
+    if component == "parent":
+        parent.symlink_to(outside, target_is_directory=True)
+    elif component == "user":
+        parent.mkdir()
+        (parent / "1000").symlink_to(outside, target_is_directory=True)
+    else:
+        (parent / "1000").mkdir(parents=True)
+        (parent / "1000/omarchy-auth-prompts").symlink_to(
+            outside, target_is_directory=True
+        )
+    result = _prepare_user_runtime(parent)
+    assert result.returncode == 65
+    assert "Unsafe guest user runtime directory" in result.stderr
+    assert outside.stat().st_mode & 0o777 == 0o750
+    assert list(outside.iterdir()) == []
+
+
 def _rewrite(source: Path, destination: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         (
@@ -74,12 +132,14 @@ def test_direct_enrollment_opts_in_before_inventory_capture(tmp_path: Path) -> N
     rewritten = destination.read_text()
     assert rewritten.count('install-image-fixture.py" install --output-proof') == 1
     assert rewritten.count('install-image-fixture.py" review --output-proof') == 1
-    assert rewritten.count('--signable-owner-keys --target-role-proof') == 1
-    assert rewritten.index("bootstrap_recovery_policy stage") < rewritten.index(
-        'install-image-fixture.py" install --output-proof'
-    ) < rewritten.index("collect --candidate-sha256")
+    assert rewritten.count("--signable-owner-keys --target-role-proof") == 1
+    assert (
+        rewritten.index("bootstrap_recovery_policy stage")
+        < rewritten.index('install-image-fixture.py" install --output-proof')
+        < rewritten.index("collect --candidate-sha256")
+    )
     assert rewritten.index("bootstrap_recovery_policy release") < rewritten.index(
-        '--signable-owner-keys --target-role-proof'
+        "--signable-owner-keys --target-role-proof"
     )
     assert "install-enroll-seed.sha256" not in rewritten
     assert "direct-queued-seed.sha256" in rewritten
@@ -87,12 +147,15 @@ def test_direct_enrollment_opts_in_before_inventory_capture(tmp_path: Path) -> N
     assert "systemctl poweroff" not in rewritten
     assert 'umount "$mount"' not in rewritten
     assert 'mount --read-only "$device" "$mount"' not in rewritten
-    assert 'mount=/run/omarchy-privilege-lab-direct-seed' in rewritten
+    assert "mount=/run/omarchy-privilege-lab-direct-seed" in rewritten
     assert 'mountpoint -q "$mount"' in rewritten
     assert hashlib.sha256(_ENROLLMENT.read_bytes()).digest() == before
-    assert subprocess.run(
-        ("/usr/bin/bash", "-n", str(destination)), check=False
-    ).returncode == 0
+    assert (
+        subprocess.run(
+            ("/usr/bin/bash", "-n", str(destination)), check=False
+        ).returncode
+        == 0
+    )
 
 
 @pytest.mark.parametrize(
@@ -104,7 +167,9 @@ def test_direct_enrollment_refuses_drift_without_replacing_output(
     (tmp_path / ".nobackup").touch()
     original = _ENROLLMENT.read_text()
     install = '    /usr/bin/python3 -I "$mount/install-image-fixture.py" install\n'
-    plan = next(line for line in original.splitlines(keepends=True) if "    plan_sha=" in line)
+    plan = next(
+        line for line in original.splitlines(keepends=True) if "    plan_sha=" in line
+    )
     if mutation == "missing-install":
         changed = original.replace(install, "", 1)
     elif mutation == "duplicate-plan":
