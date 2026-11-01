@@ -214,6 +214,25 @@ class _OwnerPrecommitFault:
 
 
 @dataclass(frozen=True, slots=True)
+class _FrontendPostcommitFault:
+    """Root-only facts around killing F after the native root child was committed."""
+
+    frontend_pid: int
+    frontend_start_identity: int
+    child_pid: int
+    child_start_identity: int
+    child_real_uid: int
+    child_effective_uid: int
+    child_executable_device: int
+    child_executable_inode: int
+    child_executable_sha256: str
+    child_argv: tuple[str, str]
+    child_live_before_fault_monotonic_ns: int
+    killed_monotonic_ns: int
+    child_live_after_fault_monotonic_ns: int
+
+
+@dataclass(frozen=True, slots=True)
 class _PinnedProcessCleanup:
     """One root pidfd-only original-scope cleanup result."""
 
@@ -458,6 +477,21 @@ class _NativeEvidenceRuntime(Protocol):
         """Raise if root observations cannot support a pre-commit cancellation."""
         ...
 
+    def verify_postcommit_loss_evidence(
+        self,
+        prepared_outcome: object,
+        committed_outcome: object,
+        terminal_outcome: object,
+        prepared_authentication: object,
+        authenticating_authentication: object,
+        settled_authentication: object,
+        expected: object,
+        *,
+        fault_monotonic_ns: int,
+    ) -> None:
+        """Raise unless root observations prove live committed work outlived F."""
+        ...
+
 
 @runtime_checkable
 class _OutputFixtureRuntime(Protocol):
@@ -498,6 +532,7 @@ def _is_native_evidence_runtime(
             "ExpectedNativeEvidence",
             "verify_native_evidence",
             "verify_precommit_loss_evidence",
+            "verify_postcommit_loss_evidence",
         )
     )
 
@@ -1388,6 +1423,7 @@ class _RootSeatService:
         direct_observer: _DirectQueuedObserver,
         frontend_precommit_loss: bool = False,
         owner_precommit_loss: bool = False,
+        frontend_postcommit_loss: bool = False,
     ) -> None:
         self._assets = assets
         self._configuration = configuration
@@ -1406,6 +1442,7 @@ class _RootSeatService:
         self._direct_observer = direct_observer
         self._frontend_precommit_loss = frontend_precommit_loss
         self._owner_precommit_loss = owner_precommit_loss
+        self._frontend_postcommit_loss = frontend_postcommit_loss
         self._pira: _RootPiraObservation | None = None
         self._prepared_outcome: _RawNativeRecord | None = None
         self._prepared_authentication: _RawNativeRecord | None = None
@@ -1414,7 +1451,11 @@ class _RootSeatService:
         self._authentication_thread: threading.Thread | None = None
         self._frontend_precommit_fault: _FrontendPrecommitFault | None = None
         self._owner_precommit_fault: _OwnerPrecommitFault | None = None
+        self._frontend_postcommit_fault: _FrontendPostcommitFault | None = None
+        self._postcommit_child: _ObservedProcess | None = None
+        self._postcommit_committed_outcome: _ObservedNativeOutcome | None = None
         self._precommit_loss_settlement_verified = False
+        self._postcommit_loss_settlement_verified = False
         self._leaf_identity: _ObservedProcess | None = None
         self._launcher_identity: _ObservedProcess | None = None
         self._leaf_cgroup: int | None = None
@@ -1560,10 +1601,14 @@ class _RootSeatService:
         if self._frontend_pidfd is not None:
             os.close(self._frontend_pidfd)
             self._frontend_pidfd = None
-        for identity in (self._leaf_identity, self._launcher_identity):
+        for identity in (
+            self._leaf_identity,
+            self._launcher_identity,
+            getattr(self, "_postcommit_child", None),
+        ):
             if identity is not None:
                 self._broker_observer.close_process_identity(identity)
-        self._leaf_identity = self._launcher_identity = None
+        self._leaf_identity = self._launcher_identity = self._postcommit_child = None
         final_snapshot = self._final_broker_snapshot
         self._final_broker_snapshot = None
         if (
@@ -1690,6 +1735,16 @@ class _RootSeatService:
                 self._owner_precommit_fault
             )
             if self._owner_precommit_fault is not None
+            else None,
+            "frontend_postcommit_fault": _frontend_postcommit_fault_report(
+                self._frontend_postcommit_fault
+            )
+            if self._frontend_postcommit_fault is not None
+            else None,
+            "postcommit_committed_outcome": _raw_native_record(
+                self._postcommit_committed_outcome
+            )
+            if self._postcommit_committed_outcome is not None
             else None,
         }
 
@@ -1832,6 +1887,97 @@ class _RootSeatService:
             raise CoordinatorError("root pre-commit loss request is unavailable")
         return self._pira.request_id
 
+    def postcommit_loss_request_id(self) -> bytes:
+        """Return the request only after the watcher recorded the frontend fault."""
+        self.native_evidence()
+        if self._pira is None or self._frontend_postcommit_fault is None:
+            raise CoordinatorError("root post-commit loss request is unavailable")
+        return self._pira.request_id
+
+    def verify_native_postcommit_loss_evidence(
+        self,
+        *,
+        verifier: _NativeEvidenceRuntime,
+        terminal_outcome: _ObservedNativeOutcome,
+        settled_authentication: _ObservedNativeAuthentication,
+    ) -> None:
+        """Bind Root's committed child and post-fault terminal records to one request."""
+        self.native_evidence()
+        if (
+            self._pira is None
+            or self._prepared_outcome is None
+            or self._prepared_authentication is None
+            or self._authenticating is None
+            or self._leaf_identity is None
+            or self._leaf_cgroup is None
+            or self._postcommit_committed_outcome is None
+            or self._frontend_postcommit_fault is None
+            or self._postcommit_child is None
+        ):
+            raise CoordinatorError("root post-commit loss evidence is incomplete")
+        fault = self._frontend_postcommit_fault
+        boot_uuid, boot_sha256 = _current_boot_evidence()
+        profile_epoch = _current_profile_epoch()
+        if profile_epoch != self._assets.profile_generation:
+            raise CoordinatorError("root profile epoch changed from the frozen policy")
+        self._native_verification_context = _NativeVerificationContext(
+            boot_uuid=boot_uuid,
+            boot_sha256=boot_sha256,
+            profile_epoch=profile_epoch,
+            policy_generation=self._assets.profile_generation,
+        )
+        expected = verifier.ExpectedNativeEvidence(
+            request_id=self._pira.request_id,
+            route_id=self._pira.route_id,
+            scope_id=self._pira.scope_id,
+            caller_uid=_FRONTEND_UID,
+            caller_pid=self._leaf_identity.pid,
+            caller_start_identity=self._leaf_identity.start_time,
+            caller_cgroup=self._leaf_cgroup,
+            broker_pid=self._broker_evidence.identity.pid,
+            broker_start_identity=self._broker_evidence.identity.start_time,
+            requester_broker_pinned_key=self._configuration.requester_broker_pin.value,
+            current_boot_uuid=boot_uuid,
+            current_boot_sha256=boot_sha256,
+            profile_epoch=profile_epoch,
+            policy_generation=self._assets.profile_generation,
+            expected_exit_code=0,
+        )
+        try:
+            verifier.verify_postcommit_loss_evidence(
+                self._prepared_outcome,
+                self._postcommit_committed_outcome,
+                terminal_outcome,
+                self._prepared_authentication,
+                self._authenticating,
+                settled_authentication,
+                expected,
+                fault_monotonic_ns=fault.killed_monotonic_ns,
+            )
+        except ValueError as error:
+            raise CoordinatorError(
+                "native records do not prove post-commit loss"
+            ) from error
+        self._postcommit_loss_settlement_verified = True
+
+    def cleanup_postcommit_original_scope(self) -> tuple[_PinnedProcessCleanup, ...]:
+        """Stop the original S2 only after verified post-commit terminal settlement."""
+        if (
+            self._frontend_postcommit_fault is None
+            or not self._postcommit_loss_settlement_verified
+        ):
+            raise CoordinatorError(
+                "root post-commit settlement is unavailable for cleanup"
+            )
+        identities = tuple(
+            identity
+            for identity in (self._leaf_identity, self._launcher_identity)
+            if identity is not None
+        )
+        if not identities:
+            raise CoordinatorError("root original scope identities are unavailable")
+        return _cleanup_pinned_original_processes(self._broker_observer, identities)
+
     def cleanup_precommit_original_scope(
         self,
     ) -> tuple[_PinnedProcessCleanup, ...]:
@@ -1876,6 +2022,9 @@ class _RootSeatService:
 
     def _arm_authentication_capture(self, request_id: bytes) -> None:
         """Pause the real polkit daemon before approval and capture its ledger transition."""
+        if self._frontend_postcommit_loss:
+            self._arm_postcommit_capture(request_id)
+            return
         if self._authentication_thread is not None:
             raise CoordinatorError("root authentication capture already exists")
         polkit = self._broker_observer.observe_process_identity(
@@ -1940,6 +2089,118 @@ class _RootSeatService:
         thread = threading.Thread(target=capture, name="root-authentication-observer")
         self._authentication_thread = thread
         _start_capture_thread(thread, self._broker_observer, polkit)
+
+    def _arm_postcommit_capture(self, request_id: bytes) -> None:
+        """Watch one normal approval through native commit, then kill only F."""
+        if self._authentication_thread is not None:
+            raise CoordinatorError("root authentication capture already exists")
+
+        def capture() -> None:
+            try:
+                deadline = time.monotonic() + 20.0
+                while True:
+                    try:
+                        authentication = self._direct_observer.observe_authentication(
+                            request_id
+                        )
+                    except FileNotFoundError:
+                        authentication = None
+                    if (
+                        authentication is not None
+                        and authentication.state.name == "AUTHENTICATING"
+                    ):
+                        self._authenticating = authentication
+                        break
+                    if time.monotonic() >= deadline:
+                        raise CoordinatorError("root did not observe AUTHENTICATING")
+                    time.sleep(0.02)
+                while True:
+                    try:
+                        outcome = self._direct_observer.observe_outcome(request_id)
+                    except FileNotFoundError:
+                        outcome = None
+                    if outcome is not None and outcome.state.name == "COMMITTED":
+                        self._postcommit_committed_outcome = outcome
+                        self._frontend_postcommit_fault = (
+                            self._kill_pinned_frontend_after_commit(outcome)
+                        )
+                        return
+                    if time.monotonic() >= deadline:
+                        raise CoordinatorError("root did not observe native COMMITTED")
+                    time.sleep(0.02)
+            except BaseException as error:
+                self._authentication_error = error
+
+        thread = threading.Thread(target=capture, name="root-postcommit-observer")
+        self._authentication_thread = thread
+        thread.start()
+
+    def _kill_pinned_frontend_after_commit(
+        self, committed_outcome: _ObservedNativeOutcome
+    ) -> _FrontendPostcommitFault:
+        """Pin the committed root sleep child, then kill only the still-live frontend."""
+        frontend_pid = self._frontend_pid
+        frontend_start = self._frontend_start
+        frontend_pidfd = self._frontend_pidfd
+        child = committed_outcome.committed_child
+        if (
+            frontend_pid is None
+            or frontend_start is None
+            or frontend_pidfd is None
+            or child is None
+        ):
+            raise CoordinatorError("root post-commit fault target is unavailable")
+        child_pid = getattr(child, "pid", None)
+        child_start = getattr(child, "start_identity", None)
+        if (
+            not isinstance(child_pid, int)
+            or child_pid <= 1
+            or not isinstance(child_start, int)
+            or child_start <= 0
+            or self._process_start(frontend_pid) != frontend_start
+            or not self._pidfd_is_live(frontend_pidfd)
+        ):
+            raise CoordinatorError("root post-commit identities are unavailable")
+        child_identity = self._broker_observer.observe_process_identity(child_pid)
+        try:
+            if (
+                child_identity.start_time != child_start
+                or child_identity.real_uid != 0
+                or child_identity.effective_uid != 0
+            ):
+                raise CoordinatorError("native committed child identity changed")
+            child_argv = _require_exact_sleep_child(child_identity)
+            if not self._pidfd_is_live(child_identity.pidfd):
+                raise CoordinatorError(
+                    "native committed child is not live before fault"
+                )
+            self._broker_observer.require_process_unchanged(child_identity)
+            before = time.monotonic_ns()
+            signal.pidfd_send_signal(frontend_pidfd, signal.SIGKILL)
+            killed_at = time.monotonic_ns()
+            if not self._pidfd_is_live(child_identity.pidfd):
+                raise CoordinatorError("native committed child died with frontend")
+            self._broker_observer.require_process_unchanged(child_identity)
+            after = time.monotonic_ns()
+        except BaseException:
+            self._broker_observer.close_process_identity(child_identity)
+            raise
+        self._postcommit_child = child_identity
+        return _FrontendPostcommitFault(
+            frontend_pid=frontend_pid,
+            frontend_start_identity=frontend_start,
+            child_pid=child_identity.pid,
+            child_start_identity=child_identity.start_time,
+            child_real_uid=child_identity.real_uid,
+            child_effective_uid=child_identity.effective_uid,
+            child_executable_device=child_identity.executable_device,
+            child_executable_inode=child_identity.executable_inode,
+            child_executable_sha256=child_identity.executable_sha256,
+            child_argv=child_argv,
+            child_live_before_fault_monotonic_ns=before,
+            killed_monotonic_ns=killed_at,
+            child_live_after_fault_monotonic_ns=after,
+        )
 
     def _kill_pinned_frontend_before_commit(
         self,
@@ -2848,6 +3109,31 @@ def _process_has_socket(*, pid: int, inode: int) -> bool:
         ) from error
 
 
+def _require_exact_sleep_child(identity: _ObservedProcess) -> tuple[str, str]:
+    """Require the pidfd-pinned committed child to be the intended root sleep."""
+    try:
+        executable = Path(f"/proc/{identity.pid}/exe")
+        target = os.fspath(executable.readlink())
+        expected = Path("/usr/bin/sleep")
+        expected_metadata = expected.stat()
+        observed_metadata = executable.stat()
+        arguments = Path(f"/proc/{identity.pid}/cmdline").read_bytes().split(b"\0")
+    except OSError as error:
+        raise CoordinatorError(
+            "root cannot inspect committed child executable"
+        ) from error
+    if (
+        target != os.fspath(expected)
+        or observed_metadata.st_dev != expected_metadata.st_dev
+        or observed_metadata.st_ino != expected_metadata.st_ino
+        or identity.executable_device != expected_metadata.st_dev
+        or identity.executable_inode != expected_metadata.st_ino
+        or arguments != [b"/usr/bin/sleep", b"10", b""]
+    ):
+        raise CoordinatorError("native committed child is not exact root sleep 10")
+    return (arguments[0].decode("ascii"), arguments[1].decode("ascii"))
+
+
 def _observe_stopped_pinned_process(
     observer: _QueuedProofObserver,
     process: _ObservedProcess,
@@ -3003,7 +3289,13 @@ def _leaf_invocation(case: ProofCase) -> object:
     from privilege_invocation import decode_executable_inspection
     from privilege_protocol import Invocation
 
-    command = b"/usr/bin/ls" if case == "output" else b"/usr/bin/true"
+    command = (
+        b"/usr/bin/ls"
+        if case == "output"
+        else b"/usr/bin/sleep"
+        if case == "frontend-postcommit-loss"
+        else b"/usr/bin/true"
+    )
     try:
         inspected = subprocess.run(
             (os.fspath(_INVOCATION_INSPECTOR), command.decode("ascii")),
@@ -3020,7 +3312,9 @@ def _leaf_invocation(case: ProofCase) -> object:
         raise CoordinatorError("installed invocation inspector refused the command")
     identity = decode_executable_inspection(inspected.stdout, expected_path=command)
     return Invocation(
-        argv=(command,)
+        argv=(command, b"10")
+        if case == "frontend-postcommit-loss"
+        else (command,)
         if case != "output"
         else (
             command,
@@ -3373,6 +3667,33 @@ def _observe_precommit_loss_settlement(
         if time.monotonic() >= deadline:
             raise CoordinatorError(
                 "root did not observe durable CANCELLED and SETTLED records"
+            )
+        time.sleep(0.02)
+
+
+def _observe_postcommit_loss_settlement(
+    observer: _DirectQueuedObserver, request_id: bytes
+) -> tuple[_ObservedNativeOutcome, _ObservedNativeAuthentication]:
+    """Read the terminal native result that continued after the frontend died."""
+    deadline = time.monotonic() + 20.0
+    while True:
+        try:
+            outcome = observer.observe_outcome(request_id)
+            authentication = observer.observe_authentication(request_id)
+        except FileNotFoundError:
+            outcome = None
+            authentication = None
+        if (
+            outcome is not None
+            and authentication is not None
+            and outcome.state.name == "EXITED"
+            and outcome.code == 0
+            and authentication.state.name == "SETTLED"
+        ):
+            return outcome, authentication
+        if time.monotonic() >= deadline:
+            raise CoordinatorError(
+                "root did not observe durable EXITED and SETTLED records"
             )
         time.sleep(0.02)
 
@@ -4388,6 +4709,27 @@ def _owner_precommit_fault_report(
     }
 
 
+def _frontend_postcommit_fault_report(
+    fault: _FrontendPostcommitFault,
+) -> dict[str, object]:
+    """Serialize the root-only post-commit child and frontend fault observations."""
+    return {
+        "frontend_pid": fault.frontend_pid,
+        "frontend_start_identity": fault.frontend_start_identity,
+        "committed_child_pid": fault.child_pid,
+        "committed_child_start_identity": fault.child_start_identity,
+        "committed_child_real_uid": fault.child_real_uid,
+        "committed_child_effective_uid": fault.child_effective_uid,
+        "committed_child_executable_device": fault.child_executable_device,
+        "committed_child_executable_inode": fault.child_executable_inode,
+        "committed_child_executable_sha256": fault.child_executable_sha256,
+        "committed_child_argv": list(fault.child_argv),
+        "child_live_before_fault_monotonic_ns": fault.child_live_before_fault_monotonic_ns,
+        "frontend_killed_monotonic_ns": fault.killed_monotonic_ns,
+        "child_live_after_fault_monotonic_ns": fault.child_live_after_fault_monotonic_ns,
+    }
+
+
 def _broker_owner_snapshot_report(snapshot: _BrokerOwnerSnapshot) -> dict[str, object]:
     """Serialize only the exact read-only Broker ownership facts root retained."""
     evidence = snapshot.evidence
@@ -4748,6 +5090,7 @@ def _root_main(arguments: _CoordinatorArguments) -> int:
         direct_observer=direct_observer,
         frontend_precommit_loss=arguments.case == "frontend-precommit-loss",
         owner_precommit_loss=arguments.case == "owner-precommit-loss",
+        frontend_postcommit_loss=arguments.case == "frontend-postcommit-loss",
     )
     service.start()
     server: threading.Thread | None = None
@@ -4792,6 +5135,67 @@ def _root_main(arguments: _CoordinatorArguments) -> int:
         server = threading.Thread(target=service.serve_once, name="root-seat-service")
         server.start()
         frontend_status = frontend.wait(timeout=180)
+        if arguments.case == "frontend-postcommit-loss":
+            if frontend_status != -signal.SIGKILL:
+                raise CoordinatorError("root pinned frontend did not exit by SIGKILL")
+            request_id = service.postcommit_loss_request_id()
+            terminal_outcome, settled_authentication = (
+                _observe_postcommit_loss_settlement(direct_observer, request_id)
+            )
+            service.verify_native_postcommit_loss_evidence(
+                verifier=native_evidence,
+                terminal_outcome=terminal_outcome,
+                settled_authentication=settled_authentication,
+            )
+            route_cleanup = _close_dead_frontend_route(
+                config=config,
+                proof_runtime=proof_runtime,
+                runtime_lib=runtime_lib,
+                route_id=configuration.route_id,
+                selected_key=configuration.selected_key_fingerprint.encode("ascii"),
+            )
+            original_scope_cleanup = service.cleanup_postcommit_original_scope()
+            service.recapture_broker_owner()
+            service.require_service_healthy()
+            root_evidence = service.native_evidence()
+            root_evidence["dead_frontend_route_cleanup"] = {
+                "route_id": route_cleanup.route_id.hex(),
+                "selected_key_base64": base64.b64encode(
+                    route_cleanup.selected_key
+                ).decode("ascii"),
+                "remaining_lifetime_ns": route_cleanup.remaining_lifetime_ns,
+                "captured_monotonic_ns": route_cleanup.captured_monotonic_ns,
+            }
+            root_evidence["original_scope_cleanup"] = [
+                {
+                    "pid": cleanup.pid,
+                    "start_identity": cleanup.start_identity,
+                    "action": cleanup.action,
+                    "captured_monotonic_ns": cleanup.captured_monotonic_ns,
+                }
+                for cleanup in original_scope_cleanup
+            ]
+            report = (
+                json.dumps(
+                    {
+                        "case": arguments.case,
+                        "frontend": None,
+                        "native": {
+                            "authentication": _raw_native_record(
+                                settled_authentication
+                            ),
+                            "outcome": _raw_native_record(terminal_outcome),
+                            "root": root_evidence,
+                        },
+                        "version": 1,
+                    },
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ).encode("ascii")
+                + b"\n"
+            )
+            arguments.report.write_bytes(report)
+            return 0
         if arguments.case == "owner-precommit-loss":
             if frontend_status != _OWNER_PRECOMMIT_LOSS_EXIT:
                 raise CoordinatorError("owner-loss frontend did not exit by refusal")

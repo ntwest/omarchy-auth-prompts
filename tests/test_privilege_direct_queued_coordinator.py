@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import json
 import os
+import signal
 import socket
 import struct
 import subprocess
@@ -20,7 +21,7 @@ import time
 from dataclasses import dataclass, field, replace
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from privilege_enrollment import (
@@ -2186,6 +2187,23 @@ def test_original_scope_cleanup_refuses_before_precommit_settlement_verifies(
         os.close(pidfd)
 
 
+def test_postcommit_scope_cleanup_requires_verified_terminal_settlement(
+    tmp_path: Path,
+) -> None:
+    """A frontend fault alone never authorizes cleanup of the original S2."""
+    coordinator = _load_coordinator()
+    service = object.__new__(coordinator._RootSeatService)
+    service._frontend_postcommit_fault = object()
+    service._postcommit_loss_settlement_verified = False
+    service._leaf_identity = None
+    service._launcher_identity = None
+    service._broker_observer = object()
+    service._path = tmp_path / "root-seat.sock"
+
+    with pytest.raises(coordinator.CoordinatorError, match="settlement"):
+        service.cleanup_postcommit_original_scope()
+
+
 def test_root_public_runtime_creation_survives_a_restrictive_umask(
     tmp_path: Path,
 ) -> None:
@@ -2428,3 +2446,247 @@ def test_frontend_composes_existing_preparation_seam_before_target_commit() -> N
         "target-approve",
         "finish-after-target",
     ]
+
+
+@pytest.mark.parametrize(("arguments", "accepted"), [(("10",), True), (("9",), False)])
+def test_committed_child_requires_exact_sleep_ten_argv(
+    arguments: tuple[str, ...], accepted: bool
+) -> None:
+    """The post-commit witness accepts only the requested root sleep invocation."""
+    coordinator = _load_coordinator()
+    child = subprocess.Popen(("/usr/bin/sleep", *arguments))
+    pidfd = os.pidfd_open(child.pid)
+
+    @dataclass(frozen=True)
+    class _Process:
+        pid: int
+        pidfd: int
+        start_time: int
+        executable_device: int
+        executable_inode: int
+        executable_sha256: str = "a" * 64
+        real_uid: int = 0
+        effective_uid: int = 0
+
+    expected = Path("/usr/bin/sleep").stat()
+    identity = _Process(
+        pid=child.pid,
+        pidfd=pidfd,
+        start_time=coordinator._RootSeatService._process_start(child.pid),
+        executable_device=expected.st_dev,
+        executable_inode=expected.st_ino,
+    )
+    try:
+        if accepted:
+            coordinator._require_exact_sleep_child(identity)
+        else:
+            with pytest.raises(
+                coordinator.CoordinatorError, match="exact root sleep 10"
+            ):
+                coordinator._require_exact_sleep_child(identity)
+    finally:
+        child.terminate()
+        child.wait(timeout=5)
+        os.close(pidfd)
+
+
+def test_postcommit_leaf_invocation_uses_exact_inspected_sleep_ten(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The original S2 leaf requests the reviewed sleep command and argument only."""
+    coordinator = _load_coordinator()
+    inspected_commands: list[tuple[str, ...]] = []
+
+    class _Invocation:
+        values: dict[str, object]
+
+        def __init__(self, **values: object) -> None:
+            self.values = values
+
+    def inspect(command: tuple[str, ...], **_values: object) -> SimpleNamespace:
+        inspected_commands.append(command)
+        return SimpleNamespace(returncode=0, stdout=b"identity", stderr=b"")
+
+    def decode_executable_inspection(
+        _contents: bytes, *, expected_path: bytes
+    ) -> bytes:
+        assert expected_path == b"/usr/bin/sleep"
+        return b"identity"
+
+    monkeypatch.setitem(
+        sys.modules,
+        "privilege_invocation",
+        SimpleNamespace(decode_executable_inspection=decode_executable_inspection),
+    )
+    monkeypatch.setitem(
+        sys.modules, "privilege_protocol", SimpleNamespace(Invocation=_Invocation)
+    )
+    monkeypatch.setattr(coordinator.subprocess, "run", inspect)
+
+    invocation = coordinator._leaf_invocation("frontend-postcommit-loss")
+
+    assert inspected_commands == [
+        (os.fspath(coordinator._INVOCATION_INSPECTOR), "/usr/bin/sleep")
+    ]
+    assert invocation.values["argv"] == (b"/usr/bin/sleep", b"10")
+    assert invocation.values["executable_path"] == b"/usr/bin/sleep"
+
+
+@pytest.mark.parametrize("failure", ["missing", "wrong-uid", "dead"])
+def test_postcommit_fault_refuses_unpinned_or_invalid_child_before_killing_frontend(
+    tmp_path: Path, failure: str
+) -> None:
+    """Root cannot kill F until a live root-owned committed sleep child is pinned."""
+    coordinator = _load_coordinator()
+    frontend = subprocess.Popen(("/usr/bin/sleep", "10"))
+    child = subprocess.Popen(("/usr/bin/sleep", "10"))
+    frontend_pidfd = os.pidfd_open(frontend.pid)
+    child_pidfd = os.pidfd_open(child.pid)
+
+    @dataclass(frozen=True)
+    class _Process:
+        pid: int
+        pidfd: int
+        start_time: int
+        executable_device: int
+        executable_inode: int
+        executable_sha256: str = "a" * 64
+        real_uid: int = 0
+        effective_uid: int = 0
+
+    class _Observer:
+        def observe_process_identity(self, _pid: int) -> _Process:
+            return child_identity
+
+        def require_process_unchanged(self, _identity: _Process) -> None:
+            return None
+
+        def close_process_identity(self, _identity: _Process) -> None:
+            return None
+
+    expected = Path("/usr/bin/sleep").stat()
+    child_identity = _Process(
+        pid=child.pid,
+        pidfd=child_pidfd,
+        start_time=coordinator._RootSeatService._process_start(child.pid),
+        executable_device=expected.st_dev,
+        executable_inode=expected.st_ino,
+        real_uid=1_000 if failure == "wrong-uid" else 0,
+        effective_uid=1_000 if failure == "wrong-uid" else 0,
+    )
+    service = object.__new__(coordinator._RootSeatService)
+    service._frontend_pid = frontend.pid
+    service._frontend_start = coordinator._RootSeatService._process_start(frontend.pid)
+    service._frontend_pidfd = frontend_pidfd
+    service._broker_observer = _Observer()
+    if failure == "dead":
+        child.terminate()
+        child.wait(timeout=5)
+    committed_child = None if failure == "missing" else child_identity
+    observed_child = (
+        None
+        if committed_child is None
+        else type(
+            "CommittedChild",
+            (),
+            {"pid": committed_child.pid, "start_identity": committed_child.start_time},
+        )()
+    )
+    outcome = type("Outcome", (), {"committed_child": observed_child})()
+    try:
+        with pytest.raises(coordinator.CoordinatorError):
+            service._kill_pinned_frontend_after_commit(outcome)
+        assert frontend.poll() is None
+    finally:
+        if frontend.poll() is None:
+            frontend.terminate()
+            frontend.wait(timeout=5)
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=5)
+        os.close(frontend_pidfd)
+        os.close(child_pidfd)
+
+
+def test_postcommit_fault_kills_frontend_only_after_live_committed_child(
+    tmp_path: Path,
+) -> None:
+    """The accepted fault leaves the pinned sleep child live on both sides of F death."""
+    coordinator = _load_coordinator()
+    frontend = subprocess.Popen(("/usr/bin/sleep", "10"))
+    child = subprocess.Popen(("/usr/bin/sleep", "10"))
+    frontend_pidfd = os.pidfd_open(frontend.pid)
+    child_pidfd = os.pidfd_open(child.pid)
+
+    @dataclass(frozen=True)
+    class _Process:
+        pid: int
+        pidfd: int
+        start_time: int
+        executable_device: int
+        executable_inode: int
+        executable_sha256: str = "a" * 64
+        real_uid: int = 0
+        effective_uid: int = 0
+
+    expected = Path("/usr/bin/sleep").stat()
+    child_identity = _Process(
+        pid=child.pid,
+        pidfd=child_pidfd,
+        start_time=coordinator._RootSeatService._process_start(child.pid),
+        executable_device=expected.st_dev,
+        executable_inode=expected.st_ino,
+    )
+
+    class _Observer:
+        def observe_process_identity(self, _pid: int) -> _Process:
+            return child_identity
+
+        def require_process_unchanged(self, _identity: _Process) -> None:
+            return None
+
+        def close_process_identity(self, _identity: _Process) -> None:
+            return None
+
+    service = object.__new__(coordinator._RootSeatService)
+    service._frontend_pid = frontend.pid
+    service._frontend_start = coordinator._RootSeatService._process_start(frontend.pid)
+    service._frontend_pidfd = frontend_pidfd
+    service._broker_observer = _Observer()
+    observed_child = type(
+        "CommittedChild",
+        (),
+        {"pid": child_identity.pid, "start_identity": child_identity.start_time},
+    )()
+    outcome = type("Outcome", (), {"committed_child": observed_child})()
+    try:
+        fault = service._kill_pinned_frontend_after_commit(outcome)
+        frontend.wait(timeout=5)
+        assert frontend.returncode == -signal.SIGKILL
+        assert child.poll() is None
+        assert (
+            fault.child_live_before_fault_monotonic_ns
+            < fault.killed_monotonic_ns
+            < fault.child_live_after_fault_monotonic_ns
+        )
+        assert coordinator._frontend_postcommit_fault_report(fault) == {
+            "frontend_pid": frontend.pid,
+            "frontend_start_identity": service._frontend_start,
+            "committed_child_pid": child.pid,
+            "committed_child_start_identity": child_identity.start_time,
+            "committed_child_real_uid": 0,
+            "committed_child_effective_uid": 0,
+            "committed_child_executable_device": expected.st_dev,
+            "committed_child_executable_inode": expected.st_ino,
+            "committed_child_executable_sha256": "a" * 64,
+            "committed_child_argv": ["/usr/bin/sleep", "10"],
+            "child_live_before_fault_monotonic_ns": fault.child_live_before_fault_monotonic_ns,
+            "frontend_killed_monotonic_ns": fault.killed_monotonic_ns,
+            "child_live_after_fault_monotonic_ns": fault.child_live_after_fault_monotonic_ns,
+        }
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=5)
+        os.close(frontend_pidfd)
+        os.close(child_pidfd)
