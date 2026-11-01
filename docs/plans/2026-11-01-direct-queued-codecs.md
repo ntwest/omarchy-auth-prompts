@@ -112,8 +112,9 @@ PIRO\x01 followed by, in order:
 - target policy generation: nonzero big-endian u64;
 - invocation digest: 32 nonzero bytes.
 
-The embedded notice request/route/digest must equal the outer request/route/digest. It is a
-zero-descriptor family. The byte-for-byte native vector is in
+The embedded notice request and route must equal the outer request and route. The notice supplies
+the sole wire digest; validate it as 32 nonzero bytes rather than compare it to a nonexistent outer
+digest. PIRO carries no descriptors. The byte-for-byte native vector is in
 tests/native/privilege/interactive_command_wire_test.cpp:120-216.
 
 PIOS exact grammar
@@ -178,7 +179,8 @@ Focused test plan for this slice
 5. For every decoder: reject non-bytes, empty/truncated frame, wrong magic/version, trailing byte,
    packet over 65,536 bytes, invalid tag/error code, all-zero route/request/ticket/nonce/digest,
    generation zero, boot identity not exactly 32 bytes, and over-limit record/pin fields.
-6. PIRO-specific: reject outer/notice request, route, or digest mismatch.
+6. PIRO-specific: reject outer/notice request or route mismatch and a zero or wrong-length notice
+   digest. There is no separate outer digest.
 7. PIOS-specific: reject noncanonical POR, empty signature, empty or over-limit pin, and an outer
    pin different from the POR requester broker. Preserve no partially decoded result.
 8. PIPB-specific: reject a malformed/truncated six-field tuple, a noncanonical ChallengeV2/POR
