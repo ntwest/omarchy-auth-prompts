@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import re
+import select
 import signal
 import socket
 import stat
@@ -95,6 +96,7 @@ _PUBLIC_CONFIGURATION_NAME: Final = "frontend-public.json"
 _MAX_RPC_BYTES: Final = 65_536
 _MAX_FRONTEND_EVIDENCE_BYTES: Final = 65_536
 _PREPARED_OBSERVATION_SECONDS: Final = 5.0
+_STOPPED_PROCESS_OBSERVATION_SECONDS: Final = 5.0
 _ROUTE_LEASE_LIFETIME_NS: Final = 300_000_000_000
 _MAX_SCOPE_CONSOLE_DIAGNOSTIC_BYTES: Final = 8_192
 _FRONTEND_UID: Final = 1_000
@@ -169,6 +171,49 @@ class _NativeVerificationContext:
     boot_sha256: bytes
     profile_epoch: int
     policy_generation: int
+
+
+@dataclass(frozen=True, slots=True)
+class _StoppedProcessObservation:
+    """One bounded root observation that a pidfd-pinned process is stopped."""
+
+    pid: int
+    start_identity: int
+    state: Literal["T", "t"]
+    captured_monotonic_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class _FrontendPrecommitFault:
+    """Root-only facts around killing the exact frontend before native commit."""
+
+    polkit_before_approval: _StoppedProcessObservation
+    polkit_at_frontend_kill: _StoppedProcessObservation
+    frontend_pid: int
+    frontend_start_identity: int
+    original_leaf_pid: int
+    original_leaf_start_identity: int
+    killed_monotonic_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class _PinnedProcessCleanup:
+    """One root pidfd-only original-scope cleanup result."""
+
+    pid: int
+    start_identity: int
+    action: Literal["already-exited", "sigterm-exited"]
+    captured_monotonic_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class _DeadFrontendRouteCleanup:
+    """The exact UID-1000 RouteClient close reply root consumed from its child."""
+
+    route_id: bytes
+    selected_key: bytes
+    remaining_lifetime_ns: int
+    captured_monotonic_ns: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,6 +318,7 @@ class _ObservedNativeOutcome(_RawNativeRecord, Protocol):
     code: int
     boot_id: bytes
     owner: object | None
+    committed_child: object | None
 
 
 class _ObservedNativeAuthentication(_RawNativeRecord, Protocol):
@@ -371,6 +417,18 @@ class _NativeEvidenceRuntime(Protocol):
         """Raise if the consumed native records cannot support this result."""
         ...
 
+    def verify_precommit_loss_evidence(
+        self,
+        prepared_outcome: object,
+        cancelled_outcome: object,
+        prepared_authentication: object,
+        authenticating_authentication: object,
+        settled_authentication: object,
+        expected: object,
+    ) -> None:
+        """Raise if root observations cannot support a pre-commit cancellation."""
+        ...
+
 
 @runtime_checkable
 class _OutputFixtureRuntime(Protocol):
@@ -404,9 +462,14 @@ def _is_direct_queued_observer(module: ModuleType) -> TypeGuard[_DirectQueuedObs
 def _is_native_evidence_runtime(
     module: ModuleType,
 ) -> TypeGuard[_NativeEvidenceRuntime]:
-    """Check the two callable dynamic exports without accepting arbitrary module state."""
-    return callable(getattr(module, "ExpectedNativeEvidence", None)) and callable(
-        getattr(module, "verify_native_evidence", None)
+    """Check the exact callable verifier exports without accepting module state."""
+    return all(
+        callable(getattr(module, name, None))
+        for name in (
+            "ExpectedNativeEvidence",
+            "verify_native_evidence",
+            "verify_precommit_loss_evidence",
+        )
     )
 
 
@@ -451,6 +514,14 @@ class _LeafArguments:
     notification: Path
     nonce: str
     proof_runtime: Path
+    route: str
+
+
+@dataclass(frozen=True, slots=True)
+class _DeadFrontendRouteCleanupArguments:
+    """UID-1000-only native route cleanup after root observed frontend death."""
+
+    config: Path
     route: str
 
 
@@ -1274,6 +1345,7 @@ class _RootSeatService:
         broker_observer: _QueuedProofObserver,
         broker_evidence: _ObservedBroker,
         direct_observer: _DirectQueuedObserver,
+        frontend_precommit_loss: bool = False,
     ) -> None:
         self._assets = assets
         self._configuration = configuration
@@ -1290,12 +1362,15 @@ class _RootSeatService:
         )
         self._final_broker_snapshot: _BrokerOwnerSnapshot | None = None
         self._direct_observer = direct_observer
+        self._frontend_precommit_loss = frontend_precommit_loss
         self._pira: _RootPiraObservation | None = None
         self._prepared_outcome: _RawNativeRecord | None = None
         self._prepared_authentication: _RawNativeRecord | None = None
         self._authenticating: _RawNativeRecord | None = None
         self._authentication_error: BaseException | None = None
         self._authentication_thread: threading.Thread | None = None
+        self._frontend_precommit_fault: _FrontendPrecommitFault | None = None
+        self._precommit_loss_settlement_verified = False
         self._leaf_identity: _ObservedProcess | None = None
         self._launcher_identity: _ObservedProcess | None = None
         self._leaf_cgroup: int | None = None
@@ -1562,6 +1637,11 @@ class _RootSeatService:
             if self._prepared_authentication is not None
             else None,
             "authenticating": _raw_native_record(self._authenticating),
+            "frontend_precommit_fault": _frontend_precommit_fault_report(
+                self._frontend_precommit_fault
+            )
+            if self._frontend_precommit_fault is not None
+            else None,
         }
 
     def native_verification_context(self) -> _NativeVerificationContext:
@@ -1629,6 +1709,94 @@ class _RootSeatService:
                 "native terminal records do not prove this result"
             ) from error
 
+    def verify_native_precommit_loss_evidence(
+        self,
+        *,
+        verifier: _NativeEvidenceRuntime,
+        cancelled_outcome: _ObservedNativeOutcome,
+        settled_authentication: _ObservedNativeAuthentication,
+    ) -> None:
+        """Bind root-retained records to one native cancellation before target commit."""
+        self.native_evidence()
+        if (
+            self._pira is None
+            or self._prepared_outcome is None
+            or self._prepared_authentication is None
+            or self._authenticating is None
+            or self._leaf_identity is None
+            or self._leaf_cgroup is None
+            or self._frontend_precommit_fault is None
+        ):
+            raise CoordinatorError("root pre-commit loss evidence is incomplete")
+        boot_uuid, boot_sha256 = _current_boot_evidence()
+        profile_epoch = _current_profile_epoch()
+        if profile_epoch != self._assets.profile_generation:
+            raise CoordinatorError("root profile epoch changed from the frozen policy")
+        self._native_verification_context = _NativeVerificationContext(
+            boot_uuid=boot_uuid,
+            boot_sha256=boot_sha256,
+            profile_epoch=profile_epoch,
+            policy_generation=self._assets.profile_generation,
+        )
+        expected = verifier.ExpectedNativeEvidence(
+            request_id=self._pira.request_id,
+            route_id=self._pira.route_id,
+            scope_id=self._pira.scope_id,
+            caller_uid=_FRONTEND_UID,
+            caller_pid=self._leaf_identity.pid,
+            caller_start_identity=self._leaf_identity.start_time,
+            caller_cgroup=self._leaf_cgroup,
+            broker_pid=self._broker_evidence.identity.pid,
+            broker_start_identity=self._broker_evidence.identity.start_time,
+            requester_broker_pinned_key=self._configuration.requester_broker_pin.value,
+            current_boot_uuid=boot_uuid,
+            current_boot_sha256=boot_sha256,
+            profile_epoch=profile_epoch,
+            policy_generation=self._assets.profile_generation,
+            expected_exit_code=0,
+        )
+        try:
+            verifier.verify_precommit_loss_evidence(
+                self._prepared_outcome,
+                cancelled_outcome,
+                self._prepared_authentication,
+                self._authenticating,
+                settled_authentication,
+                expected,
+            )
+        except ValueError as error:
+            raise CoordinatorError(
+                "native records do not prove pre-commit frontend loss"
+            ) from error
+        self._precommit_loss_settlement_verified = True
+
+    def precommit_loss_request_id(self) -> bytes:
+        """Return the PIRA-bound request after the root fault worker has completed."""
+        self.native_evidence()
+        if self._pira is None or self._frontend_precommit_fault is None:
+            raise CoordinatorError("root pre-commit loss request is unavailable")
+        return self._pira.request_id
+
+    def cleanup_precommit_original_scope(
+        self,
+    ) -> tuple[_PinnedProcessCleanup, ...]:
+        """Stop only retained original leaf/launcher pidfds after verified settlement."""
+        if (
+            self._frontend_precommit_fault is None
+            or not self._precommit_loss_settlement_verified
+        ):
+            raise CoordinatorError(
+                "root pre-commit settlement is unavailable for cleanup"
+            )
+        identities = tuple(
+            identity
+            for identity in (self._leaf_identity, self._launcher_identity)
+            if identity is not None
+        )
+        if not identities:
+            raise CoordinatorError("root original scope identities are unavailable")
+        return _cleanup_pinned_original_processes(self._broker_observer, identities)
+
     def verify_frontend_binding(self, evidence: _FrontendEvidence) -> None:
         """Rebind F's final leaf and stream claims to root-pinned PIRA observations."""
         if self._pira is None or self._leaf_identity is None:
@@ -1665,6 +1833,15 @@ class _RootSeatService:
             raise CoordinatorError(
                 "root cannot pause the pinned polkit daemon"
             ) from error
+        try:
+            stopped_before_approval = _observe_stopped_pinned_process(
+                self._broker_observer, polkit, label="polkit daemon"
+            )
+        except BaseException as error:
+            cleanup = _resume_pinned_polkit(self._broker_observer, polkit, error)
+            if cleanup is None:
+                raise CoordinatorError("root polkit stop observation failed") from error
+            raise cleanup from None
 
         def capture() -> None:
             try:
@@ -1678,6 +1855,13 @@ class _RootSeatService:
                         observed = None
                     if observed is not None and observed.state.name == "AUTHENTICATING":
                         self._authenticating = observed
+                        if self._frontend_precommit_loss:
+                            self._frontend_precommit_fault = (
+                                self._kill_pinned_frontend_before_commit(
+                                    polkit=polkit,
+                                    stopped_before_approval=stopped_before_approval,
+                                )
+                            )
                         return
                     if time.monotonic() >= deadline:
                         raise CoordinatorError("root did not observe AUTHENTICATING")
@@ -1694,6 +1878,44 @@ class _RootSeatService:
         thread = threading.Thread(target=capture, name="root-authentication-observer")
         self._authentication_thread = thread
         _start_capture_thread(thread, self._broker_observer, polkit)
+
+    def _kill_pinned_frontend_before_commit(
+        self,
+        *,
+        polkit: _ObservedProcess,
+        stopped_before_approval: _StoppedProcessObservation,
+    ) -> _FrontendPrecommitFault:
+        """Kill only the root-pinned frontend after AUTHENTICATING and before SIGCONT."""
+        frontend_pid = self._frontend_pid
+        frontend_start = self._frontend_start
+        frontend_pidfd = self._frontend_pidfd
+        leaf = self._leaf_identity
+        if (
+            frontend_pid is None
+            or frontend_start is None
+            or frontend_pidfd is None
+            or leaf is None
+        ):
+            raise CoordinatorError("root pinned frontend fault target is unavailable")
+        if self._process_start(frontend_pid) != frontend_start:
+            raise CoordinatorError("root pinned frontend identity changed before fault")
+        self._broker_observer.require_process_unchanged(leaf)
+        stopped_at_frontend_kill = _observe_stopped_pinned_process(
+            self._broker_observer, polkit, label="polkit daemon"
+        )
+        try:
+            signal.pidfd_send_signal(frontend_pidfd, signal.SIGKILL)
+        except OSError as error:
+            raise CoordinatorError("root cannot kill the pinned frontend") from error
+        return _FrontendPrecommitFault(
+            polkit_before_approval=stopped_before_approval,
+            polkit_at_frontend_kill=stopped_at_frontend_kill,
+            frontend_pid=frontend_pid,
+            frontend_start_identity=frontend_start,
+            original_leaf_pid=leaf.pid,
+            original_leaf_start_identity=leaf.start_time,
+            killed_monotonic_ns=time.monotonic_ns(),
+        )
 
     def _serve_prepared_observation(
         self, connected: socket.socket, packet: bytes
@@ -2501,6 +2723,94 @@ def _process_has_socket(*, pid: int, inode: int) -> bool:
         ) from error
 
 
+def _observe_stopped_pinned_process(
+    observer: _QueuedProofObserver,
+    process: _ObservedProcess,
+    *,
+    label: str,
+) -> _StoppedProcessObservation:
+    """Require procfs to show the still-pinned process stopped within a short bound."""
+    deadline = time.monotonic() + _STOPPED_PROCESS_OBSERVATION_SECONDS
+    while True:
+        observer.require_process_unchanged(process)
+        try:
+            record = Path(f"/proc/{process.pid}/stat").read_text(encoding="ascii")
+            fields = record[record.rfind(")") + 2 :].split()
+            state = fields[0]
+            start_identity = int(fields[19])
+        except (OSError, ValueError, IndexError) as error:
+            raise CoordinatorError(
+                f"root cannot observe pinned {label} state"
+            ) from error
+        if start_identity != process.start_time:
+            raise CoordinatorError(f"root pinned {label} start identity changed")
+        if state in ("T", "t"):
+            observer.require_process_unchanged(process)
+            return _StoppedProcessObservation(
+                pid=process.pid,
+                start_identity=start_identity,
+                state=state,
+                captured_monotonic_ns=time.monotonic_ns(),
+            )
+        if time.monotonic() >= deadline:
+            raise CoordinatorError(f"root did not observe pinned {label} stopped")
+        time.sleep(0.02)
+
+
+def _pidfd_has_exited(pidfd: int) -> bool:
+    """Read retained pidfd readiness without looking up a reusable numeric PID."""
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)
+    return bool(poller.poll(0))
+
+
+def _cleanup_pinned_original_processes(
+    observer: _QueuedProofObserver,
+    identities: tuple[_ObservedProcess, ...],
+) -> tuple[_PinnedProcessCleanup, ...]:
+    """Terminate every distinct retained original-scope process through its pidfd."""
+    seen: set[tuple[int, int]] = set()
+    cleaned: list[_PinnedProcessCleanup] = []
+    for identity in identities:
+        key = (identity.pid, identity.start_time)
+        if key in seen:
+            continue
+        seen.add(key)
+        if _pidfd_has_exited(identity.pidfd):
+            cleaned.append(
+                _PinnedProcessCleanup(
+                    pid=identity.pid,
+                    start_identity=identity.start_time,
+                    action="already-exited",
+                    captured_monotonic_ns=time.monotonic_ns(),
+                )
+            )
+            continue
+        observer.require_process_unchanged(identity)
+        try:
+            signal.pidfd_send_signal(identity.pidfd, signal.SIGTERM)
+        except OSError as error:
+            raise CoordinatorError(
+                "root cannot terminate the pinned original scope"
+            ) from error
+        deadline = time.monotonic() + 5.0
+        while not _pidfd_has_exited(identity.pidfd):
+            if time.monotonic() >= deadline:
+                raise CoordinatorError(
+                    "pinned original scope did not exit after SIGTERM"
+                )
+            time.sleep(0.02)
+        cleaned.append(
+            _PinnedProcessCleanup(
+                pid=identity.pid,
+                start_identity=identity.start_time,
+                action="sigterm-exited",
+                captured_monotonic_ns=time.monotonic_ns(),
+            )
+        )
+    return tuple(cleaned)
+
+
 def _resume_pinned_polkit(
     observer: _QueuedProofObserver,
     polkit: _ObservedProcess,
@@ -2547,7 +2857,7 @@ def _leaf_invocation(case: ProofCase) -> object:
     from privilege_invocation import decode_executable_inspection
     from privilege_protocol import Invocation
 
-    command = b"/usr/bin/true" if case == "true" else b"/usr/bin/ls"
+    command = b"/usr/bin/ls" if case == "output" else b"/usr/bin/true"
     try:
         inspected = subprocess.run(
             (os.fspath(_INVOCATION_INSPECTOR), command.decode("ascii")),
@@ -2565,7 +2875,7 @@ def _leaf_invocation(case: ProofCase) -> object:
     identity = decode_executable_inspection(inspected.stdout, expected_path=command)
     return Invocation(
         argv=(command,)
-        if case == "true"
+        if case != "output"
         else (
             command,
             b"--",
@@ -2895,6 +3205,32 @@ def _terminal_before_leaf_output(
     return terminal, output
 
 
+def _observe_precommit_loss_settlement(
+    observer: _DirectQueuedObserver, request_id: bytes
+) -> tuple[_ObservedNativeOutcome, _ObservedNativeAuthentication]:
+    """Read actual durable CANCELLED and SETTLED records after the frontend dies."""
+    deadline = time.monotonic() + 15.0
+    while True:
+        try:
+            outcome = observer.observe_outcome(request_id)
+            authentication = observer.observe_authentication(request_id)
+        except FileNotFoundError:
+            outcome = None
+            authentication = None
+        if (
+            outcome is not None
+            and authentication is not None
+            and outcome.state.name == "CANCELLED"
+            and authentication.state.name == "SETTLED"
+        ):
+            return outcome, authentication
+        if time.monotonic() >= deadline:
+            raise CoordinatorError(
+                "root did not observe durable CANCELLED and SETTLED records"
+            )
+        time.sleep(0.02)
+
+
 def _frontend_launch_request(
     *,
     arguments: _FrontendArguments,
@@ -3103,6 +3439,44 @@ def _leaf_main(arguments: _LeafArguments) -> int:
     return 0
 
 
+def _close_dead_frontend_route_main(
+    arguments: _DeadFrontendRouteCleanupArguments,
+) -> int:
+    """Close the dead frontend's finite route through the production UID-1000 client."""
+    from privilege_route_client import RouteClient
+
+    if os.getuid() != _FRONTEND_UID or os.geteuid() != _FRONTEND_UID:
+        return _HOST_REFUSAL
+    configuration = _read_public_configuration(arguments.config)
+    try:
+        route_id = bytes.fromhex(arguments.route)
+        selected_key = configuration.selected_key_fingerprint.encode("ascii")
+    except (UnicodeEncodeError, ValueError) as error:
+        raise CoordinatorError(
+            "dead frontend route cleanup arguments are invalid"
+        ) from error
+    if route_id != configuration.route_id:
+        raise CoordinatorError("dead frontend route cleanup changed the frozen route")
+    closed = RouteClient(transport=LocalBrokerChannel()).close(route_id)
+    if (
+        closed.route_id != route_id
+        or closed.selected_key != selected_key
+        or closed.remaining_lifetime_ns != 0
+    ):
+        raise CoordinatorError("dead frontend route cleanup returned an invalid lease")
+    sys.stdout.write(
+        "route_id="
+        + closed.route_id.hex()
+        + "\nselected_key_base64="
+        + base64.b64encode(closed.selected_key).decode("ascii")
+        + "\nremaining_lifetime_ns="
+        + str(closed.remaining_lifetime_ns)
+        + "\n"
+    )
+    sys.stdout.flush()
+    return 0
+
+
 def _case(value: object) -> ProofCase:
     """Narrow one command-line proof case to the closed supported set."""
     if value == "true":
@@ -3136,7 +3510,12 @@ def _path_argument(namespace: argparse.Namespace, name: str) -> Path:
 
 def _arguments(
     argv: tuple[str, ...],
-) -> _CoordinatorArguments | _FrontendArguments | _LeafArguments:
+) -> (
+    _CoordinatorArguments
+    | _FrontendArguments
+    | _LeafArguments
+    | _DeadFrontendRouteCleanupArguments
+):
     parser = argparse.ArgumentParser(prog="direct-queued-coordinator")
     subcommands = parser.add_subparsers(dest="role", required=True)
     coordinator = subcommands.add_parser("coordinator")
@@ -3166,6 +3545,9 @@ def _arguments(
     leaf.add_argument("--nonce", required=True)
     leaf.add_argument("--proof-runtime", type=Path, required=True)
     leaf.add_argument("--route", required=True)
+    cleanup = subcommands.add_parser("close-dead-frontend-route")
+    cleanup.add_argument("--config", type=Path, required=True)
+    cleanup.add_argument("--route", required=True)
     namespace = parser.parse_args(argv)
     role = _text_argument(namespace, "role")
     if role == "coordinator":
@@ -3189,6 +3571,11 @@ def _arguments(
             notification=_path_argument(namespace, "notification"),
             nonce=_text_argument(namespace, "nonce"),
             proof_runtime=_path_argument(namespace, "proof_runtime"),
+            route=_text_argument(namespace, "route"),
+        )
+    if role == "close-dead-frontend-route":
+        return _DeadFrontendRouteCleanupArguments(
+            config=_path_argument(namespace, "config"),
             route=_text_argument(namespace, "route"),
         )
     raise CoordinatorError("direct queued role is invalid")
@@ -3534,6 +3921,33 @@ def _raw_native_record(record: _RawNativeRecord) -> dict[str, int | str]:
     }
 
 
+def _frontend_precommit_fault_report(
+    fault: _FrontendPrecommitFault,
+) -> dict[str, int | str]:
+    """Render root's bounded pidfd fault facts without representing a frontend result."""
+    return {
+        "polkit_before_approval_pid": fault.polkit_before_approval.pid,
+        "polkit_before_approval_start_identity": fault.polkit_before_approval.start_identity,
+        "polkit_before_approval_state": fault.polkit_before_approval.state,
+        "polkit_before_approval_captured_monotonic_ns": (
+            fault.polkit_before_approval.captured_monotonic_ns
+        ),
+        "polkit_at_frontend_kill_pid": fault.polkit_at_frontend_kill.pid,
+        "polkit_at_frontend_kill_start_identity": (
+            fault.polkit_at_frontend_kill.start_identity
+        ),
+        "polkit_at_frontend_kill_state": fault.polkit_at_frontend_kill.state,
+        "polkit_at_frontend_kill_captured_monotonic_ns": (
+            fault.polkit_at_frontend_kill.captured_monotonic_ns
+        ),
+        "frontend_pid": fault.frontend_pid,
+        "frontend_start_identity": fault.frontend_start_identity,
+        "original_leaf_pid": fault.original_leaf_pid,
+        "original_leaf_start_identity": fault.original_leaf_start_identity,
+        "frontend_killed_monotonic_ns": fault.killed_monotonic_ns,
+    }
+
+
 def _broker_owner_snapshot_report(snapshot: _BrokerOwnerSnapshot) -> dict[str, object]:
     """Serialize only the exact read-only Broker ownership facts root retained."""
     evidence = snapshot.evidence
@@ -3733,6 +4147,105 @@ def _stop_owned_frontend(frontend: subprocess.Popen[bytes]) -> None:
             raise CoordinatorError("root frontend could not be reaped") from error
 
 
+def _parse_dead_frontend_route_cleanup(
+    stdout: bytes,
+    *,
+    expected_route_id: bytes,
+    expected_selected_key: bytes,
+) -> _DeadFrontendRouteCleanup:
+    """Accept only root's bounded canonical UID-1000 RouteClient close reply."""
+    if len(stdout) > 1024:
+        raise CoordinatorError("dead frontend route cleanup status is oversized")
+    try:
+        lines = stdout.decode("ascii").splitlines()
+    except UnicodeDecodeError as error:
+        raise CoordinatorError(
+            "dead frontend route cleanup status is not ASCII"
+        ) from error
+    if len(lines) != 3:
+        raise CoordinatorError("dead frontend route cleanup status has invalid fields")
+    fields: dict[str, str] = {}
+    for line in lines:
+        key, separator, value = line.partition("=")
+        if separator != "=" or not key or key in fields:
+            raise CoordinatorError("dead frontend route cleanup status is malformed")
+        fields[key] = value
+    if set(fields) != {
+        "route_id",
+        "selected_key_base64",
+        "remaining_lifetime_ns",
+    }:
+        raise CoordinatorError("dead frontend route cleanup status changed shape")
+    try:
+        route_id = bytes.fromhex(fields["route_id"])
+        selected_key = base64.b64decode(fields["selected_key_base64"], validate=True)
+        remaining_lifetime_ns = int(fields["remaining_lifetime_ns"])
+    except ValueError as error:
+        raise CoordinatorError(
+            "dead frontend route cleanup status has invalid values"
+        ) from error
+    if (
+        route_id != expected_route_id
+        or selected_key != expected_selected_key
+        or remaining_lifetime_ns != 0
+    ):
+        raise CoordinatorError(
+            "dead frontend route cleanup status changed closed lease"
+        )
+    return _DeadFrontendRouteCleanup(
+        route_id=route_id,
+        selected_key=selected_key,
+        remaining_lifetime_ns=remaining_lifetime_ns,
+        captured_monotonic_ns=time.monotonic_ns(),
+    )
+
+
+def _close_dead_frontend_route(
+    *,
+    config: Path,
+    proof_runtime: Path,
+    runtime_lib: Path,
+    route_id: bytes,
+    selected_key: bytes,
+) -> _DeadFrontendRouteCleanup:
+    """Run the reviewed UID-1000 route close after root verified frontend loss."""
+    wheel_gid = grp.getgrnam("wheel").gr_gid
+    bootstrap = (
+        "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));"
+        "runpy.run_path(sys.argv.pop(1),run_name='__main__')"
+    )
+    completed = subprocess.run(
+        (
+            "/usr/bin/python3",
+            "-B",
+            "-I",
+            "-c",
+            bootstrap,
+            os.fspath(runtime_lib),
+            os.fspath(proof_runtime),
+            "close-dead-frontend-route",
+            "--config",
+            os.fspath(config),
+            "--route",
+            route_id.hex(),
+        ),
+        capture_output=True,
+        check=False,
+        user=_FRONTEND_UID,
+        group=_FRONTEND_GID,
+        extra_groups=(wheel_gid,),
+        env={"PATH": "/usr/bin:/bin"},
+        timeout=15,
+    )
+    if completed.returncode != 0 or completed.stderr:
+        raise CoordinatorError("UID-1000 dead frontend route cleanup failed")
+    return _parse_dead_frontend_route_cleanup(
+        completed.stdout,
+        expected_route_id=route_id,
+        expected_selected_key=selected_key,
+    )
+
+
 def _root_main(arguments: _CoordinatorArguments) -> int:
     """Run one guarded root/F/leaf composition and retain only structured evidence."""
     from privilege_enrollment import load_production_enrollment
@@ -3793,6 +4306,7 @@ def _root_main(arguments: _CoordinatorArguments) -> int:
         broker_observer=queued_observer,
         broker_evidence=broker_evidence,
         direct_observer=direct_observer,
+        frontend_precommit_loss=arguments.case == "frontend-precommit-loss",
     )
     service.start()
     server: threading.Thread | None = None
@@ -3836,7 +4350,68 @@ def _root_main(arguments: _CoordinatorArguments) -> int:
         service.pin_frontend(frontend.pid)
         server = threading.Thread(target=service.serve_once, name="root-seat-service")
         server.start()
-        if frontend.wait(timeout=180) != 0:
+        frontend_status = frontend.wait(timeout=180)
+        if arguments.case == "frontend-precommit-loss":
+            if frontend_status != -signal.SIGKILL:
+                raise CoordinatorError("root pinned frontend did not exit by SIGKILL")
+            service.require_service_healthy()
+            request_id = service.precommit_loss_request_id()
+            native_outcome, native_authentication = _observe_precommit_loss_settlement(
+                direct_observer, request_id
+            )
+            service.verify_native_precommit_loss_evidence(
+                verifier=native_evidence,
+                cancelled_outcome=native_outcome,
+                settled_authentication=native_authentication,
+            )
+            route_cleanup = _close_dead_frontend_route(
+                config=config,
+                proof_runtime=proof_runtime,
+                runtime_lib=runtime_lib,
+                route_id=configuration.route_id,
+                selected_key=configuration.selected_key_fingerprint.encode("ascii"),
+            )
+            original_scope_cleanup = service.cleanup_precommit_original_scope()
+            service.recapture_broker_owner()
+            service.require_service_healthy()
+            root_evidence = service.native_evidence()
+            root_evidence["dead_frontend_route_cleanup"] = {
+                "route_id": route_cleanup.route_id.hex(),
+                "selected_key_base64": base64.b64encode(
+                    route_cleanup.selected_key
+                ).decode("ascii"),
+                "remaining_lifetime_ns": route_cleanup.remaining_lifetime_ns,
+                "captured_monotonic_ns": route_cleanup.captured_monotonic_ns,
+            }
+            root_evidence["original_scope_cleanup"] = [
+                {
+                    "pid": cleanup.pid,
+                    "start_identity": cleanup.start_identity,
+                    "action": cleanup.action,
+                    "captured_monotonic_ns": cleanup.captured_monotonic_ns,
+                }
+                for cleanup in original_scope_cleanup
+            ]
+            report = (
+                json.dumps(
+                    {
+                        "case": arguments.case,
+                        "frontend": None,
+                        "native": {
+                            "authentication": _raw_native_record(native_authentication),
+                            "outcome": _raw_native_record(native_outcome),
+                            "root": root_evidence,
+                        },
+                        "version": 1,
+                    },
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ).encode("ascii")
+                + b"\n"
+            )
+            arguments.report.write_bytes(report)
+            return 0
+        if frontend_status != 0:
             raise CoordinatorError("UID-1000 frontend did not complete the proof")
         service.require_service_healthy()
         final_output_fixture = None
@@ -3927,7 +4502,9 @@ def main(argv: tuple[str, ...]) -> int:
         return _root_main(arguments)
     if isinstance(arguments, _FrontendArguments):
         return _frontend_main(arguments)
-    return _leaf_main(arguments)
+    if isinstance(arguments, _LeafArguments):
+        return _leaf_main(arguments)
+    return _close_dead_frontend_route_main(arguments)
 
 
 if __name__ == "__main__":

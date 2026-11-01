@@ -1522,6 +1522,293 @@ def test_pinned_polkit_cleanup_resumes_by_pidfd_before_identity_check_or_close(
     assert any("identity drift" in note for note in primary.__notes__)
 
 
+def test_stopped_pidfd_observation_requires_an_actual_stopped_owned_process() -> None:
+    """The fault barrier observes T/t after SIGSTOP instead of trusting signal enqueueing."""
+    coordinator = _load_coordinator()
+    child = subprocess.Popen(("/usr/bin/sleep", "10"))
+    pidfd = os.pidfd_open(child.pid)
+    events: list[str] = []
+
+    @dataclass(frozen=True)
+    class _Process:
+        pid: int
+        pidfd: int
+        start_time: int
+
+    class _Observer:
+        def require_process_unchanged(self, process: _Process) -> None:
+            assert process.pid == child.pid
+            events.append("identity")
+
+    try:
+        process = _Process(
+            pid=child.pid,
+            pidfd=pidfd,
+            start_time=coordinator._RootSeatService._process_start(child.pid),
+        )
+        coordinator.signal.pidfd_send_signal(pidfd, coordinator.signal.SIGSTOP)
+
+        observed = coordinator._observe_stopped_pinned_process(
+            _Observer(), process, label="test child"
+        )
+
+        assert observed.pid == child.pid
+        assert observed.start_identity == process.start_time
+        assert observed.state in ("T", "t")
+        assert observed.captured_monotonic_ns > 0
+        assert events
+    finally:
+        coordinator.signal.pidfd_send_signal(pidfd, coordinator.signal.SIGCONT)
+        child.terminate()
+        child.wait(timeout=5)
+        os.close(pidfd)
+
+
+def test_authentication_capture_kills_only_the_pinned_frontend_while_polkit_is_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """AUTHENTICATING triggers the negative fault before the pinned daemon resumes."""
+    coordinator = _load_coordinator()
+    frontend = subprocess.Popen(("/usr/bin/sleep", "10"))
+    polkit = subprocess.Popen(("/usr/bin/sleep", "10"))
+    leaf = subprocess.Popen(("/usr/bin/sleep", "10"))
+    frontend_pidfd = os.pidfd_open(frontend.pid)
+    polkit_pidfd = os.pidfd_open(polkit.pid)
+    leaf_pidfd = os.pidfd_open(leaf.pid)
+    events: list[int] = []
+
+    @dataclass(frozen=True)
+    class _Process:
+        pid: int
+        pidfd: int
+        start_time: int
+        executable_device: int = 1
+        executable_inode: int = 2
+        executable_sha256: str = "a" * 64
+        real_uid: int = 1_000
+        effective_uid: int = 1_000
+
+    @dataclass(frozen=True)
+    class _Authentication:
+        state: object
+
+    class _Observer:
+        def observe_process_identity(self, pid: int) -> _Process:
+            assert pid == polkit.pid
+            return pinned_polkit
+
+        def require_process_unchanged(self, process: _Process) -> None:
+            assert process.pid in (polkit.pid, leaf.pid)
+
+        def close_process_identity(self, _process: _Process) -> None:
+            return None
+
+    class _DirectObserver:
+        def observe_authentication(self, _request_id: bytes) -> _Authentication:
+            return _Authentication(
+                state=type("State", (), {"name": "AUTHENTICATING"})()
+            )
+
+    pinned_polkit = _Process(
+        pid=polkit.pid,
+        pidfd=polkit_pidfd,
+        start_time=coordinator._RootSeatService._process_start(polkit.pid),
+    )
+    pinned_leaf = _Process(
+        pid=leaf.pid,
+        pidfd=leaf_pidfd,
+        start_time=coordinator._RootSeatService._process_start(leaf.pid),
+    )
+    service = coordinator._RootSeatService(
+        assets=object(),
+        configuration=object(),
+        runtime=tmp_path,
+        broker_observer=_Observer(),
+        broker_evidence=object(),
+        direct_observer=_DirectObserver(),
+        frontend_precommit_loss=True,
+    )
+    service._frontend_pid = frontend.pid
+    service._frontend_start = coordinator._RootSeatService._process_start(frontend.pid)
+    service._frontend_pidfd = frontend_pidfd
+    service._leaf_identity = pinned_leaf
+    original_signal = coordinator.signal.pidfd_send_signal
+
+    def record_signal(pidfd: int, signal_number: int) -> None:
+        events.append(signal_number)
+        original_signal(pidfd, signal_number)
+
+    def polkit_main_pid(_name: str) -> int:
+        return polkit.pid
+
+    monkeypatch.setattr(coordinator, "_systemd_main_pid", polkit_main_pid)
+    monkeypatch.setattr(coordinator.signal, "pidfd_send_signal", record_signal)
+    try:
+        service._arm_authentication_capture(bytes(range(1, 17)))
+        thread = service._authentication_thread
+        assert thread is not None
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert frontend.wait(timeout=5) == -coordinator.signal.SIGKILL
+        assert leaf.poll() is None
+        assert service._frontend_precommit_fault is not None
+        assert service._frontend_precommit_fault.polkit_before_approval.state in (
+            "T",
+            "t",
+        )
+        assert events == [
+            coordinator.signal.SIGSTOP,
+            coordinator.signal.SIGKILL,
+            coordinator.signal.SIGCONT,
+        ]
+    finally:
+        for child, pidfd in (
+            (frontend, frontend_pidfd),
+            (polkit, polkit_pidfd),
+            (leaf, leaf_pidfd),
+        ):
+            if child.poll() is None:
+                coordinator.signal.pidfd_send_signal(pidfd, coordinator.signal.SIGCONT)
+                child.terminate()
+                child.wait(timeout=5)
+        service._frontend_pidfd = None
+        os.close(frontend_pidfd)
+        os.close(polkit_pidfd)
+        os.close(leaf_pidfd)
+
+
+def test_dead_frontend_route_cleanup_requires_the_exact_closed_lease_reply() -> None:
+    """Root rejects a child status that changes route, selected key, or zero TTL."""
+    coordinator = _load_coordinator()
+    route_id = bytes(range(1, 17))
+    selected_key = b"SHA256:fixed-selected-key"
+    status = (
+        b"route_id=0102030405060708090a0b0c0d0e0f10\n"
+        b"selected_key_base64=U0hBMjU2OmZpeGVkLXNlbGVjdGVkLWtleQ==\n"
+        b"remaining_lifetime_ns=0\n"
+    )
+
+    observed = coordinator._parse_dead_frontend_route_cleanup(
+        status,
+        expected_route_id=route_id,
+        expected_selected_key=selected_key,
+    )
+
+    assert observed.route_id == route_id
+    assert observed.selected_key == selected_key
+    assert observed.remaining_lifetime_ns == 0
+    with pytest.raises(coordinator.CoordinatorError, match="closed lease"):
+        coordinator._parse_dead_frontend_route_cleanup(
+            status.replace(b"remaining_lifetime_ns=0", b"remaining_lifetime_ns=1"),
+            expected_route_id=route_id,
+            expected_selected_key=selected_key,
+        )
+
+
+def test_original_scope_cleanup_uses_one_retained_pidfd_for_duplicate_identity() -> (
+    None
+):
+    """Post-settlement cleanup targets one exact child even when leaf and launcher coincide."""
+    coordinator = _load_coordinator()
+    child = subprocess.Popen(("/usr/bin/sleep", "10"))
+    pidfd = os.pidfd_open(child.pid)
+    calls: list[int] = []
+
+    @dataclass(frozen=True)
+    class _Process:
+        pid: int
+        pidfd: int
+        start_time: int
+
+    class _Observer:
+        def require_process_unchanged(self, process: _Process) -> None:
+            calls.append(process.pid)
+
+    try:
+        identity = _Process(
+            pid=child.pid,
+            pidfd=pidfd,
+            start_time=coordinator._RootSeatService._process_start(child.pid),
+        )
+
+        cleaned = coordinator._cleanup_pinned_original_processes(
+            _Observer(), (identity, identity)
+        )
+
+        assert child.wait(timeout=5) == -coordinator.signal.SIGTERM
+        assert calls == [child.pid]
+        assert [entry.action for entry in cleaned] == ["sigterm-exited"]
+        assert cleaned[0].pid == child.pid
+        assert cleaned[0].start_identity == identity.start_time
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=5)
+        os.close(pidfd)
+
+
+def test_original_scope_cleanup_refuses_before_precommit_settlement_verifies(
+    tmp_path: Path,
+) -> None:
+    """A frontend fault alone cannot authorize stopping retained original-scope children."""
+    coordinator = _load_coordinator()
+    child = subprocess.Popen(("/usr/bin/sleep", "10"))
+    pidfd = os.pidfd_open(child.pid)
+
+    @dataclass(frozen=True)
+    class _Process:
+        pid: int
+        pidfd: int
+        start_time: int
+
+    class _Observer:
+        def close_process_identity(self, _process: _Process) -> None:
+            return None
+
+    try:
+        identity = _Process(
+            pid=child.pid,
+            pidfd=pidfd,
+            start_time=coordinator._RootSeatService._process_start(child.pid),
+        )
+        stopped = coordinator._StoppedProcessObservation(
+            pid=17,
+            start_identity=18,
+            state="T",
+            captured_monotonic_ns=19,
+        )
+        service = coordinator._RootSeatService(
+            assets=object(),
+            configuration=object(),
+            runtime=tmp_path,
+            broker_observer=_Observer(),
+            broker_evidence=object(),
+            direct_observer=object(),
+            frontend_precommit_loss=True,
+        )
+        service._leaf_identity = identity
+        service._frontend_precommit_fault = coordinator._FrontendPrecommitFault(
+            polkit_before_approval=stopped,
+            polkit_at_frontend_kill=stopped,
+            frontend_pid=20,
+            frontend_start_identity=21,
+            original_leaf_pid=identity.pid,
+            original_leaf_start_identity=identity.start_time,
+            killed_monotonic_ns=22,
+        )
+
+        with pytest.raises(coordinator.CoordinatorError, match="settlement"):
+            service.cleanup_precommit_original_scope()
+
+        assert child.poll() is None
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=5)
+        os.close(pidfd)
+
+
 def test_root_public_runtime_creation_survives_a_restrictive_umask(
     tmp_path: Path,
 ) -> None:
