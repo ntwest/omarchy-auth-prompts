@@ -51,6 +51,14 @@ class _NativeOwner(Protocol):
     def original_caller_start_identity(self) -> int: ...
 
 
+class _NativeCommittedChild(Protocol):
+    @property
+    def pid(self) -> int: ...
+
+    @property
+    def start_identity(self) -> int: ...
+
+
 class _ObservedOutcome(Protocol):
     @property
     def raw_bytes(self) -> bytes: ...
@@ -77,7 +85,7 @@ class _ObservedOutcome(Protocol):
     def owner(self) -> _NativeOwner | None: ...
 
     @property
-    def committed_child(self) -> object | None: ...
+    def committed_child(self) -> _NativeCommittedChild | None: ...
 
 
 class _ObservedAuthentication(Protocol):
@@ -318,6 +326,33 @@ def _verify_precommit_outcome(
         _refuse(f"{label} unexpectedly has a committed child")
 
 
+def _verify_postcommit_outcome(
+    outcome: _ObservedOutcome,
+    expected: ExpectedNativeEvidence,
+    *,
+    state_name: str,
+    state_value: int,
+    label: str,
+    has_committed_child: bool,
+) -> None:
+    _verify_outcome_binding(outcome, expected, label=label)
+    if not _is_exact_state(outcome.state, name=state_name, value=state_value):
+        _refuse(f"{label} state is not {state_name.lower()}")
+    if outcome.code != 0:
+        _refuse(f"{label} code is not zero")
+    child = outcome.committed_child
+    if not has_committed_child:
+        if child is not None:
+            _refuse(f"{label} unexpectedly has a committed child")
+        return
+    if child is None:
+        _refuse(f"{label} has no committed child")
+    _require_positive(child.pid, field=f"{label} committed child PID")
+    _require_positive(
+        child.start_identity, field=f"{label} committed child start identity"
+    )
+
+
 def verify_native_evidence(
     outcome: _ObservedOutcome,
     prepared_authentication: _ObservedAuthentication,
@@ -418,3 +453,76 @@ def verify_precommit_loss_evidence(
         < authenticating_authentication.captured_monotonic_ns
     ):
         _refuse("cancelled outcome was observed before authenticating authentication")
+
+
+def verify_postcommit_loss_evidence(
+    prepared_outcome: _ObservedOutcome,
+    committed_outcome: _ObservedOutcome,
+    terminal_outcome: _ObservedOutcome,
+    prepared_authentication: _ObservedAuthentication,
+    authenticating_authentication: _ObservedAuthentication,
+    settled_authentication: _ObservedAuthentication,
+    expected: ExpectedNativeEvidence,
+    *,
+    fault_monotonic_ns: int,
+) -> None:
+    """Refuse unless post-commit frontend loss preserves one live root job."""
+    _validate_expected_evidence(expected)
+    if expected.expected_exit_code != 0:
+        _refuse("post-commit loss expected code must be zero")
+    _require_positive(fault_monotonic_ns, field="frontend fault time")
+    _verify_postcommit_outcome(
+        prepared_outcome,
+        expected,
+        state_name="PREPARED",
+        state_value=1,
+        label="prepared outcome",
+        has_committed_child=False,
+    )
+    _verify_postcommit_outcome(
+        committed_outcome,
+        expected,
+        state_name="COMMITTED",
+        state_value=3,
+        label="committed outcome",
+        has_committed_child=True,
+    )
+    _verify_postcommit_outcome(
+        terminal_outcome,
+        expected,
+        state_name="EXITED",
+        state_value=4,
+        label="terminal outcome",
+        has_committed_child=False,
+    )
+    _verify_authentication(
+        prepared_authentication,
+        expected,
+        state_name="PREPARED",
+        label="prepared authentication",
+    )
+    _verify_authentication(
+        authenticating_authentication,
+        expected,
+        state_name="AUTHENTICATING",
+        label="authenticating authentication",
+    )
+    _verify_authentication(
+        settled_authentication,
+        expected,
+        state_name="SETTLED",
+        label="settled authentication",
+    )
+    if (
+        prepared_outcome.captured_monotonic_ns
+        > prepared_authentication.captured_monotonic_ns
+        or prepared_authentication.captured_monotonic_ns
+        > authenticating_authentication.captured_monotonic_ns
+        or authenticating_authentication.captured_monotonic_ns
+        > committed_outcome.captured_monotonic_ns
+        or committed_outcome.captured_monotonic_ns >= fault_monotonic_ns
+        or fault_monotonic_ns >= terminal_outcome.captured_monotonic_ns
+        or terminal_outcome.captured_monotonic_ns
+        > settled_authentication.captured_monotonic_ns
+    ):
+        _refuse("post-commit loss observations are not chronologically ordered")

@@ -59,6 +59,12 @@ class _Owner:
 
 
 @dataclass(frozen=True)
+class _CommittedChild:
+    pid: int
+    start_identity: int
+
+
+@dataclass(frozen=True)
 class _Outcome:
     raw_bytes: bytes
     raw_sha256: str
@@ -72,7 +78,7 @@ class _Outcome:
     recorded_wall_ns: int
     expiry_wall_ns: int
     owner: _Owner | None
-    committed_child: object | None = None
+    committed_child: _CommittedChild | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +150,19 @@ class _Validator(Protocol):
         expected: _ExpectedNativeEvidence,
     ) -> None: ...
 
+    def verify_postcommit_loss_evidence(
+        self,
+        prepared_outcome: _Outcome,
+        committed_outcome: _Outcome,
+        terminal_outcome: _Outcome,
+        prepared_authentication: _Authentication,
+        authenticating_authentication: _Authentication,
+        settled_authentication: _Authentication,
+        expected: _ExpectedNativeEvidence,
+        *,
+        fault_monotonic_ns: int,
+    ) -> None: ...
+
 
 def _is_validator(module: ModuleType) -> TypeGuard[_Validator]:
     return all(
@@ -153,6 +172,7 @@ def _is_validator(module: ModuleType) -> TypeGuard[_Validator]:
             "NativeEvidenceError",
             "verify_native_evidence",
             "verify_precommit_loss_evidence",
+            "verify_postcommit_loss_evidence",
         )
     )
 
@@ -234,6 +254,28 @@ def _cancelled_outcome(*, code: int = 0, captured_monotonic_ns: int = 130) -> _O
         raw_bytes=raw_bytes,
         raw_sha256=raw_sha256,
         state=_OutcomeState.CANCELLED,
+    )
+
+
+def _committed_outcome(
+    *,
+    code: int = 0,
+    captured_monotonic_ns: int = 130,
+    committed_child: _CommittedChild | None = None,
+) -> _Outcome:
+    raw_bytes, raw_sha256, captured = _observed(
+        b"committed outcome observation is not native authority", captured_monotonic_ns
+    )
+    return replace(
+        _outcome(code=code, captured_monotonic_ns=captured),
+        raw_bytes=raw_bytes,
+        raw_sha256=raw_sha256,
+        state=_OutcomeState.COMMITTED,
+        committed_child=(
+            _CommittedChild(pid=9876, start_identity=654_321)
+            if committed_child is None
+            else committed_child
+        ),
     )
 
 
@@ -326,6 +368,41 @@ def _verify_precommit_loss(
     )
 
 
+def _verify_postcommit_loss(
+    validator: _Validator,
+    *,
+    prepared_outcome: _Outcome | None = None,
+    committed_outcome: _Outcome | None = None,
+    terminal_outcome: _Outcome | None = None,
+    prepared_authentication: _Authentication | None = None,
+    authenticating_authentication: _Authentication | None = None,
+    settled_authentication: _Authentication | None = None,
+    fault_monotonic_ns: int = 135,
+) -> None:
+    validator.verify_postcommit_loss_evidence(
+        _prepared_outcome() if prepared_outcome is None else prepared_outcome,
+        _committed_outcome() if committed_outcome is None else committed_outcome,
+        _outcome() if terminal_outcome is None else terminal_outcome,
+        (
+            _authentication(_AuthenticationState.PREPARED, 100)
+            if prepared_authentication is None
+            else prepared_authentication
+        ),
+        (
+            _authentication(_AuthenticationState.AUTHENTICATING, 110)
+            if authenticating_authentication is None
+            else authenticating_authentication
+        ),
+        (
+            _authentication(_AuthenticationState.SETTLED, 150)
+            if settled_authentication is None
+            else settled_authentication
+        ),
+        _expected(validator),
+        fault_monotonic_ns=fault_monotonic_ns,
+    )
+
+
 @pytest.mark.parametrize("code", [0, 2])
 def test_verify_native_evidence_accepts_terminal_zero_or_two(
     validator: _Validator, code: int
@@ -339,6 +416,216 @@ def test_verify_precommit_loss_evidence_accepts_exact_cancelled_lifecycle(
 ) -> None:
     """A root-observed cancellation can prove NotStarted without execution evidence."""
     _verify_precommit_loss(validator)
+
+
+def test_verify_postcommit_loss_evidence_accepts_exact_committed_lifecycle(
+    validator: _Validator,
+) -> None:
+    """A live committed root child may finish after the frontend has died."""
+    _verify_postcommit_loss(validator)
+
+
+@pytest.mark.parametrize(
+    ("record", "state"),
+    [
+        ("prepared", _OutcomeState.CANCELLED),
+        ("committed", _OutcomeState.UNKNOWN),
+        ("committed", _OutcomeState.EXITED),
+        ("terminal", _OutcomeState.COMMITTED),
+        ("terminal", _OutcomeState.UNKNOWN),
+        ("terminal", _OutcomeState.SIGNALED),
+    ],
+)
+def test_verify_postcommit_loss_evidence_rejects_regression_or_nonterminal_state(
+    validator: _Validator, record: str, state: _OutcomeState
+) -> None:
+    """The retained OAPR lifecycle cannot regress, conflict, or stay unknown."""
+    prepared_outcome = (
+        replace(_prepared_outcome(), state=state) if record == "prepared" else None
+    )
+    committed_outcome = (
+        replace(_committed_outcome(), state=state) if record == "committed" else None
+    )
+    terminal_outcome = (
+        replace(_outcome(), state=state) if record == "terminal" else None
+    )
+
+    with pytest.raises(validator.NativeEvidenceError):
+        _verify_postcommit_loss(
+            validator,
+            prepared_outcome=prepared_outcome,
+            committed_outcome=committed_outcome,
+            terminal_outcome=terminal_outcome,
+        )
+
+
+@pytest.mark.parametrize(
+    ("record", "outcome"),
+    [
+        ("prepared", replace(_prepared_outcome(), code=1)),
+        ("committed", replace(_committed_outcome(), code=1)),
+        ("terminal", _outcome(code=2)),
+    ],
+)
+def test_verify_postcommit_loss_evidence_rejects_wrong_state_code(
+    validator: _Validator, record: str, outcome: _Outcome
+) -> None:
+    """This proof fixes every OAPR code, including a successful terminal exit."""
+    with pytest.raises(validator.NativeEvidenceError):
+        _verify_postcommit_loss(
+            validator,
+            prepared_outcome=outcome if record == "prepared" else None,
+            committed_outcome=outcome if record == "committed" else None,
+            terminal_outcome=outcome if record == "terminal" else None,
+        )
+
+
+@pytest.mark.parametrize(
+    ("committed_child", "terminal_child"),
+    [
+        (None, None),
+        (_CommittedChild(pid=0, start_identity=654_321), None),
+        (_CommittedChild(pid=9876, start_identity=0), None),
+        (
+            _CommittedChild(pid=9876, start_identity=654_321),
+            _CommittedChild(pid=7, start_identity=8),
+        ),
+    ],
+)
+def test_verify_postcommit_loss_evidence_rejects_missing_or_conflicting_child(
+    validator: _Validator,
+    committed_child: _CommittedChild | None,
+    terminal_child: _CommittedChild | None,
+) -> None:
+    """Only the committed record may carry a positive root-child identity."""
+    committed = _committed_outcome()
+    if committed_child is None:
+        committed = replace(committed, committed_child=None)
+    else:
+        committed = replace(committed, committed_child=committed_child)
+    terminal = _outcome()
+    if terminal_child is not None:
+        terminal = replace(terminal, committed_child=terminal_child)
+
+    with pytest.raises(validator.NativeEvidenceError):
+        _verify_postcommit_loss(
+            validator, committed_outcome=committed, terminal_outcome=terminal
+        )
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        "prepared",
+        "committed",
+        "terminal",
+        "prepared_authentication",
+        "authenticating_authentication",
+        "settled_authentication",
+    ],
+)
+def test_verify_postcommit_loss_evidence_rejects_tampered_raw_hash(
+    validator: _Validator, record: str
+) -> None:
+    """Every lifecycle record must retain its exact raw-byte digest."""
+    with pytest.raises(validator.NativeEvidenceError):
+        _verify_postcommit_loss(
+            validator,
+            prepared_outcome=(
+                replace(_prepared_outcome(), raw_sha256="0" * 64)
+                if record == "prepared"
+                else None
+            ),
+            committed_outcome=(
+                replace(_committed_outcome(), raw_sha256="0" * 64)
+                if record == "committed"
+                else None
+            ),
+            terminal_outcome=(
+                replace(_outcome(), raw_sha256="0" * 64)
+                if record == "terminal"
+                else None
+            ),
+            prepared_authentication=(
+                replace(
+                    _authentication(_AuthenticationState.PREPARED, 100),
+                    raw_sha256="0" * 64,
+                )
+                if record == "prepared_authentication"
+                else None
+            ),
+            authenticating_authentication=(
+                replace(
+                    _authentication(_AuthenticationState.AUTHENTICATING, 110),
+                    raw_sha256="0" * 64,
+                )
+                if record == "authenticating_authentication"
+                else None
+            ),
+            settled_authentication=(
+                replace(
+                    _authentication(_AuthenticationState.SETTLED, 150),
+                    raw_sha256="0" * 64,
+                )
+                if record == "settled_authentication"
+                else None
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    (
+        "prepared_capture",
+        "committed_capture",
+        "terminal_capture",
+        "prepared_auth_capture",
+        "authenticating_capture",
+        "settled_capture",
+    ),
+    [
+        (101, 130, 140, 100, 110, 150),
+        (90, 109, 140, 100, 110, 150),
+        (90, 130, 129, 100, 110, 150),
+        (90, 130, 140, 100, 120, 110),
+    ],
+)
+def test_verify_postcommit_loss_evidence_rejects_impossible_capture_order(
+    validator: _Validator,
+    prepared_capture: int,
+    committed_capture: int,
+    terminal_capture: int,
+    prepared_auth_capture: int,
+    authenticating_capture: int,
+    settled_capture: int,
+) -> None:
+    """The retained lifecycle must progress from preparation through settlement."""
+    with pytest.raises(validator.NativeEvidenceError):
+        _verify_postcommit_loss(
+            validator,
+            prepared_outcome=_prepared_outcome(captured_monotonic_ns=prepared_capture),
+            committed_outcome=_committed_outcome(
+                captured_monotonic_ns=committed_capture
+            ),
+            terminal_outcome=_outcome(captured_monotonic_ns=terminal_capture),
+            prepared_authentication=_authentication(
+                _AuthenticationState.PREPARED, prepared_auth_capture
+            ),
+            authenticating_authentication=_authentication(
+                _AuthenticationState.AUTHENTICATING, authenticating_capture
+            ),
+            settled_authentication=_authentication(
+                _AuthenticationState.SETTLED, settled_capture
+            ),
+        )
+
+
+@pytest.mark.parametrize("fault_monotonic_ns", [0, 130, 140, 141])
+def test_verify_postcommit_loss_evidence_requires_fault_between_commit_and_exit(
+    validator: _Validator, fault_monotonic_ns: int
+) -> None:
+    """The frontend fault must be after the retained live child and before exit."""
+    with pytest.raises(validator.NativeEvidenceError):
+        _verify_postcommit_loss(validator, fault_monotonic_ns=fault_monotonic_ns)
 
 
 @pytest.mark.parametrize(
