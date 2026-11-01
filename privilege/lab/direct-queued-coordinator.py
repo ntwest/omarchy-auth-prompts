@@ -102,6 +102,7 @@ _MAX_SCOPE_CONSOLE_DIAGNOSTIC_BYTES: Final = 8_192
 _FRONTEND_UID: Final = 1_000
 _FRONTEND_GID: Final = 1_000
 _HOST_REFUSAL = 69
+_OWNER_PRECOMMIT_LOSS_EXIT = 70
 _ROOT_PHASE_MAGIC: Final = b"DQOB\x01"
 _ROOT_PHASE_PIRA: Final = b"pira"
 _DYNAMIC_MODULE_LOCK = threading.Lock()
@@ -197,6 +198,22 @@ class _FrontendPrecommitFault:
 
 
 @dataclass(frozen=True, slots=True)
+class _OwnerPrecommitFault:
+    """Root-only facts around killing the original leaf before native commit."""
+
+    polkit_before_approval: _StoppedProcessObservation
+    polkit_at_leaf_kill: _StoppedProcessObservation
+    frontend_pid: int
+    frontend_start_identity: int
+    scope_guardian_pid: int
+    scope_guardian_start_identity: int
+    original_leaf_pid: int
+    original_leaf_start_identity: int
+    original_leaf_parent_pid: int
+    killed_monotonic_ns: int
+
+
+@dataclass(frozen=True, slots=True)
 class _PinnedProcessCleanup:
     """One root pidfd-only original-scope cleanup result."""
 
@@ -234,6 +251,18 @@ class _FrontendEvidence:
     stderr_sha256: str
     stdout_eof: bool
     stderr_eof: bool
+    target_record: bytes
+    target_signature: bytes
+    target_signer: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _OwnerPrecommitFrontendEvidence:
+    """A real F refusal and later signed NotStarted PTXR after owner loss."""
+
+    request_id: bytes
+    route_id: bytes
+    refusal_error: str
     target_record: bytes
     target_signature: bytes
     target_signer: bytes
@@ -514,6 +543,18 @@ class _LeafArguments:
     notification: Path
     nonce: str
     proof_runtime: Path
+    route: str
+
+
+@dataclass(frozen=True, slots=True)
+class _GuardianArguments:
+    """The UID-1000 S2 parent that retains one genuine original-leaf child."""
+
+    case: ProofCase
+    notification: Path
+    nonce: str
+    proof_runtime: Path
+    runtime_lib: Path
     route: str
 
 
@@ -1346,6 +1387,7 @@ class _RootSeatService:
         broker_evidence: _ObservedBroker,
         direct_observer: _DirectQueuedObserver,
         frontend_precommit_loss: bool = False,
+        owner_precommit_loss: bool = False,
     ) -> None:
         self._assets = assets
         self._configuration = configuration
@@ -1363,6 +1405,7 @@ class _RootSeatService:
         self._final_broker_snapshot: _BrokerOwnerSnapshot | None = None
         self._direct_observer = direct_observer
         self._frontend_precommit_loss = frontend_precommit_loss
+        self._owner_precommit_loss = owner_precommit_loss
         self._pira: _RootPiraObservation | None = None
         self._prepared_outcome: _RawNativeRecord | None = None
         self._prepared_authentication: _RawNativeRecord | None = None
@@ -1370,6 +1413,7 @@ class _RootSeatService:
         self._authentication_error: BaseException | None = None
         self._authentication_thread: threading.Thread | None = None
         self._frontend_precommit_fault: _FrontendPrecommitFault | None = None
+        self._owner_precommit_fault: _OwnerPrecommitFault | None = None
         self._precommit_loss_settlement_verified = False
         self._leaf_identity: _ObservedProcess | None = None
         self._launcher_identity: _ObservedProcess | None = None
@@ -1642,6 +1686,11 @@ class _RootSeatService:
             )
             if self._frontend_precommit_fault is not None
             else None,
+            "owner_precommit_fault": _owner_precommit_fault_report(
+                self._owner_precommit_fault
+            )
+            if self._owner_precommit_fault is not None
+            else None,
         }
 
     def native_verification_context(self) -> _NativeVerificationContext:
@@ -1725,7 +1774,10 @@ class _RootSeatService:
             or self._authenticating is None
             or self._leaf_identity is None
             or self._leaf_cgroup is None
-            or self._frontend_precommit_fault is None
+            or (
+                self._frontend_precommit_fault is None
+                and self._owner_precommit_fault is None
+            )
         ):
             raise CoordinatorError("root pre-commit loss evidence is incomplete")
         boot_uuid, boot_sha256 = _current_boot_evidence()
@@ -1766,14 +1818,17 @@ class _RootSeatService:
             )
         except ValueError as error:
             raise CoordinatorError(
-                "native records do not prove pre-commit frontend loss"
+                "native records do not prove pre-commit loss"
             ) from error
         self._precommit_loss_settlement_verified = True
 
     def precommit_loss_request_id(self) -> bytes:
         """Return the PIRA-bound request after the root fault worker has completed."""
         self.native_evidence()
-        if self._pira is None or self._frontend_precommit_fault is None:
+        if self._pira is None or (
+            self._frontend_precommit_fault is None
+            and self._owner_precommit_fault is None
+        ):
             raise CoordinatorError("root pre-commit loss request is unavailable")
         return self._pira.request_id
 
@@ -1783,8 +1838,8 @@ class _RootSeatService:
         """Stop only retained original leaf/launcher pidfds after verified settlement."""
         if (
             self._frontend_precommit_fault is None
-            or not self._precommit_loss_settlement_verified
-        ):
+            and self._owner_precommit_fault is None
+        ) or not self._precommit_loss_settlement_verified:
             raise CoordinatorError(
                 "root pre-commit settlement is unavailable for cleanup"
             )
@@ -1862,6 +1917,13 @@ class _RootSeatService:
                                     stopped_before_approval=stopped_before_approval,
                                 )
                             )
+                        elif self._owner_precommit_loss:
+                            self._owner_precommit_fault = (
+                                self._kill_pinned_original_leaf_before_commit(
+                                    polkit=polkit,
+                                    stopped_before_approval=stopped_before_approval,
+                                )
+                            )
                         return
                     if time.monotonic() >= deadline:
                         raise CoordinatorError("root did not observe AUTHENTICATING")
@@ -1914,6 +1976,62 @@ class _RootSeatService:
             frontend_start_identity=frontend_start,
             original_leaf_pid=leaf.pid,
             original_leaf_start_identity=leaf.start_time,
+            killed_monotonic_ns=time.monotonic_ns(),
+        )
+
+    def _kill_pinned_original_leaf_before_commit(
+        self,
+        *,
+        polkit: _ObservedProcess,
+        stopped_before_approval: _StoppedProcessObservation,
+    ) -> _OwnerPrecommitFault:
+        """Kill only the pinned leaf while its frontend and S2 guardian remain live."""
+        frontend_pid = self._frontend_pid
+        frontend_start = self._frontend_start
+        frontend_pidfd = self._frontend_pidfd
+        leaf = self._leaf_identity
+        guardian = self._launcher_identity
+        if (
+            frontend_pid is None
+            or frontend_start is None
+            or frontend_pidfd is None
+            or leaf is None
+            or guardian is None
+            or leaf.pid == guardian.pid
+        ):
+            raise CoordinatorError("root pinned owner fault target is unavailable")
+        if self._process_start(
+            frontend_pid
+        ) != frontend_start or not self._pidfd_is_live(frontend_pidfd):
+            raise CoordinatorError("root pinned frontend changed before owner fault")
+        self._broker_observer.require_process_unchanged(leaf)
+        self._broker_observer.require_process_unchanged(guardian)
+        leaf_parent_pid = _pinned_process_parent_pid(
+            self._broker_observer, leaf, label="original leaf"
+        )
+        if leaf_parent_pid != guardian.pid:
+            raise CoordinatorError(
+                "root pinned original leaf is not the guardian child"
+            )
+        stopped_at_leaf_kill = _observe_stopped_pinned_process(
+            self._broker_observer, polkit, label="polkit daemon"
+        )
+        try:
+            signal.pidfd_send_signal(leaf.pidfd, signal.SIGKILL)
+        except OSError as error:
+            raise CoordinatorError(
+                "root cannot kill the pinned original leaf"
+            ) from error
+        return _OwnerPrecommitFault(
+            polkit_before_approval=stopped_before_approval,
+            polkit_at_leaf_kill=stopped_at_leaf_kill,
+            frontend_pid=frontend_pid,
+            frontend_start_identity=frontend_start,
+            scope_guardian_pid=guardian.pid,
+            scope_guardian_start_identity=guardian.start_time,
+            original_leaf_pid=leaf.pid,
+            original_leaf_start_identity=leaf.start_time,
+            original_leaf_parent_pid=leaf_parent_pid,
             killed_monotonic_ns=time.monotonic_ns(),
         )
 
@@ -2076,6 +2194,13 @@ class _RootSeatService:
             return int(record[record.rfind(")") + 2 :].split()[19])
         except (OSError, ValueError, IndexError) as error:
             raise CoordinatorError("root seat frontend identity changed") from error
+
+    @staticmethod
+    def _pidfd_is_live(pidfd: int) -> bool:
+        """Return whether the retained pidfd has no terminal readiness event."""
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        return not poller.poll(0)
 
     def _serve_signing(self, connected: socket.socket, packet: bytes) -> None:
         from privilege_protocol import BrokerPurpose, PublicKey, verify_broker_record
@@ -2757,6 +2882,27 @@ def _observe_stopped_pinned_process(
         time.sleep(0.02)
 
 
+def _pinned_process_parent_pid(
+    observer: _QueuedProofObserver,
+    process: _ObservedProcess,
+    *,
+    label: str,
+) -> int:
+    """Read one live pinned process's parent without accepting a PID reuse."""
+    observer.require_process_unchanged(process)
+    try:
+        record = Path(f"/proc/{process.pid}/stat").read_text(encoding="ascii")
+        fields = record[record.rfind(")") + 2 :].split()
+        parent_pid = int(fields[1])
+        start_identity = int(fields[19])
+    except (OSError, ValueError, IndexError) as error:
+        raise CoordinatorError(f"root cannot observe pinned {label} parent") from error
+    if parent_pid <= 1 or start_identity != process.start_time:
+        raise CoordinatorError(f"root pinned {label} identity changed")
+    observer.require_process_unchanged(process)
+    return parent_pid
+
+
 def _pidfd_has_exited(pidfd: int) -> bool:
     """Read retained pidfd readiness without looking up a reusable numeric PID."""
     poller = select.poll()
@@ -3231,6 +3377,119 @@ def _observe_precommit_loss_settlement(
         time.sleep(0.02)
 
 
+def _owner_precommit_active_result(
+    *, target: TargetExchangeClient, request_id: bytes, route_id: bytes
+) -> SignedTargetExecutionResult:
+    """Require F to receive the exact signed NotStarted PTXR after owner loss."""
+    from privilege_target_client import TargetExchangeRefused
+    from privilege_target_exchange import TargetExchangeError, TargetOutcomeKind
+
+    deadline = time.monotonic() + 15.0
+    while True:
+        try:
+            result = target.active_result(request_id)
+        except TargetExchangeRefused as error:
+            if error.error is not TargetExchangeError.UNAVAILABLE:
+                raise CoordinatorError(
+                    "owner-loss active result was refused unexpectedly"
+                ) from error
+            result = None
+        if result is not None:
+            outcome = result.state.outcome
+            if (
+                outcome.request_id != request_id
+                or outcome.route_id != route_id
+                or outcome.kind is not TargetOutcomeKind.NOT_STARTED
+                or outcome.code is not None
+            ):
+                raise CoordinatorError("owner-loss active result is not NotStarted")
+            return result
+        if time.monotonic() >= deadline:
+            raise CoordinatorError("owner-loss active result did not become available")
+        time.sleep(0.02)
+
+
+def _write_owner_precommit_frontend_evidence(
+    *,
+    path: Path,
+    request_id: bytes,
+    route_id: bytes,
+    refusal_error: str,
+    result: SignedTargetExecutionResult,
+) -> None:
+    """Retain F's bounded real refusal and native-signed terminal reply for root."""
+    if len(request_id) != 16 or len(route_id) != 16 or refusal_error != "DENIED":
+        raise CoordinatorError("owner-loss frontend evidence is invalid")
+    path.write_text(
+        "request_id="
+        + request_id.hex()
+        + "\nroute_id="
+        + route_id.hex()
+        + "\nrefusal_error="
+        + refusal_error
+        + "\ntarget_record_base64="
+        + base64.b64encode(result.record).decode("ascii")
+        + "\ntarget_signature_base64="
+        + base64.b64encode(result.signature).decode("ascii")
+        + "\ntarget_signer_base64="
+        + base64.b64encode(result.signer.value).decode("ascii")
+        + "\n",
+        encoding="ascii",
+    )
+
+
+def _owner_precommit_frontend_evidence(path: Path) -> _OwnerPrecommitFrontendEvidence:
+    """Read F's canonical negative evidence without treating it as a success report."""
+    try:
+        lines = _frontend_evidence_bytes(path).decode("ascii").splitlines()
+    except UnicodeDecodeError as error:
+        raise CoordinatorError("owner-loss frontend evidence is not ASCII") from error
+    fields: dict[str, str] = {}
+    for line in lines:
+        name, separator, value = line.partition("=")
+        if not separator or not name or name in fields:
+            raise CoordinatorError("owner-loss frontend evidence is malformed")
+        fields[name] = value
+    if set(fields) != {
+        "request_id",
+        "route_id",
+        "refusal_error",
+        "target_record_base64",
+        "target_signature_base64",
+        "target_signer_base64",
+    }:
+        raise CoordinatorError("owner-loss frontend evidence fields changed")
+    try:
+        request_id = bytes.fromhex(fields["request_id"])
+        route_id = bytes.fromhex(fields["route_id"])
+        record = base64.b64decode(fields["target_record_base64"], validate=True)
+        signature = base64.b64decode(fields["target_signature_base64"], validate=True)
+        signer = base64.b64decode(fields["target_signer_base64"], validate=True)
+    except ValueError as error:
+        raise CoordinatorError(
+            "owner-loss frontend evidence values are invalid"
+        ) from error
+    if (
+        len(request_id) != 16
+        or len(route_id) != 16
+        or fields["refusal_error"] != "DENIED"
+        or not 11 <= len(record) <= 4_096
+        or not signature
+        or len(signature) > 16_384
+        or not signer
+        or len(signer) > 512
+    ):
+        raise CoordinatorError("owner-loss frontend evidence is unsafe")
+    return _OwnerPrecommitFrontendEvidence(
+        request_id=request_id,
+        route_id=route_id,
+        refusal_error=fields["refusal_error"],
+        target_record=record,
+        target_signature=signature,
+        target_signer=signer,
+    )
+
+
 def _frontend_launch_request(
     *,
     arguments: _FrontendArguments,
@@ -3245,6 +3504,12 @@ def _frontend_launch_request(
         "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));"
         "runpy.run_path(sys.argv.pop(1),run_name='__main__')"
     ).encode("ascii")
+    leaf_role = b"guardian" if arguments.case == "owner-precommit-loss" else b"leaf"
+    guardian_runtime_arguments = (
+        (b"--runtime-lib", os.fspath(arguments.runtime_lib).encode("ascii"))
+        if leaf_role == b"guardian"
+        else ()
+    )
     return InteractiveLaunchRequest(
         route_id=configuration.route_id,
         topology=InteractiveTopology.PIPES,
@@ -3256,7 +3521,7 @@ def _frontend_launch_request(
             bootstrap,
             os.fspath(arguments.runtime_lib).encode("ascii"),
             os.fspath(arguments.proof_runtime).encode("ascii"),
-            b"leaf",
+            leaf_role,
             b"--case",
             arguments.case.encode("ascii"),
             b"--notification",
@@ -3265,6 +3530,7 @@ def _frontend_launch_request(
             nonce.hex().encode("ascii"),
             b"--proof-runtime",
             os.fspath(arguments.proof_runtime).encode("ascii"),
+            *guardian_runtime_arguments,
             b"--route",
             configuration.route_id.hex().encode("ascii"),
         ),
@@ -3296,6 +3562,10 @@ def _frontend_main(arguments: _FrontendArguments) -> int:
     scope: _FrontendScope | None = None
     routes: _FrontendRouteOperations | None = None
     route_lease: RouteLease | None = None
+    target: TargetExchangeClient | None = None
+    owner_loss_request_id: bytes | None = None
+    owner_loss_refusal: str | None = None
+    owner_loss_result: SignedTargetExecutionResult | None = None
     try:
         request = _frontend_launch_request(
             arguments=arguments,
@@ -3326,6 +3596,7 @@ def _frontend_main(arguments: _FrontendArguments) -> int:
         receipt_request_id = receipt.request_id
         receipt_route_id = receipt.route_id
         ticket_digest = receipt.ticket_digest
+        owner_loss_request_id = receipt_request_id
 
         def observe_prepared_before_receive(request_id: bytes, route_id: bytes) -> None:
             if request_id != receipt_request_id or route_id != receipt_route_id:
@@ -3404,14 +3675,30 @@ def _frontend_main(arguments: _FrontendArguments) -> int:
         )
         arguments.status.write_text(status, encoding="ascii")
         return 0
-    except BaseException:
-        _diagnose_frontend_failure(scope=scope, stdio=stdio)
-        raise
+    except Exception as error:
+        from privilege_target_client import TargetExchangeRefused
+        from privilege_target_exchange import TargetExchangeError
+
+        if (
+            arguments.case != "owner-precommit-loss"
+            or not isinstance(error, TargetExchangeRefused)
+            or error.error is not TargetExchangeError.DENIED
+            or target is None
+            or owner_loss_request_id is None
+        ):
+            _diagnose_frontend_failure(scope=scope, stdio=stdio)
+            raise
+        owner_loss_refusal = error.error.name
+        owner_loss_result = _owner_precommit_active_result(
+            target=target,
+            request_id=owner_loss_request_id,
+            route_id=configuration.route_id,
+        )
     finally:
         actions: list[Callable[[], None]] = []
-        if scope is not None:
+        if scope is not None and owner_loss_result is None:
             actions.append(scope.close)
-        if route_lease is not None and routes is not None:
+        if route_lease is not None and routes is not None and owner_loss_result is None:
             owned_routes = routes
             owned_lease = route_lease
 
@@ -3423,6 +3710,16 @@ def _frontend_main(arguments: _FrontendArguments) -> int:
             (stdio.close, client.close, listener.close, listener_directory.rmdir)
         )
         _run_frontend_cleanup(tuple(actions))
+    if owner_loss_result is None:
+        raise CoordinatorError("owner-loss frontend did not retain its refusal")
+    _write_owner_precommit_frontend_evidence(
+        path=arguments.status,
+        request_id=owner_loss_request_id,
+        route_id=configuration.route_id,
+        refusal_error=owner_loss_refusal,
+        result=owner_loss_result,
+    )
+    return _OWNER_PRECOMMIT_LOSS_EXIT
 
 
 def _leaf_main(arguments: _LeafArguments) -> int:
@@ -3437,6 +3734,52 @@ def _leaf_main(arguments: _LeafArguments) -> int:
         invocation=_leaf_invocation(arguments.case),
     )
     return 0
+
+
+def _guardian_main(arguments: _GuardianArguments) -> int:
+    """Keep one S2 parent live after its genuine original leaf has exited."""
+    if os.getuid() != _FRONTEND_UID or os.geteuid() != _FRONTEND_UID:
+        return _HOST_REFUSAL
+    bootstrap = (
+        "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));"
+        "runpy.run_path(sys.argv.pop(1),run_name='__main__')"
+    )
+    child = subprocess.Popen(
+        (
+            "/usr/bin/python3",
+            "-B",
+            "-I",
+            "-c",
+            bootstrap,
+            os.fspath(arguments.runtime_lib),
+            os.fspath(arguments.proof_runtime),
+            "leaf",
+            "--case",
+            arguments.case,
+            "--notification",
+            os.fspath(arguments.notification),
+            "--nonce",
+            arguments.nonce,
+            "--proof-runtime",
+            os.fspath(arguments.proof_runtime),
+            "--route",
+            arguments.route,
+        ),
+        close_fds=True,
+        env={"PATH": "/home/ntw/.local/bin:/usr/bin:/bin"},
+    )
+    try:
+        for descriptor in (0, 1, 2):
+            os.close(descriptor)
+    except OSError as error:
+        child.terminate()
+        child.wait(timeout=5)
+        raise CoordinatorError(
+            "owner-loss guardian cannot close inherited stdio"
+        ) from error
+    child.wait()
+    while True:
+        signal.pause()
 
 
 def _close_dead_frontend_route_main(
@@ -3514,6 +3857,7 @@ def _arguments(
     _CoordinatorArguments
     | _FrontendArguments
     | _LeafArguments
+    | _GuardianArguments
     | _DeadFrontendRouteCleanupArguments
 ):
     parser = argparse.ArgumentParser(prog="direct-queued-coordinator")
@@ -3545,6 +3889,13 @@ def _arguments(
     leaf.add_argument("--nonce", required=True)
     leaf.add_argument("--proof-runtime", type=Path, required=True)
     leaf.add_argument("--route", required=True)
+    guardian = subcommands.add_parser("guardian")
+    guardian.add_argument("--case", required=True)
+    guardian.add_argument("--notification", type=Path, required=True)
+    guardian.add_argument("--nonce", required=True)
+    guardian.add_argument("--proof-runtime", type=Path, required=True)
+    guardian.add_argument("--runtime-lib", type=Path, required=True)
+    guardian.add_argument("--route", required=True)
     cleanup = subcommands.add_parser("close-dead-frontend-route")
     cleanup.add_argument("--config", type=Path, required=True)
     cleanup.add_argument("--route", required=True)
@@ -3571,6 +3922,15 @@ def _arguments(
             notification=_path_argument(namespace, "notification"),
             nonce=_text_argument(namespace, "nonce"),
             proof_runtime=_path_argument(namespace, "proof_runtime"),
+            route=_text_argument(namespace, "route"),
+        )
+    if role == "guardian":
+        return _GuardianArguments(
+            case=_case(_text_argument(namespace, "case")),
+            notification=_path_argument(namespace, "notification"),
+            nonce=_text_argument(namespace, "nonce"),
+            proof_runtime=_path_argument(namespace, "proof_runtime"),
+            runtime_lib=_path_argument(namespace, "runtime_lib"),
             route=_text_argument(namespace, "route"),
         )
     if role == "close-dead-frontend-route":
@@ -3887,6 +4247,58 @@ def _verify_frontend_terminal_result(
         )
 
 
+def _verify_owner_precommit_frontend_result(
+    *,
+    evidence: _OwnerPrecommitFrontendEvidence,
+    configuration: PublicRouteConfiguration,
+    challenge: _TargetChallengeBinding,
+) -> None:
+    """Require F's refusal follow-up to be one signed native NotStarted result."""
+    from privilege_protocol import PublicKey
+    from privilege_target_exchange import (
+        SignedTargetExecutionResult,
+        TargetOutcomeKind,
+        decode_target_execution_result_record,
+    )
+
+    try:
+        state = decode_target_execution_result_record(evidence.target_record)
+    except ValueError as error:
+        raise CoordinatorError(
+            "owner-loss frontend target result is invalid"
+        ) from error
+    result = SignedTargetExecutionResult(
+        state=state,
+        record=evidence.target_record,
+        signature=evidence.target_signature,
+        signer=PublicKey(evidence.target_signer),
+    )
+    if not NativeTargetExchangeSignatureVerifier().verify_result(
+        result,
+        broker_pin=configuration.target_broker_pin,
+        route_id=challenge.route_id,
+        request_id=challenge.request_id,
+    ):
+        raise CoordinatorError(
+            "owner-loss frontend target result is not native-verified"
+        )
+    outcome = state.outcome
+    if (
+        evidence.refusal_error != "DENIED"
+        or evidence.request_id != challenge.request_id
+        or evidence.route_id != challenge.route_id
+        or outcome.request_id != challenge.request_id
+        or outcome.route_id != challenge.route_id
+        or outcome.target_preflight_nonce != challenge.target_preflight_nonce
+        or outcome.challenge_digest != challenge.challenge_digest
+        or outcome.kind is not TargetOutcomeKind.NOT_STARTED
+        or outcome.code is not None
+    ):
+        raise CoordinatorError(
+            "owner-loss frontend result changed verified cancellation"
+        )
+
+
 def _current_boot_evidence() -> tuple[bytes, bytes]:
     """Read the guest's current UUID and the native SHA-256 boot identity once."""
     try:
@@ -3945,6 +4357,34 @@ def _frontend_precommit_fault_report(
         "original_leaf_pid": fault.original_leaf_pid,
         "original_leaf_start_identity": fault.original_leaf_start_identity,
         "frontend_killed_monotonic_ns": fault.killed_monotonic_ns,
+    }
+
+
+def _owner_precommit_fault_report(
+    fault: _OwnerPrecommitFault,
+) -> dict[str, int | str]:
+    """Serialize only root-observed owner-loss facts; no status is inferred."""
+    return {
+        "polkit_before_approval_pid": fault.polkit_before_approval.pid,
+        "polkit_before_approval_start_identity": fault.polkit_before_approval.start_identity,
+        "polkit_before_approval_state": fault.polkit_before_approval.state,
+        "polkit_before_approval_captured_monotonic_ns": (
+            fault.polkit_before_approval.captured_monotonic_ns
+        ),
+        "polkit_at_leaf_kill_pid": fault.polkit_at_leaf_kill.pid,
+        "polkit_at_leaf_kill_start_identity": fault.polkit_at_leaf_kill.start_identity,
+        "polkit_at_leaf_kill_state": fault.polkit_at_leaf_kill.state,
+        "polkit_at_leaf_kill_captured_monotonic_ns": (
+            fault.polkit_at_leaf_kill.captured_monotonic_ns
+        ),
+        "frontend_pid": fault.frontend_pid,
+        "frontend_start_identity": fault.frontend_start_identity,
+        "scope_guardian_pid": fault.scope_guardian_pid,
+        "scope_guardian_start_identity": fault.scope_guardian_start_identity,
+        "original_leaf_pid": fault.original_leaf_pid,
+        "original_leaf_start_identity": fault.original_leaf_start_identity,
+        "original_leaf_parent_pid": fault.original_leaf_parent_pid,
+        "original_leaf_killed_monotonic_ns": fault.killed_monotonic_ns,
     }
 
 
@@ -4307,6 +4747,7 @@ def _root_main(arguments: _CoordinatorArguments) -> int:
         broker_evidence=broker_evidence,
         direct_observer=direct_observer,
         frontend_precommit_loss=arguments.case == "frontend-precommit-loss",
+        owner_precommit_loss=arguments.case == "owner-precommit-loss",
     )
     service.start()
     server: threading.Thread | None = None
@@ -4351,6 +4792,87 @@ def _root_main(arguments: _CoordinatorArguments) -> int:
         server = threading.Thread(target=service.serve_once, name="root-seat-service")
         server.start()
         frontend_status = frontend.wait(timeout=180)
+        if arguments.case == "owner-precommit-loss":
+            if frontend_status != _OWNER_PRECOMMIT_LOSS_EXIT:
+                raise CoordinatorError("owner-loss frontend did not exit by refusal")
+            service.require_service_healthy()
+            frontend_evidence = _owner_precommit_frontend_evidence(status)
+            request_id = service.precommit_loss_request_id()
+            if frontend_evidence.request_id != request_id:
+                raise CoordinatorError("owner-loss frontend changed the root request")
+            _verify_owner_precommit_frontend_result(
+                evidence=frontend_evidence,
+                configuration=configuration,
+                challenge=service.target_challenge_binding(),
+            )
+            native_outcome, native_authentication = _observe_precommit_loss_settlement(
+                direct_observer, request_id
+            )
+            service.verify_native_precommit_loss_evidence(
+                verifier=native_evidence,
+                cancelled_outcome=native_outcome,
+                settled_authentication=native_authentication,
+            )
+            route_cleanup = _close_dead_frontend_route(
+                config=config,
+                proof_runtime=proof_runtime,
+                runtime_lib=runtime_lib,
+                route_id=configuration.route_id,
+                selected_key=configuration.selected_key_fingerprint.encode("ascii"),
+            )
+            original_scope_cleanup = service.cleanup_precommit_original_scope()
+            service.recapture_broker_owner()
+            service.require_service_healthy()
+            root_evidence = service.native_evidence()
+            root_evidence["dead_frontend_route_cleanup"] = {
+                "route_id": route_cleanup.route_id.hex(),
+                "selected_key_base64": base64.b64encode(
+                    route_cleanup.selected_key
+                ).decode("ascii"),
+                "remaining_lifetime_ns": route_cleanup.remaining_lifetime_ns,
+                "captured_monotonic_ns": route_cleanup.captured_monotonic_ns,
+            }
+            root_evidence["original_scope_cleanup"] = [
+                {
+                    "pid": cleanup.pid,
+                    "start_identity": cleanup.start_identity,
+                    "action": cleanup.action,
+                    "captured_monotonic_ns": cleanup.captured_monotonic_ns,
+                }
+                for cleanup in original_scope_cleanup
+            ]
+            report = (
+                json.dumps(
+                    {
+                        "case": arguments.case,
+                        "frontend": {
+                            "refusal_error": frontend_evidence.refusal_error,
+                            "request_id": frontend_evidence.request_id.hex(),
+                            "route_id": frontend_evidence.route_id.hex(),
+                            "target_record_base64": base64.b64encode(
+                                frontend_evidence.target_record
+                            ).decode("ascii"),
+                            "target_signature_base64": base64.b64encode(
+                                frontend_evidence.target_signature
+                            ).decode("ascii"),
+                            "target_signer_base64": base64.b64encode(
+                                frontend_evidence.target_signer
+                            ).decode("ascii"),
+                        },
+                        "native": {
+                            "authentication": _raw_native_record(native_authentication),
+                            "outcome": _raw_native_record(native_outcome),
+                            "root": root_evidence,
+                        },
+                        "version": 1,
+                    },
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ).encode("ascii")
+                + b"\n"
+            )
+            arguments.report.write_bytes(report)
+            return 0
         if arguments.case == "frontend-precommit-loss":
             if frontend_status != -signal.SIGKILL:
                 raise CoordinatorError("root pinned frontend did not exit by SIGKILL")
@@ -4504,6 +5026,8 @@ def main(argv: tuple[str, ...]) -> int:
         return _frontend_main(arguments)
     if isinstance(arguments, _LeafArguments):
         return _leaf_main(arguments)
+    if isinstance(arguments, _GuardianArguments):
+        return _guardian_main(arguments)
     return _close_dead_frontend_route_main(arguments)
 
 

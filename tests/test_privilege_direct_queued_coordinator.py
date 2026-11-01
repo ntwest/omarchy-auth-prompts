@@ -1022,6 +1022,44 @@ def test_frontend_launch_request_passes_the_required_runtime_to_the_real_leaf_pa
     assert parsed.route == "0102030405060708090a0b0c0d0e0f10"
 
 
+def test_owner_precommit_loss_launches_a_guardian_that_parses_the_real_leaf_arguments() -> (
+    None
+):
+    """Owner-loss keeps a real leaf child beneath one UID-1000 guardian launcher."""
+    coordinator = _load_coordinator()
+    arguments = coordinator._FrontendArguments(
+        case="owner-precommit-loss",
+        config=Path("/run/omarchy-privilege-lab-direct/config"),
+        proof_runtime=Path("/run/omarchy-privilege-lab-direct/direct-queued-proof.py"),
+        runtime_lib=Path("/run/omarchy-privilege-lab-direct/lib"),
+        seat_socket=Path("/run/omarchy-privilege-lab-direct/root-seat.sock"),
+        status=Path("/run/omarchy-privilege-lab-direct/frontend-status"),
+    )
+    configuration = coordinator.PublicRouteConfiguration(
+        route_id=bytes(range(1, 17)),
+        requester_identity=b"main",
+        target_identity=b"main",
+        requester_broker_pin=PublicKey(b"requester-broker-pin"),
+        target_broker_pin=PublicKey(b"target-broker-pin"),
+        selected_key_fingerprint="SHA256:" + "B" * 43,
+    )
+
+    request = coordinator._frontend_launch_request(
+        arguments=arguments,
+        configuration=configuration,
+        listener_path=Path("/run/user/1000/leaf/notification.sock"),
+        nonce=bytes(range(32)),
+    )
+    post_bootstrap_argv = tuple(value.decode("ascii") for value in request.argv[7:])
+
+    assert post_bootstrap_argv[0] == "guardian"
+    parsed = coordinator._arguments(post_bootstrap_argv)
+    assert isinstance(parsed, coordinator._GuardianArguments)
+    assert parsed.case == "owner-precommit-loss"
+    assert parsed.notification == Path("/run/user/1000/leaf/notification.sock")
+    assert parsed.route == configuration.route_id.hex()
+
+
 def test_scope_console_diagnostics_bound_a_real_nonblocking_pipe_sample(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1706,6 +1744,275 @@ def test_dead_frontend_route_cleanup_requires_the_exact_closed_lease_reply() -> 
         )
 
 
+def test_owner_precommit_frontend_evidence_requires_a_canonical_denied_notstarted_record(
+    tmp_path: Path,
+) -> None:
+    """Root rejects a changed F refusal before it can be joined to native cancellation."""
+    coordinator = _load_coordinator()
+    path = tmp_path / "frontend-status"
+    path.write_bytes(
+        b"request_id=0102030405060708090a0b0c0d0e0f10\n"
+        b"route_id=1112131415161718191a1b1c1d1e1f20\n"
+        b"refusal_error=DENIED\n"
+        b"target_record_base64=dGFyZ2V0LXJlY29yZC0x\n"
+        b"target_signature_base64=c2lnbmF0dXJl\n"
+        b"target_signer_base64=c2lnbmVy\n"
+    )
+    path.chmod(0o600)
+
+    observed = coordinator._owner_precommit_frontend_evidence(path)
+
+    assert observed.request_id == bytes(range(1, 17))
+    assert observed.route_id == bytes(range(17, 33))
+    assert observed.refusal_error == "DENIED"
+    path.write_bytes(
+        path.read_bytes().replace(b"refusal_error=DENIED", b"refusal_error=CANCELLED")
+    )
+    with pytest.raises(coordinator.CoordinatorError, match="unsafe"):
+        coordinator._owner_precommit_frontend_evidence(path)
+
+
+def test_owner_precommit_fault_kills_only_the_pinned_leaf_while_frontend_and_guardian_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner loss must not replace the live frontend or S2 guardian with a stand-in."""
+    coordinator = _load_coordinator()
+    frontend = subprocess.Popen(("/usr/bin/sleep", "10"))
+    guardian = subprocess.Popen(
+        (
+            "/usr/bin/python3",
+            "-c",
+            (
+                "import signal,subprocess,sys;"
+                "child=subprocess.Popen(('/usr/bin/sleep','10'));"
+                "print(child.pid,flush=True);signal.pause()"
+            ),
+        ),
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    if guardian.stdout is None:
+        pytest.fail("guardian child PID pipe is unavailable")
+    leaf_pid = int(guardian.stdout.readline())
+    polkit = subprocess.Popen(("/usr/bin/sleep", "10"))
+    frontend_pidfd = os.pidfd_open(frontend.pid)
+    guardian_pidfd = os.pidfd_open(guardian.pid)
+    leaf_pidfd = os.pidfd_open(leaf_pid)
+    polkit_pidfd = os.pidfd_open(polkit.pid)
+    events: list[tuple[int, int]] = []
+
+    @dataclass(frozen=True)
+    class _Process:
+        pid: int
+        pidfd: int
+        start_time: int
+        executable_device: int = 1
+        executable_inode: int = 2
+        executable_sha256: str = "a" * 64
+        real_uid: int = 1_000
+        effective_uid: int = 1_000
+
+    @dataclass(frozen=True)
+    class _Authentication:
+        state: object
+
+    class _Observer:
+        def observe_process_identity(self, pid: int) -> _Process:
+            assert pid == polkit.pid
+            return pinned_polkit
+
+        def require_process_unchanged(self, process: _Process) -> None:
+            assert process.pid in (frontend.pid, guardian.pid, leaf_pid, polkit.pid)
+
+        def close_process_identity(self, _process: _Process) -> None:
+            return None
+
+    class _DirectObserver:
+        def observe_authentication(self, _request_id: bytes) -> _Authentication:
+            return _Authentication(
+                state=type("State", (), {"name": "AUTHENTICATING"})()
+            )
+
+    pinned_frontend = _Process(
+        pid=frontend.pid,
+        pidfd=frontend_pidfd,
+        start_time=coordinator._RootSeatService._process_start(frontend.pid),
+    )
+    pinned_guardian = _Process(
+        pid=guardian.pid,
+        pidfd=guardian_pidfd,
+        start_time=coordinator._RootSeatService._process_start(guardian.pid),
+    )
+    pinned_leaf = _Process(
+        pid=leaf_pid,
+        pidfd=leaf_pidfd,
+        start_time=coordinator._RootSeatService._process_start(leaf_pid),
+    )
+    pinned_polkit = _Process(
+        pid=polkit.pid,
+        pidfd=polkit_pidfd,
+        start_time=coordinator._RootSeatService._process_start(polkit.pid),
+    )
+    service = coordinator._RootSeatService(
+        assets=object(),
+        configuration=object(),
+        runtime=tmp_path,
+        broker_observer=_Observer(),
+        broker_evidence=object(),
+        direct_observer=_DirectObserver(),
+        owner_precommit_loss=True,
+    )
+    service._frontend_pid = pinned_frontend.pid
+    service._frontend_start = pinned_frontend.start_time
+    service._frontend_pidfd = pinned_frontend.pidfd
+    service._leaf_identity = pinned_leaf
+    service._launcher_identity = pinned_guardian
+    original_signal = coordinator.signal.pidfd_send_signal
+
+    def record_signal(pidfd: int, signal_number: int) -> None:
+        events.append((pidfd, signal_number))
+        original_signal(pidfd, signal_number)
+
+    def polkit_main_pid(name: str) -> int:
+        assert name == "polkit.service"
+        return polkit.pid
+
+    monkeypatch.setattr(coordinator, "_systemd_main_pid", polkit_main_pid)
+    monkeypatch.setattr(coordinator.signal, "pidfd_send_signal", record_signal)
+    try:
+        service._arm_authentication_capture(bytes(range(1, 17)))
+        thread = service._authentication_thread
+        assert thread is not None
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert service._authentication_error is None
+        deadline = time.monotonic() + 5
+        while not coordinator._pidfd_has_exited(leaf_pidfd):
+            if time.monotonic() >= deadline:
+                pytest.fail("pinned leaf did not exit after root SIGKILL")
+            time.sleep(0.01)
+        assert coordinator._pidfd_has_exited(leaf_pidfd)
+        assert frontend.poll() is None
+        assert guardian.poll() is None
+        assert service._owner_precommit_fault is not None
+        assert service._owner_precommit_fault.original_leaf_pid == leaf_pid
+        assert service._owner_precommit_fault.scope_guardian_pid == guardian.pid
+        assert service._owner_precommit_fault.original_leaf_parent_pid == guardian.pid
+        assert events == [
+            (polkit_pidfd, coordinator.signal.SIGSTOP),
+            (leaf_pidfd, coordinator.signal.SIGKILL),
+            (polkit_pidfd, coordinator.signal.SIGCONT),
+        ]
+    finally:
+        for child, pidfd in (
+            (frontend, frontend_pidfd),
+            (guardian, guardian_pidfd),
+            (polkit, polkit_pidfd),
+        ):
+            if child.poll() is None:
+                coordinator.signal.pidfd_send_signal(pidfd, coordinator.signal.SIGCONT)
+                child.terminate()
+                child.wait(timeout=5)
+        service._frontend_pidfd = None
+        os.close(frontend_pidfd)
+        os.close(guardian_pidfd)
+        os.close(leaf_pidfd)
+        os.close(polkit_pidfd)
+
+
+def test_owner_precommit_fault_rejects_a_pinned_leaf_that_is_guardian_sibling(
+    tmp_path: Path,
+) -> None:
+    """A same-S2 sibling cannot stand in for the guardian's original leaf child."""
+    coordinator = _load_coordinator()
+    frontend = subprocess.Popen(("/usr/bin/sleep", "10"))
+    guardian = subprocess.Popen(("/usr/bin/sleep", "10"))
+    leaf = subprocess.Popen(("/usr/bin/sleep", "10"))
+    polkit = subprocess.Popen(("/usr/bin/sleep", "10"))
+    frontend_pidfd = os.pidfd_open(frontend.pid)
+    guardian_pidfd = os.pidfd_open(guardian.pid)
+    leaf_pidfd = os.pidfd_open(leaf.pid)
+    polkit_pidfd = os.pidfd_open(polkit.pid)
+
+    @dataclass(frozen=True)
+    class _Process:
+        pid: int
+        pidfd: int
+        start_time: int
+        executable_device: int = 1
+        executable_inode: int = 2
+        executable_sha256: str = "a" * 64
+        real_uid: int = 1_000
+        effective_uid: int = 1_000
+
+    class _Observer:
+        def require_process_unchanged(self, process: _Process) -> None:
+            assert process.pid in (frontend.pid, guardian.pid, leaf.pid, polkit.pid)
+
+    frontend_identity = _Process(
+        pid=frontend.pid,
+        pidfd=frontend_pidfd,
+        start_time=coordinator._RootSeatService._process_start(frontend.pid),
+    )
+    guardian_identity = _Process(
+        pid=guardian.pid,
+        pidfd=guardian_pidfd,
+        start_time=coordinator._RootSeatService._process_start(guardian.pid),
+    )
+    leaf_identity = _Process(
+        pid=leaf.pid,
+        pidfd=leaf_pidfd,
+        start_time=coordinator._RootSeatService._process_start(leaf.pid),
+    )
+    polkit_identity = _Process(
+        pid=polkit.pid,
+        pidfd=polkit_pidfd,
+        start_time=coordinator._RootSeatService._process_start(polkit.pid),
+    )
+    service = coordinator._RootSeatService(
+        assets=object(),
+        configuration=object(),
+        runtime=tmp_path,
+        broker_observer=_Observer(),
+        broker_evidence=object(),
+        direct_observer=object(),
+        owner_precommit_loss=True,
+    )
+    service._frontend_pid = frontend_identity.pid
+    service._frontend_start = frontend_identity.start_time
+    service._frontend_pidfd = frontend_identity.pidfd
+    service._leaf_identity = leaf_identity
+    service._launcher_identity = guardian_identity
+    stopped = coordinator._StoppedProcessObservation(
+        pid=polkit_identity.pid,
+        start_identity=polkit_identity.start_time,
+        state="T",
+        captured_monotonic_ns=1,
+    )
+    try:
+        with pytest.raises(
+            coordinator.CoordinatorError,
+            match="not the guardian child",
+        ):
+            service._kill_pinned_original_leaf_before_commit(
+                polkit=polkit_identity,
+                stopped_before_approval=stopped,
+            )
+        assert leaf.poll() is None
+    finally:
+        for child, pidfd in (
+            (frontend, frontend_pidfd),
+            (guardian, guardian_pidfd),
+            (leaf, leaf_pidfd),
+            (polkit, polkit_pidfd),
+        ):
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=5)
+            os.close(pidfd)
+        service._frontend_pidfd = None
+
+
 def test_original_scope_cleanup_uses_one_retained_pidfd_for_duplicate_identity() -> (
     None
 ):
@@ -1746,6 +2053,76 @@ def test_original_scope_cleanup_uses_one_retained_pidfd_for_duplicate_identity()
             child.terminate()
             child.wait(timeout=5)
         os.close(pidfd)
+
+
+def test_owner_precommit_cleanup_stops_the_retained_guardian_after_settlement(
+    tmp_path: Path,
+) -> None:
+    """Only verified owner loss authorizes root to stop the live S2 guardian."""
+    coordinator = _load_coordinator()
+    guardian = subprocess.Popen(("/usr/bin/sleep", "10"))
+    guardian_pidfd = os.pidfd_open(guardian.pid)
+
+    @dataclass(frozen=True)
+    class _Process:
+        pid: int
+        pidfd: int
+        start_time: int
+
+    class _Observer:
+        def require_process_unchanged(self, process: _Process) -> None:
+            assert process.pid == guardian.pid
+
+        def close_process_identity(self, _process: _Process) -> None:
+            return None
+
+    try:
+        identity = _Process(
+            pid=guardian.pid,
+            pidfd=guardian_pidfd,
+            start_time=coordinator._RootSeatService._process_start(guardian.pid),
+        )
+        stopped = coordinator._StoppedProcessObservation(
+            pid=17,
+            start_identity=18,
+            state="T",
+            captured_monotonic_ns=19,
+        )
+        service = coordinator._RootSeatService(
+            assets=object(),
+            configuration=object(),
+            runtime=tmp_path,
+            broker_observer=_Observer(),
+            broker_evidence=object(),
+            direct_observer=object(),
+            owner_precommit_loss=True,
+        )
+        service._leaf_identity = identity
+        service._launcher_identity = identity
+        service._owner_precommit_fault = coordinator._OwnerPrecommitFault(
+            polkit_before_approval=stopped,
+            polkit_at_leaf_kill=stopped,
+            frontend_pid=20,
+            frontend_start_identity=21,
+            scope_guardian_pid=identity.pid,
+            scope_guardian_start_identity=identity.start_time,
+            original_leaf_pid=22,
+            original_leaf_start_identity=23,
+            original_leaf_parent_pid=identity.pid,
+            killed_monotonic_ns=24,
+        )
+        service._precommit_loss_settlement_verified = True
+
+        cleanup = service.cleanup_precommit_original_scope()
+
+        assert guardian.wait(timeout=5) == -coordinator.signal.SIGTERM
+        assert [entry.pid for entry in cleanup] == [guardian.pid]
+        assert [entry.action for entry in cleanup] == ["sigterm-exited"]
+    finally:
+        if guardian.poll() is None:
+            guardian.terminate()
+            guardian.wait(timeout=5)
+        os.close(guardian_pidfd)
 
 
 def test_original_scope_cleanup_refuses_before_precommit_settlement_verifies(
