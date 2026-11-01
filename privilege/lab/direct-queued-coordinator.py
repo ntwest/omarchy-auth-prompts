@@ -143,6 +143,35 @@ class _TargetChallengeBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class _VerifiedTargetChallenge:
+    """The exact signed target challenge root verified before seat signing."""
+
+    binding: _TargetChallengeBinding
+    record: bytes
+    signature: bytes
+    signer: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedOriginProof:
+    """The public POR bytes root verified before it requested PAP2."""
+
+    record: bytes
+    signature: bytes
+    requester_broker_pin: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _NativeVerificationContext:
+    """Current root-owned facts supplied to the native evidence verifier."""
+
+    boot_uuid: bytes
+    boot_sha256: bytes
+    profile_epoch: int
+    policy_generation: int
+
+
+@dataclass(frozen=True, slots=True)
 class _FrontendEvidence:
     """Bounded evidence F retained after the original leaf drained both streams."""
 
@@ -178,13 +207,48 @@ class _ObservedProcess(Protocol):
     pid: int
     pidfd: int
     start_time: int
+    executable_device: int
+    executable_inode: int
     executable_sha256: str
     real_uid: int
     effective_uid: int
 
 
+class _ObservedFixedPath(Protocol):
+    path: Path
+    device: int
+    inode: int
+
+
+class _ObservedOutcomeLock(Protocol):
+    holder_pid: int
+    lock_fd: int
+    device: int
+    inode: int
+    lock_record: str
+
+
+class _ObservedListener(Protocol):
+    holder_pid: int
+    fd: int
+    socket_inode: int
+
+
 class _ObservedBroker(Protocol):
     identity: _ObservedProcess
+    outcomes_root: _ObservedFixedPath
+    outcomes_lock_path: _ObservedFixedPath
+    listener_path: _ObservedFixedPath
+    outcome_lock: _ObservedOutcomeLock
+    listener: _ObservedListener
+
+
+@dataclass(frozen=True, slots=True)
+class _BrokerOwnerSnapshot:
+    """One root-retained Broker ownership observation with its capture time."""
+
+    evidence: _ObservedBroker
+    captured_monotonic_ns: int
 
 
 class _ThreadStarter(Protocol):
@@ -1183,9 +1247,14 @@ class _RootSeatService:
         self._listener: socket.socket | None = None
         self._frontend_pid: int | None = None
         self._frontend_start: int | None = None
+        self._frontend_cgroup: int | None = None
         self._frontend_pidfd: int | None = None
         self._broker_observer = broker_observer
         self._broker_evidence = broker_evidence
+        self._initial_broker_snapshot = _BrokerOwnerSnapshot(
+            evidence=broker_evidence, captured_monotonic_ns=time.monotonic_ns()
+        )
+        self._final_broker_snapshot: _BrokerOwnerSnapshot | None = None
         self._direct_observer = direct_observer
         self._pira: _RootPiraObservation | None = None
         self._prepared_outcome: _RawNativeRecord | None = None
@@ -1199,6 +1268,9 @@ class _RootSeatService:
         self._launcher_cgroup: int | None = None
         self._broker_writers: tuple[int, int] | None = None
         self._target_challenge: _TargetChallengeBinding | None = None
+        self._verified_target_challenge: _VerifiedTargetChallenge | None = None
+        self._verified_origin_proof: _VerifiedOriginProof | None = None
+        self._native_verification_context: _NativeVerificationContext | None = None
         self._connected: socket.socket | None = None
         self._connection_lock = threading.Lock()
         self._serve_error: BaseException | None = None
@@ -1233,13 +1305,15 @@ class _RootSeatService:
         try:
             stat_record = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
             start = int(stat_record[stat_record.rfind(")") + 2 :].split()[19])
+            frontend_cgroup = _process_cgroup_inode(pid)
             pidfd = os.pidfd_open(pid)
-        except (OSError, ValueError, IndexError) as error:
+        except (CoordinatorError, OSError, ValueError, IndexError) as error:
             raise CoordinatorError(
                 "root seat frontend identity is unavailable"
             ) from error
         self._frontend_pid = pid
         self._frontend_start = start
+        self._frontend_cgroup = frontend_cgroup
         self._frontend_pidfd = pidfd
 
     def serve_once(self) -> None:
@@ -1337,10 +1411,16 @@ class _RootSeatService:
             if identity is not None:
                 self._broker_observer.close_process_identity(identity)
         self._leaf_identity = self._launcher_identity = None
+        final_snapshot = self._final_broker_snapshot
+        self._final_broker_snapshot = None
+        if (
+            final_snapshot is not None
+            and final_snapshot.evidence is not self._broker_evidence
+        ):
+            self._broker_observer.close_broker_owner_evidence(final_snapshot.evidence)
 
     def native_evidence(self) -> dict[str, object]:
-        """Render only root-observed Broker and pipe facts for the final report."""
-        broker = self._broker_evidence.identity
+        """Render retained root observations without inventing a guest-proof conclusion."""
         if self._pira is None or self._broker_writers is None:
             raise CoordinatorError("root did not observe the PIRA barrier")
         thread = self._authentication_thread
@@ -1354,22 +1434,93 @@ class _RootSeatService:
             ) from self._authentication_error
         if self._authenticating is None:
             raise CoordinatorError("root did not capture AUTHENTICATING")
+        pira = self._pira
+        initial_broker = _broker_owner_snapshot_report(self._initial_broker_snapshot)
+        final_broker = (
+            _broker_owner_snapshot_report(self._final_broker_snapshot)
+            if self._final_broker_snapshot is not None
+            else None
+        )
+        target_challenge = self._verified_target_challenge
+        origin_proof = self._verified_origin_proof
+        native_context = self._native_verification_context
         return {
-            "broker_pid": broker.pid,
-            "broker_start_identity": broker.start_time,
-            "broker_executable_sha256": broker.executable_sha256,
-            "leaf_pid": self._pira.leaf_pid,
-            "scope_launcher_pid": self._pira.launcher_pid,
-            "scope_launcher_start_identity": self._pira.launcher_start_identity,
-            "scope_id": self._pira.scope_id.hex(),
-            "leaf_start_identity": self._leaf_identity.start_time
-            if self._leaf_identity is not None
+            "broker_owner": {"initial": initial_broker, "final": final_broker},
+            "pira": {
+                "request_id": pira.request_id.hex(),
+                "route_id": pira.route_id.hex(),
+                "ticket_digest": pira.ticket_digest.hex(),
+                "leaf_pid": pira.leaf_pid,
+                "leaf_client_socket_inode": pira.leaf_client_socket_inode,
+                "frontend_listener_socket_inode": pira.frontend_listener_socket_inode,
+                "frontend_pid": self._frontend_pid,
+                "frontend_start_identity": self._frontend_start,
+                "frontend_cgroup": self._frontend_cgroup,
+                "leaf_identity": {
+                    "pid": self._leaf_identity.pid if self._leaf_identity else None,
+                    "start_identity": self._leaf_identity.start_time
+                    if self._leaf_identity
+                    else None,
+                    "cgroup": self._leaf_cgroup,
+                },
+                "scope_launcher": {
+                    "pid": pira.launcher_pid,
+                    "start_identity": pira.launcher_start_identity,
+                    "scope_id": pira.scope_id.hex(),
+                    "observed_start_identity": self._launcher_identity.start_time
+                    if self._launcher_identity
+                    else None,
+                    "cgroup": self._launcher_cgroup,
+                },
+                "stdout_reader": {
+                    "fd": pira.stdout_read_fd,
+                    "device": pira.stdout_pipe_device,
+                    "inode": pira.stdout_pipe_inode,
+                    "broker_writer_fd": self._broker_writers[0],
+                },
+                "stderr_reader": {
+                    "fd": pira.stderr_read_fd,
+                    "device": pira.stderr_pipe_device,
+                    "inode": pira.stderr_pipe_inode,
+                    "broker_writer_fd": self._broker_writers[1],
+                },
+            },
+            "verified_target_challenge": {
+                "record_base64": base64.b64encode(target_challenge.record).decode(
+                    "ascii"
+                ),
+                "signature_base64": base64.b64encode(target_challenge.signature).decode(
+                    "ascii"
+                ),
+                "signer_base64": base64.b64encode(target_challenge.signer).decode(
+                    "ascii"
+                ),
+                "request_id": target_challenge.binding.request_id.hex(),
+                "route_id": target_challenge.binding.route_id.hex(),
+                "target_preflight_nonce": target_challenge.binding.target_preflight_nonce.hex(),
+                "challenge_digest": target_challenge.binding.challenge_digest.hex(),
+            }
+            if target_challenge is not None
             else None,
-            "leaf_cgroup": self._leaf_cgroup,
-            "scope_launcher_cgroup": self._launcher_cgroup,
-            "stdout_leaf_read_fd": self._pira.stdout_read_fd,
-            "stderr_leaf_read_fd": self._pira.stderr_read_fd,
-            "broker_output_write_fds": list(self._broker_writers),
+            "verified_origin_proof": {
+                "record_base64": base64.b64encode(origin_proof.record).decode("ascii"),
+                "signature_base64": base64.b64encode(origin_proof.signature).decode(
+                    "ascii"
+                ),
+                "requester_broker_pin_base64": base64.b64encode(
+                    origin_proof.requester_broker_pin
+                ).decode("ascii"),
+            }
+            if origin_proof is not None
+            else None,
+            "native_verification_context": {
+                "current_boot_uuid": native_context.boot_uuid.hex(),
+                "current_boot_sha256": native_context.boot_sha256.hex(),
+                "profile_epoch": native_context.profile_epoch,
+                "policy_generation": native_context.policy_generation,
+            }
+            if native_context is not None
+            else None,
             "prepared_outcome": _raw_native_record(self._prepared_outcome)
             if self._prepared_outcome is not None
             else None,
@@ -1401,6 +1552,12 @@ class _RootSeatService:
         profile_epoch = _current_profile_epoch()
         if profile_epoch != self._assets.profile_generation:
             raise CoordinatorError("root profile epoch changed from the frozen policy")
+        self._native_verification_context = _NativeVerificationContext(
+            boot_uuid=boot_uuid,
+            boot_sha256=boot_sha256,
+            profile_epoch=profile_epoch,
+            policy_generation=self._assets.profile_generation,
+        )
         expected = verifier.ExpectedNativeEvidence(
             request_id=self._pira.request_id,
             route_id=self._pira.route_id,
@@ -1547,6 +1704,7 @@ class _RootSeatService:
                 or launcher.real_uid != _FRONTEND_UID
                 or launcher.effective_uid != _FRONTEND_UID
                 or launcher.start_time != observed.launcher_start_identity
+                or self._frontend_cgroup is None
                 or not _process_has_socket(
                     pid=leaf.pid, inode=observed.leaf_client_socket_inode
                 )
@@ -1556,6 +1714,8 @@ class _RootSeatService:
             launcher_cgroup = _process_cgroup_inode(launcher.pid)
             if leaf_cgroup != launcher_cgroup:
                 raise CoordinatorError("root leaf is outside the observed S2 cgroup")
+            if leaf_cgroup == self._frontend_cgroup:
+                raise CoordinatorError("frontend is inside the observed S2 cgroup")
             if self._frontend_pid is None or any(
                 _process_has_pipe(pid=pid, device=device, inode=inode)
                 for pid in (os.getpid(), self._frontend_pid)
@@ -1612,7 +1772,7 @@ class _RootSeatService:
         _packet_send(connected, _rpc_packet(b"DQOA\x01", (b"pira",)))
 
     def recapture_broker_owner(self) -> None:
-        """Recheck the fixed OFD and listener ownership with the original frozen identity."""
+        """Retain the latest fixed OFD/listener snapshot under the frozen identity."""
         identity = self._broker_evidence.identity
         refreshed = _observe_installed_broker(
             self._broker_observer,
@@ -1622,7 +1782,22 @@ class _RootSeatService:
                 executable_sha256=identity.executable_sha256,
             ),
         )
-        self._broker_observer.close_broker_owner_evidence(refreshed)
+        try:
+            _require_unchanged_broker_owner(self._broker_evidence, refreshed)
+        except BaseException:
+            self._broker_observer.close_broker_owner_evidence(refreshed)
+            raise
+        snapshot = _BrokerOwnerSnapshot(
+            evidence=refreshed, captured_monotonic_ns=time.monotonic_ns()
+        )
+        previous = self._final_broker_snapshot
+        if previous is not None:
+            try:
+                self._broker_observer.close_broker_owner_evidence(previous.evidence)
+            except BaseException:
+                self._broker_observer.close_broker_owner_evidence(refreshed)
+                raise
+        self._final_broker_snapshot = snapshot
 
     def target_challenge_binding(self) -> _TargetChallengeBinding:
         """Return the one root-verified challenge that a final PTXR must bind."""
@@ -1689,9 +1864,19 @@ class _RootSeatService:
                     challenge
                 ).challenge_digest,
             )
+            retained_challenge = _VerifiedTargetChallenge(
+                binding=binding,
+                record=request.target_challenge_record,
+                signature=request.target_challenge_signature,
+                signer=verified.key.value,
+            )
             if self._target_challenge is None:
                 self._target_challenge = binding
-            elif self._target_challenge != binding:
+                self._verified_target_challenge = retained_challenge
+            elif (
+                self._target_challenge != binding
+                or self._verified_target_challenge != retained_challenge
+            ):
                 raise CoordinatorError("root target challenge changed during one proof")
             try:
                 seat_boot = bytes.fromhex(self._assets.profile_boot_sha256)
@@ -1762,12 +1947,19 @@ class _RootSeatService:
 
         (
             frame,
-            _signature,
+            signature,
             origin_record,
             origin_signature,
             probe_record,
             probe_signature,
         ) = _rpc_fields(packet, magic=b"DQPA\x01", count=6)
+        retained_challenge = self._verified_target_challenge
+        if (
+            retained_challenge is None
+            or frame != retained_challenge.record
+            or signature != retained_challenge.signature
+        ):
+            raise CoordinatorError("PAP2 challenge is not root-verified")
         challenge = decode_challenge_v2(frame)
         if (
             challenge.route_id != self._configuration.route_id
@@ -1804,6 +1996,17 @@ class _RootSeatService:
             target_boot_identity=challenge.broker_boot_identity,
         ):
             raise CoordinatorError("PAP2 target admission is not native-verified")
+        retained_origin = _VerifiedOriginProof(
+            record=origin_record,
+            signature=origin_signature,
+            requester_broker_pin=self._configuration.requester_broker_pin.value,
+        )
+        if (
+            self._verified_origin_proof is not None
+            and self._verified_origin_proof != retained_origin
+        ):
+            raise CoordinatorError("PAP2 origin proof changed during one proof")
+        self._verified_origin_proof = retained_origin
         self._arm_authentication_capture(challenge.request_id)
         _packet_send(
             connected,
@@ -3153,7 +3356,16 @@ def _frontend_evidence(path: Path, *, case: ProofCase) -> _FrontendEvidence:
         or stdout != expected_stdout
         or stderr != expected_stderr
     ):
-        raise CoordinatorError("frontend output does not match the proof case")
+        failure = CoordinatorError("frontend output does not match the proof case")
+        failure.add_note(
+            "frontend output mismatch "
+            f"actual_terminal_code={integer_fields['terminal_code']} "
+            f"actual_terminal_status={integer_fields['terminal_status']} "
+            f"actual_native_terminal_status={integer_fields['native_terminal_status']} "
+            f"actual_stdout_base64={base64.b64encode(stdout).decode('ascii')} "
+            f"actual_stderr_base64={base64.b64encode(stderr).decode('ascii')}"
+        )
+        raise failure
     try:
         request_id = bytes.fromhex(values["request_id"])
     except ValueError as error:
@@ -3273,6 +3485,123 @@ def _raw_native_record(record: _RawNativeRecord) -> dict[str, int | str]:
         "raw_sha256": record.raw_sha256,
         "captured_monotonic_ns": record.captured_monotonic_ns,
     }
+
+
+def _broker_owner_snapshot_report(snapshot: _BrokerOwnerSnapshot) -> dict[str, object]:
+    """Serialize only the exact read-only Broker ownership facts root retained."""
+    evidence = snapshot.evidence
+    identity = evidence.identity
+
+    def path_report(path: _ObservedFixedPath) -> dict[str, int | str]:
+        return {
+            "path": os.fspath(path.path),
+            "device": path.device,
+            "inode": path.inode,
+        }
+
+    return {
+        "captured_monotonic_ns": snapshot.captured_monotonic_ns,
+        "identity": {
+            "pid": identity.pid,
+            "start_time": identity.start_time,
+            "executable_device": identity.executable_device,
+            "executable_inode": identity.executable_inode,
+            "executable_sha256": identity.executable_sha256,
+            "real_uid": identity.real_uid,
+            "effective_uid": identity.effective_uid,
+            "pidfd": identity.pidfd,
+        },
+        "outcomes_root": path_report(evidence.outcomes_root),
+        "outcomes_lock_path": path_report(evidence.outcomes_lock_path),
+        "listener_path": path_report(evidence.listener_path),
+        "outcome_lock": {
+            "holder_pid": evidence.outcome_lock.holder_pid,
+            "lock_fd": evidence.outcome_lock.lock_fd,
+            "device": evidence.outcome_lock.device,
+            "inode": evidence.outcome_lock.inode,
+            "lock_record": evidence.outcome_lock.lock_record,
+        },
+        "listener": {
+            "holder_pid": evidence.listener.holder_pid,
+            "fd": evidence.listener.fd,
+            "socket_inode": evidence.listener.socket_inode,
+        },
+    }
+
+
+def _require_unchanged_broker_owner(
+    initial: _ObservedBroker, latest: _ObservedBroker
+) -> None:
+    """Reject a live Broker recapture that changed immutable ownership facts."""
+    initial_identity = initial.identity
+    latest_identity = latest.identity
+    if (
+        (
+            initial_identity.pid,
+            initial_identity.start_time,
+            initial_identity.executable_device,
+            initial_identity.executable_inode,
+            initial_identity.executable_sha256,
+            initial_identity.real_uid,
+            initial_identity.effective_uid,
+        )
+        != (
+            latest_identity.pid,
+            latest_identity.start_time,
+            latest_identity.executable_device,
+            latest_identity.executable_inode,
+            latest_identity.executable_sha256,
+            latest_identity.real_uid,
+            latest_identity.effective_uid,
+        )
+        or (
+            initial.outcomes_root.path,
+            initial.outcomes_root.device,
+            initial.outcomes_root.inode,
+            initial.outcomes_lock_path.path,
+            initial.outcomes_lock_path.device,
+            initial.outcomes_lock_path.inode,
+            initial.listener_path.path,
+            initial.listener_path.device,
+            initial.listener_path.inode,
+        )
+        != (
+            latest.outcomes_root.path,
+            latest.outcomes_root.device,
+            latest.outcomes_root.inode,
+            latest.outcomes_lock_path.path,
+            latest.outcomes_lock_path.device,
+            latest.outcomes_lock_path.inode,
+            latest.listener_path.path,
+            latest.listener_path.device,
+            latest.listener_path.inode,
+        )
+        or (
+            initial.outcome_lock.holder_pid,
+            initial.outcome_lock.lock_fd,
+            initial.outcome_lock.device,
+            initial.outcome_lock.inode,
+            initial.outcome_lock.lock_record,
+        )
+        != (
+            latest.outcome_lock.holder_pid,
+            latest.outcome_lock.lock_fd,
+            latest.outcome_lock.device,
+            latest.outcome_lock.inode,
+            latest.outcome_lock.lock_record,
+        )
+        or (
+            initial.listener.holder_pid,
+            initial.listener.fd,
+            initial.listener.socket_inode,
+        )
+        != (
+            latest.listener.holder_pid,
+            latest.listener.fd,
+            latest.listener.socket_inode,
+        )
+    ):
+        raise CoordinatorError("root broker ownership changed during proof")
 
 
 def _frontend_report(evidence: _FrontendEvidence) -> dict[str, int | str | bool]:

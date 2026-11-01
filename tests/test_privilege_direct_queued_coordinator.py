@@ -636,6 +636,243 @@ def test_frontend_public_configuration_round_trips_without_private_assets() -> N
     assert b"private" not in encoded
 
 
+def test_broker_owner_snapshot_retains_the_exact_observed_kernel_facts() -> None:
+    """The report must retain real broker lock/listener/path facts before pidfds close."""
+    coordinator = _load_coordinator()
+
+    @dataclass(frozen=True)
+    class _Process:
+        pid: int = 301
+        start_time: int = 302
+        executable_device: int = 303
+        executable_inode: int = 304
+        executable_sha256: str = "a" * 64
+        real_uid: int = 0
+        effective_uid: int = 0
+        pidfd: int = 305
+
+    @dataclass(frozen=True)
+    class _Path:
+        path: Path
+        device: int
+        inode: int
+
+    @dataclass(frozen=True)
+    class _Lock:
+        holder_pid: int = 301
+        lock_fd: int = 306
+        device: int = 307
+        inode: int = 308
+        lock_record: str = "lock: observed"
+
+    @dataclass(frozen=True)
+    class _Listener:
+        holder_pid: int = 301
+        fd: int = 309
+        socket_inode: int = 310
+
+    @dataclass(frozen=True)
+    class _Broker:
+        identity: _Process = _Process()
+        outcomes_root: _Path = _Path(
+            Path("/var/lib/omarchy-privilege/outcomes"), 311, 312
+        )
+        outcomes_lock_path: _Path = _Path(
+            Path("/var/lib/omarchy-privilege/outcomes/outcomes.lock"), 311, 313
+        )
+        listener_path: _Path = _Path(
+            Path("/run/omarchy-privilege-broker/broker.sock"), 314, 315
+        )
+        outcome_lock: _Lock = _Lock()
+        listener: _Listener = _Listener()
+
+    snapshot = coordinator._BrokerOwnerSnapshot(
+        evidence=_Broker(), captured_monotonic_ns=316
+    )
+
+    assert coordinator._broker_owner_snapshot_report(snapshot) == {
+        "captured_monotonic_ns": 316,
+        "identity": {
+            "pid": 301,
+            "start_time": 302,
+            "executable_device": 303,
+            "executable_inode": 304,
+            "executable_sha256": "a" * 64,
+            "real_uid": 0,
+            "effective_uid": 0,
+            "pidfd": 305,
+        },
+        "outcomes_root": {
+            "path": "/var/lib/omarchy-privilege/outcomes",
+            "device": 311,
+            "inode": 312,
+        },
+        "outcomes_lock_path": {
+            "path": "/var/lib/omarchy-privilege/outcomes/outcomes.lock",
+            "device": 311,
+            "inode": 313,
+        },
+        "listener_path": {
+            "path": "/run/omarchy-privilege-broker/broker.sock",
+            "device": 314,
+            "inode": 315,
+        },
+        "outcome_lock": {
+            "holder_pid": 301,
+            "lock_fd": 306,
+            "device": 307,
+            "inode": 308,
+            "lock_record": "lock: observed",
+        },
+        "listener": {"holder_pid": 301, "fd": 309, "socket_inode": 310},
+    }
+
+
+def test_broker_owner_recapture_rejects_immutable_kernel_fact_drift() -> None:
+    """A fresh observer pidfd is allowed, but no Broker ownership fact may drift."""
+    coordinator = _load_coordinator()
+
+    @dataclass(frozen=True)
+    class _Process:
+        pid: int = 301
+        start_time: int = 302
+        executable_device: int = 303
+        executable_inode: int = 304
+        executable_sha256: str = "a" * 64
+        real_uid: int = 0
+        effective_uid: int = 0
+        pidfd: int = 305
+
+    @dataclass(frozen=True)
+    class _Path:
+        path: Path
+        device: int
+        inode: int
+
+    @dataclass(frozen=True)
+    class _Lock:
+        holder_pid: int = 301
+        lock_fd: int = 306
+        device: int = 307
+        inode: int = 308
+        lock_record: str = "lock: observed"
+
+    @dataclass(frozen=True)
+    class _Listener:
+        holder_pid: int = 301
+        fd: int = 309
+        socket_inode: int = 310
+
+    @dataclass(frozen=True)
+    class _Broker:
+        identity: _Process = _Process()
+        outcomes_root: _Path = _Path(
+            Path("/var/lib/omarchy-privilege/outcomes"), 311, 312
+        )
+        outcomes_lock_path: _Path = _Path(
+            Path("/var/lib/omarchy-privilege/outcomes/outcomes.lock"), 311, 313
+        )
+        listener_path: _Path = _Path(
+            Path("/run/omarchy-privilege-broker/broker.sock"), 314, 315
+        )
+        outcome_lock: _Lock = _Lock()
+        listener: _Listener = _Listener()
+
+    initial = _Broker()
+    coordinator._require_unchanged_broker_owner(
+        initial,
+        replace(initial, identity=replace(initial.identity, pidfd=999)),
+    )
+    for drifted in (
+        replace(
+            initial, identity=replace(initial.identity, executable_sha256="b" * 64)
+        ),
+        replace(initial, identity=replace(initial.identity, effective_uid=1)),
+        replace(initial, outcomes_root=replace(initial.outcomes_root, inode=999)),
+        replace(
+            initial, outcomes_lock_path=replace(initial.outcomes_lock_path, inode=999)
+        ),
+        replace(initial, listener_path=replace(initial.listener_path, inode=999)),
+        replace(initial, outcome_lock=replace(initial.outcome_lock, inode=999)),
+        replace(initial, listener=replace(initial.listener, socket_inode=999)),
+    ):
+        with pytest.raises(coordinator.CoordinatorError, match="ownership changed"):
+            coordinator._require_unchanged_broker_owner(initial, drifted)
+
+
+def test_root_service_close_releases_only_the_retained_final_broker_snapshot(
+    tmp_path: Path,
+) -> None:
+    """The final recapture pidfd closes once; root main retains responsibility for initial."""
+    coordinator = _load_coordinator()
+    closed: list[object] = []
+
+    @dataclass(frozen=True)
+    class _Broker:
+        identity: object
+
+    @dataclass
+    class _Observer:
+        def close_process_identity(self, _identity: object) -> None:
+            raise AssertionError("no leaf or launcher identity is retained")
+
+        def close_broker_owner_evidence(self, evidence: object) -> None:
+            closed.append(evidence)
+
+    initial = _Broker(identity=object())
+    final = _Broker(identity=object())
+    service = object.__new__(coordinator._RootSeatService)
+    service._connection_lock = threading.Lock()
+    service._closing = threading.Event()
+    service._connected = None
+    service._listener = None
+    service._path = tmp_path / "root-seat.sock"
+    service._frontend_pidfd = None
+    service._leaf_identity = None
+    service._launcher_identity = None
+    service._broker_observer = _Observer()
+    service._broker_evidence = initial
+    service._final_broker_snapshot = coordinator._BrokerOwnerSnapshot(
+        evidence=final,
+        captured_monotonic_ns=1,
+    )
+
+    service.close()
+    service.close()
+
+    assert closed == [final]
+    assert service._final_broker_snapshot is None
+
+
+def test_frontend_output_mismatch_retains_observed_bounded_bytes_in_failure_note(
+    tmp_path: Path,
+) -> None:
+    """An intentional output mismatch remains a failure while retaining its observed bytes."""
+    coordinator = _load_coordinator()
+    stdout = b"unexpected stdout\n"
+    contents = (
+        _frontend_status()
+        .replace(
+            b"stdout_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            f"stdout_sha256={hashlib.sha256(stdout).hexdigest()}".encode(),
+        )
+        .replace(b"stdout_base64=\n", b"stdout_base64=dW5leHBlY3RlZCBzdGRvdXQK\n")
+    )
+    status = tmp_path / "frontend-status"
+    _write_frontend_status(status, contents)
+
+    with pytest.raises(
+        coordinator.CoordinatorError, match="output does not match"
+    ) as raised:
+        coordinator._frontend_evidence(status, case="true")
+
+    assert any(
+        "actual_stdout_base64=dW5leHBlY3RlZCBzdGRvdXQK" in note
+        and "actual_terminal_code=0" in note
+        for note in raised.value.__notes__
+    )
+
+
 def test_scope_stdio_uses_the_native_pipes_direction_contract() -> None:
     """PIPES gets stdin read plus stdout/stderr write endpoints, never FIFO O_RDWR."""
     coordinator = _load_coordinator()
