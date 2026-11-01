@@ -1,7 +1,6 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-10-31"
+kind: archive
+status: retired
 created_at: "2026-10-31T20:35:12Z"
 owner: "ntw"
 branch: "ssh-seat-signing-design"
@@ -11,7 +10,12 @@ base_commit: "eef71f723cb88e182f18b322aca2424bc180b2f8"
 supersedes: "2026-10-29-190237-parallel-build-paused.md"
 handoff_reason: "material_resume_change"
 host: "codex"
+created: "2026-10-31"
+last_verified: "2026-11-01"
 ---
+
+> **Retired — superseded by `docs/handoff/2026-11-01-031846-launcher-proof-needs-broker-output.md`.**
+
 
 # Activation prerequisites integrated; ordinary SSH delivery remains unfinished
 

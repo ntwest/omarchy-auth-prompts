@@ -30,7 +30,7 @@ The initial audit found the privilege coordinator 765 commits ahead of master an
 
 The archived October 29 privilege handoff (`/mnt/work/worktrees/omarchy-auth-prompts/ssh-seat-signing-design/docs/_archive/handoff/2026-10-29-190237-parallel-build-paused.md`) records the earlier checkpoint. PAHT source from `a85c039`, `0e12a45` and `cf51f79` is now ported and reviewed in the coordinator candidate. Most other listed worker outputs were already integrated. Source ports do not merge worker ancestry; inspect current diffs before selecting further commits.
 
-The resumed checkpoint is recorded in `/mnt/work/worktrees/omarchy-auth-prompts/ssh-seat-signing-design/docs/handoff/2026-10-31-203512-activation-prerequisites-integrated.md`. Its proof limits and resume steps take precedence over the archived pause instructions.
+The resumed checkpoint is recorded in `/mnt/work/worktrees/omarchy-auth-prompts/ssh-seat-signing-design/docs/handoff/2026-11-01-031846-launcher-proof-needs-broker-output.md`. Its proof limits and resume steps take precedence over the archived pause instructions.
 
 Three dirty worktrees contain additional authored tracks:
 
@@ -48,7 +48,7 @@ The machine boot plan (`/mnt/work/projects/machine-configuration-omarchy-main/do
 
 ## What to do next
 
-1. Continue Task F in the coordinator. Authentication-ledger hooks are implemented and pass the native gate, including terminal-child settlement retry tests. Next, fix the real Launcher/polkit guest case's lifecycle prerequisite and prove the hooks there. Then prove original-requester output binding. Complete native controller/inbox/freshness and ordinary CLI dispatch. Preserve the ported master cleanup correction, integrated connection notices, owner's dirty master files, and retained evidence.
+1. Continue Task F in the coordinator. Authentication-ledger hooks pass the native gate, including terminal-child settlement retry tests. The new guest fixture reaches successful signing, then fails at held-process stdout duplication. Bind output through the verified Broker/original-requester path and prove real Launcher/polkit settlement there. Complete native controller/inbox/freshness and ordinary CLI dispatch. Preserve the ported master cleanup correction, integrated connection notices, owner's dirty master files, and retained evidence.
 2. Complete the remaining lifecycle acceptance: concurrent handoffs, internal reply/dispatch ordering, crash/reboot recovery and live committed-job conservation. Automate the fresh-onboarding prerequisite order. Finish onward role/grant/output barriers separately. Do not add a Main → Basement SSH shortcut.
 3. Freeze the complete candidate and refresh its source, generation and release pins. Run Python, JavaScript, shell and native gates; then complete approved physical acceptance across seats, keys and targets. Keep unknown execution outcomes unknown and never replay completed requests.
 4. Reconcile machine records and release contents before another rollout. Preserve the primary checkout's unrelated work during source integration.
@@ -63,6 +63,10 @@ The bounded lifecycle proof passed five fresh guests on runtime source `001b200b
 That proof does not cover concurrent handoffs, internal success-reply ordering, crash/reboot or live-job outcomes. The fixture stages the approved recovery-policy artifact before capture; fresh production onboarding must still automate that order. Its native gate passed strict lint across 155 files and all 74 tests. Exact reports and raw evidence are retained under the coordinator's `.privilege-build/resume-20261031/activation-final-five/`.
 
 The later Launcher hook slice passed the native gate across 156 lint inputs and all 75 tests. Its tests cover shared production ordering and polling with real temporary ledger files, including uncertain exchanges and terminal-child settlement retry. They do not establish real guest execution or the complete original-owner protocol chain. Evidence is retained in `.privilege-build/resume-20261031/launcher-auth-ledger-report.txt` and the paired gate logs and exit files.
+
+The new `activation-handoff-launcher` fixture uses genuine production initial activation. It fences an empty broker before replacing it with a status-only component host; it does not exercise production dispatch. Four acceptance attempts and one diagnostic guest remain failed. The latest attempt signs successfully, then fails with `stdout_duplicate errno=9` before held-process startup. No accepted ledger snapshot set or Finished0 outcome exists. Output writers belong to Broker's verified queued-prepare path, so the next proof must compose that path with the original requester. Do not weaken its binding to make the component fixture pass.
+
+The fixture's final checks passed 243 focused tests. The full repository run passed 3,343 tests with 171 skips; six parent-directory checks added afterward passed in the final 121-test fixture run. Read `.privilege-build/resume-20261031/launcher-guest-acceptance-report.txt` and the frozen manifests for exact evidence. These software-key guest attempts establish no hardware, production-controller or live-job acceptance.
 
 The local installed-release marker reads `df471d8`. The privilege handoff records that baseline with a narrow live laptop path, while master still contains older pre-rollout seat documentation. This review did not run a full installed drift check or inspect root-only state on every machine. Treat dated rollout reports as evidence for their exact tests, not blanket production acceptance.
 
