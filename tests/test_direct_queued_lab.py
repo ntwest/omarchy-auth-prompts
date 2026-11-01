@@ -12,6 +12,12 @@ import pytest
 _ROOT = Path(__file__).resolve().parents[1]
 _WRAPPER = _ROOT / "privilege/lab/direct-queued-guest.sh"
 _ENROLLMENT = _ROOT / "privilege/lab/install-enroll-guest.sh"
+_FRAME_DIGEST = "0" * 64
+_REPORT_FRAMES = (
+    f"handoff_observer_log_begin bytes=0 chunks=0 sha256={_FRAME_DIGEST}\n"
+    "handoff_observer_log_end\n"
+    f"handoff_observer_log_sha256={_FRAME_DIGEST}\n"
+)
 
 
 def _prepare_user_runtime(directory: Path) -> subprocess.CompletedProcess[str]:
@@ -156,6 +162,118 @@ def test_direct_enrollment_opts_in_before_inventory_capture(tmp_path: Path) -> N
         ).returncode
         == 0
     )
+
+
+def _emit_report_frames(
+    *, tmp_path: Path, frames: str, failure: str = ""
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    """Run the guest frame emission boundary with its status-manager call observed."""
+    commands = tmp_path / "commands"
+    commands.mkdir()
+    trace = tmp_path / "trace"
+    frames_path = tmp_path / "report.frames"
+    frames_path.write_text(frames, encoding="ascii")
+    busctl = commands / "busctl"
+    busctl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "printf 'busctl' >>\"$DIRECT_EMIT_TRACE\"\n"
+        'for argument in "$@"; do printf \' <%s>\' "$argument" >>"$DIRECT_EMIT_TRACE"; done\n'
+        "printf '\\n' >>\"$DIRECT_EMIT_TRACE\"\n"
+        "last=${!#}\n"
+        'case "${DIRECT_EMIT_FAILURE:-}:$last" in\n'
+        "  disable:no | reset:) exit 71 ;;\n"
+        "esac\n",
+        encoding="ascii",
+    )
+    busctl.chmod(0o700)
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "DIRECT_EMIT_FAILURE": failure,
+            "DIRECT_EMIT_TRACE": str(trace),
+            "PATH": f"{commands}:/usr/bin:/bin",
+        }
+    )
+    result = subprocess.run(
+        (
+            "/usr/bin/bash",
+            "-c",
+            'source "$1"; exec 3>>"$2"; direct_emit_report_frames "$3" >&3',
+            "emit-report-frames-test",
+            str(_WRAPPER),
+            str(trace),
+            str(frames_path),
+        ),
+        capture_output=True,
+        check=False,
+        env=environment,
+        text=True,
+        timeout=5,
+    )
+    return result, trace.read_text(encoding="ascii")
+
+
+def test_guest_report_frames_disable_status_until_every_frame_is_emitted(
+    tmp_path: Path,
+) -> None:
+    """One synchronous status disable brackets the complete trusted-frame print."""
+    (tmp_path / ".nobackup").touch()
+    result, trace = _emit_report_frames(
+        tmp_path=tmp_path,
+        frames=_REPORT_FRAMES,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert trace == (
+        "busctl <call> <org.freedesktop.systemd1> </org/freedesktop/systemd1> "
+        "<org.freedesktop.systemd1.Manager> <SetShowStatus> <s> <no>\n"
+        "OMARCHY_PRIVILEGE_LAB handoff_observer_log_begin bytes=0 chunks=0 sha256="
+        + _FRAME_DIGEST
+        + "\nOMARCHY_PRIVILEGE_LAB handoff_observer_log_end\n"
+        "OMARCHY_PRIVILEGE_LAB handoff_observer_log_sha256="
+        + _FRAME_DIGEST
+        + "\nbusctl <call> <org.freedesktop.systemd1> </org/freedesktop/systemd1> "
+        "<org.freedesktop.systemd1.Manager> <SetShowStatus> <s> <>\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_trace"),
+    [
+        (
+            "disable",
+            "busctl <call> <org.freedesktop.systemd1> </org/freedesktop/systemd1> "
+            "<org.freedesktop.systemd1.Manager> <SetShowStatus> <s> <no>\n",
+        ),
+        (
+            "reset",
+            "busctl <call> <org.freedesktop.systemd1> </org/freedesktop/systemd1> "
+            "<org.freedesktop.systemd1.Manager> <SetShowStatus> <s> <no>\n"
+            "OMARCHY_PRIVILEGE_LAB handoff_observer_log_begin bytes=0 chunks=0 sha256="
+            + _FRAME_DIGEST
+            + "\nOMARCHY_PRIVILEGE_LAB handoff_observer_log_end\n"
+            "OMARCHY_PRIVILEGE_LAB handoff_observer_log_sha256="
+            + _FRAME_DIGEST
+            + "\nbusctl <call> <org.freedesktop.systemd1> </org/freedesktop/systemd1> "
+            "<org.freedesktop.systemd1.Manager> <SetShowStatus> <s> <>\n",
+        ),
+    ],
+)
+def test_guest_report_frames_fail_when_status_bracketing_fails(
+    tmp_path: Path, failure: str, expected_trace: str
+) -> None:
+    """A status transition failure leaves the caller with a nonzero result."""
+    (tmp_path / ".nobackup").touch()
+    result, trace = _emit_report_frames(
+        tmp_path=tmp_path,
+        frames=_REPORT_FRAMES,
+        failure=failure,
+    )
+
+    assert result.returncode == 71
+    assert result.stdout == ""
+    assert trace == expected_trace
 
 
 @pytest.mark.parametrize(

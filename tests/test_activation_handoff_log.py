@@ -239,6 +239,18 @@ def test_journal_trust_and_order(codec: _Codec, fault: str) -> None:
         codec.decode_serial(serial)
 
 
+def test_journal_refuses_console_erase_prefix_before_trusted_frame(
+    codec: _Codec,
+) -> None:
+    """Console renderer bytes must not become part of a trusted journal frame."""
+    records = codec.encode_records(b"exact captured bytes\n")
+    chunk_line = _line(records[1])
+    contaminated = _serial(records).replace(chunk_line, b"\x1b[K" + chunk_line, 1)
+
+    with pytest.raises(codec.LogError, match="unframed observer transport record"):
+        codec.decode_serial(contaminated)
+
+
 def test_verified_payload_precedes_substantive_records(codec: _Codec) -> None:
     data = (
         b"untrusted decoded text: OMARCHY_PRIVILEGE_LAB handoff_check invented passed\n"

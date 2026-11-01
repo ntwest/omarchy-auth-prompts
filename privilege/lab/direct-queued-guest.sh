@@ -138,6 +138,19 @@ direct_prepare_user_runtime() {
 	# The original leaf creates and acquires the shared authentication-turn lock itself.
 }
 
+direct_emit_report_frames() {
+	local frames=$1 line
+	# Wait for PID 1 to stop console status rendering before the journal frames.
+	# SetShowStatus's synchronous reply prevents an erase-line/status overlay.
+	busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+		org.freedesktop.systemd1.Manager SetShowStatus s no || return
+	while IFS= read -r line; do
+		printf 'OMARCHY_PRIVILEGE_LAB %s\n' "$line" || return
+	done <"$frames" || return
+	busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+		org.freedesktop.systemd1.Manager SetShowStatus s ''
+}
+
 direct_failed() {
 	local line=$1 status=$2
 	trap - ERR
@@ -149,7 +162,7 @@ direct_failed() {
 
 direct_main() {
 	local proof_case=${1:-true} mount=/run/omarchy-privilege-lab-direct-seed device
-	local runtime=/usr/local/libexec/omarchy-privilege-lab-direct plan_sha report line
+	local runtime=/usr/local/libexec/omarchy-privilege-lab-direct plan_sha report
 	[[ $# -le 1 ]] || return 64
 	case $proof_case in
 	true | output | frontend-precommit-loss | owner-precommit-loss | frontend-postcommit-loss) ;;
@@ -189,9 +202,7 @@ direct_main() {
 	# A missing coordinator, an empty report, or a failed invocation cannot attest acceptance.
 	test -s "$report" && test ! -L "$report"
 	/usr/bin/python3 -B -I "$mount/activation-handoff-log.py" encode "$report" "$report.frames"
-	while IFS= read -r line; do
-		printf 'OMARCHY_PRIVILEGE_LAB %s\n' "$line"
-	done <"$report.frames"
+	direct_emit_report_frames "$report.frames"
 	sync
 	systemctl poweroff
 }
