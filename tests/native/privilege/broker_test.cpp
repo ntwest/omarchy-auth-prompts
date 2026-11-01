@@ -57,6 +57,14 @@ static_assert(
     !std::is_default_constructible_v<privilege::RootValidatedDirectQueuedControllerCapability>);
 static_assert(
     !std::is_copy_constructible_v<privilege::RootValidatedDirectQueuedControllerCapability>);
+static_assert(std::is_nothrow_move_constructible_v<
+              std::optional<privilege::RootValidatedDirectQueuedControllerCapability>>);
+static_assert(std::is_nothrow_move_assignable_v<
+              std::optional<privilege::RootValidatedDirectQueuedControllerCapability>>);
+static_assert(
+    std::is_nothrow_move_constructible_v<std::unique_ptr<privilege::DirectQueuedOutcomePublisher>>);
+static_assert(
+    std::is_nothrow_move_assignable_v<std::unique_ptr<privilege::DirectQueuedOutcomePublisher>>);
 
 namespace omarchy::privilege {
 
@@ -117,6 +125,12 @@ class BrokerTestAccess final {
     static auto revoke_direct_queued_role_witness_for_test(DirectQueuedRoleWitness &witness)
         -> void {
         witness.revoke();
+    }
+
+    [[nodiscard]] static auto
+    direct_publisher_transition_for_test(const std::optional<ExecutionResult> &previous,
+                                         const ExecutionResult &next) noexcept -> bool {
+        return DirectQueuedOutcomePublisher::allows_projection(previous, next);
     }
 
     [[nodiscard]] static auto
@@ -812,6 +826,39 @@ extern "C" long wrapped_syscall(long number, ...) {
         std::cerr << "failed: " << name << '\n';
     }
     return condition;
+}
+
+[[nodiscard]] auto projection_result(const std::byte request,
+                                     const privilege::ExecutionOutcome outcome)
+    -> privilege::ExecutionResult {
+    privilege::RequestId id{};
+    id.value.front() = request;
+    return {.request_id = id, .outcome = outcome};
+}
+
+[[nodiscard]] auto direct_publisher_rejects_conflicting_native_results() -> bool {
+    const auto committed = projection_result(std::byte{0x41}, privilege::Committed{});
+    const auto exited =
+        projection_result(std::byte{0x41}, privilege::Finished{privilege::Exited{.status = 17}});
+    const auto different_exit =
+        projection_result(std::byte{0x41}, privilege::Finished{privilege::Exited{.status = 18}});
+    const auto wrong_request =
+        projection_result(std::byte{0x42}, privilege::Finished{privilege::Exited{.status = 17}});
+    const auto not_started = projection_result(std::byte{0x41}, privilege::NotStarted{});
+    const auto unknown = projection_result(std::byte{0x41}, privilege::Unknown{});
+    return check(
+        privilege::BrokerTestAccess::direct_publisher_transition_for_test(std::nullopt,
+                                                                          committed) &&
+            privilege::BrokerTestAccess::direct_publisher_transition_for_test(committed, exited) &&
+            privilege::BrokerTestAccess::direct_publisher_transition_for_test(exited, exited) &&
+            privilege::BrokerTestAccess::direct_publisher_transition_for_test(committed, unknown) &&
+            !privilege::BrokerTestAccess::direct_publisher_transition_for_test(exited,
+                                                                               different_exit) &&
+            !privilege::BrokerTestAccess::direct_publisher_transition_for_test(exited,
+                                                                               wrong_request) &&
+            !privilege::BrokerTestAccess::direct_publisher_transition_for_test(committed,
+                                                                               not_started),
+        "direct publisher accepts only monotonic matching native results");
 }
 
 [[nodiscard]] auto hex_nibble(const char value) -> std::optional<unsigned int> {
@@ -3762,6 +3809,7 @@ class RefusingOnwardPrecommitBinder final : public privilege::OnwardPrecommitBin
 auto main() -> int {
     return policy_accepts_enrolled_routes() &&
                    root_policy_semantics_reject_same_generation_changes() &&
+                   direct_publisher_rejects_conflicting_native_results() &&
                    queued_original_owner_guard_classification_pairs() &&
                    direct_role_witness_revocation_seals_old_same_pid_role() &&
                    policy_refuses_invalid_enrollment() &&

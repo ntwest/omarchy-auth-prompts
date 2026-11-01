@@ -1,5 +1,6 @@
 #pragma once
 
+#include "queued_command.hpp"
 #include "types.hpp"
 
 #include <chrono>
@@ -123,6 +124,9 @@ class PrecommitSources final {
   public:
     [[nodiscard]] static auto create(int seat_lock_eventfd, int transport_socket) noexcept
         -> Result<PrecommitSources>;
+    [[nodiscard]] static auto create(int seat_lock_eventfd, int transport_socket,
+                                     DirectQueuedPrecommitWatch watch) noexcept
+        -> Result<PrecommitSources>;
     PrecommitSources(const PrecommitSources &) = delete;
     auto operator=(const PrecommitSources &) -> PrecommitSources & = delete;
     PrecommitSources(PrecommitSources &&other) noexcept;
@@ -133,11 +137,14 @@ class PrecommitSources final {
 
   private:
     friend class Launcher;
-    PrecommitSources(int seat_lock_eventfd, int transport_socket) noexcept
-        : seat_lock_eventfd_{seat_lock_eventfd}, transport_socket_{transport_socket} {}
+    PrecommitSources(int seat_lock_eventfd, int transport_socket,
+                     std::optional<DirectQueuedPrecommitWatch> watch) noexcept
+        : seat_lock_eventfd_{seat_lock_eventfd}, transport_socket_{transport_socket},
+          watch_{std::move(watch)} {}
     [[nodiscard]] auto duplicate() const noexcept -> Result<PrecommitSources>;
     int seat_lock_eventfd_;
     int transport_socket_;
+    std::optional<DirectQueuedPrecommitWatch> watch_;
 };
 
 struct HeldProcessPair final {

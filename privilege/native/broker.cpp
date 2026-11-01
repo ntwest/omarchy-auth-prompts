@@ -4,6 +4,7 @@
 #include "interactive_launch_wire.hpp"
 #include "launcher.hpp"
 #include "origin_preflight.hpp"
+#include "outcomes.hpp"
 #include "policy_image.hpp"
 #include "protocol.hpp"
 #include "queued_command.hpp"
@@ -3197,15 +3198,139 @@ auto Broker::verify_direct_queued_prepare_internal(KernelPeer &peer, const Reque
 DirectQueuedHistoricalAssociation::DirectQueuedHistoricalAssociation(
     const ConstructionToken, const RequestId request_id, QueueTicket ticket, const RouteId route_id,
     SignedChallengeV2 challenge, ChallengeDigest invocation_digest, const Scope original_s2_scope,
-    const OwnedJob job) noexcept
+    const OwnedJob job, RequestOwner expected_owner) noexcept
     : request_id_{request_id}, ticket_{ticket}, route_id_{route_id},
       challenge_{std::move(challenge)}, invocation_digest_{std::move(invocation_digest)},
-      original_s2_scope_{original_s2_scope}, job_{job} {}
+      original_s2_scope_{original_s2_scope}, job_{job}, expected_owner_{std::move(expected_owner)} {
+}
 
 DirectQueuedOutcomePublisher::DirectQueuedOutcomePublisher(
-    const ConstructionToken, DirectQueuedHistoricalAssociation association,
+    const ConstructionToken, Broker &broker, DirectQueuedHistoricalAssociation association,
     OutcomeStore &outcomes) noexcept
-    : association_{std::move(association)}, outcomes_{outcomes} {}
+    : broker_{broker}, association_{std::move(association)}, outcomes_{outcomes} {}
+
+auto DirectQueuedOutcomePublisher::allows_projection(const std::optional<ExecutionResult> &previous,
+                                                     const ExecutionResult &next) noexcept -> bool {
+    const auto same_outcome = [](const ExecutionOutcome &left,
+                                 const ExecutionOutcome &right) noexcept -> bool {
+        if (left.index() != right.index()) {
+            return false;
+        }
+        const auto *const left_finished = std::get_if<Finished>(&left);
+        const auto *const right_finished = std::get_if<Finished>(&right);
+        if (left_finished == nullptr || right_finished == nullptr) {
+            return true;
+        }
+        const TerminalStatus &left_status = left_finished->termination();
+        const TerminalStatus &right_status = right_finished->termination();
+        if (left_status.index() != right_status.index()) {
+            return false;
+        }
+        if (const auto *const left_exited = std::get_if<Exited>(&left_status);
+            left_exited != nullptr) {
+            const auto *const right_exited = std::get_if<Exited>(&right_status);
+            return right_exited != nullptr && left_exited->status == right_exited->status;
+        }
+        const auto *const left_signalled = std::get_if<Signaled>(&left_status);
+        const auto *const right_signalled = std::get_if<Signaled>(&right_status);
+        return left_signalled != nullptr && right_signalled != nullptr &&
+               left_signalled->signal == right_signalled->signal;
+    };
+    if (!previous.has_value()) {
+        return true;
+    }
+    if (previous->request_id.value != next.request_id.value) {
+        return false;
+    }
+    if (same_outcome(previous->outcome, next.outcome)) {
+        return true;
+    }
+    return std::holds_alternative<Committed>(previous->outcome) &&
+           (std::holds_alternative<Finished>(next.outcome) ||
+            std::holds_alternative<Unknown>(next.outcome));
+}
+
+auto DirectQueuedOutcomePublisher::matches_capability(
+    const RootValidatedDirectQueuedControllerCapability &capability) const noexcept -> bool {
+    const Scope &scope = association_.original_s2_scope_;
+    const Scope &capability_scope = capability.job_.scope;
+    const SignedChallengeV2 &challenge = association_.challenge_;
+    const SignedChallengeV2 &capability_challenge = capability.challenge_;
+    return association_.request_id_.value == capability.request_id_.value &&
+           association_.ticket_.value == capability.ticket_.value &&
+           association_.route_id_.value == capability.route_id_.value &&
+           association_.invocation_digest_.value == capability.invocation_digest_.value &&
+           association_.job_.request_id.value == capability.job_.request_id.value &&
+           association_.job_.route_id.value == capability.job_.route_id.value &&
+           scope.request_id.value == capability_scope.request_id.value &&
+           scope.route_id.value == capability_scope.route_id.value &&
+           scope.cgroup_identity == capability_scope.cgroup_identity &&
+           scope.launcher.uid == capability_scope.launcher.uid &&
+           scope.launcher.pid == capability_scope.launcher.pid &&
+           scope.launcher.start_identity == capability_scope.launcher.start_identity &&
+           scope.deadline == capability_scope.deadline && scope.state == capability_scope.state &&
+           challenge.frame == capability_challenge.frame &&
+           challenge.signature == capability_challenge.signature &&
+           challenge.origin_record == capability_challenge.origin_record &&
+           challenge.origin_signature == capability_challenge.origin_signature &&
+           challenge.signer.pinned_key == capability_challenge.signer.pinned_key &&
+           challenge.origin_signer.pinned_key == capability_challenge.origin_signer.pinned_key &&
+           association_.expected_owner_.route_id.value == capability.route_id_.value &&
+           association_.expected_owner_.scope_id.value == capability_scope.request_id.value &&
+           association_.expected_owner_.scope_cgroup == capability_scope.cgroup_identity &&
+           association_.expected_owner_.requester_broker.pinned_key ==
+               capability_challenge.origin_signer.pinned_key &&
+           association_.expected_owner_.caller_uid ==
+               capability_challenge.challenge.attested_original_caller.uid &&
+           association_.expected_owner_.original_caller.uid ==
+               capability_challenge.challenge.attested_original_caller.uid &&
+           association_.expected_owner_.original_caller.pid ==
+               capability_challenge.challenge.attested_original_caller.pid &&
+           association_.expected_owner_.original_caller.start_identity ==
+               capability_challenge.challenge.attested_original_caller.start_identity;
+}
+
+auto DirectQueuedOutcomePublisher::publish_from_store(const OwnedJob &job,
+                                                      const ExecutionResult &result)
+    -> Result<void> {
+    const auto stored = outcomes_.read_owner_and_outcome(association_.request_id_);
+    if (!stored.has_value() || !stored->has_value()) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    const DurableOwnedOutcome &durable = **stored;
+    const RequestOwner &owner = durable.owner;
+    const RequestOwner &expected = association_.expected_owner_;
+    const bool owner_matches =
+        owner.route_id.value == expected.route_id.value &&
+        owner.scope_id.value == expected.scope_id.value &&
+        owner.scope_cgroup == expected.scope_cgroup &&
+        owner.requester_broker.pinned_key == expected.requester_broker.pinned_key &&
+        owner.caller_uid == expected.caller_uid &&
+        owner.original_caller.uid == expected.original_caller.uid &&
+        owner.original_caller.pid == expected.original_caller.pid &&
+        owner.original_caller.start_identity == expected.original_caller.start_identity;
+    const bool job_matches =
+        job.request_id.value == association_.job_.request_id.value &&
+        job.route_id.value == association_.job_.route_id.value &&
+        job.scope.request_id.value == association_.original_s2_scope_.request_id.value &&
+        job.scope.route_id.value == association_.original_s2_scope_.route_id.value &&
+        job.scope.cgroup_identity == association_.original_s2_scope_.cgroup_identity;
+    const bool result_matches = durable.execution.request_id.value == result.request_id.value &&
+                                durable.execution.outcome.index() == result.outcome.index() &&
+                                allows_projection(durable.execution, result) &&
+                                allows_projection(result, durable.execution);
+    if (!owner_matches || !job_matches || !result_matches ||
+        !allows_projection(published_, result)) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    const auto projected =
+        broker_.project_direct_queued_historical_result_internal(association_, result);
+    if (!projected.has_value()) {
+        return std::unexpected{projected.error()};
+    }
+    published_ = result;
+    return {};
+}
 
 RootValidatedDirectQueuedControllerCapability::RootValidatedDirectQueuedControllerCapability(
     const ConstructionToken, VerifiedDirectQueuedPrepare prepared,
@@ -3217,6 +3342,26 @@ RootValidatedDirectQueuedControllerCapability::RootValidatedDirectQueuedControll
       target_boot_identity_{std::move(target_boot_identity)},
       target_policy_generation_{target_policy_generation},
       invocation_digest_{std::move(invocation_digest)}, job_{prepared.job_} {}
+
+auto RootValidatedDirectQueuedControllerCapability::make_precommit_watch() const noexcept
+    -> Result<DirectQueuedPrecommitWatch> {
+    if (guard_ == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    try {
+        const OriginPreflightNotice notice{
+            .request_id = request_id_,
+            .route_id = route_id_,
+            .target_nonce = target_nonce_,
+            .target_boot_identity = target_boot_identity_,
+            .target_policy_generation = target_policy_generation_,
+            .invocation_digest = invocation_digest_,
+        };
+        return DirectQueuedPrecommitWatch::capture(role_, guard_, notice);
+    } catch (...) {
+        return std::unexpected{Error::unavailable};
+    }
+}
 
 auto RootValidatedDirectQueuedControllerCapability::verify_precommit() const -> Result<void> {
     const OriginPreflightNotice notice{
@@ -3244,6 +3389,11 @@ auto RootValidatedDirectQueuedControllerCapability::verify_precommit() const -> 
         return std::unexpected{Error::denied};
     }
     return {};
+}
+
+auto RootValidatedDirectQueuedControllerCapability::verify_direct_role_live() const
+    -> Result<void> {
+    return role_.verify_live();
 }
 
 auto RootValidatedDirectQueuedControllerCapability::verify_precommit_sender(
@@ -3299,6 +3449,23 @@ auto Broker::mint_direct_queued_historical_association_internal(
     if (!digest.has_value()) {
         return std::unexpected{digest.error()};
     }
+    const ProcessIdentity original_caller = prepared.guard_->owner_peer_.process();
+    if (original_caller.uid == 0U || original_caller.pid <= 0 ||
+        original_caller.start_identity == 0U ||
+        prepared.challenge_.challenge.attested_original_caller.uid != original_caller.uid ||
+        prepared.challenge_.challenge.attested_original_caller.pid != original_caller.pid ||
+        prepared.challenge_.challenge.attested_original_caller.start_identity !=
+            original_caller.start_identity) {
+        return std::unexpected{Error::denied};
+    }
+    RequestOwner expected_owner{
+        .route_id = prepared.route_id_,
+        .scope_id = prepared.job_.scope.request_id,
+        .scope_cgroup = prepared.job_.scope.cgroup_identity,
+        .requester_broker = prepared.guard_->requester_broker_,
+        .caller_uid = original_caller.uid,
+        .original_caller = original_caller,
+    };
     return DirectQueuedHistoricalAssociation{DirectQueuedHistoricalAssociation::ConstructionToken{},
                                              prepared.request_id_,
                                              prepared.ticket_,
@@ -3306,14 +3473,80 @@ auto Broker::mint_direct_queued_historical_association_internal(
                                              prepared.challenge_,
                                              *digest,
                                              prepared.job_.scope,
-                                             prepared.job_};
+                                             prepared.job_,
+                                             std::move(expected_owner)};
 }
 
 auto Broker::make_direct_queued_outcome_publisher_internal(
     DirectQueuedHistoricalAssociation association, OutcomeStore &outcomes)
     -> Result<std::unique_ptr<DirectQueuedOutcomePublisher>> {
     return std::make_unique<DirectQueuedOutcomePublisher>(
-        DirectQueuedOutcomePublisher::ConstructionToken{}, std::move(association), outcomes);
+        DirectQueuedOutcomePublisher::ConstructionToken{}, *this, std::move(association), outcomes);
+}
+
+auto Broker::project_direct_queued_historical_result_internal(
+    const DirectQueuedHistoricalAssociation &association, const ExecutionResult &result)
+    -> Result<void> {
+    const std::scoped_lock lock{mutex_};
+    const auto queued = queued_commands_.find(association.request_id_.value);
+    if (queued == queued_commands_.end()) {
+        // Queue eviction cannot erase the durable OutcomeStore publication already validated.
+        return {};
+    }
+    QueuedInteractiveCommand &stored = queued->second;
+    const QueuedTargetNotice *const notice =
+        stored.origin_notice
+            .transform([](const QueuedTargetNotice &value) noexcept { return &value; })
+            .value_or(nullptr);
+    const auto invocation = decode_invocation_record(stored.canonical_invocation);
+    const ChallengeV2 &challenge = association.challenge_.challenge;
+    const Scope &scope = association.original_s2_scope_;
+    const bool association_matches =
+        stored.ticket.value == association.ticket_.value &&
+        stored.scope.request_id.value == scope.request_id.value &&
+        stored.scope.route_id.value == scope.route_id.value &&
+        stored.scope.cgroup_identity == scope.cgroup_identity &&
+        stored.scope.launcher.uid == scope.launcher.uid &&
+        stored.scope.launcher.pid == scope.launcher.pid &&
+        stored.scope.launcher.start_identity == scope.launcher.start_identity &&
+        stored.scope.deadline == scope.deadline && stored.scope.state == scope.state &&
+        stored.original_owner.uid == association.expected_owner_.original_caller.uid &&
+        stored.original_owner.pid == association.expected_owner_.original_caller.pid &&
+        stored.original_owner.start_identity ==
+            association.expected_owner_.original_caller.start_identity &&
+        notice != nullptr && notice->request_id.value == association.request_id_.value &&
+        notice->route_id.value == association.route_id_.value &&
+        notice->target_nonce.value == challenge.target_nonce.value &&
+        notice->target_boot_identity.value == challenge.broker_boot_identity.value &&
+        notice->target_policy_generation == challenge.policy_generation &&
+        notice->invocation_digest.value == association.invocation_digest_.value &&
+        invocation.has_value() && invocation->argv == challenge.invocation.argv &&
+        invocation->executable.path == challenge.invocation.executable.path &&
+        invocation->executable.file_identity == challenge.invocation.executable.file_identity &&
+        invocation->working_directory == challenge.invocation.working_directory &&
+        invocation->environment_policy.digest == challenge.invocation.environment_policy.digest &&
+        invocation->stdin_policy == challenge.invocation.stdin_policy &&
+        invocation->output_recipient.machine.pinned_key ==
+            challenge.invocation.output_recipient.machine.pinned_key &&
+        invocation->output_recipient.uid == challenge.invocation.output_recipient.uid;
+    if (!association_matches || result.request_id.value != association.request_id_.value ||
+        !DirectQueuedOutcomePublisher::allows_projection(stored.verified_result, result) ||
+        (stored.state == QueuedInteractiveCommand::State::committed &&
+         std::holds_alternative<NotStarted>(result.outcome))) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    if (std::holds_alternative<Committed>(result.outcome)) {
+        stored.state = QueuedInteractiveCommand::State::committed;
+    } else if (std::holds_alternative<Unknown>(result.outcome)) {
+        stored.state = QueuedInteractiveCommand::State::unknown;
+    } else if (std::holds_alternative<Finished>(result.outcome) ||
+               std::holds_alternative<NotStarted>(result.outcome)) {
+        stored.state = QueuedInteractiveCommand::State::terminal;
+    } else {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    stored.verified_result = result;
+    return {};
 }
 
 auto Broker::mint_direct_queued_controller_capability_internal(

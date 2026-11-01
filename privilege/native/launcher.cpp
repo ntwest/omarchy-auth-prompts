@@ -1164,16 +1164,34 @@ auto PrecommitSources::create(const int seat_lock_eventfd, const int transport_s
         (void)::close(seat_copy);
         return std::unexpected{Error::unavailable};
     }
-    PrecommitSources source{seat_copy, transport_copy};
+    PrecommitSources source{seat_copy, transport_copy, std::nullopt};
     if (!source.live()) {
         return std::unexpected{Error::denied};
     }
     return source;
 }
 
+auto PrecommitSources::create(const int seat_lock_eventfd, const int transport_socket,
+                              DirectQueuedPrecommitWatch watch) noexcept
+    -> Result<PrecommitSources> {
+    if (!watch.live()) {
+        return std::unexpected{Error::denied};
+    }
+    auto sources = create(seat_lock_eventfd, transport_socket);
+    if (!sources.has_value()) {
+        return std::unexpected{sources.error()};
+    }
+    sources->watch_.emplace(std::move(watch));
+    if (!sources->live()) {
+        return std::unexpected{Error::denied};
+    }
+    return sources;
+}
+
 PrecommitSources::PrecommitSources(PrecommitSources &&other) noexcept
     : seat_lock_eventfd_{std::exchange(other.seat_lock_eventfd_, -1)},
-      transport_socket_{std::exchange(other.transport_socket_, -1)} {}
+      transport_socket_{std::exchange(other.transport_socket_, -1)},
+      watch_{std::move(other.watch_)} {}
 
 auto PrecommitSources::operator=(PrecommitSources &&other) noexcept -> PrecommitSources & {
     if (this != &other) {
@@ -1185,6 +1203,7 @@ auto PrecommitSources::operator=(PrecommitSources &&other) noexcept -> Precommit
         }
         seat_lock_eventfd_ = std::exchange(other.seat_lock_eventfd_, -1);
         transport_socket_ = std::exchange(other.transport_socket_, -1);
+        watch_ = std::move(other.watch_);
     }
     return *this;
 }
@@ -1212,7 +1231,8 @@ auto PrecommitSources::live() const noexcept -> bool {
     constexpr auto transport_loss =
         static_cast<unsigned int>(POLLRDHUP | POLLHUP | POLLERR | POLLNVAL);
     return watched[0].revents == 0 &&
-           (static_cast<unsigned int>(watched[1].revents) & transport_loss) == 0U;
+           (static_cast<unsigned int>(watched[1].revents) & transport_loss) == 0U &&
+           (!watch_.has_value() || watch_->live());
 }
 
 auto PrecommitSources::duplicate() const noexcept -> Result<PrecommitSources> {
@@ -1228,7 +1248,17 @@ auto PrecommitSources::duplicate() const noexcept -> Result<PrecommitSources> {
         (void)::close(seat_copy);
         return std::unexpected{Error::unavailable};
     }
-    PrecommitSources copy{seat_copy, transport_copy};
+    std::optional<DirectQueuedPrecommitWatch> copied_watch;
+    if (watch_.has_value()) {
+        auto watch_copy = watch_->duplicate();
+        if (!watch_copy.has_value()) {
+            (void)::close(seat_copy);
+            (void)::close(transport_copy);
+            return std::unexpected{watch_copy.error()};
+        }
+        copied_watch.emplace(std::move(*watch_copy));
+    }
+    PrecommitSources copy{seat_copy, transport_copy, std::move(copied_watch)};
     if (!copy.live()) {
         return std::unexpected{Error::denied};
     }

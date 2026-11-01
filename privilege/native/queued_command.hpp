@@ -17,8 +17,10 @@ class Broker;
 class BrokerStatusServer;
 class BrokerTestAccess;
 class Launcher;
+class PrecommitSources;
 class RequesterOriginProofService;
 class RootPolicy;
+class RootValidatedDirectQueuedControllerCapability;
 struct OriginPreflightNotice;
 
 enum class QueuedCommandMode : std::uint8_t { direct = 0U, onward = 1U };
@@ -99,6 +101,7 @@ class DirectQueuedRoleWitness final {
     friend class RootSelectedDirectQueuedRole;
     friend class RootValidatedDirectQueuedControllerCapability;
     friend class DirectQueuedRoleBinding;
+    friend class DirectQueuedPrecommitWatch;
 };
 
 // This seals the actual released F role. It owns only root-created duplicates of that role's
@@ -143,6 +146,7 @@ class RootSelectedDirectQueuedRole final {
     friend class Broker;
     friend class RootValidatedDirectQueuedControllerCapability;
     friend class DirectQueuedRoleBinding;
+    friend class DirectQueuedPrecommitWatch;
 };
 
 // Immutable evidence that PIRD was delivered by one released interactive-controller generation.
@@ -254,6 +258,51 @@ class QueuedOriginalOwnerGuard final {
     friend class Broker;
     friend class BrokerTestAccess;
     friend class RequesterOriginProofService;
+    friend class RootValidatedDirectQueuedControllerCapability;
+    friend class DirectQueuedPrecommitWatch;
+};
+
+// This stays inside root-owned direct precommit state. It keeps a duplicate of the original
+// parked F socket and shared immutable evidence; it has no wire representation or callback.
+class DirectQueuedPrecommitWatch final {
+  private:
+    class ConstructionToken final {
+      private:
+        ConstructionToken() = default;
+
+        friend class RootValidatedDirectQueuedControllerCapability;
+        friend class DirectQueuedPrecommitWatch;
+    };
+
+    struct Context;
+
+  public:
+    DirectQueuedPrecommitWatch(const DirectQueuedPrecommitWatch &) = delete;
+    auto operator=(const DirectQueuedPrecommitWatch &) -> DirectQueuedPrecommitWatch & = delete;
+    DirectQueuedPrecommitWatch(DirectQueuedPrecommitWatch &&) noexcept = default;
+    auto operator=(DirectQueuedPrecommitWatch &&) noexcept
+        -> DirectQueuedPrecommitWatch & = default;
+    ~DirectQueuedPrecommitWatch() = default;
+
+  private:
+    DirectQueuedPrecommitWatch(ConstructionToken, ReceivedFd parked_socket,
+                               std::shared_ptr<DirectQueuedRoleWitness> witness,
+                               std::shared_ptr<const Context> context) noexcept
+        : parked_socket_{std::move(parked_socket)}, witness_{std::move(witness)},
+          context_{std::move(context)} {}
+
+    [[nodiscard]] static auto capture(const RootSelectedDirectQueuedRole &role,
+                                      std::shared_ptr<QueuedOriginalOwnerGuard> guard,
+                                      OriginPreflightNotice notice) noexcept
+        -> Result<DirectQueuedPrecommitWatch>;
+    [[nodiscard]] auto duplicate() const noexcept -> Result<DirectQueuedPrecommitWatch>;
+    [[nodiscard]] auto live() const noexcept -> bool;
+
+    ReceivedFd parked_socket_;
+    std::shared_ptr<DirectQueuedRoleWitness> witness_;
+    std::shared_ptr<const Context> context_;
+
+    friend class PrecommitSources;
     friend class RootValidatedDirectQueuedControllerCapability;
 };
 

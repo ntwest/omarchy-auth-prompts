@@ -45,7 +45,7 @@ set_target_properties(omarchy_privilege_lifecycle_lock PROPERTIES CXX_EXTENSIONS
 
 if(BUILD_TESTING)
 #This distinct, uninstalled target exposes fixture metadata validation only; it cannot acquire a
-#lifecycle lock or construct a production capability from a caller-selected path.
+#lifecycle lock or construct a production capability from a caller - selected path.
     add_library(omarchy_privilege_lifecycle_lock_test_harness
         "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle_lock.cpp"
     )
@@ -1086,8 +1086,8 @@ set_target_properties(omarchy_privilege_launcher PROPERTIES CXX_EXTENSIONS OFF)
 target_link_libraries(omarchy_privilege_launcher PUBLIC omarchy::privilege_queued_command)
 
 if(BUILD_TESTING)
-# This separate, uninstalled target exercises only the launcher-owned ordering around a
-# disposable authentication-settlement ledger. It cannot construct a production capability.
+#This separate, uninstalled target exercises only the launcher - owned ordering around a
+#disposable authentication - settlement ledger.It cannot construct a production capability.
     add_library(omarchy_privilege_launcher_authentication_settlement_test_harness
         "${CMAKE_CURRENT_SOURCE_DIR}/launcher.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/offline_verifier.cpp"
@@ -1137,7 +1137,8 @@ add_library(omarchy_privilege_target_controller
     "${CMAKE_CURRENT_SOURCE_DIR}/target_controller.cpp"
 )
 add_library(omarchy::privilege_target_controller ALIAS omarchy_privilege_target_controller)
-target_link_libraries(omarchy_privilege_target_controller PUBLIC omarchy::privilege_launcher)
+target_link_libraries(omarchy_privilege_target_controller PUBLIC omarchy::privilege_launcher
+    omarchy::privilege_broker)
 target_include_directories(omarchy_privilege_target_controller PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_target_controller PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_target_controller PROPERTIES CXX_EXTENSIONS OFF)

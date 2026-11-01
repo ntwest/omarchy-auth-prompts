@@ -20,9 +20,19 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 #include <utility>
 
 namespace omarchy::privilege {
+
+struct DirectQueuedPrecommitWatch::Context final {
+    std::shared_ptr<QueuedOriginalOwnerGuard> guard;
+    OriginPreflightNotice notice;
+
+    Context(std::shared_ptr<QueuedOriginalOwnerGuard> value, OriginPreflightNotice captured)
+        : guard{std::move(value)}, notice{std::move(captured)} {}
+};
+
 namespace {
 [[nodiscard]] auto pidfd_is_live(const int pidfd) noexcept -> bool {
     if (pidfd < 0) {
@@ -250,6 +260,49 @@ auto QueuedOriginalOwnerGuard::finalize(const OriginPreflightNotice &notice) -> 
 auto QueuedOriginalOwnerGuard::revoke() noexcept -> void {
     const std::scoped_lock guard{mutex_};
     revoked_ = true;
+}
+
+auto DirectQueuedPrecommitWatch::capture(const RootSelectedDirectQueuedRole &role,
+                                         std::shared_ptr<QueuedOriginalOwnerGuard> guard,
+                                         OriginPreflightNotice notice) noexcept
+    -> Result<DirectQueuedPrecommitWatch> {
+    if (guard == nullptr || role.witness_ == nullptr || !role.witness_->is_live()) {
+        return std::unexpected{Error::denied};
+    }
+    const int duplicated = ::fcntl(role.parked_socket_.get(), F_DUPFD_CLOEXEC, 3);
+    if (duplicated < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    try {
+        auto context = std::make_shared<const Context>(std::move(guard), std::move(notice));
+        return DirectQueuedPrecommitWatch{ConstructionToken{}, ReceivedFd{duplicated},
+                                          role.witness_, std::move(context)};
+    } catch (...) {
+        (void)::close(duplicated);
+        return std::unexpected{Error::unavailable};
+    }
+}
+
+auto DirectQueuedPrecommitWatch::live() const noexcept -> bool {
+    try {
+        return context_ != nullptr && context_->guard != nullptr && witness_ != nullptr &&
+               witness_->is_live() && parked_socket_is_live(parked_socket_.get()) &&
+               context_->guard->is_current(context_->notice).has_value();
+    } catch (...) {
+        return false;
+    }
+}
+
+auto DirectQueuedPrecommitWatch::duplicate() const noexcept -> Result<DirectQueuedPrecommitWatch> {
+    if (!live()) {
+        return std::unexpected{Error::denied};
+    }
+    const int duplicated = ::fcntl(parked_socket_.get(), F_DUPFD_CLOEXEC, 3);
+    if (duplicated < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return DirectQueuedPrecommitWatch{ConstructionToken{}, ReceivedFd{duplicated}, witness_,
+                                      context_};
 }
 
 OutputWriterPair::OutputWriterPair(ReceivedFd stdout_writer, ReceivedFd stderr_writer) noexcept

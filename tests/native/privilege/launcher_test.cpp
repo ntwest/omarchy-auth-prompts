@@ -26,6 +26,10 @@
 
 namespace privilege = omarchy::privilege;
 
+namespace omarchy::privilege {
+class DirectQueuedPrecommitWatch;
+}
+
 using ThrowingObserver = std::function<void(const privilege::HeldProcessPair &)>;
 static_assert(!std::is_invocable_v<decltype(&privilege::Launcher::commit_job),
                                    privilege::Launcher &, privilege::OwnedJob &,
@@ -36,6 +40,14 @@ concept PublicCommitNoticeSender =
     requires(T &handoff, const privilege::RequestId &job) { handoff.send_committed(job); };
 static_assert(!PublicCommitNoticeSender<privilege::ProcessHandoff>);
 static_assert(std::is_trivially_copyable_v<privilege::DurableCommitNotice>);
+
+template <typename Sources>
+concept DirectQueuedWatchSources = requires(const int seat_lock_eventfd, const int root_transport,
+                                            privilege::DirectQueuedPrecommitWatch &&watch) {
+    {
+        Sources::create(seat_lock_eventfd, root_transport, std::move(watch))
+    } -> std::same_as<privilege::Result<Sources>>;
+};
 
 template <typename T>
 concept SplitCommitLauncher =
@@ -428,12 +440,20 @@ auto precommit_sources_test() -> bool {
     return valid;
 }
 
+auto direct_queued_watch_api_test() -> bool {
+    // Typed API RED only: no root capability or OutcomeStore is fabricated here. The later
+    // sealed-watch fixtures must use real kernel FDs and remain responsible for loss behavior.
+    return check(DirectQueuedWatchSources<privilege::PrecommitSources>,
+                 "RED: PrecommitSources must retain a sealed direct queued watch");
+}
+
 auto resource_boundary_test() -> bool {
     const bool required_by_default =
         check(privilege::LauncherOptions{}.controller_requirement ==
                   privilege::LauncherOptions::ControllerRequirement::required,
               "managed remote controllers required by default");
-    return process_handoff_test() && precommit_sources_test() && required_by_default;
+    return process_handoff_test() && precommit_sources_test() && direct_queued_watch_api_test() &&
+           required_by_default;
 }
 } // namespace
 

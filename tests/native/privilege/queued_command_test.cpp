@@ -16,6 +16,10 @@ static_assert(!std::is_default_constructible_v<privilege::RootSelectedDirectQueu
 static_assert(!std::is_copy_constructible_v<privilege::RootSelectedDirectQueuedRole>);
 static_assert(!std::is_default_constructible_v<privilege::DirectQueuedRoleWitness>);
 static_assert(!std::is_copy_constructible_v<privilege::DirectQueuedRoleWitness>);
+static_assert(!std::is_default_constructible_v<privilege::DirectQueuedPrecommitWatch>);
+static_assert(!std::is_copy_constructible_v<privilege::DirectQueuedPrecommitWatch>);
+static_assert(std::is_nothrow_move_constructible_v<privilege::DirectQueuedPrecommitWatch>);
+static_assert(std::is_nothrow_move_assignable_v<privilege::DirectQueuedPrecommitWatch>);
 
 namespace {
 [[nodiscard]] auto check(const bool condition, const std::string_view label) -> bool {

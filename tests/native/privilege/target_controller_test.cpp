@@ -1,3 +1,4 @@
+#include "broker.hpp"
 #include "launcher.hpp"
 #include "scope.hpp"
 #include "target_controller.hpp"
@@ -7,6 +8,7 @@
 #include <asm-generic/socket.h>
 #include <bits/types/struct_iovec.h>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstring>
 #include <expected>
@@ -19,6 +21,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 #include <variant>
@@ -47,6 +50,18 @@ class TargetControllerRelayTestFactory final {
         }
         return TargetControllerRelay{process, std::move(*pidfd), std::move(*input),
                                      std::move(*output), std::nullopt};
+    }
+};
+
+class TargetControllerTestAccess final {
+  public:
+    static auto stage_pending_publication(TargetController &controller,
+                                          const ExecutionResult &result) -> void {
+        controller.pending_direct_publication_ = result;
+    }
+
+    static auto clear_pending_publication(TargetController &controller) -> void {
+        controller.pending_direct_publication_.reset();
     }
 };
 
@@ -150,6 +165,47 @@ class Operations final : public privilege::TargetControllerOperations {
     std::optional<privilege::ExecutionResult> poll_result;
     std::string trace;
 };
+
+template <typename Controller>
+concept has_direct_queued_factory =
+    requires(std::optional<privilege::RootValidatedDirectQueuedControllerCapability> &capability,
+             const std::chrono::steady_clock::time_point deadline,
+             privilege::TargetControllerOperations &operations,
+             std::unique_ptr<privilege::DirectQueuedOutcomePublisher> &publisher) {
+        {
+            Controller::create_direct(capability, deadline, operations, publisher)
+        } -> std::same_as<privilege::Result<std::unique_ptr<Controller>>>;
+    };
+
+static_assert(std::is_nothrow_move_constructible_v<
+              std::optional<privilege::RootValidatedDirectQueuedControllerCapability>>);
+static_assert(std::is_nothrow_move_assignable_v<
+              std::optional<privilege::RootValidatedDirectQueuedControllerCapability>>);
+static_assert(
+    std::is_nothrow_move_constructible_v<std::unique_ptr<privilege::DirectQueuedOutcomePublisher>>);
+static_assert(
+    std::is_nothrow_move_assignable_v<std::unique_ptr<privilege::DirectQueuedOutcomePublisher>>);
+
+template <typename Controller>
+[[nodiscard]] auto direct_factory_rejects_missing_owners_without_adoption() -> bool {
+    // This is intentionally a typed API RED checkpoint, not evidence that a
+    // fabricated root capability is valid. A genuine capability and OutcomeStore
+    // require the guest acceptance.
+    if constexpr (!has_direct_queued_factory<Controller>) {
+        return check(false, "RED: direct factory API is not present");
+    } else {
+        std::optional<privilege::RootValidatedDirectQueuedControllerCapability> capability;
+        std::unique_ptr<privilege::DirectQueuedOutcomePublisher> publisher;
+        Operations operations;
+        const auto controller = Controller::create_direct(
+            capability, std::chrono::steady_clock::now() + std::chrono::seconds{1}, operations,
+            publisher);
+        return check(!controller.has_value() &&
+                         controller.error() == privilege::Error::invalid_input &&
+                         !capability.has_value() && publisher == nullptr,
+                     "direct factory rejects missing owners without adoption");
+    }
+}
 
 class Freshness final : public privilege::TargetControllerSeatFreshness {
   public:
@@ -659,7 +715,8 @@ class RelayFixture final {
             *pending == privilege::TargetControllerState::committed && finished.has_value() &&
             *finished == privilege::TargetControllerState::finished && closed.has_value() &&
             operations.cancel_calls == 1U && operations.poll_calls == 2U,
-        "maintenance quiesce stops authorization once while committed work remains pollable");
+        "maintenance quiesce stops authorization once while committed "
+        "work remains pollable");
 }
 
 [[nodiscard]] auto maintenance_quiesce_refuses_unbound_cancellation_result() -> bool {
@@ -726,7 +783,8 @@ class RelayFixture final {
     return check(!first.has_value() && first.error() == privilege::Error::unavailable &&
                      still_committed && second.has_value() && finished.has_value() &&
                      closed.has_value() && operations.cancel_calls == 2U,
-                 "maintenance stop failures leave the scope unclosed until a retry succeeds");
+                 "maintenance stop failures leave the scope unclosed until a retry "
+                 "succeeds");
 }
 
 [[nodiscard]] auto maintenance_quiesce_cancels_and_closes_precommit_work() -> bool {
@@ -748,10 +806,33 @@ class RelayFixture final {
                  "maintenance cancels and closes precommit work");
 }
 
+[[nodiscard]] auto pending_publication_prevents_terminal_cleanup() -> bool {
+    auto relay = RelayFixture::create();
+    Operations operations;
+    if (!relay.has_value()) {
+        return false;
+    }
+    const auto controller = create_controller(
+        **relay, operations, std::chrono::steady_clock::now() + std::chrono::seconds{1});
+    if (!controller.has_value()) {
+        return false;
+    }
+    privilege::TargetControllerTestAccess::stage_pending_publication(
+        **controller, execution_result(request_id(std::byte{1}), privilege::NotStarted{}));
+    const auto closed = (*controller)->close();
+    const bool cleanup_retained = !(*controller)->ready_for_terminal_cleanup();
+    privilege::TargetControllerTestAccess::clear_pending_publication(**controller);
+    const auto released = (*controller)->close();
+    return check(!closed.has_value() && closed.error() == privilege::Error::unavailable &&
+                     cleanup_retained && released.has_value(),
+                 "pending outcome publication retains terminal controller ownership");
+}
+
 } // namespace
 
 auto main() -> int {
-    return binds_sources_once() && claims_seat_proof_state_once() &&
+    return direct_factory_rejects_missing_owners_without_adoption<privilege::TargetController>() &&
+                   binds_sources_once() && claims_seat_proof_state_once() &&
                    approval_deadline_cancels_idle_job_once() &&
                    expired_approval_deadline_refuses_binding() &&
                    cancellation_keeps_controller_open_for_reply() &&
@@ -767,7 +848,8 @@ auto main() -> int {
                    maintenance_quiesce_keeps_committed_job_pollable() &&
                    maintenance_quiesce_refuses_unbound_cancellation_result() &&
                    maintenance_quiesce_retries_failed_stop_without_fake_closure() &&
-                   maintenance_quiesce_cancels_and_closes_precommit_work()
+                   maintenance_quiesce_cancels_and_closes_precommit_work() &&
+                   pending_publication_prevents_terminal_cleanup()
                ? 0
                : 1;
 }

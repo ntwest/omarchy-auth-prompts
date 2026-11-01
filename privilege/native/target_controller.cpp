@@ -1,5 +1,6 @@
 #include "target_controller.hpp"
 
+#include "broker.hpp"
 #include "launcher.hpp"
 #include "scope.hpp"
 #include "types.hpp"
@@ -13,6 +14,7 @@
 #include <fcntl.h>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <optional>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -92,6 +94,29 @@ auto report_target_commit_stage(const char *const stage, const Error error) -> v
 }
 
 } // namespace
+
+class TargetControllerDirectEndpoint final {
+  public:
+    TargetControllerDirectEndpoint() = default;
+    TargetControllerDirectEndpoint(const TargetControllerDirectEndpoint &) = delete;
+    auto operator=(const TargetControllerDirectEndpoint &)
+        -> TargetControllerDirectEndpoint & = delete;
+    TargetControllerDirectEndpoint(TargetControllerDirectEndpoint &&) = delete;
+    auto operator=(TargetControllerDirectEndpoint &&) -> TargetControllerDirectEndpoint & = delete;
+    ~TargetControllerDirectEndpoint() = default;
+
+    auto adopt(RootValidatedDirectQueuedControllerCapability capability) noexcept -> void {
+        capability_.emplace(std::move(capability));
+    }
+
+    [[nodiscard]] auto capability() const noexcept
+        -> const RootValidatedDirectQueuedControllerCapability * {
+        return capability_.has_value() ? &*capability_ : nullptr;
+    }
+
+  private:
+    std::optional<RootValidatedDirectQueuedControllerCapability> capability_;
+};
 
 TargetControllerRelay::Descriptor::Descriptor(const int descriptor) noexcept
     : descriptor_{descriptor} {}
@@ -240,6 +265,17 @@ TargetController::TargetController(
       sources_{std::move(sources)}, capability_{std::move(capability)}, job_{job},
       deadline_{deadline}, operations_{operations} {}
 
+TargetController::TargetController(std::unique_ptr<TargetControllerDirectEndpoint> direct_endpoint,
+                                   TargetControllerRelay::Descriptor seat_loss_event,
+                                   TargetControllerRelay::Descriptor precommit_peer,
+                                   PrecommitSources sources, OwnedJob job,
+                                   const std::chrono::steady_clock::time_point deadline,
+                                   TargetControllerOperations &operations,
+                                   ConstructionToken) noexcept
+    : seat_loss_event_{std::move(seat_loss_event)}, precommit_peer_{std::move(precommit_peer)},
+      sources_{std::move(sources)}, direct_endpoint_{std::move(direct_endpoint)}, job_{job},
+      deadline_{deadline}, operations_{operations} {}
+
 auto TargetController::create(TargetControllerRelay relay, const OwnedJob &job,
                               const std::chrono::steady_clock::time_point deadline,
                               TargetControllerOperations &operations)
@@ -299,6 +335,60 @@ auto TargetController::create(TargetControllerRelay relay, const OwnedJob &job,
         std::move(capability), job, deadline, operations, ConstructionToken{});
 }
 
+auto TargetController::create_direct(
+    std::optional<RootValidatedDirectQueuedControllerCapability> &capability,
+    const std::chrono::steady_clock::time_point deadline, TargetControllerOperations &operations,
+    std::unique_ptr<DirectQueuedOutcomePublisher> &publisher)
+    -> Result<std::unique_ptr<TargetController>> {
+    if (!capability.has_value() || publisher == nullptr ||
+        deadline <= std::chrono::steady_clock::now() ||
+        capability->job_.state != ExecutionState::not_started ||
+        !capability->verify_precommit().has_value() ||
+        !publisher->matches_capability(*capability)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    auto watch = capability->make_precommit_watch();
+    if (!watch.has_value()) {
+        return std::unexpected{watch.error()};
+    }
+    auto endpoint = std::unique_ptr<TargetControllerDirectEndpoint>{
+        new (std::nothrow) TargetControllerDirectEndpoint{}};
+    if (endpoint == nullptr) {
+        return std::unexpected{Error::unavailable};
+    }
+    TargetControllerRelay::Descriptor seat_loss{::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)};
+    std::array<int, 2> sockets{-1, -1};
+    if (seat_loss.get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
+        for (const int descriptor : sockets) {
+            if (descriptor >= 0) {
+                static_cast<void>(::close(descriptor));
+            }
+        }
+        return std::unexpected{Error::unavailable};
+    }
+    const TargetControllerRelay::Descriptor source_socket{sockets[0]};
+    TargetControllerRelay::Descriptor controller_peer{sockets[1]};
+    auto sources =
+        PrecommitSources::create(seat_loss.get(), source_socket.get(), std::move(*watch));
+    if (!sources.has_value()) {
+        return std::unexpected{sources.error()};
+    }
+    const OwnedJob job = capability->job_;
+    auto controller = std::unique_ptr<TargetController>{new (std::nothrow) TargetController{
+        std::move(endpoint), std::move(seat_loss), std::move(controller_peer), std::move(*sources),
+        job, deadline, operations, ConstructionToken{}}};
+    if (controller == nullptr) {
+        return std::unexpected{Error::unavailable};
+    }
+    controller->direct_endpoint_->adopt(std::move(*capability));
+    capability.reset();
+    controller->direct_publisher_ = std::move(publisher);
+    return controller;
+}
+
 auto TargetController::cancel_held_job(const OwnedJob &job, TargetControllerOperations &operations)
     -> Result<void> {
     if (job.state != ExecutionState::not_started) {
@@ -321,11 +411,63 @@ TargetController::~TargetController() {
     }
 }
 
+auto TargetController::verify_direct_precommit() const -> Result<void> {
+    const RootValidatedDirectQueuedControllerCapability *const capability =
+        direct_endpoint_ == nullptr ? nullptr : direct_endpoint_->capability();
+    return capability == nullptr ? Result<void>{std::unexpected{Error::denied}}
+                                 : capability->verify_precommit();
+}
+
+auto TargetController::verify_direct_precommit_sender(const KernelPeer &peer) const
+    -> Result<void> {
+    const RootValidatedDirectQueuedControllerCapability *const capability =
+        direct_endpoint_ == nullptr ? nullptr : direct_endpoint_->capability();
+    return capability == nullptr ? Result<void>{std::unexpected{Error::denied}}
+                                 : capability->verify_precommit_sender(peer);
+}
+
+auto TargetController::verify_direct_original_owner_turn_sender(const KernelPeer &peer) const
+    -> Result<void> {
+    const RootValidatedDirectQueuedControllerCapability *const capability =
+        direct_endpoint_ == nullptr ? nullptr : direct_endpoint_->capability();
+    return capability == nullptr ? Result<void>{std::unexpected{Error::denied}}
+                                 : capability->verify_original_owner_turn(peer);
+}
+
+auto TargetController::verify_direct_result_recipient(const KernelPeer &peer) const
+    -> Result<void> {
+    const RootValidatedDirectQueuedControllerCapability *const capability =
+        direct_endpoint_ == nullptr ? nullptr : direct_endpoint_->capability();
+    return capability == nullptr ? Result<void>{std::unexpected{Error::denied}}
+                                 : capability->verify_result_recipient(peer);
+}
+
+auto TargetController::publish_direct_result(const ExecutionResult &result) -> Result<void> {
+    if (direct_endpoint_ == nullptr || direct_publisher_ == nullptr) {
+        return direct_endpoint_ == nullptr ? Result<void>{}
+                                           : Result<void>{std::unexpected{Error::denied}};
+    }
+    return direct_publisher_->publish_from_store(job_, result);
+}
+
+auto TargetController::retry_pending_direct_publication() -> Result<void> {
+    if (!pending_direct_publication_.has_value()) {
+        return {};
+    }
+    const auto published = publish_direct_result(*pending_direct_publication_);
+    if (!published.has_value()) {
+        return std::unexpected{published.error()};
+    }
+    pending_direct_publication_.reset();
+    return {};
+}
+
 auto TargetController::bind_precommit_sources() -> Result<void> {
     if (state_ != TargetControllerState::precommit || sources_bound_) {
         return std::unexpected{Error::denied};
     }
-    if (capability_.has_value() && !capability_->verify_live().has_value()) {
+    if ((direct_endpoint_ != nullptr && !verify_direct_precommit().has_value()) ||
+        (capability_.has_value() && !capability_->verify_live().has_value())) {
         const auto cancelled = cancel_precommit();
         return cancelled.has_value() ? Result<void>{std::unexpected{Error::denied}}
                                      : Result<void>{std::unexpected{cancelled.error()}};
@@ -334,6 +476,11 @@ auto TargetController::bind_precommit_sources() -> Result<void> {
     if (!bound.has_value()) {
         const auto cancelled = cancel_precommit();
         return cancelled.has_value() ? Result<void>{std::unexpected{bound.error()}}
+                                     : Result<void>{std::unexpected{cancelled.error()}};
+    }
+    if (direct_endpoint_ != nullptr && !verify_direct_precommit().has_value()) {
+        const auto cancelled = cancel_precommit();
+        return cancelled.has_value() ? Result<void>{std::unexpected{Error::denied}}
                                      : Result<void>{std::unexpected{cancelled.error()}};
     }
     sources_bound_ = true;
@@ -375,6 +522,11 @@ auto TargetController::claim_seat_proof_state() -> Result<void> {
 }
 
 auto TargetController::relay_lost() const noexcept -> bool {
+    if (direct_endpoint_ != nullptr) {
+        const RootValidatedDirectQueuedControllerCapability *const capability =
+            direct_endpoint_->capability();
+        return capability == nullptr || !capability->verify_direct_role_live().has_value();
+    }
     std::array<pollfd, 3> watched{
         pollfd{.fd = pidfd_.get(), .events = POLLIN, .revents = 0},
         pollfd{.fd = input_stream_.get(), .events = 0, .revents = 0},
@@ -416,6 +568,11 @@ auto TargetController::cancel_precommit() -> Result<void> {
         return std::unexpected{Error::unknown_execution_outcome};
     }
     update_state(*cancelled);
+    pending_direct_publication_ = *cancelled;
+    const auto published = retry_pending_direct_publication();
+    if (!published.has_value()) {
+        return std::unexpected{published.error()};
+    }
     return {};
 }
 
@@ -438,6 +595,10 @@ auto TargetController::revoke_relay() -> Result<void> {
     if (relay_revoked_) {
         return {};
     }
+    if (direct_endpoint_ != nullptr) {
+        relay_revoked_ = true;
+        return {};
+    }
     if (capability_.has_value()) {
         const auto revoked = revoke_capability(*capability_);
         if (!revoked.has_value()) {
@@ -449,9 +610,15 @@ auto TargetController::revoke_relay() -> Result<void> {
 }
 
 auto TargetController::tick() -> Result<TargetControllerState> {
+    const auto published = retry_pending_direct_publication();
+    if (!published.has_value()) {
+        return std::unexpected{published.error()};
+    }
     if (state_ == TargetControllerState::precommit) {
         if (std::chrono::steady_clock::now() >= approval_deadline_.value_or(deadline_) ||
-            relay_lost() || (capability_.has_value() && !capability_->verify_live().has_value())) {
+            relay_lost() ||
+            (direct_endpoint_ != nullptr && !verify_direct_precommit().has_value()) ||
+            (capability_.has_value() && !capability_->verify_live().has_value())) {
             const auto cancelled = cancel_precommit();
             if (!cancelled.has_value()) {
                 return std::unexpected{cancelled.error()};
@@ -484,6 +651,11 @@ auto TargetController::tick() -> Result<TargetControllerState> {
             return std::unexpected{Error::unknown_execution_outcome};
         }
         update_state(**polled);
+        pending_direct_publication_ = **polled;
+        const auto terminal_published = retry_pending_direct_publication();
+        if (!terminal_published.has_value()) {
+            return std::unexpected{terminal_published.error()};
+        }
     }
     return state_;
 }
@@ -516,6 +688,9 @@ auto TargetController::quiesce_for_maintenance() -> Result<void> {
     if (state_ != TargetControllerState::committed) {
         return close();
     }
+    if (direct_endpoint_ != nullptr) {
+        return std::unexpected{Error::unavailable};
+    }
     const auto stopped = request_committed_auth_stop();
     if (!stopped.has_value()) {
         return std::unexpected{stopped.error()};
@@ -531,7 +706,8 @@ auto TargetController::ready_for_terminal_cleanup() const noexcept -> bool {
     const bool terminal = state_ == TargetControllerState::cancelled ||
                           state_ == TargetControllerState::finished ||
                           state_ == TargetControllerState::unknown;
-    return terminal && (relay_lost() || std::chrono::steady_clock::now() >= deadline_);
+    return terminal && !pending_direct_publication_.has_value() &&
+           (relay_lost() || std::chrono::steady_clock::now() >= deadline_);
 }
 
 auto TargetController::begin_commit(const TargetControllerSeatFreshness &freshness,
@@ -573,7 +749,15 @@ auto TargetController::begin_commit(const TargetControllerSeatFreshness &freshne
         report_target_commit_stage("launcher", error);
         return std::unexpected{error};
     }
+    // Launcher has proved a native state. Retain it before any fallible durable publication so a
+    // publication retry can never send a cancellation for already committed work.
     update_state(*committed);
+    pending_direct_publication_ = *committed;
+    const auto published = retry_pending_direct_publication();
+    if (!published.has_value()) {
+        report_target_commit_stage("outcome_publication", published.error());
+        return std::unexpected{published.error()};
+    }
     if (state_ != TargetControllerState::committed && state_ != TargetControllerState::finished) {
         report_target_commit_stage("committed_state", Error::denied);
         return std::unexpected{Error::denied};
@@ -584,6 +768,9 @@ auto TargetController::begin_commit(const TargetControllerSeatFreshness &freshne
 auto TargetController::close() -> Result<void> {
     if (closed_) {
         return {};
+    }
+    if (pending_direct_publication_.has_value()) {
+        return std::unexpected{Error::unavailable};
     }
     if (state_ == TargetControllerState::precommit || state_ == TargetControllerState::cancelling) {
         const auto cancelled = cancel_precommit();
@@ -601,9 +788,11 @@ auto TargetController::close() -> Result<void> {
         state_ == TargetControllerState::committed) {
         return std::unexpected{Error::unavailable};
     }
-    const auto revoked = revoke_relay();
-    if (!revoked.has_value()) {
-        return std::unexpected{revoked.error()};
+    if (direct_endpoint_ == nullptr) {
+        const auto revoked = revoke_relay();
+        if (!revoked.has_value()) {
+            return std::unexpected{revoked.error()};
+        }
     }
     closed_ = true;
     return {};

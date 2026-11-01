@@ -12,6 +12,10 @@
 
 namespace omarchy::privilege {
 
+class DirectQueuedOutcomePublisher;
+class RootValidatedDirectQueuedControllerCapability;
+class TargetControllerDirectEndpoint;
+
 // Production adapts this narrow boundary to one root-owned Launcher. The controller has no
 // broker transport and cannot create, select, or replace a Launcher from requester input.
 class TargetControllerOperations {
@@ -143,6 +147,12 @@ class TargetController final {
                                      std::chrono::steady_clock::time_point deadline,
                                      TargetControllerOperations &operations)
         -> Result<std::unique_ptr<TargetController>>;
+    [[nodiscard]] static auto
+    create_direct(std::optional<RootValidatedDirectQueuedControllerCapability> &capability,
+                  std::chrono::steady_clock::time_point deadline,
+                  TargetControllerOperations &operations,
+                  std::unique_ptr<DirectQueuedOutcomePublisher> &publisher)
+        -> Result<std::unique_ptr<TargetController>>;
     // Retries durable cancellation of a job that could not enter controller ownership.
     [[nodiscard]] static auto cancel_held_job(const OwnedJob &job,
                                               TargetControllerOperations &operations)
@@ -183,6 +193,10 @@ class TargetController final {
     // The owner must call close() until it succeeds. It cancels precommit work and refuses to
     // release a still-committed job. Destroying an unclosed controller terminates the process.
     [[nodiscard]] auto close() -> Result<void>;
+    [[nodiscard]] auto verify_direct_precommit_sender(const KernelPeer &peer) const -> Result<void>;
+    [[nodiscard]] auto verify_direct_original_owner_turn_sender(const KernelPeer &peer) const
+        -> Result<void>;
+    [[nodiscard]] auto verify_direct_result_recipient(const KernelPeer &peer) const -> Result<void>;
 
     [[nodiscard]] auto state() const noexcept -> TargetControllerState { return state_; }
     [[nodiscard]] auto job() const noexcept -> const OwnedJob & { return job_; }
@@ -205,12 +219,20 @@ class TargetController final {
                      std::optional<RootValidatedRelayCapability> capability, OwnedJob job,
                      std::chrono::steady_clock::time_point deadline,
                      TargetControllerOperations &operations, ConstructionToken) noexcept;
+    TargetController(std::unique_ptr<TargetControllerDirectEndpoint> direct_endpoint,
+                     TargetControllerRelay::Descriptor seat_loss_event,
+                     TargetControllerRelay::Descriptor precommit_peer, PrecommitSources sources,
+                     OwnedJob job, std::chrono::steady_clock::time_point deadline,
+                     TargetControllerOperations &operations, ConstructionToken) noexcept;
 
   private:
     [[nodiscard]] auto relay_lost() const noexcept -> bool;
     [[nodiscard]] auto cancel_precommit() -> Result<void>;
     [[nodiscard]] auto request_committed_auth_stop() -> Result<void>;
     [[nodiscard]] auto revoke_relay() -> Result<void>;
+    [[nodiscard]] auto verify_direct_precommit() const -> Result<void>;
+    [[nodiscard]] auto publish_direct_result(const ExecutionResult &result) -> Result<void>;
+    [[nodiscard]] auto retry_pending_direct_publication() -> Result<void>;
     auto signal_loss() noexcept -> void;
     auto update_state(const ExecutionResult &result) noexcept -> void;
 
@@ -222,6 +244,9 @@ class TargetController final {
     TargetControllerRelay::Descriptor precommit_peer_;
     PrecommitSources sources_;
     std::optional<RootValidatedRelayCapability> capability_;
+    std::unique_ptr<TargetControllerDirectEndpoint> direct_endpoint_;
+    std::unique_ptr<DirectQueuedOutcomePublisher> direct_publisher_;
+    std::optional<ExecutionResult> pending_direct_publication_;
     OwnedJob job_;
     std::chrono::steady_clock::time_point deadline_;
     std::optional<std::chrono::steady_clock::time_point> approval_deadline_;
@@ -233,6 +258,10 @@ class TargetController final {
     bool committed_auth_stop_requested_{};
     bool relay_revoked_{};
     bool closed_{};
+
+#ifdef OMARCHY_PRIVILEGE_TARGET_CONTROLLER_TEST_ACCESS
+    friend class TargetControllerTestAccess;
+#endif
 };
 
 } // namespace omarchy::privilege

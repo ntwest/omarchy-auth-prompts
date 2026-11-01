@@ -481,9 +481,13 @@ class Broker final {
     make_direct_queued_outcome_publisher_internal(DirectQueuedHistoricalAssociation association,
                                                   OutcomeStore &outcomes)
         -> Result<std::unique_ptr<DirectQueuedOutcomePublisher>>;
+    [[nodiscard]] auto project_direct_queued_historical_result_internal(
+        const DirectQueuedHistoricalAssociation &association, const ExecutionResult &result)
+        -> Result<void>;
 
     friend class BrokerStatusServer;
     friend class BrokerTestAccess;
+    friend class DirectQueuedOutcomePublisher;
 
     RootPolicy policy_;
     std::mutex mutex_;
@@ -599,7 +603,7 @@ class DirectQueuedHistoricalAssociation final {
     DirectQueuedHistoricalAssociation(ConstructionToken, RequestId request_id, QueueTicket ticket,
                                       RouteId route_id, SignedChallengeV2 challenge,
                                       ChallengeDigest invocation_digest, Scope original_s2_scope,
-                                      OwnedJob job) noexcept;
+                                      OwnedJob job, RequestOwner expected_owner) noexcept;
 
   private:
     RequestId request_id_;
@@ -609,6 +613,7 @@ class DirectQueuedHistoricalAssociation final {
     ChallengeDigest invocation_digest_;
     Scope original_s2_scope_;
     OwnedJob job_;
+    RequestOwner expected_owner_;
 
     friend class Broker;
     friend class DirectQueuedOutcomePublisher;
@@ -632,18 +637,27 @@ class DirectQueuedOutcomePublisher final {
     auto operator=(DirectQueuedOutcomePublisher &&) -> DirectQueuedOutcomePublisher & = delete;
     ~DirectQueuedOutcomePublisher() = default;
 
-    DirectQueuedOutcomePublisher(ConstructionToken, DirectQueuedHistoricalAssociation association,
+    DirectQueuedOutcomePublisher(ConstructionToken, Broker &broker,
+                                 DirectQueuedHistoricalAssociation association,
                                  OutcomeStore &outcomes) noexcept;
 
   private:
     [[nodiscard]] auto publish_from_store(const OwnedJob &job, const ExecutionResult &result)
         -> Result<void>;
+    [[nodiscard]] static auto allows_projection(const std::optional<ExecutionResult> &previous,
+                                                const ExecutionResult &next) noexcept -> bool;
+    [[nodiscard]] auto matches_capability(
+        const RootValidatedDirectQueuedControllerCapability &capability) const noexcept -> bool;
 
+    // Broker and OutcomeStore are service-owned and outlive each retained controller/publisher.
+    Broker &broker_;
     DirectQueuedHistoricalAssociation association_;
     OutcomeStore &outcomes_;
+    std::optional<ExecutionResult> published_;
 
     friend class Broker;
     friend class TargetController;
+    friend class BrokerTestAccess;
 };
 
 // This move-only capability seals the current direct F role together with the verified prepare
@@ -655,6 +669,7 @@ class RootValidatedDirectQueuedControllerCapability final {
         ConstructionToken() = default;
 
         friend class Broker;
+        friend class DirectQueuedOutcomePublisher;
     };
 
   public:
@@ -674,11 +689,14 @@ class RootValidatedDirectQueuedControllerCapability final {
         PolicyGeneration target_policy_generation, ChallengeDigest invocation_digest) noexcept;
 
     [[nodiscard]] auto verify_precommit() const -> Result<void>;
+    [[nodiscard]] auto verify_direct_role_live() const -> Result<void>;
     [[nodiscard]] auto verify_precommit_sender(const KernelPeer &peer) const -> Result<void>;
     [[nodiscard]] auto verify_original_owner_turn(const KernelPeer &peer) const -> Result<void>;
     [[nodiscard]] auto verify_result_recipient(const KernelPeer &peer) const -> Result<void>;
 
   private:
+    [[nodiscard]] auto make_precommit_watch() const noexcept -> Result<DirectQueuedPrecommitWatch>;
+
     RootSelectedDirectQueuedRole role_;
     RequestId request_id_;
     QueueTicket ticket_;
@@ -693,6 +711,7 @@ class RootValidatedDirectQueuedControllerCapability final {
 
     friend class Broker;
     friend class TargetController;
+    friend class DirectQueuedOutcomePublisher;
 };
 
 // All inputs are root-internal values. `scope` originates from the target's existing root-owned
