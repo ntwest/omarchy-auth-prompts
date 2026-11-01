@@ -30,6 +30,7 @@
 #include "seat_observation_verifier.hpp"
 #include "seat_runtime_sources.hpp"
 #include "status_helper_crypto.hpp"
+#include "status_protocol.hpp"
 #include "status_runtime.hpp"
 #include "status_wire.hpp"
 #include "target_authentication_turn_wire.hpp"
@@ -518,7 +519,68 @@ struct ReleasedInteractiveControllerCandidate final {
                                 : Result<std::size_t>{std::unexpected{Error::denied}};
 }
 
+[[nodiscard]] auto same_signed_challenge(const SignedChallengeV2 &left,
+                                         const SignedChallengeV2 &right) noexcept -> bool {
+    return left.frame == right.frame && left.signature == right.signature &&
+           left.signer.pinned_key == right.signer.pinned_key &&
+           left.origin_record == right.origin_record &&
+           left.origin_signature == right.origin_signature &&
+           left.origin_signer.pinned_key == right.origin_signer.pinned_key;
+}
+
 } // namespace
+
+class DirectQueuedBinder final : public OnwardPrecommitBinder {
+  public:
+    DirectQueuedBinder(Broker &broker, Launcher &launcher, OutcomeStore &outcomes,
+                       RootSelectedDirectQueuedRole &role,
+                       std::unique_ptr<VerifiedDirectQueuedPrecommitAuthority> &authority,
+                       std::optional<OwnedJob> &job,
+                       std::optional<DirectQueuedNativeAssociation> &association,
+                       std::unique_ptr<DirectQueuedOutcomePublisher> &publisher,
+                       std::unique_ptr<DirectQueuedPrecommitProtection> &protection) noexcept
+        : broker_{broker}, launcher_{launcher}, outcomes_{outcomes}, role_{role},
+          authority_{authority}, job_{job}, association_{association}, publisher_{publisher},
+          protection_{protection} {}
+
+    [[nodiscard]] auto bind(const OwnedJob &job) -> Result<void> override {
+        if (authority_ == nullptr || job_.has_value() || association_.has_value() ||
+            publisher_ != nullptr || protection_ != nullptr) {
+            return std::unexpected{Error::denied};
+        }
+        // Retain the exact native identity before any source, publisher, or signer boundary.
+        job_.emplace(job);
+        auto association = broker_.mint_direct_queued_native_association_internal(*authority_, job);
+        if (!association.has_value()) {
+            return std::unexpected{association.error()};
+        }
+        association_.emplace(std::move(*association));
+        auto publisher =
+            broker_.make_direct_queued_outcome_publisher_internal(*association_, outcomes_);
+        if (!publisher.has_value()) {
+            return std::unexpected{publisher.error()};
+        }
+        publisher_ = std::move(*publisher);
+        auto protection = broker_.make_direct_queued_precommit_protection_internal(
+            *authority_, role_, job, launcher_);
+        if (!protection.has_value()) {
+            return std::unexpected{protection.error()};
+        }
+        protection_ = std::move(*protection);
+        return {};
+    }
+
+  private:
+    Broker &broker_;
+    Launcher &launcher_;
+    OutcomeStore &outcomes_;
+    RootSelectedDirectQueuedRole &role_;
+    std::unique_ptr<VerifiedDirectQueuedPrecommitAuthority> &authority_;
+    std::optional<OwnedJob> &job_;
+    std::optional<DirectQueuedNativeAssociation> &association_;
+    std::unique_ptr<DirectQueuedOutcomePublisher> &publisher_;
+    std::unique_ptr<DirectQueuedPrecommitProtection> &protection_;
+};
 
 struct BrokerStatusServer::Impl final {
     Impl(Descriptor source_listener, BoundSocketPath source_socket,
@@ -792,12 +854,36 @@ struct BrokerStatusServer::Impl final {
         return std::unexpected{Error::denied};
     }
 
+    enum class ControllerKind : std::uint8_t {
+        scoped_relay,
+        direct_queued,
+    };
+
     struct ControllerEntry final {
+        ControllerKind kind{ControllerKind::scoped_relay};
         std::unique_ptr<LauncherTargetControllerOperations> operations;
         std::unique_ptr<TargetController> controller;
         std::optional<SignedChallengeV2> challenge;
         std::unique_ptr<RootSeatObservationVerifier> seat_verifier;
         std::unique_ptr<TargetSeatProofState> seat_state;
+        // A direct terminal job remains owned until its recipient receives an independently
+        // signed ACTIVE_RESULT. Losing the controller here would turn a real durable outcome into
+        // an unauthenticated denial on the next frontend turn.
+        bool direct_terminal_result_delivered{};
+    };
+
+    struct DirectQueuedPreparation final {
+        std::optional<RootSelectedDirectQueuedRole> selected_role;
+        std::unique_ptr<LauncherTargetControllerOperations> operations;
+        std::unique_ptr<VerifiedDirectQueuedPrecommitAuthority> authority;
+        std::optional<OwnedJob> job;
+        std::optional<DirectQueuedNativeAssociation> association;
+        std::unique_ptr<DirectQueuedPrecommitProtection> protection;
+        std::optional<SignedChallengeV2> signed_supplement;
+        std::optional<VerifiedDirectQueuedPrepare> prepared;
+        std::optional<RootValidatedDirectQueuedControllerCapability> capability;
+        std::unique_ptr<DirectQueuedOutcomePublisher> publisher;
+        std::unique_ptr<TargetController> constructed_controller;
     };
 
     struct InteractiveController final {
@@ -878,10 +964,40 @@ struct BrokerStatusServer::Impl final {
                                        released.controller->role_witness};
     }
 
+    [[nodiscard]] auto select_direct_queued_role(const ReleasedInteractiveController &released,
+                                                 const KernelPeer &peer)
+        -> Result<RootSelectedDirectQueuedRole> {
+        if (released.controller == nullptr || released.controller->role_witness == nullptr ||
+            released.controller->peer_cgroup != peer.cgroup_identity() ||
+            released.parked_socket < 0) {
+            return std::unexpected{Error::denied};
+        }
+        const int pidfd = ::fcntl(released.controller->peer_pidfd.get(), F_DUPFD_CLOEXEC, 3);
+        const int parked = ::fcntl(released.parked_socket, F_DUPFD_CLOEXEC, 3);
+        if (pidfd < 0 || parked < 0) {
+            if (pidfd >= 0) {
+                (void)::close(pidfd);
+            }
+            if (parked >= 0) {
+                (void)::close(parked);
+            }
+            return std::unexpected{Error::unavailable};
+        }
+        return RootSelectedDirectQueuedRole{RootSelectedDirectQueuedRole::ConstructionToken{},
+                                            released.controller->route_id,
+                                            released.controller->scope_id,
+                                            released.controller->peer,
+                                            released.controller->peer_cgroup,
+                                            ReceivedFd{pidfd},
+                                            ReceivedFd{parked},
+                                            released.controller->role_witness};
+    }
+
     [[nodiscard]] auto
-    retain_controller(std::unique_ptr<LauncherTargetControllerOperations> operations,
-                      std::unique_ptr<TargetController> controller,
-                      std::optional<SignedChallengeV2> challenge = std::nullopt) -> Result<void> {
+    retain_controller(std::unique_ptr<LauncherTargetControllerOperations> &operations,
+                      std::unique_ptr<TargetController> &controller,
+                      const std::optional<SignedChallengeV2> &challenge,
+                      const ControllerKind kind = ControllerKind::scoped_relay) -> Result<void> {
         if (operations == nullptr || controller == nullptr) {
             return std::unexpected{Error::invalid_input};
         }
@@ -890,16 +1006,28 @@ struct BrokerStatusServer::Impl final {
             const auto closed = controller->close();
             return std::unexpected{closed.has_value() ? Error::denied : closed.error()};
         }
-        const auto [inserted, added] =
-            controllers.emplace(request_id, ControllerEntry{
-                                                .operations = std::move(operations),
-                                                .controller = std::move(controller),
-                                                .challenge = std::move(challenge),
-                                                .seat_verifier = nullptr,
-                                                .seat_state = nullptr,
-                                            });
+        // Copy before map insertion. If it cannot be retained, the caller still owns the direct
+        // preparation and can settle its exact native job.
+        auto retained_challenge = challenge;
+        const auto [inserted, added] = controllers.try_emplace(request_id);
         (void)inserted;
-        return added ? Result<void>{} : Result<void>{std::unexpected{Error::unavailable}};
+        if (!added) {
+            return std::unexpected{Error::unavailable};
+        }
+        // The node exists before any unique owner moves. A failed insertion therefore leaves the
+        // direct preparation retryable with its operations, controller, and signed supplement.
+        ControllerEntry &entry = inserted->second;
+        entry.kind = kind;
+        entry.challenge = std::move(retained_challenge);
+        entry.operations = std::move(operations);
+        entry.controller = std::move(controller);
+        return {};
+    }
+
+    [[nodiscard]] auto
+    retain_controller(std::unique_ptr<LauncherTargetControllerOperations> &operations,
+                      std::unique_ptr<TargetController> &controller) -> Result<void> {
+        return retain_controller(operations, controller, std::nullopt);
     }
 
     [[nodiscard]] auto
@@ -910,8 +1038,7 @@ struct BrokerStatusServer::Impl final {
         if (controller != nullptr) {
             const auto closed = controller->close();
             if (!closed.has_value()) {
-                const auto retained =
-                    retain_controller(std::move(operations), std::move(controller));
+                const auto retained = retain_controller(operations, controller);
                 return std::unexpected{retained.has_value() ? closed.error() : retained.error()};
             }
         }
@@ -922,6 +1049,200 @@ struct BrokerStatusServer::Impl final {
         return revoked.has_value()
                    ? Result<PreparedOnwardChallenge>{std::unexpected{failure}}
                    : Result<PreparedOnwardChallenge>{std::unexpected{revoked.error()}};
+    }
+
+    [[nodiscard]] auto
+    ensure_direct_preparation_publication(DirectQueuedPreparation &preparation) const
+        -> Result<void> {
+        if (broker == nullptr || outcomes == nullptr || preparation.authority == nullptr ||
+            !preparation.job.has_value()) {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+        if (!preparation.association.has_value()) {
+            auto association = broker->mint_direct_queued_native_association_internal(
+                *preparation.authority, *preparation.job);
+            if (!association.has_value()) {
+                return std::unexpected{association.error()};
+            }
+            preparation.association.emplace(std::move(*association));
+        }
+        if (preparation.publisher == nullptr) {
+            auto publisher = broker->make_direct_queued_outcome_publisher_internal(
+                *preparation.association, *outcomes);
+            if (!publisher.has_value()) {
+                return std::unexpected{publisher.error()};
+            }
+            preparation.publisher = std::move(*publisher);
+        }
+        return {};
+    }
+
+    [[nodiscard]] auto publish_direct_preparation_result(DirectQueuedPreparation &preparation,
+                                                         const ExecutionResult &result)
+        -> Result<bool> {
+        if (!preparation.job.has_value() || preparation.publisher == nullptr ||
+            result.request_id.value != preparation.job->request_id.value) {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+        const auto published = preparation.publisher->publish_from_store(*preparation.job, result);
+        if (!published.has_value()) {
+            return std::unexpected{published.error()};
+        }
+        if (std::holds_alternative<Committed>(result.outcome)) {
+            preparation.job->state = ExecutionState::committed;
+            return false;
+        }
+        if (std::holds_alternative<NotStarted>(result.outcome) ||
+            std::holds_alternative<Finished>(result.outcome) ||
+            std::holds_alternative<Unknown>(result.outcome)) {
+            return true;
+        }
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+
+    [[nodiscard]] auto settle_direct_preparation(DirectQueuedPreparation &preparation)
+        -> Result<bool> {
+        if (!preparation.job.has_value() || preparation.operations == nullptr) {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+        // A partially failed binder still retains the exact native job. Recreate only its
+        // immutable association and store publisher before any cancellation or query result is
+        // projected; this remains possible after the released frontend has disappeared.
+        const auto publication_ready = ensure_direct_preparation_publication(preparation);
+        if (!publication_ready.has_value()) {
+            return std::unexpected{publication_ready.error()};
+        }
+        if (preparation.job->state == ExecutionState::committed) {
+            const auto polled = preparation.operations->poll_committed_job(*preparation.job);
+            if (!polled.has_value()) {
+                return std::unexpected{polled.error()};
+            }
+            if (!polled->has_value()) {
+                return false;
+            }
+            if (std::holds_alternative<NotStarted>((*polled)->outcome)) {
+                return std::unexpected{Error::unknown_execution_outcome};
+            }
+            return publish_direct_preparation_result(preparation, **polled);
+        }
+        if (preparation.job->state != ExecutionState::not_started) {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+        const auto cancelled = preparation.operations->cancel_job(preparation.job->request_id);
+        if (!cancelled.has_value()) {
+            return std::unexpected{cancelled.error()};
+        }
+        return publish_direct_preparation_result(preparation, *cancelled);
+    }
+
+    [[nodiscard]] auto
+    settle_direct_preparation_after_failure(std::optional<DirectQueuedPreparation> &record,
+                                            const Error failure) -> Result<void> {
+        DirectQueuedPreparation *const preparation =
+            record.transform([](DirectQueuedPreparation &value) { return &value; })
+                .value_or(nullptr);
+        if (preparation == nullptr) {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+        const auto settled = settle_direct_preparation(*preparation);
+        if (!settled.has_value()) {
+            return std::unexpected{settled.error()};
+        }
+        if (*settled) {
+            record.reset();
+        }
+        return std::unexpected{failure};
+    }
+
+    [[nodiscard]] auto
+    direct_preparation_waits_for_bind(const DirectQueuedPreparation &preparation) const -> bool {
+        if (!preparation.job.has_value()) {
+            return false;
+        }
+        const bool frontend_live = preparation.selected_role.has_value() &&
+                                   preparation.selected_role->verify_live().has_value();
+        const bool owner_live =
+            broker != nullptr && preparation.authority != nullptr &&
+            broker->direct_queued_precommit_authority_current_internal(*preparation.authority)
+                .has_value();
+        const bool before_scope_deadline =
+            std::chrono::steady_clock::now() <
+            std::chrono::steady_clock::time_point{preparation.job->scope.deadline};
+        const auto launcher = launcher_for(preparation.job->route_id);
+        const auto target_deadline =
+            launcher.has_value()
+                ? (*launcher)->target_deadline(preparation.job->request_id)
+                : Result<std::chrono::steady_clock::time_point>{std::unexpected{launcher.error()}};
+        const bool before_target_deadline =
+            target_deadline.has_value() && std::chrono::steady_clock::now() < *target_deadline;
+        return preparation.signed_supplement.has_value() && frontend_live && owner_live &&
+               before_scope_deadline && before_target_deadline &&
+               preparation.job->state == ExecutionState::not_started;
+    }
+
+    [[nodiscard]] auto advance_constructed_direct_preparation(DirectQueuedPreparation &preparation)
+        -> Result<bool> {
+        if (preparation.constructed_controller == nullptr) {
+            return false;
+        }
+        const auto advanced = preparation.constructed_controller->tick();
+        const TargetControllerState state = preparation.constructed_controller->state();
+        if (!advanced.has_value() && state != TargetControllerState::cancelled &&
+            state != TargetControllerState::finished && state != TargetControllerState::unknown) {
+            return std::unexpected{advanced.error()};
+        }
+        if (!preparation.constructed_controller->ready_for_terminal_cleanup()) {
+            return false;
+        }
+        const auto closed = preparation.constructed_controller->close();
+        return closed.has_value() ? Result<bool>{true}
+                                  : Result<bool>{std::unexpected{closed.error()}};
+    }
+
+    [[nodiscard]] auto tick_direct_preparations() -> Result<void> {
+        for (auto found = direct_preparations.begin(); found != direct_preparations.end();) {
+            if (!found->has_value()) {
+                ++found;
+                continue;
+            }
+            DirectQueuedPreparation *const preparation =
+                found->transform([](DirectQueuedPreparation &value) { return &value; })
+                    .value_or(nullptr);
+            if (preparation == nullptr) {
+                ++found;
+                continue;
+            }
+            const auto constructed = advance_constructed_direct_preparation(*preparation);
+            if (!constructed.has_value()) {
+                // The controller, exact native job, and publisher remain owned by the record.
+                // Retry this transient native/store/close failure next tick without starving
+                // other committed controllers or turning an indeterminate result into NotStarted.
+                ++found;
+                continue;
+            }
+            if (*constructed) {
+                found->reset();
+                ++found;
+                continue;
+            }
+            if (preparation->constructed_controller != nullptr ||
+                direct_preparation_waits_for_bind(*preparation)) {
+                ++found;
+                continue;
+            }
+            const auto settled = settle_direct_preparation(*preparation);
+            if (!settled.has_value()) {
+                // Settlement is deliberately retried from the retained exact job. Event-loop
+                // maintenance must not make a cancel, store, or publisher retry daemon-fatal.
+                ++found;
+                continue;
+            }
+            if (*settled) {
+                found->reset();
+            }
+            ++found;
+        }
+        return {};
     }
 
     [[nodiscard]] auto tick_controllers() -> Result<void> {
@@ -948,6 +1269,12 @@ struct BrokerStatusServer::Impl final {
                 ++found;
                 continue;
             }
+            if (found->second.kind == ControllerKind::direct_queued &&
+                !found->second.direct_terminal_result_delivered) {
+                ++found;
+                continue;
+            }
+            const ControllerKind kind = found->second.kind;
             const RouteId route_id = controller.job().route_id;
             const RequestId scope_id = controller.job().scope.request_id;
             const auto closed = controller.close();
@@ -955,9 +1282,11 @@ struct BrokerStatusServer::Impl final {
                 ++found;
                 continue;
             }
-            const auto revoked = broker->revoke_scoped_relay_internal(route_id, scope_id);
-            if (!revoked.has_value()) {
-                return std::unexpected{revoked.error()};
+            if (kind == ControllerKind::scoped_relay) {
+                const auto revoked = broker->revoke_scoped_relay_internal(route_id, scope_id);
+                if (!revoked.has_value()) {
+                    return std::unexpected{revoked.error()};
+                }
             }
             found = controllers.erase(found);
         }
@@ -982,7 +1311,12 @@ struct BrokerStatusServer::Impl final {
 
     [[nodiscard]] auto close_all_controllers() -> Result<void> {
         revoke_all_interactive_role_witnesses();
+        const auto direct_quiesced = quiesce_direct_preparations();
+        if (!direct_quiesced.has_value()) {
+            return std::unexpected{direct_quiesced.error()};
+        }
         for (auto found = controllers.begin(); found != controllers.end();) {
+            const ControllerKind kind = found->second.kind;
             TargetController &controller = *found->second.controller;
             const RouteId route_id = controller.job().route_id;
             const RequestId scope_id = controller.job().scope.request_id;
@@ -990,7 +1324,7 @@ struct BrokerStatusServer::Impl final {
             if (!closed.has_value()) {
                 return std::unexpected{closed.error()};
             }
-            if (broker != nullptr) {
+            if (kind == ControllerKind::scoped_relay && broker != nullptr) {
                 const auto revoked = broker->revoke_scoped_relay_internal(route_id, scope_id);
                 if (!revoked.has_value()) {
                     return std::unexpected{revoked.error()};
@@ -1002,20 +1336,29 @@ struct BrokerStatusServer::Impl final {
     }
 
     [[nodiscard]] auto maintenance_status() const noexcept -> BrokerMaintenanceStatus {
-        const auto active_committed_jobs =
+        const auto controller_committed =
             static_cast<std::size_t>(std::ranges::count_if(controllers, [](const auto &entry) {
                 return entry.second.controller->state() == TargetControllerState::committed;
+            }));
+        const auto preparation_committed = static_cast<std::size_t>(
+            std::ranges::count_if(direct_preparations, [](const auto &entry) {
+                return entry.has_value() && entry->job.has_value() &&
+                       entry->job->state == ExecutionState::committed;
             }));
         return {
             .admission_closed = admission_closed,
             .scopes_closed = scopes_closed,
-            .active_committed_jobs = active_committed_jobs,
+            .active_committed_jobs = controller_committed + preparation_committed,
         };
     }
 
     [[nodiscard]] auto quiesce_for_maintenance() -> Result<BrokerMaintenanceStatus> {
         admission_closed = true;
         scopes_closed = false;
+        const auto direct_quiesced = quiesce_direct_preparations();
+        if (!direct_quiesced.has_value()) {
+            return std::unexpected{direct_quiesced.error()};
+        }
         const auto controllers_quiesced = quiesce_controllers_for_maintenance();
         if (!controllers_quiesced.has_value()) {
             return std::unexpected{controllers_quiesced.error()};
@@ -1036,6 +1379,10 @@ struct BrokerStatusServer::Impl final {
         -> Result<BrokerMaintenanceStatus> {
         admission_closed = true;
         scopes_closed = false;
+        const auto direct_quiesced = quiesce_direct_preparations();
+        if (!direct_quiesced.has_value()) {
+            return std::unexpected{direct_quiesced.error()};
+        }
         const auto controllers_quiesced = quiesce_controllers_for_maintenance();
         if (!controllers_quiesced.has_value()) {
             return std::unexpected{controllers_quiesced.error()};
@@ -1056,6 +1403,49 @@ struct BrokerStatusServer::Impl final {
                 continue;
             }
             found = controllers.erase(found);
+        }
+        return {};
+    }
+
+    [[nodiscard]] auto quiesce_direct_preparations() -> Result<void> {
+        for (auto found = direct_preparations.begin(); found != direct_preparations.end();) {
+            if (!found->has_value()) {
+                ++found;
+                continue;
+            }
+            DirectQueuedPreparation *const preparation =
+                found->transform([](DirectQueuedPreparation &value) { return &value; })
+                    .value_or(nullptr);
+            if (preparation == nullptr) {
+                return std::unexpected{Error::unknown_execution_outcome};
+            }
+            if (preparation->constructed_controller != nullptr) {
+                const auto quiesced =
+                    preparation->constructed_controller->quiesce_for_maintenance();
+                if (!quiesced.has_value()) {
+                    return std::unexpected{quiesced.error()};
+                }
+                if (preparation->constructed_controller->state() ==
+                    TargetControllerState::committed) {
+                    return std::unexpected{Error::unavailable};
+                }
+                const auto closed = preparation->constructed_controller->close();
+                if (!closed.has_value()) {
+                    return std::unexpected{closed.error()};
+                }
+                found->reset();
+                ++found;
+                continue;
+            }
+            const auto settled = settle_direct_preparation(*preparation);
+            if (!settled.has_value()) {
+                return std::unexpected{settled.error()};
+            }
+            if (!*settled) {
+                return std::unexpected{Error::unavailable};
+            }
+            found->reset();
+            ++found;
         }
         return {};
     }
@@ -1688,10 +2078,6 @@ struct BrokerStatusServer::Impl final {
             !has_current_policy_and_authority()) {
             return std::unexpected{Error::denied};
         }
-        const auto scope = broker->active_scope_for_remote_peer_internal(peer);
-        if (!scope.has_value() || scope->route_id.value != route_id.value) {
-            return std::unexpected{Error::denied};
-        }
         const auto found = controllers.find(request_id.value);
         if (found == controllers.end()) {
             return std::unexpected{Error::denied};
@@ -1703,13 +2089,22 @@ struct BrokerStatusServer::Impl final {
             return std::unexpected{Error::denied};
         }
         TargetController &controller = *found->second.controller;
+        if (found->second.kind == ControllerKind::direct_queued) {
+            if (!controller.verify_direct_precommit_sender(peer).has_value()) {
+                return std::unexpected{Error::denied};
+            }
+        } else {
+            const auto scope = broker->active_scope_for_remote_peer_internal(peer);
+            if (!scope.has_value() || scope->route_id.value != route_id.value ||
+                controller.job().scope.request_id.value != scope->request_id.value) {
+                return std::unexpected{Error::denied};
+            }
+        }
         const auto state = controller.tick();
         const OwnedJob &job = controller.job();
         const ChallengeV2 &challenge = retained_challenge->challenge;
         if (!state.has_value() || *state != TargetControllerState::precommit ||
-            job.request_id.value != request_id.value ||
-            job.scope.request_id.value != scope->request_id.value ||
-            job.route_id.value != route_id.value ||
+            job.request_id.value != request_id.value || job.route_id.value != route_id.value ||
             challenge.request_id.value != request_id.value ||
             challenge.route_id.value != route_id.value) {
             return std::unexpected{Error::denied};
@@ -1833,16 +2228,41 @@ struct BrokerStatusServer::Impl final {
         return signed_result;
     }
 
+    [[nodiscard]] auto verify_target_result_caller(KernelPeer &peer, const ControllerEntry &entry,
+                                                   const RequestId &request_id) const
+        -> Result<void> {
+        const TargetController &controller = *entry.controller;
+        const OwnedJob &job = controller.job();
+        const SignedChallengeV2 *const challenge =
+            entry.challenge.transform([](const SignedChallengeV2 &value) { return &value; })
+                .value_or(nullptr);
+        if (challenge == nullptr || job.request_id.value != request_id.value ||
+            challenge->challenge.request_id.value != request_id.value) {
+            return std::unexpected{Error::denied};
+        }
+        if (entry.kind == ControllerKind::direct_queued) {
+            const auto verified = controller.verify_direct_result_recipient(peer);
+            return verified.has_value() && job.route_id.value == challenge->challenge.route_id.value
+                       ? Result<void>{}
+                       : Result<void>{std::unexpected{Error::denied}};
+        }
+        if (broker == nullptr) {
+            return std::unexpected{Error::denied};
+        }
+        const auto scope = broker->active_scope_for_remote_peer_internal(peer);
+        return scope.has_value() && job.scope.request_id.value == scope->request_id.value &&
+                       job.route_id.value == scope->route_id.value &&
+                       challenge->challenge.route_id.value == scope->route_id.value
+                   ? Result<void>{}
+                   : Result<void>{std::unexpected{Error::denied}};
+    }
+
     [[nodiscard]] auto target_result(KernelPeer &peer, const RequestId &request_id,
                                      const TargetExchangeOperation operation)
         -> Result<SignedTargetExecutionResult> {
         if (broker == nullptr || policy == nullptr || outcomes == nullptr ||
             target_result_crypto == nullptr || !has_current_policy_and_authority()) {
             return std::unexpected{Error::denied};
-        }
-        const auto scope = broker->active_scope_for_remote_peer_internal(peer);
-        if (!scope.has_value()) {
-            return std::unexpected{scope.error()};
         }
         const auto found = controllers.find(request_id.value);
         if (found == controllers.end()) {
@@ -1855,12 +2275,12 @@ struct BrokerStatusServer::Impl final {
         TargetController &controller = *found->second.controller;
         const OwnedJob &job = controller.job();
         const SignedChallengeV2 &challenge = *retained_challenge;
-        if (job.request_id.value != request_id.value ||
-            job.scope.request_id.value != scope->request_id.value ||
-            job.route_id.value != scope->route_id.value ||
-            challenge.challenge.request_id.value != request_id.value ||
-            challenge.challenge.route_id.value != scope->route_id.value) {
-            return std::unexpected{Error::denied};
+        const auto caller = found->second.kind == ControllerKind::direct_queued &&
+                                    operation == TargetExchangeOperation::cancel
+                                ? controller.verify_direct_precommit_sender(peer)
+                                : verify_target_result_caller(peer, found->second, request_id);
+        if (!caller.has_value()) {
+            return std::unexpected{caller.error()};
         }
         const RouteEnrollment *const enrollment = policy->find_route(job.route_id);
         if (enrollment == nullptr ||
@@ -1892,9 +2312,60 @@ struct BrokerStatusServer::Impl final {
             return std::unexpected{Error::unavailable};
         }
         const auto result = target_execution_result_for_challenge(operation, challenge, *execution);
-        return result.has_value()
-                   ? target_result_crypto->sign_target_result(*result, enrollment->target_broker)
-                   : Result<SignedTargetExecutionResult>{std::unexpected{result.error()}};
+        if (!result.has_value()) {
+            return std::unexpected{result.error()};
+        }
+        const auto signed_result =
+            target_result_crypto->sign_target_result(*result, enrollment->target_broker);
+        return signed_result;
+    }
+
+    [[nodiscard]] auto mark_direct_terminal_result_delivered(
+        const RequestId &request_id, const SignedTargetExecutionResult &result) -> Result<void> {
+        const auto found = controllers.find(request_id.value);
+        if (found == controllers.end() || found->second.kind != ControllerKind::direct_queued) {
+            return {};
+        }
+        if (found->second.controller == nullptr || !found->second.challenge.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        const TargetController &controller = *found->second.controller;
+        const SignedChallengeV2 &challenge = *found->second.challenge;
+        const StatusOutcome &outcome = result.state.outcome;
+        if (result.state.operation != TargetExchangeOperation::active_result ||
+            !controller.ready_for_terminal_cleanup() ||
+            controller.job().request_id.value != request_id.value ||
+            outcome.request_id.value != request_id.value ||
+            outcome.route_id.value != controller.job().route_id.value ||
+            outcome.target_nonce.value != challenge.challenge.target_nonce.value ||
+            result.signer.pinned_key != challenge.signer.pinned_key) {
+            return std::unexpected{Error::denied};
+        }
+        found->second.direct_terminal_result_delivered = true;
+        return {};
+    }
+
+    [[nodiscard]] auto complete_direct_terminal_result_delivery(const ByteView request_frame,
+                                                                const ByteView response_frame)
+        -> Result<void> {
+        if (!is_target_exchange_wire_request(request_frame)) {
+            return {};
+        }
+        const TargetExchangePacketMetadata metadata{};
+        const auto request = decode_target_exchange_wire_request(request_frame, metadata);
+        const auto *const active =
+            request.has_value() ? std::get_if<TargetActiveResultWireRequest>(&*request) : nullptr;
+        if (active == nullptr) {
+            return {};
+        }
+        const auto response = decode_target_exchange_wire_response(
+            response_frame, metadata, TargetExchangeOperation::active_result);
+        const auto *const success =
+            response.has_value() ? std::get_if<TargetActiveResultWireSuccess>(&*response) : nullptr;
+        if (success == nullptr) {
+            return {};
+        }
+        return mark_direct_terminal_result_delivered(active->request_id, success->result);
     }
 
     [[nodiscard]] auto target_admission_probe(KernelPeer &peer,
@@ -2108,6 +2579,10 @@ struct BrokerStatusServer::Impl final {
             job.state != ExecutionState::not_started ||
             job.request_id.value != request.request_id.value ||
             job.route_id.value != request.route_id.value) {
+            return std::unexpected{Error::denied};
+        }
+        if (found->second.kind == ControllerKind::direct_queued &&
+            !controller.verify_direct_original_owner_turn_sender(peer).has_value()) {
             return std::unexpected{Error::denied};
         }
         // The adapter delegates to Launcher, which verifies the exact captured remote peer,
@@ -2561,10 +3036,22 @@ struct BrokerStatusServer::Impl final {
         return {};
     }
 
-    auto clear_active_dependencies() noexcept -> void {
+    [[nodiscard]] auto clear_active_dependencies() -> Result<void> {
         revoke_all_interactive_role_witnesses();
+        const auto direct_quiesced = quiesce_direct_preparations();
+        if (!direct_quiesced.has_value()) {
+            return std::unexpected{direct_quiesced.error()};
+        }
+        const auto controllers_quiesced = quiesce_controllers_for_maintenance();
+        if (!controllers_quiesced.has_value()) {
+            return std::unexpected{controllers_quiesced.error()};
+        }
+        if (maintenance_status().active_committed_jobs != 0U) {
+            return std::unexpected{Error::unavailable};
+        }
         interactive_controller.reset();
         controllers.clear();
+        direct_preparations = {};
         requester_status_proof.reset();
         requester_status_crypto.reset();
         requester_origin_proof.reset();
@@ -2579,6 +3066,13 @@ struct BrokerStatusServer::Impl final {
         authority.reset();
         broker.reset();
         target_challenge_signing_key.clear();
+        return {};
+    }
+
+    [[nodiscard]] auto clear_active_dependencies_after(const Error failure) -> Result<void> {
+        const auto cleared = clear_active_dependencies();
+        return cleared.has_value() ? Result<void>{std::unexpected{failure}}
+                                   : Result<void>{std::unexpected{cleared.error()}};
     }
 
     auto revoke_all_interactive_role_witnesses() noexcept -> void {
@@ -2701,8 +3195,7 @@ struct BrokerStatusServer::Impl final {
         if (!origin_configured.has_value() || !status_configured.has_value()) {
             const Error error = origin_configured.has_value() ? status_configured.error()
                                                               : origin_configured.error();
-            clear_active_dependencies();
-            return std::unexpected{error};
+            return clear_active_dependencies_after(error);
         }
         return {};
     }
@@ -2840,6 +3333,9 @@ struct BrokerStatusServer::Impl final {
     // Each controller borrows exactly one launcher through its operations adapter. This map is
     // declared after launchers so controllers are destroyed before the launchers they borrow.
     std::map<std::array<std::byte, 16>, ControllerEntry> controllers;
+    // Direct preparations retain operations and publishers that borrow launchers, outcomes, and
+    // the broker. This declaration makes them die before each dependency during destruction.
+    std::array<std::optional<DirectQueuedPreparation>, 16U> direct_preparations{};
     std::optional<InteractiveController> interactive_controller;
     std::array<ClientSlot, maximum_fair_clients> fair_clients{};
     std::size_t next_fair_client{};
@@ -3274,6 +3770,13 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
                MSG_NOSIGNAL | MSG_DONTWAIT) != static_cast<ssize_t>(response->size())) {
         return impl_->recover_after_response_failure(opened_handoff, response);
     }
+    // A direct terminal result remains retained until this exact decoded ACTIVE_RESULT success
+    // has crossed the full seqpacket send boundary. Encode, refusal, partial-send, and send
+    // failures leave the controller retryable.
+    const auto delivered = impl_->complete_direct_terminal_result_delivery(input, *response);
+    if (!delivered.has_value()) {
+        return std::unexpected{delivered.error()};
+    }
     if (close_after_response) {
         const auto cancelled = impl_->cancel_interactive_controller();
         impl_->client.reset();
@@ -3365,18 +3868,15 @@ auto BrokerStatusServer::admission_handoff_internal() -> Result<void> {
     }
     const auto installed = impl_->install_active_dependencies(*active, impl_->runtime_paths);
     if (!installed.has_value()) {
-        impl_->clear_active_dependencies();
-        return std::unexpected{installed.error()};
+        return impl_->clear_active_dependencies_after(installed.error());
     }
     if (impl_->outcomes == nullptr) {
-        impl_->clear_active_dependencies();
-        return std::unexpected{Error::denied};
+        return impl_->clear_active_dependencies_after(Error::denied);
     }
     const auto outcome_settlement = impl_->outcomes->settle_for_lifecycle();
     if (!outcome_settlement.has_value() || outcome_settlement->active_committed_jobs != 0U) {
-        impl_->clear_active_dependencies();
-        return std::unexpected{outcome_settlement.has_value() ? Error::denied
-                                                              : outcome_settlement.error()};
+        return impl_->clear_active_dependencies_after(
+            outcome_settlement.has_value() ? Error::denied : outcome_settlement.error());
     }
     const ActivationTransaction acknowledged{
         .state = ActivationTransactionState::acknowledged,
@@ -3384,16 +3884,15 @@ auto BrokerStatusServer::admission_handoff_internal() -> Result<void> {
     };
     const auto written = write_activation_transaction(acknowledged);
     if (!written.has_value()) {
-        impl_->clear_active_dependencies();
-        return std::unexpected{written.error()};
+        return impl_->clear_active_dependencies_after(written.error());
     }
     const auto reread = read_activation_transaction();
     if (!reread.has_value() || reread->state != ActivationTransactionState::acknowledged ||
         !current_policy_witnesses_match(reread->witness, *witness)) {
         const Error failure = reread.has_value() ? Error::denied : reread.error();
         const auto recovered = impl_->recover_after_admission_handoff_failure_with_lock(*lock);
-        impl_->clear_active_dependencies();
-        return std::unexpected{recovered.has_value() ? failure : recovered.error()};
+        return impl_->clear_active_dependencies_after(recovered.has_value() ? failure
+                                                                            : recovered.error());
     }
     auto interactive_source = std::make_shared<RootOwnedInteractivePolicySnapshotSource>(
         *impl_->authority, impl_->policy_path);
@@ -3401,9 +3900,8 @@ auto BrokerStatusServer::admission_handoff_internal() -> Result<void> {
         RootInteractivePolicyWitness{std::move(interactive_source)});
     if (!interactive_witness.has_value()) {
         const auto recovered = impl_->recover_after_admission_handoff_failure_with_lock(*lock);
-        impl_->clear_active_dependencies();
-        return std::unexpected{recovered.has_value() ? interactive_witness.error()
-                                                     : recovered.error()};
+        return impl_->clear_active_dependencies_after(
+            recovered.has_value() ? interactive_witness.error() : recovered.error());
     }
     impl_->admission_closed = false;
     return {};
@@ -3414,6 +3912,10 @@ auto BrokerStatusServer::tick() -> Result<void> {
     const auto expired = impl_->expire_unacknowledged_interactive_clients();
     if (!expired.has_value()) {
         return std::unexpected{expired.error()};
+    }
+    const auto direct_preparations = impl_->tick_direct_preparations();
+    if (!direct_preparations.has_value()) {
+        return std::unexpected{direct_preparations.error()};
     }
     if (impl_->broker == nullptr) {
         const auto closed = impl_->close_all_controllers();
@@ -3545,8 +4047,7 @@ auto BrokerStatusServer::prepare_onward_internal(KernelPeer &peer, const Invocat
         return impl_->fail_onward_prepare(operations, controller, scope->route_id,
                                           scope->request_id, bound_deadline.error());
     }
-    const auto retained =
-        impl_->retain_controller(std::move(operations), std::move(controller), prepared->challenge);
+    const auto retained = impl_->retain_controller(operations, controller, prepared->challenge);
     if (!retained.has_value()) {
         std::cerr << "broker target-prepare stage=retain_controller error="
                   << static_cast<int>(retained.error()) << '\n';
@@ -3571,9 +4072,54 @@ auto BrokerStatusServer::prepare_direct_queued_internal(KernelPeer &peer,
     if (!bindings.has_value()) {
         return std::unexpected{bindings.error()};
     }
-    return impl_->broker->prepare_direct_queued_internal(
+    const auto released = impl_->released_interactive_controller_for(peer, attestation.route_id);
+    if (!released.has_value()) {
+        return std::unexpected{released.error()};
+    }
+    auto selected_role = impl_->select_direct_queued_role(*released, peer);
+    if (!selected_role.has_value()) {
+        return std::unexpected{selected_role.error()};
+    }
+    auto launcher = impl_->launcher_for(attestation.route_id);
+    if (!launcher.has_value()) {
+        return std::unexpected{launcher.error()};
+    }
+    auto slot = std::ranges::find_if(impl_->direct_preparations,
+                                     [](const auto &entry) { return !entry.has_value(); });
+    if (slot == impl_->direct_preparations.end()) {
+        return std::unexpected{Error::unavailable};
+    }
+    slot->emplace();
+    auto &preparation = **slot;
+    preparation.selected_role.emplace(std::move(*selected_role));
+    preparation.operations = std::make_unique<LauncherTargetControllerOperations>(**launcher);
+    DirectQueuedBinder binder{
+        *impl_->broker,        **launcher,      *impl_->outcomes,        *preparation.selected_role,
+        preparation.authority, preparation.job, preparation.association, preparation.publisher,
+        preparation.protection};
+    const auto prepared = impl_->broker->prepare_direct_queued_internal(
         peer, invocation, attestation, *impl_->authority, *bindings, impl_->eligibility.get(),
-        impl_->target_challenge_signing_key);
+        impl_->target_challenge_signing_key, preparation.authority, binder);
+    if (!prepared.has_value()) {
+        if (!preparation.job.has_value()) {
+            slot->reset();
+            return std::unexpected{prepared.error()};
+        }
+        const auto settled = impl_->settle_direct_preparation(preparation);
+        if (!settled.has_value()) {
+            return std::unexpected{settled.error()};
+        }
+        if (*settled) {
+            slot->reset();
+        }
+        return std::unexpected{prepared.error()};
+    }
+    if (!preparation.job.has_value() || preparation.authority == nullptr ||
+        !preparation.association.has_value() || preparation.protection == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    preparation.signed_supplement.emplace(prepared->challenge);
+    return *prepared;
 }
 
 auto BrokerStatusServer::bind_direct_queued_output_after_prepare_internal(
@@ -3587,15 +4133,91 @@ auto BrokerStatusServer::bind_direct_queued_output_after_prepare_internal(
     if (!launcher.has_value()) {
         return std::unexpected{launcher.error()};
     }
+    auto retained =
+        std::ranges::find_if(impl_->direct_preparations, [&challenge](const auto &entry) {
+            return entry.has_value() && entry->selected_role.has_value() &&
+                   entry->signed_supplement.has_value() && !entry->prepared.has_value() &&
+                   !entry->capability.has_value() && entry->protection != nullptr &&
+                   same_signed_challenge(*entry->signed_supplement, challenge);
+        });
+    if (retained == impl_->direct_preparations.end()) {
+        return std::unexpected{Error::denied};
+    }
+    if (!retained->has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    auto *const preparation_pointer =
+        retained->transform([](auto &value) { return &value; }).value_or(nullptr);
+    if (preparation_pointer == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    auto &preparation = *preparation_pointer;
+    RootSelectedDirectQueuedRole *const selected_role =
+        preparation.selected_role
+            .transform([](RootSelectedDirectQueuedRole &value) { return &value; })
+            .value_or(nullptr);
+    const SignedChallengeV2 *const signed_supplement =
+        preparation.signed_supplement
+            .transform([](const SignedChallengeV2 &value) { return &value; })
+            .value_or(nullptr);
+    if (selected_role == nullptr || signed_supplement == nullptr ||
+        !selected_role->verify_current_frontend(peer).has_value() ||
+        signed_supplement->challenge.request_id.value != request_id.value ||
+        signed_supplement->challenge.route_id.value != route_id.value) {
+        return std::unexpected{Error::denied};
+    }
+    // The frontend may echo only the broker-retained signed supplement. It never supplies the
+    // authority used for late verification or controller-capability minting.
     auto prepared = impl_->broker->verify_direct_queued_prepare_internal(
-        peer, request_id, ticket, route_id, challenge, **launcher);
+        peer, request_id, ticket, route_id, *signed_supplement, **launcher);
     if (!prepared.has_value()) {
         return std::unexpected{prepared.error()};
     }
     if (!impl_->has_current_policy_and_authority()) {
         return std::unexpected{Error::denied};
     }
-    return impl_->broker->bind_direct_queued_output_after_prepare(*prepared, **launcher);
+    const auto writers_bound =
+        impl_->broker->bind_direct_queued_output_after_prepare(*prepared, **launcher);
+    if (!writers_bound.has_value()) {
+        return impl_->settle_direct_preparation_after_failure(*retained, writers_bound.error());
+    }
+    auto capability = impl_->broker->mint_direct_queued_controller_capability_internal(
+        *prepared, std::move(*selected_role), preparation.protection);
+    if (!capability.has_value()) {
+        return impl_->settle_direct_preparation_after_failure(*retained, capability.error());
+    }
+    preparation.prepared.emplace(std::move(*prepared));
+    preparation.capability.emplace(std::move(*capability));
+    const auto deadline = (*launcher)->target_deadline(request_id);
+    if (!deadline.has_value() || preparation.operations == nullptr ||
+        preparation.publisher == nullptr) {
+        return impl_->settle_direct_preparation_after_failure(
+            *retained, deadline.has_value() ? Error::denied : deadline.error());
+    }
+    auto controller = TargetController::create_direct(
+        preparation.capability, *deadline, *preparation.operations, preparation.publisher);
+    if (!controller.has_value()) {
+        return impl_->settle_direct_preparation_after_failure(*retained, controller.error());
+    }
+    preparation.constructed_controller = std::move(*controller);
+    const auto bound_deadline =
+        preparation.constructed_controller->bind_approval_deadline(*deadline);
+    if (!bound_deadline.has_value()) {
+        const auto closed = preparation.constructed_controller->close();
+        if (!closed.has_value()) {
+            return std::unexpected{closed.error()};
+        }
+        preparation.constructed_controller.reset();
+        return impl_->settle_direct_preparation_after_failure(*retained, bound_deadline.error());
+    }
+    const auto inserted = impl_->retain_controller(
+        preparation.operations, preparation.constructed_controller, preparation.signed_supplement,
+        Impl::ControllerKind::direct_queued);
+    if (!inserted.has_value()) {
+        return std::unexpected{inserted.error()};
+    }
+    retained->reset();
+    return {};
 }
 
 auto BrokerStatusServer::close_internal(KernelPeer &peer, const CloseRequest &request)

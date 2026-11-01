@@ -344,45 +344,41 @@ auto TargetController::create_direct(
         deadline <= std::chrono::steady_clock::now() ||
         capability->job_.state != ExecutionState::not_started ||
         !capability->verify_precommit().has_value() ||
-        !publisher->matches_capability(*capability)) {
+        !publisher->matches_capability(*capability) || capability->protection_ == nullptr ||
+        !capability->protection_->bound() || !capability->protection_->matches(capability->job_)) {
         return std::unexpected{Error::invalid_input};
     }
-    auto watch = capability->make_precommit_watch();
-    if (!watch.has_value()) {
-        return std::unexpected{watch.error()};
-    }
+    // INVARIANT: allocation failure leaves the capability and publisher owned by the caller.
     auto endpoint = std::unique_ptr<TargetControllerDirectEndpoint>{
         new (std::nothrow) TargetControllerDirectEndpoint{}};
     if (endpoint == nullptr) {
         return std::unexpected{Error::unavailable};
     }
-    TargetControllerRelay::Descriptor seat_loss{::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)};
-    std::array<int, 2> sockets{-1, -1};
-    if (seat_loss.get() < 0) {
-        return std::unexpected{Error::unavailable};
-    }
-    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
-        for (const int descriptor : sockets) {
-            if (descriptor >= 0) {
-                static_cast<void>(::close(descriptor));
-            }
-        }
-        return std::unexpected{Error::unavailable};
-    }
-    const TargetControllerRelay::Descriptor source_socket{sockets[0]};
-    TargetControllerRelay::Descriptor controller_peer{sockets[1]};
-    auto sources =
-        PrecommitSources::create(seat_loss.get(), source_socket.get(), std::move(*watch));
+    auto sources = capability->protection_->duplicate_sources();
+    auto seat_loss = capability->protection_->duplicate_seat_loss();
+    auto precommit_peer = capability->protection_->duplicate_precommit_peer();
     if (!sources.has_value()) {
         return std::unexpected{sources.error()};
     }
+    if (!seat_loss.has_value()) {
+        return std::unexpected{seat_loss.error()};
+    }
+    if (!precommit_peer.has_value()) {
+        return std::unexpected{precommit_peer.error()};
+    }
+    if (!sources->live()) {
+        return std::unexpected{Error::denied};
+    }
     const OwnedJob job = capability->job_;
+    // INVARIANT: allocation failure leaves the prebound sources and retained capability unconsumed.
     auto controller = std::unique_ptr<TargetController>{new (std::nothrow) TargetController{
-        std::move(endpoint), std::move(seat_loss), std::move(controller_peer), std::move(*sources),
-        job, deadline, operations, ConstructionToken{}}};
+        std::move(endpoint), TargetControllerRelay::Descriptor{seat_loss->release()},
+        TargetControllerRelay::Descriptor{precommit_peer->release()}, std::move(*sources), job,
+        deadline, operations, ConstructionToken{}}};
     if (controller == nullptr) {
         return std::unexpected{Error::unavailable};
     }
+    controller->sources_bound_ = true;
     controller->direct_endpoint_->adopt(std::move(*capability));
     capability.reset();
     controller->direct_publisher_ = std::move(publisher);

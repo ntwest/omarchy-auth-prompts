@@ -34,11 +34,13 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <pwd.h>
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/eventfd.h>
 #include <sys/poll.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -3195,17 +3197,123 @@ auto Broker::verify_direct_queued_prepare_internal(KernelPeer &peer, const Reque
                                        std::move(*delivered_role)};
 }
 
-DirectQueuedHistoricalAssociation::DirectQueuedHistoricalAssociation(
+VerifiedDirectQueuedPrecommitAuthority::VerifiedDirectQueuedPrecommitAuthority(
     const ConstructionToken, const RequestId request_id, QueueTicket ticket, const RouteId route_id,
-    SignedChallengeV2 challenge, ChallengeDigest invocation_digest, const Scope original_s2_scope,
-    const OwnedJob job, RequestOwner expected_owner) noexcept
-    : request_id_{request_id}, ticket_{ticket}, route_id_{route_id},
-      challenge_{std::move(challenge)}, invocation_digest_{std::move(invocation_digest)},
+    std::shared_ptr<QueuedOriginalOwnerGuard> guard, DirectQueuedPrecommitNotice notice,
+    const Scope original_s2_scope, Invocation invocation, RequestOwner expected_owner,
+    DirectQueuedRoleBinding delivered_role) noexcept
+    : request_id_{request_id}, ticket_{ticket}, route_id_{route_id}, guard_{std::move(guard)},
+      notice_{std::move(notice)}, original_s2_scope_{original_s2_scope},
+      invocation_{std::move(invocation)}, expected_owner_{std::move(expected_owner)},
+      delivered_role_{std::move(delivered_role)} {}
+
+DirectQueuedPrecommitProtection::DirectQueuedPrecommitProtection(
+    OwnedJob job, std::unique_ptr<PrecommitSources> sources, ReceivedFd seat_loss,
+    ReceivedFd precommit_peer) noexcept
+    : job_{job}, sources_{std::move(sources)}, seat_loss_{std::move(seat_loss)},
+      precommit_peer_{std::move(precommit_peer)} {}
+
+DirectQueuedPrecommitProtection::~DirectQueuedPrecommitProtection() = default;
+
+auto DirectQueuedPrecommitProtection::create(OwnedJob job, DirectQueuedPrecommitWatch watch)
+    -> Result<std::unique_ptr<DirectQueuedPrecommitProtection>> {
+    const int seat_loss = ::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK);
+    std::array<int, 2> sockets{-1, -1};
+    if (seat_loss < 0 ||
+        ::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
+        if (seat_loss >= 0) {
+            (void)::close(seat_loss);
+        }
+        for (const int descriptor : sockets) {
+            if (descriptor >= 0) {
+                (void)::close(descriptor);
+            }
+        }
+        return std::unexpected{Error::unavailable};
+    }
+    ReceivedFd retained_seat{seat_loss};
+    const ReceivedFd source_socket{sockets[0]};
+    ReceivedFd controller_peer{sockets[1]};
+    auto sources =
+        PrecommitSources::create(retained_seat.get(), source_socket.get(), std::move(watch));
+    if (!sources.has_value()) {
+        return std::unexpected{sources.error()};
+    }
+    // INVARIANT: allocation failure leaves the caller's Sources value intact until this owner is
+    // established.
+    auto owned_sources =
+        std::unique_ptr<PrecommitSources>{new (std::nothrow) PrecommitSources{std::move(*sources)}};
+    if (owned_sources == nullptr) {
+        return std::unexpected{Error::unavailable};
+    }
+    // INVARIANT: allocation failure cannot expose or duplicate the already-bound source FDs.
+    auto protection = std::unique_ptr<DirectQueuedPrecommitProtection>{
+        new (std::nothrow) DirectQueuedPrecommitProtection{
+            job, std::move(owned_sources), std::move(retained_seat), std::move(controller_peer)}};
+    return protection == nullptr
+               ? Result<std::unique_ptr<DirectQueuedPrecommitProtection>>{std::unexpected{
+                     Error::unavailable}}
+               : Result<std::unique_ptr<DirectQueuedPrecommitProtection>>{std::move(protection)};
+}
+
+auto DirectQueuedPrecommitProtection::bind(Launcher &launcher) -> Result<void> {
+    if (bound_ || sources_ == nullptr || !sources_->live()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto bound = launcher.bind_precommit_sources(job_, *sources_);
+    if (!bound.has_value()) {
+        return std::unexpected{bound.error()};
+    }
+    bound_ = true;
+    return {};
+}
+
+auto DirectQueuedPrecommitProtection::matches(const OwnedJob &job) const noexcept -> bool {
+    return job_.request_id.value == job.request_id.value &&
+           job_.route_id.value == job.route_id.value &&
+           job_.scope.request_id.value == job.scope.request_id.value &&
+           job_.scope.route_id.value == job.scope.route_id.value &&
+           job_.scope.cgroup_identity == job.scope.cgroup_identity;
+}
+
+auto DirectQueuedPrecommitProtection::bound() const noexcept -> bool { return bound_; }
+
+auto DirectQueuedPrecommitProtection::duplicate_sources() const -> Result<PrecommitSources> {
+    if (!bound_ || sources_ == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    return sources_->duplicate();
+}
+
+auto DirectQueuedPrecommitProtection::duplicate_seat_loss() const -> Result<ReceivedFd> {
+    if (!bound_ || seat_loss_.get() < 0) {
+        return std::unexpected{Error::denied};
+    }
+    const int duplicate = ::fcntl(seat_loss_.get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    return duplicate < 0 ? Result<ReceivedFd>{std::unexpected{Error::unavailable}}
+                         : Result<ReceivedFd>{ReceivedFd{duplicate}};
+}
+
+auto DirectQueuedPrecommitProtection::duplicate_precommit_peer() const -> Result<ReceivedFd> {
+    if (!bound_ || precommit_peer_.get() < 0) {
+        return std::unexpected{Error::denied};
+    }
+    const int duplicate = ::fcntl(precommit_peer_.get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    return duplicate < 0 ? Result<ReceivedFd>{std::unexpected{Error::unavailable}}
+                         : Result<ReceivedFd>{ReceivedFd{duplicate}};
+}
+
+DirectQueuedNativeAssociation::DirectQueuedNativeAssociation(
+    const ConstructionToken, const RequestId request_id, QueueTicket ticket, const RouteId route_id,
+    DirectQueuedPrecommitNotice notice, Invocation invocation, ChallengeDigest invocation_digest,
+    const Scope original_s2_scope, const OwnedJob job, RequestOwner expected_owner) noexcept
+    : request_id_{request_id}, ticket_{ticket}, route_id_{route_id}, notice_{std::move(notice)},
+      invocation_{std::move(invocation)}, invocation_digest_{std::move(invocation_digest)},
       original_s2_scope_{original_s2_scope}, job_{job}, expected_owner_{std::move(expected_owner)} {
 }
 
 DirectQueuedOutcomePublisher::DirectQueuedOutcomePublisher(
-    const ConstructionToken, Broker &broker, DirectQueuedHistoricalAssociation association,
+    const ConstructionToken, Broker &broker, DirectQueuedNativeAssociation association,
     OutcomeStore &outcomes) noexcept
     : broker_{broker}, association_{std::move(association)}, outcomes_{outcomes} {}
 
@@ -3254,7 +3362,6 @@ auto DirectQueuedOutcomePublisher::matches_capability(
     const RootValidatedDirectQueuedControllerCapability &capability) const noexcept -> bool {
     const Scope &scope = association_.original_s2_scope_;
     const Scope &capability_scope = capability.job_.scope;
-    const SignedChallengeV2 &challenge = association_.challenge_;
     const SignedChallengeV2 &capability_challenge = capability.challenge_;
     return association_.request_id_.value == capability.request_id_.value &&
            association_.ticket_.value == capability.ticket_.value &&
@@ -3269,12 +3376,14 @@ auto DirectQueuedOutcomePublisher::matches_capability(
            scope.launcher.pid == capability_scope.launcher.pid &&
            scope.launcher.start_identity == capability_scope.launcher.start_identity &&
            scope.deadline == capability_scope.deadline && scope.state == capability_scope.state &&
-           challenge.frame == capability_challenge.frame &&
-           challenge.signature == capability_challenge.signature &&
-           challenge.origin_record == capability_challenge.origin_record &&
-           challenge.origin_signature == capability_challenge.origin_signature &&
-           challenge.signer.pinned_key == capability_challenge.signer.pinned_key &&
-           challenge.origin_signer.pinned_key == capability_challenge.origin_signer.pinned_key &&
+           capability_challenge.challenge.request_id.value == association_.request_id_.value &&
+           capability_challenge.challenge.route_id.value == association_.route_id_.value &&
+           capability_challenge.challenge.target_nonce.value ==
+               association_.notice_.target_nonce.value &&
+           capability_challenge.challenge.broker_boot_identity.value ==
+               association_.notice_.target_boot_identity.value &&
+           capability_challenge.challenge.policy_generation ==
+               association_.notice_.target_policy_generation &&
            association_.expected_owner_.route_id.value == capability.route_id_.value &&
            association_.expected_owner_.scope_id.value == capability_scope.request_id.value &&
            association_.expected_owner_.scope_cgroup == capability_scope.cgroup_identity &&
@@ -3335,13 +3444,15 @@ auto DirectQueuedOutcomePublisher::publish_from_store(const OwnedJob &job,
 RootValidatedDirectQueuedControllerCapability::RootValidatedDirectQueuedControllerCapability(
     const ConstructionToken, VerifiedDirectQueuedPrepare prepared,
     RootSelectedDirectQueuedRole role, Nonce target_nonce, BootIdentity target_boot_identity,
-    const PolicyGeneration target_policy_generation, ChallengeDigest invocation_digest) noexcept
+    const PolicyGeneration target_policy_generation, ChallengeDigest invocation_digest,
+    std::unique_ptr<DirectQueuedPrecommitProtection> protection) noexcept
     : role_{std::move(role)}, request_id_{prepared.request_id_}, ticket_{prepared.ticket_},
       route_id_{prepared.route_id_}, guard_{std::move(prepared.guard_)},
       challenge_{std::move(prepared.challenge_)}, target_nonce_{target_nonce},
       target_boot_identity_{std::move(target_boot_identity)},
       target_policy_generation_{target_policy_generation},
-      invocation_digest_{std::move(invocation_digest)}, job_{prepared.job_} {}
+      invocation_digest_{std::move(invocation_digest)}, job_{prepared.job_},
+      protection_{std::move(protection)} {}
 
 auto RootValidatedDirectQueuedControllerCapability::make_precommit_watch() const noexcept
     -> Result<DirectQueuedPrecommitWatch> {
@@ -3436,56 +3547,62 @@ auto RootValidatedDirectQueuedControllerCapability::verify_result_recipient(
     return {};
 }
 
-auto Broker::mint_direct_queued_historical_association_internal(
-    const VerifiedDirectQueuedPrepare &prepared) -> Result<DirectQueuedHistoricalAssociation> {
-    if (prepared.consumed_ || prepared.guard_ == nullptr ||
-        prepared.challenge_.challenge.request_id.value != prepared.request_id_.value ||
-        prepared.challenge_.challenge.route_id.value != prepared.route_id_.value ||
-        prepared.job_.request_id.value != prepared.request_id_.value ||
-        prepared.job_.route_id.value != prepared.route_id_.value) {
+auto Broker::mint_direct_queued_native_association_internal(
+    const VerifiedDirectQueuedPrecommitAuthority &authority, const OwnedJob &job)
+    -> Result<DirectQueuedNativeAssociation> {
+    // The guard was verified before the native launcher claimed this job. Recovery after that
+    // claim reconstructs only immutable data, because the released frontend may be gone.
+    if (authority.guard_ == nullptr || job.request_id.value != authority.request_id_.value ||
+        job.route_id.value != authority.route_id_.value ||
+        job.scope.request_id.value != authority.original_s2_scope_.request_id.value ||
+        job.scope.route_id.value != authority.original_s2_scope_.route_id.value ||
+        job.scope.cgroup_identity != authority.original_s2_scope_.cgroup_identity) {
         return std::unexpected{Error::denied};
     }
-    auto digest = invocation_digest(prepared.challenge_.challenge.invocation);
+    auto digest = invocation_digest(authority.invocation_);
     if (!digest.has_value()) {
         return std::unexpected{digest.error()};
     }
-    const ProcessIdentity original_caller = prepared.guard_->owner_peer_.process();
+    const ProcessIdentity original_caller = authority.expected_owner_.original_caller;
     if (original_caller.uid == 0U || original_caller.pid <= 0 ||
-        original_caller.start_identity == 0U ||
-        prepared.challenge_.challenge.attested_original_caller.uid != original_caller.uid ||
-        prepared.challenge_.challenge.attested_original_caller.pid != original_caller.pid ||
-        prepared.challenge_.challenge.attested_original_caller.start_identity !=
-            original_caller.start_identity) {
+        original_caller.start_identity == 0U) {
         return std::unexpected{Error::denied};
     }
-    RequestOwner expected_owner{
-        .route_id = prepared.route_id_,
-        .scope_id = prepared.job_.scope.request_id,
-        .scope_cgroup = prepared.job_.scope.cgroup_identity,
-        .requester_broker = prepared.guard_->requester_broker_,
-        .caller_uid = original_caller.uid,
-        .original_caller = original_caller,
+    return DirectQueuedNativeAssociation{DirectQueuedNativeAssociation::ConstructionToken{},
+                                         authority.request_id_,
+                                         authority.ticket_,
+                                         authority.route_id_,
+                                         authority.notice_,
+                                         authority.invocation_,
+                                         *digest,
+                                         authority.original_s2_scope_,
+                                         job,
+                                         authority.expected_owner_};
+}
+
+auto Broker::direct_queued_precommit_authority_current_internal(
+    const VerifiedDirectQueuedPrecommitAuthority &authority) const -> Result<void> {
+    const OriginPreflightNotice notice{
+        .request_id = authority.notice_.request_id,
+        .route_id = authority.notice_.route_id,
+        .target_nonce = authority.notice_.target_nonce,
+        .target_boot_identity = authority.notice_.target_boot_identity,
+        .target_policy_generation = authority.notice_.target_policy_generation,
+        .invocation_digest = authority.notice_.invocation_digest,
     };
-    return DirectQueuedHistoricalAssociation{DirectQueuedHistoricalAssociation::ConstructionToken{},
-                                             prepared.request_id_,
-                                             prepared.ticket_,
-                                             prepared.route_id_,
-                                             prepared.challenge_,
-                                             *digest,
-                                             prepared.job_.scope,
-                                             prepared.job_,
-                                             std::move(expected_owner)};
+    return authority.guard_ == nullptr ? Result<void>{std::unexpected{Error::denied}}
+                                       : authority.guard_->is_current(notice);
 }
 
 auto Broker::make_direct_queued_outcome_publisher_internal(
-    DirectQueuedHistoricalAssociation association, OutcomeStore &outcomes)
+    DirectQueuedNativeAssociation association, OutcomeStore &outcomes)
     -> Result<std::unique_ptr<DirectQueuedOutcomePublisher>> {
     return std::make_unique<DirectQueuedOutcomePublisher>(
         DirectQueuedOutcomePublisher::ConstructionToken{}, *this, std::move(association), outcomes);
 }
 
 auto Broker::project_direct_queued_historical_result_internal(
-    const DirectQueuedHistoricalAssociation &association, const ExecutionResult &result)
+    const DirectQueuedNativeAssociation &association, const ExecutionResult &result)
     -> Result<void> {
     const std::scoped_lock lock{mutex_};
     const auto queued = queued_commands_.find(association.request_id_.value);
@@ -3499,7 +3616,6 @@ auto Broker::project_direct_queued_historical_result_internal(
             .transform([](const QueuedTargetNotice &value) noexcept { return &value; })
             .value_or(nullptr);
     const auto invocation = decode_invocation_record(stored.canonical_invocation);
-    const ChallengeV2 &challenge = association.challenge_.challenge;
     const Scope &scope = association.original_s2_scope_;
     const bool association_matches =
         stored.ticket.value == association.ticket_.value &&
@@ -3516,19 +3632,20 @@ auto Broker::project_direct_queued_historical_result_internal(
             association.expected_owner_.original_caller.start_identity &&
         notice != nullptr && notice->request_id.value == association.request_id_.value &&
         notice->route_id.value == association.route_id_.value &&
-        notice->target_nonce.value == challenge.target_nonce.value &&
-        notice->target_boot_identity.value == challenge.broker_boot_identity.value &&
-        notice->target_policy_generation == challenge.policy_generation &&
+        notice->target_nonce.value == association.notice_.target_nonce.value &&
+        notice->target_boot_identity.value == association.notice_.target_boot_identity.value &&
+        notice->target_policy_generation == association.notice_.target_policy_generation &&
         notice->invocation_digest.value == association.invocation_digest_.value &&
-        invocation.has_value() && invocation->argv == challenge.invocation.argv &&
-        invocation->executable.path == challenge.invocation.executable.path &&
-        invocation->executable.file_identity == challenge.invocation.executable.file_identity &&
-        invocation->working_directory == challenge.invocation.working_directory &&
-        invocation->environment_policy.digest == challenge.invocation.environment_policy.digest &&
-        invocation->stdin_policy == challenge.invocation.stdin_policy &&
+        invocation.has_value() && invocation->argv == association.invocation_.argv &&
+        invocation->executable.path == association.invocation_.executable.path &&
+        invocation->executable.file_identity == association.invocation_.executable.file_identity &&
+        invocation->working_directory == association.invocation_.working_directory &&
+        invocation->environment_policy.digest ==
+            association.invocation_.environment_policy.digest &&
+        invocation->stdin_policy == association.invocation_.stdin_policy &&
         invocation->output_recipient.machine.pinned_key ==
-            challenge.invocation.output_recipient.machine.pinned_key &&
-        invocation->output_recipient.uid == challenge.invocation.output_recipient.uid;
+            association.invocation_.output_recipient.machine.pinned_key &&
+        invocation->output_recipient.uid == association.invocation_.output_recipient.uid;
     if (!association_matches || result.request_id.value != association.request_id_.value ||
         !DirectQueuedOutcomePublisher::allows_projection(stored.verified_result, result) ||
         (stored.state == QueuedInteractiveCommand::State::committed &&
@@ -3550,13 +3667,15 @@ auto Broker::project_direct_queued_historical_result_internal(
 }
 
 auto Broker::mint_direct_queued_controller_capability_internal(
-    VerifiedDirectQueuedPrepare &prepared, RootSelectedDirectQueuedRole role)
+    VerifiedDirectQueuedPrepare &prepared, RootSelectedDirectQueuedRole role,
+    std::unique_ptr<DirectQueuedPrecommitProtection> &protection)
     -> Result<RootValidatedDirectQueuedControllerCapability> {
     const auto role_live = role.verify_live();
     const auto role_matches = prepared.delivered_role_.matches_role(role);
     auto digest = invocation_digest(prepared.challenge_.challenge.invocation);
-    if (prepared.consumed_ || prepared.guard_ == nullptr || !role_live.has_value() ||
-        !role_matches.has_value() || !digest.has_value() ||
+    if (prepared.consumed_ || !prepared.writers_bound_ || prepared.guard_ == nullptr ||
+        protection == nullptr || !protection->bound() || !protection->matches(prepared.job_) ||
+        !role_live.has_value() || !role_matches.has_value() || !digest.has_value() ||
         prepared.challenge_.challenge.request_id.value != prepared.request_id_.value ||
         prepared.challenge_.challenge.route_id.value != prepared.route_id_.value ||
         prepared.job_.request_id.value != prepared.request_id_.value ||
@@ -3575,16 +3694,16 @@ auto Broker::mint_direct_queued_controller_capability_internal(
         target_nonce,
         std::move(target_boot_identity),
         target_policy_generation,
-        std::move(*digest)};
+        std::move(*digest),
+        std::move(protection)};
 }
 
-auto Broker::prepare_direct_queued_internal(KernelPeer &frontend, const Invocation &invocation,
-                                            const OriginAttestation &attestation,
-                                            const AuthorityInstance &instance,
-                                            const std::span<const BrokerLauncherBinding> launchers,
-                                            const VerifiedRuntimeEligibility *const eligibility,
-                                            const std::filesystem::path &private_key)
-    -> Result<PreparedOnwardChallenge> {
+auto Broker::prepare_direct_queued_internal(
+    KernelPeer &frontend, const Invocation &invocation, const OriginAttestation &attestation,
+    const AuthorityInstance &instance, const std::span<const BrokerLauncherBinding> launchers,
+    const VerifiedRuntimeEligibility *const eligibility, const std::filesystem::path &private_key,
+    std::unique_ptr<VerifiedDirectQueuedPrecommitAuthority> &authority,
+    OnwardPrecommitBinder &binder) -> Result<PreparedOnwardChallenge> {
     if (::geteuid() != 0 || frontend.pidfd() < 0 || !pidfd_is_live(frontend.pidfd()) ||
         frontend.transferred_descriptor_count() != 0U || origin_preflight_ == nullptr) {
         return std::unexpected{Error::denied};
@@ -3598,7 +3717,9 @@ auto Broker::prepare_direct_queued_internal(KernelPeer &frontend, const Invocati
     std::shared_ptr<QueuedOriginalOwnerGuard> guard;
     OriginPreflightNotice notice{};
     Scope scope{};
+    QueueTicket ticket{};
     std::optional<KernelPeer> owner;
+    std::optional<DirectQueuedRoleBinding> delivered_role;
     {
         const auto current = std::chrono::steady_clock::now();
         std::scoped_lock const lock{mutex_};
@@ -3610,7 +3731,8 @@ auto Broker::prepare_direct_queued_internal(KernelPeer &frontend, const Invocati
             queued->second.state != QueuedInteractiveCommand::State::prepared ||
             queued->second.deadline <= current || lease->second.deadline <= current ||
             !same_process_identity(queued->second.delivered_to, frontend.process()) ||
-            queued->second.origin_proof_guard == nullptr) {
+            queued->second.origin_proof_guard == nullptr ||
+            !queued->second.delivered_role.has_value()) {
             return std::unexpected{Error::denied};
         }
         const Scope *const lease_scope =
@@ -3659,19 +3781,48 @@ auto Broker::prepare_direct_queued_internal(KernelPeer &frontend, const Invocati
         }
         owner.emplace(std::move(*retained));
         guard = queued->second.origin_proof_guard;
+        delivered_role = queued->second.delivered_role;
+        ticket = queued->second.ticket;
     }
     const RouteEnrollment *const enrollment = policy_.find_route(attestation.route_id);
     const auto digest = invocation_digest(invocation);
     KernelPeer *const prepared_owner =
         owner.transform([](KernelPeer &value) noexcept { return &value; }).value_or(nullptr);
     if (enrollment == nullptr || !digest.has_value() || guard == nullptr ||
-        prepared_owner == nullptr || digest->value != notice.invocation_digest.value ||
+        prepared_owner == nullptr || !delivered_role.has_value() ||
+        digest->value != notice.invocation_digest.value ||
         !verify_origin_attestation(attestation, *enrollment, notice.target_nonce, *digest)
              .has_value() ||
         !guard->is_current(notice).has_value()) {
         return std::unexpected{Error::denied};
     }
-    DirectQueuedPrecommitBinder binder;
+    const ProcessIdentity original_caller = prepared_owner->process();
+    RequestOwner expected_owner{
+        .route_id = scope.route_id,
+        .scope_id = scope.request_id,
+        .scope_cgroup = scope.cgroup_identity,
+        .requester_broker = guard->requester_broker_,
+        .caller_uid = original_caller.uid,
+        .original_caller = original_caller,
+    };
+    DirectQueuedPrecommitNotice sealed_notice{
+        .request_id = notice.request_id,
+        .route_id = notice.route_id,
+        .target_nonce = notice.target_nonce,
+        .target_boot_identity = notice.target_boot_identity,
+        .target_policy_generation = notice.target_policy_generation,
+        .invocation_digest = notice.invocation_digest,
+    };
+    // INVARIANT: allocation failure retains the verified input and mints no authority object.
+    auto minted = std::unique_ptr<VerifiedDirectQueuedPrecommitAuthority>{
+        new (std::nothrow) VerifiedDirectQueuedPrecommitAuthority{
+            VerifiedDirectQueuedPrecommitAuthority::ConstructionToken{}, attestation.request_id,
+            ticket, attestation.route_id, guard, std::move(sealed_notice), scope, invocation,
+            std::move(expected_owner), std::move(*delivered_role)}};
+    if (minted == nullptr) {
+        return std::unexpected{Error::unavailable};
+    }
+    authority = std::move(minted);
     return prepare_and_sign_onward_internal(*prepared_owner,
                                             {
                                                 .scope = scope,
@@ -3680,6 +3831,40 @@ auto Broker::prepare_direct_queued_internal(KernelPeer &frontend, const Invocati
                                                 .private_key = private_key,
                                             },
                                             instance, launchers, eligibility, binder);
+}
+
+auto Broker::make_direct_queued_precommit_protection_internal(
+    const VerifiedDirectQueuedPrecommitAuthority &authority,
+    const RootSelectedDirectQueuedRole &role, const OwnedJob &job, Launcher &launcher)
+    -> Result<std::unique_ptr<DirectQueuedPrecommitProtection>> {
+    const auto role_matches = authority.delivered_role_.matches_role(role);
+    const OriginPreflightNotice notice{
+        .request_id = authority.notice_.request_id,
+        .route_id = authority.notice_.route_id,
+        .target_nonce = authority.notice_.target_nonce,
+        .target_boot_identity = authority.notice_.target_boot_identity,
+        .target_policy_generation = authority.notice_.target_policy_generation,
+        .invocation_digest = authority.notice_.invocation_digest,
+    };
+    if (!role_matches.has_value() || authority.guard_ == nullptr ||
+        !authority.guard_->is_current(notice).has_value() ||
+        job.request_id.value != authority.request_id_.value ||
+        job.route_id.value != authority.route_id_.value) {
+        return std::unexpected{Error::denied};
+    }
+    auto watch = DirectQueuedPrecommitWatch::capture(role, authority.guard_, notice);
+    if (!watch.has_value()) {
+        return std::unexpected{watch.error()};
+    }
+    auto protection = DirectQueuedPrecommitProtection::create(job, std::move(*watch));
+    if (!protection.has_value()) {
+        return std::unexpected{protection.error()};
+    }
+    const auto bound = (*protection)->bind(launcher);
+    if (!bound.has_value()) {
+        return std::unexpected{bound.error()};
+    }
+    return protection;
 }
 
 auto Broker::bind_direct_queued_output_after_prepare(VerifiedDirectQueuedPrepare &prepared,
@@ -3728,13 +3913,11 @@ auto Broker::bind_direct_queued_output_after_prepare(VerifiedDirectQueuedPrepare
             notice.target_boot_identity.value;
     if (!challenge_matches || !writers.has_value() ||
         !prepared.guard_->is_current(notice).has_value()) {
-        const auto cancelled = launcher.cancel_job(prepared.job_.request_id);
-        return std::unexpected{cancelled.has_value() ? Error::denied : cancelled.error()};
+        return std::unexpected{Error::denied};
     }
     const auto bound = launcher.bind_direct_output_writers(prepared.job_, *writers);
     if (!bound.has_value()) {
-        const auto cancelled = launcher.cancel_job(prepared.job_.request_id);
-        return std::unexpected{cancelled.has_value() ? bound.error() : cancelled.error()};
+        return std::unexpected{bound.error()};
     }
 
     bool finalized{};
@@ -3742,18 +3925,26 @@ auto Broker::bind_direct_queued_output_after_prepare(VerifiedDirectQueuedPrepare
         std::scoped_lock const lock{mutex_};
         const auto queued = queued_commands_.find(prepared.request_id_.value);
         finalized = queued != queued_commands_.end() &&
+                    queued->second.ticket.value == prepared.ticket_.value &&
                     queued->second.origin_proof_guard == prepared.guard_ &&
                     queued->second.state == QueuedInteractiveCommand::State::prepared &&
                     queued->second.direct_prepare_claimed;
         if (finalized) {
-            prepared.consumed_ = true;
+            // Launcher retained the copied writers. Releasing only the queue-owned originals
+            // preserves ticket/status state while allowing the requester readers to reach EOF.
+            release_queue_owned_writers_after_native_bind(queued->second);
+            prepared.writers_bound_ = true;
         }
     }
     if (!finalized || !prepared.guard_->is_current(notice).has_value()) {
-        const auto cancelled = launcher.cancel_job(prepared.job_.request_id);
-        return std::unexpected{cancelled.has_value() ? Error::denied : cancelled.error()};
+        return std::unexpected{Error::denied};
     }
     return {};
+}
+
+auto Broker::release_queue_owned_writers_after_native_bind(QueuedInteractiveCommand &queued)
+    -> void {
+    queued.writers = OutputWriterPair{ReceivedFd{}, ReceivedFd{}};
 }
 
 auto Broker::cancel_queued_interactive_command_internal(KernelPeer &peer,

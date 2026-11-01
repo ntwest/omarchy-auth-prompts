@@ -270,6 +270,7 @@ class DirectQueuedPrecommitWatch final {
       private:
         ConstructionToken() = default;
 
+        friend class Broker;
         friend class RootValidatedDirectQueuedControllerCapability;
         friend class DirectQueuedPrecommitWatch;
     };
@@ -303,6 +304,7 @@ class DirectQueuedPrecommitWatch final {
     std::shared_ptr<const Context> context_;
 
     friend class PrecommitSources;
+    friend class Broker;
     friend class RootValidatedDirectQueuedControllerCapability;
 };
 

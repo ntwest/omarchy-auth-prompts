@@ -38,9 +38,12 @@ struct OnwardPrepareAndSignRequest;
 struct PreparedOnwardChallenge;
 struct SignedChallengeV2;
 class VerifiedDirectQueuedPrepare;
+class VerifiedDirectQueuedPrecommitAuthority;
 class RootValidatedDirectQueuedControllerCapability;
 class DirectQueuedOutcomePublisher;
-class DirectQueuedHistoricalAssociation;
+class DirectQueuedNativeAssociation;
+class DirectQueuedPrecommitProtection;
+class DirectQueuedBinder;
 struct InteractiveExitRecord;
 struct InteractiveLaunchRequest;
 
@@ -351,8 +354,13 @@ class Broker final {
     [[nodiscard]] auto prepare_direct_queued_internal(
         KernelPeer &frontend, const Invocation &invocation, const OriginAttestation &attestation,
         const AuthorityInstance &instance, std::span<const BrokerLauncherBinding> launchers,
-        const VerifiedRuntimeEligibility *eligibility, const std::filesystem::path &private_key)
-        -> Result<PreparedOnwardChallenge>;
+        const VerifiedRuntimeEligibility *eligibility, const std::filesystem::path &private_key,
+        std::unique_ptr<VerifiedDirectQueuedPrecommitAuthority> &authority,
+        OnwardPrecommitBinder &binder) -> Result<PreparedOnwardChallenge>;
+    [[nodiscard]] auto make_direct_queued_precommit_protection_internal(
+        const VerifiedDirectQueuedPrecommitAuthority &authority,
+        const RootSelectedDirectQueuedRole &role, const OwnedJob &job, Launcher &launcher)
+        -> Result<std::unique_ptr<DirectQueuedPrecommitProtection>>;
     // This consumes the private verified capability and attaches only the retained writers.
     [[nodiscard]] auto
     bind_direct_queued_output_after_prepare(VerifiedDirectQueuedPrepare &prepared,
@@ -438,6 +446,9 @@ class Broker final {
         ReceivedFd peer_pidfd;
     };
 
+    static auto release_queue_owned_writers_after_native_bind(QueuedInteractiveCommand &queued)
+        -> void;
+
     struct OriginPreflightRuntime;
 
     [[nodiscard]] static auto
@@ -470,24 +481,27 @@ class Broker final {
     // Exposing it to another root-internal caller would permit a dropped proof to strand a relay.
     [[nodiscard]] auto claim_relay_capability_internal(const KernelPeer &peer)
         -> Result<RootValidatedRelayCapability>;
-    [[nodiscard]] auto
-    mint_direct_queued_controller_capability_internal(VerifiedDirectQueuedPrepare &prepared,
-                                                      RootSelectedDirectQueuedRole role)
+    [[nodiscard]] auto mint_direct_queued_controller_capability_internal(
+        VerifiedDirectQueuedPrepare &prepared, RootSelectedDirectQueuedRole role,
+        std::unique_ptr<DirectQueuedPrecommitProtection> &protection)
         -> Result<RootValidatedDirectQueuedControllerCapability>;
+    [[nodiscard]] auto mint_direct_queued_native_association_internal(
+        const VerifiedDirectQueuedPrecommitAuthority &authority, const OwnedJob &job)
+        -> Result<DirectQueuedNativeAssociation>;
+    [[nodiscard]] auto direct_queued_precommit_authority_current_internal(
+        const VerifiedDirectQueuedPrecommitAuthority &authority) const -> Result<void>;
     [[nodiscard]] auto
-    mint_direct_queued_historical_association_internal(const VerifiedDirectQueuedPrepare &prepared)
-        -> Result<DirectQueuedHistoricalAssociation>;
-    [[nodiscard]] auto
-    make_direct_queued_outcome_publisher_internal(DirectQueuedHistoricalAssociation association,
+    make_direct_queued_outcome_publisher_internal(DirectQueuedNativeAssociation association,
                                                   OutcomeStore &outcomes)
         -> Result<std::unique_ptr<DirectQueuedOutcomePublisher>>;
     [[nodiscard]] auto project_direct_queued_historical_result_internal(
-        const DirectQueuedHistoricalAssociation &association, const ExecutionResult &result)
+        const DirectQueuedNativeAssociation &association, const ExecutionResult &result)
         -> Result<void>;
 
     friend class BrokerStatusServer;
     friend class BrokerTestAccess;
     friend class DirectQueuedOutcomePublisher;
+    friend class DirectQueuedBinder;
 
     RootPolicy policy_;
     std::mutex mutex_;
@@ -548,6 +562,58 @@ struct SignedChallengeV2 final {
     MachineIdentity origin_signer;
 };
 
+struct DirectQueuedPrecommitNotice final {
+    RequestId request_id;
+    RouteId route_id;
+    Nonce target_nonce;
+    BootIdentity target_boot_identity;
+    PolicyGeneration target_policy_generation{};
+    ChallengeDigest invocation_digest;
+};
+
+// This records only the evidence already verified before a native PREPARE claim. It cannot
+// authorize target approval and deliberately contains no signed target challenge.
+class VerifiedDirectQueuedPrecommitAuthority final {
+  private:
+    class ConstructionToken final {
+      private:
+        ConstructionToken() = default;
+
+        friend class Broker;
+    };
+
+  public:
+    VerifiedDirectQueuedPrecommitAuthority(const VerifiedDirectQueuedPrecommitAuthority &) = delete;
+    auto operator=(const VerifiedDirectQueuedPrecommitAuthority &)
+        -> VerifiedDirectQueuedPrecommitAuthority & = delete;
+    VerifiedDirectQueuedPrecommitAuthority(VerifiedDirectQueuedPrecommitAuthority &&) noexcept =
+        default;
+    auto operator=(VerifiedDirectQueuedPrecommitAuthority &&) noexcept
+        -> VerifiedDirectQueuedPrecommitAuthority & = default;
+    ~VerifiedDirectQueuedPrecommitAuthority() = default;
+
+  private:
+    VerifiedDirectQueuedPrecommitAuthority(ConstructionToken, RequestId request_id,
+                                           QueueTicket ticket, RouteId route_id,
+                                           std::shared_ptr<QueuedOriginalOwnerGuard> guard,
+                                           DirectQueuedPrecommitNotice notice,
+                                           Scope original_s2_scope, Invocation invocation,
+                                           RequestOwner expected_owner,
+                                           DirectQueuedRoleBinding delivered_role) noexcept;
+
+    RequestId request_id_;
+    QueueTicket ticket_;
+    RouteId route_id_;
+    std::shared_ptr<QueuedOriginalOwnerGuard> guard_;
+    DirectQueuedPrecommitNotice notice_;
+    Scope original_s2_scope_;
+    Invocation invocation_;
+    RequestOwner expected_owner_;
+    DirectQueuedRoleBinding delivered_role_;
+
+    friend class Broker;
+};
+
 // This stays inside the requester root process between target PREPARE verification and direct
 // output binding. It is move-only and has neither a public constructor nor serializable fields.
 class VerifiedDirectQueuedPrepare final {
@@ -574,15 +640,53 @@ class VerifiedDirectQueuedPrepare final {
     SignedChallengeV2 challenge_;
     OwnedJob job_;
     DirectQueuedRoleBinding delivered_role_;
+    bool writers_bound_{};
     bool consumed_{};
 
     friend class Broker;
     friend class RootValidatedDirectQueuedControllerCapability;
 };
 
-// The historical association is immutable root-minted evidence. It outlives an F role and the
-// precommit guard so native cancellation and result publication do not depend on a live client.
-class DirectQueuedHistoricalAssociation final {
+// One direct job owns this root-only pair from native binding until its controller takes it over.
+// Launcher receives only a duplicate through bind(), so the controller can never rebind a second
+// pair after challenge exposure.
+class DirectQueuedPrecommitProtection final {
+  public:
+    DirectQueuedPrecommitProtection(const DirectQueuedPrecommitProtection &) = delete;
+    auto operator=(const DirectQueuedPrecommitProtection &)
+        -> DirectQueuedPrecommitProtection & = delete;
+    DirectQueuedPrecommitProtection(DirectQueuedPrecommitProtection &&) = delete;
+    auto operator=(DirectQueuedPrecommitProtection &&)
+        -> DirectQueuedPrecommitProtection & = delete;
+    ~DirectQueuedPrecommitProtection();
+
+  private:
+    DirectQueuedPrecommitProtection(OwnedJob job, std::unique_ptr<PrecommitSources> sources,
+                                    ReceivedFd seat_loss, ReceivedFd precommit_peer) noexcept;
+
+    [[nodiscard]] static auto create(OwnedJob job, DirectQueuedPrecommitWatch watch)
+        -> Result<std::unique_ptr<DirectQueuedPrecommitProtection>>;
+    [[nodiscard]] auto bind(Launcher &launcher) -> Result<void>;
+    [[nodiscard]] auto matches(const OwnedJob &job) const noexcept -> bool;
+    [[nodiscard]] auto bound() const noexcept -> bool;
+    [[nodiscard]] auto duplicate_sources() const -> Result<PrecommitSources>;
+    [[nodiscard]] auto duplicate_seat_loss() const -> Result<ReceivedFd>;
+    [[nodiscard]] auto duplicate_precommit_peer() const -> Result<ReceivedFd>;
+
+    OwnedJob job_;
+    std::unique_ptr<PrecommitSources> sources_;
+    ReceivedFd seat_loss_;
+    ReceivedFd precommit_peer_;
+    bool bound_{};
+
+    friend class Broker;
+    friend class RootValidatedDirectQueuedControllerCapability;
+    friend class TargetController;
+};
+
+// Immutable root-minted native evidence. It outlives the live F role and the precommit guard, so
+// native cancellation and publication never depend on a target-signed challenge.
+class DirectQueuedNativeAssociation final {
   private:
     class ConstructionToken final {
       private:
@@ -592,24 +696,26 @@ class DirectQueuedHistoricalAssociation final {
     };
 
   public:
-    DirectQueuedHistoricalAssociation(const DirectQueuedHistoricalAssociation &) = default;
-    auto operator=(const DirectQueuedHistoricalAssociation &)
-        -> DirectQueuedHistoricalAssociation & = default;
-    DirectQueuedHistoricalAssociation(DirectQueuedHistoricalAssociation &&) noexcept = default;
-    auto operator=(DirectQueuedHistoricalAssociation &&) noexcept
-        -> DirectQueuedHistoricalAssociation & = default;
-    ~DirectQueuedHistoricalAssociation() = default;
+    DirectQueuedNativeAssociation(const DirectQueuedNativeAssociation &) = default;
+    auto operator=(const DirectQueuedNativeAssociation &)
+        -> DirectQueuedNativeAssociation & = default;
+    DirectQueuedNativeAssociation(DirectQueuedNativeAssociation &&) noexcept = default;
+    auto operator=(DirectQueuedNativeAssociation &&) noexcept
+        -> DirectQueuedNativeAssociation & = default;
+    ~DirectQueuedNativeAssociation() = default;
 
-    DirectQueuedHistoricalAssociation(ConstructionToken, RequestId request_id, QueueTicket ticket,
-                                      RouteId route_id, SignedChallengeV2 challenge,
-                                      ChallengeDigest invocation_digest, Scope original_s2_scope,
-                                      OwnedJob job, RequestOwner expected_owner) noexcept;
+    DirectQueuedNativeAssociation(ConstructionToken, RequestId request_id, QueueTicket ticket,
+                                  RouteId route_id, DirectQueuedPrecommitNotice notice,
+                                  Invocation invocation, ChallengeDigest invocation_digest,
+                                  Scope original_s2_scope, OwnedJob job,
+                                  RequestOwner expected_owner) noexcept;
 
   private:
     RequestId request_id_;
     QueueTicket ticket_;
     RouteId route_id_;
-    SignedChallengeV2 challenge_;
+    DirectQueuedPrecommitNotice notice_;
+    Invocation invocation_;
     ChallengeDigest invocation_digest_;
     Scope original_s2_scope_;
     OwnedJob job_;
@@ -638,7 +744,7 @@ class DirectQueuedOutcomePublisher final {
     ~DirectQueuedOutcomePublisher() = default;
 
     DirectQueuedOutcomePublisher(ConstructionToken, Broker &broker,
-                                 DirectQueuedHistoricalAssociation association,
+                                 DirectQueuedNativeAssociation association,
                                  OutcomeStore &outcomes) noexcept;
 
   private:
@@ -651,13 +757,14 @@ class DirectQueuedOutcomePublisher final {
 
     // Broker and OutcomeStore are service-owned and outlive each retained controller/publisher.
     Broker &broker_;
-    DirectQueuedHistoricalAssociation association_;
+    DirectQueuedNativeAssociation association_;
     OutcomeStore &outcomes_;
     std::optional<ExecutionResult> published_;
 
     friend class Broker;
     friend class TargetController;
     friend class BrokerTestAccess;
+    friend class BrokerStatusServer;
 };
 
 // This move-only capability seals the current direct F role together with the verified prepare
@@ -686,7 +793,8 @@ class RootValidatedDirectQueuedControllerCapability final {
     RootValidatedDirectQueuedControllerCapability(
         ConstructionToken, VerifiedDirectQueuedPrepare prepared, RootSelectedDirectQueuedRole role,
         Nonce target_nonce, BootIdentity target_boot_identity,
-        PolicyGeneration target_policy_generation, ChallengeDigest invocation_digest) noexcept;
+        PolicyGeneration target_policy_generation, ChallengeDigest invocation_digest,
+        std::unique_ptr<DirectQueuedPrecommitProtection> protection) noexcept;
 
     [[nodiscard]] auto verify_precommit() const -> Result<void>;
     [[nodiscard]] auto verify_direct_role_live() const -> Result<void>;
@@ -708,6 +816,7 @@ class RootValidatedDirectQueuedControllerCapability final {
     PolicyGeneration target_policy_generation_{};
     ChallengeDigest invocation_digest_;
     OwnedJob job_;
+    std::unique_ptr<DirectQueuedPrecommitProtection> protection_;
 
     friend class Broker;
     friend class TargetController;

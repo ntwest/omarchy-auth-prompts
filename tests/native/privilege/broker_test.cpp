@@ -33,9 +33,11 @@
 #include <string>
 #include <string_view>
 #include <sys/mount.h>
+#include <sys/poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <type_traits>
@@ -50,7 +52,7 @@ namespace privilege = omarchy::privilege;
 static_assert(!std::is_default_constructible_v<privilege::VerifiedDirectQueuedPrepare>);
 static_assert(!std::is_copy_constructible_v<privilege::VerifiedDirectQueuedPrepare>);
 static_assert(!std::is_aggregate_v<privilege::VerifiedDirectQueuedPrepare>);
-static_assert(!std::is_default_constructible_v<privilege::DirectQueuedHistoricalAssociation>);
+static_assert(!std::is_default_constructible_v<privilege::DirectQueuedNativeAssociation>);
 static_assert(!std::is_default_constructible_v<privilege::DirectQueuedOutcomePublisher>);
 static_assert(!std::is_copy_constructible_v<privilege::DirectQueuedOutcomePublisher>);
 static_assert(
@@ -70,6 +72,30 @@ namespace omarchy::privilege {
 
 class BrokerTestAccess final {
   public:
+    // API RED: Task 1 requires this factory to be callable before a target-signed
+    // supplement exists. It deliberately names only the earlier authority and the
+    // exact held native job.
+    template <typename BrokerType>
+    [[nodiscard]] static constexpr auto has_direct_native_association_factory() noexcept -> bool {
+        return requires(BrokerType &broker, const VerifiedDirectQueuedPrecommitAuthority &authority,
+                        const OwnedJob &job) {
+            broker.mint_direct_queued_native_association_internal(authority, job);
+        };
+    }
+
+    // API RED: a late capability cannot be minted unless it adopts the exact
+    // already-bound protection. The preparation stays owned by the caller until
+    // that move succeeds.
+    template <typename BrokerType>
+    [[nodiscard]] static constexpr auto has_prebound_direct_capability_factory() noexcept -> bool {
+        return requires(BrokerType &broker, VerifiedDirectQueuedPrepare &prepared,
+                        RootSelectedDirectQueuedRole role,
+                        std::unique_ptr<DirectQueuedPrecommitProtection> &protection) {
+            broker.mint_direct_queued_controller_capability_internal(prepared, std::move(role),
+                                                                     protection);
+        };
+    }
+
     [[nodiscard]] static auto new_direct_queued_role_witness()
         -> Result<std::shared_ptr<DirectQueuedRoleWitness>> {
         return DirectQueuedRoleWitness::create();
@@ -125,6 +151,38 @@ class BrokerTestAccess final {
     static auto revoke_direct_queued_role_witness_for_test(DirectQueuedRoleWitness &witness)
         -> void {
         witness.revoke();
+    }
+
+    [[nodiscard]] static auto
+    release_queue_writers_after_native_bind_for_test(OutputWriterPair writers,
+                                                     const QueueTicket ticket) -> QueueTicket {
+        const Scope scope{};
+        const ProcessIdentity original_owner{};
+        const InvocationDigest digest{};
+        const ProcessIdentity delivered_to{};
+        Broker::QueuedInteractiveCommand queued{
+            .scope = scope,
+            .original_owner = original_owner,
+            .original_cgroup = CgroupIdentity{},
+            .original_owner_pidfd = ReceivedFd{},
+            .original_owner_peer = std::nullopt,
+            .ticket = ticket,
+            .invocation_digest = digest,
+            .canonical_invocation = {},
+            .mode = QueuedCommandMode::direct,
+            .writers = std::move(writers),
+            .deadline = std::chrono::steady_clock::time_point{},
+            .delivered_to = delivered_to,
+            .delivered_role = std::nullopt,
+            .origin_proof_claimed = false,
+            .direct_prepare_claimed = false,
+            .origin_proof_guard = nullptr,
+            .origin_notice = std::nullopt,
+            .state = Broker::QueuedInteractiveCommand::State::prepared,
+            .verified_result = std::nullopt,
+        };
+        Broker::release_queue_owned_writers_after_native_bind(queued);
+        return queued.ticket;
     }
 
     [[nodiscard]] static auto
@@ -859,6 +917,31 @@ extern "C" long wrapped_syscall(long number, ...) {
             !privilege::BrokerTestAccess::direct_publisher_transition_for_test(committed,
                                                                                not_started),
         "direct publisher accepts only monotonic matching native results");
+}
+
+[[nodiscard]] auto pre_sign_settlement_never_relabels_a_committed_job() -> bool {
+    const auto committed = projection_result(std::byte{0x52}, privilege::Committed{});
+    const auto not_started = projection_result(std::byte{0x52}, privilege::NotStarted{});
+    const auto unknown = projection_result(std::byte{0x52}, privilege::Unknown{});
+    return check(
+        !privilege::BrokerTestAccess::direct_publisher_transition_for_test(committed,
+                                                                           not_started) &&
+            privilege::BrokerTestAccess::direct_publisher_transition_for_test(committed, unknown),
+        "pre-sign settlement keeps a possible native commit monotonic");
+}
+
+[[nodiscard]] auto direct_native_association_precedes_signed_supplement() -> bool {
+    return check(
+        privilege::BrokerTestAccess::has_direct_native_association_factory<privilege::Broker>(),
+        "RED: direct native association factory accepts earlier authority and "
+        "exact job without "
+        "a signed supplement");
+}
+
+[[nodiscard]] auto direct_capability_requires_prebound_protection() -> bool {
+    return check(
+        privilege::BrokerTestAccess::has_prebound_direct_capability_factory<privilege::Broker>(),
+        "RED: late direct capability adopts the exact prebound protection");
 }
 
 [[nodiscard]] auto hex_nibble(const char value) -> std::optional<unsigned int> {
@@ -3748,6 +3831,53 @@ template <typename Mutator>
                                         "without a verified scope and authority");
 }
 
+[[nodiscard]] auto native_writer_binding_releases_queue_writers_for_eof() -> bool {
+    std::array<int, 2> pipe{-1, -1};
+    if (::pipe2(pipe.data(), O_CLOEXEC) != 0) {
+        return check(false, "direct writer transfer creates a kernel pipe");
+    }
+    const int second_queue_writer = ::fcntl(pipe[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    const int native_writer = ::fcntl(pipe[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (second_queue_writer < 0 || native_writer < 0) {
+        (void)::close(pipe[0]);
+        (void)::close(pipe[1]);
+        if (second_queue_writer >= 0) {
+            (void)::close(second_queue_writer);
+        }
+        if (native_writer >= 0) {
+            (void)::close(native_writer);
+        }
+        return check(false, "direct writer transfer duplicates queue and native ownership");
+    }
+    privilege::OutputWriterPair queue_writers{privilege::ReceivedFd{pipe[1]},
+                                              privilege::ReceivedFd{second_queue_writer}};
+    pipe[1] = -1;
+    privilege::QueueTicket ticket{};
+    ticket.value.fill(std::byte{0x51});
+    const privilege::QueueTicket retained_ticket =
+        privilege::BrokerTestAccess::release_queue_writers_after_native_bind_for_test(
+            std::move(queue_writers), ticket);
+
+    pollfd before_native_close{.fd = pipe[0], .events = POLLIN, .revents = 0};
+    const int before = ::poll(&before_native_close, 1U, 0);
+    (void)::close(native_writer);
+    pollfd after_native_close{.fd = pipe[0], .events = POLLIN, .revents = 0};
+    const int after = ::poll(&after_native_close, 1U, 0);
+    std::byte byte{};
+    const ssize_t read_count = after > 0 ? ::read(pipe[0], &byte, sizeof(byte)) : -1;
+    (void)::close(pipe[0]);
+
+    return check(before == 0, "native writer keeps the requester reader open "
+                              "after queue transfer") &&
+           check(after > 0 &&
+                     (static_cast<unsigned short>(after_native_close.revents) &
+                      static_cast<unsigned short>(POLLHUP)) != 0U &&
+                     read_count == 0,
+                 "requester reader reaches EOF after native writer closes") &&
+           check(retained_ticket.value == ticket.value,
+                 "queue ticket metadata remains after writer ownership transfer");
+}
+
 [[nodiscard]] auto origin_preflight_refuses_local_peer_before_owner_creation() -> bool {
     const auto policy = privilege::RootPolicy::create(configuration());
     auto broker = policy.has_value() ? privilege::Broker::create(*policy)
@@ -3810,6 +3940,9 @@ auto main() -> int {
     return policy_accepts_enrolled_routes() &&
                    root_policy_semantics_reject_same_generation_changes() &&
                    direct_publisher_rejects_conflicting_native_results() &&
+                   pre_sign_settlement_never_relabels_a_committed_job() &&
+                   direct_native_association_precedes_signed_supplement() &&
+                   direct_capability_requires_prebound_protection() &&
                    queued_original_owner_guard_classification_pairs() &&
                    direct_role_witness_revocation_seals_old_same_pid_role() &&
                    policy_refuses_invalid_enrollment() &&
@@ -3819,6 +3952,7 @@ auto main() -> int {
                    origin_record_decoder_is_canonical() && origin_and_commit_ordering() &&
                    isolated_disabled_runtime_broker_operations() &&
                    internal_prepare_refuses_unverified_local_caller() &&
+                   native_writer_binding_releases_queue_writers_for_eof() &&
                    origin_preflight_refuses_local_peer_before_owner_creation() &&
                    onward_prepare_and_sign_refuses_local_peer() &&
                    target_challenge_signing_is_policy_bound() &&

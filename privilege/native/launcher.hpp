@@ -137,6 +137,7 @@ class PrecommitSources final {
 
   private:
     friend class Launcher;
+    friend class DirectQueuedPrecommitProtection;
     PrecommitSources(int seat_lock_eventfd, int transport_socket,
                      std::optional<DirectQueuedPrecommitWatch> watch) noexcept
         : seat_lock_eventfd_{seat_lock_eventfd}, transport_socket_{transport_socket},
