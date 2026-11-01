@@ -198,6 +198,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_status_client": "user/lib/privilege_status_client.py",
     "privilege_status_wire": "user/lib/privilege_status_wire.py",
     "privilege_stream_relay": "user/lib/privilege_stream_relay.py",
+    "privilege_direct_queued_controller": "user/lib/privilege_direct_queued_controller.py",
     "privilege_direct_queued_wire": "user/lib/privilege_direct_queued_wire.py",
     "privilege_target_exchange": "user/lib/privilege_target_exchange.py",
     "privilege_target_client": "user/lib/privilege_target_client.py",
