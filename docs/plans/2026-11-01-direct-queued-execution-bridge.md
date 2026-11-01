@@ -21,9 +21,9 @@ This document defines the current implementation interfaces. It supersedes confl
 ## Agent Index
 
 - Goal: Build the bounded native direct execution bridge described here.
-- State: Role bindings and capability factories landed in `6a650f9`. Direct-controller and publisher changes await final verification; the Launcher watch remains required.
+- State: Role bindings landed in `6a650f9`; guarded controllers, native publication, and the Launcher watch landed in `a3f1e9d`. Strict-mode server composition and guest proof remain incomplete.
 - Scope: `queued_command`, `target_controller`, `launcher`, `broker`, and `broker_server`, with the listed native tests and narrow build dependencies.
-- Next: Finish the Task 2 Launcher watch and Task 4 publisher, then complete server composition, routing, cleanup, and Task 6.
+- Next: Complete the Task 3 integration amendment, direct routing, cleanup, and final gates before isolated guest acceptance.
 - Boundary: The separate isolated-guest acceptance remains required; this component plan does not prove it.
 
 ## Global Constraints
@@ -32,7 +32,7 @@ This document defines the current implementation interfaces. It supersedes confl
 - Keep the original registered PILS/PILK socket as the unique F role. Fresh checked sockets from that same live F are operation transport only. PILK and PILQ stay original-socket operations.
 - Each newly registered role gets a fresh `DirectQueuedRoleWitness` generation. Revoke its witness before closing any role socket or duplicate. A later same-PID PILS role is legitimate but never inherits an old witness.
 - Precommit verification requires live F identity, pidfd, parked socket, witness, original S2 owner, immutable tuple, current policy/key/generation/notice, and deadlines. Result-recipient verification requires the current exact F role but not the precommit deadline or guard.
-- Native publication after commit or cancellation uses only a value-owned `DirectQueuedHistoricalAssociation` and actual Launcher/OutcomeStore truth. It must not require a live F, witness, original owner, deadline, or queue-map record.
+- Native publication after commit or cancellation uses only a value-owned `DirectQueuedNativeAssociation` and actual Launcher/OutcomeStore truth. It must not require a signed target challenge, live F, witness, original owner, deadline, or queue-map record. A separate real signed supplement remains mandatory for execution-capability matching and approval.
 - Use the existing root eventfd plus root `SOCK_SEQPACKET` protective socketpair for `PrecommitSources`. Do not pass F's UID-1000 socket to `PrecommitSources::create`, and do not weaken its root `SO_PEERCRED` check.
 - Carry a sealed direct liveness watch into `PrecommitSources::live()`. Launcher must check F and the actual original owner after synchronous Polkit registration, even while the controller event loop cannot run. Keep this watch out of committed-job polling and publication.
 - Reserve one of 16 direct preparation slots before native PREPARE claim. `RootPolicy::create` caps the per-UID pending limit at 16 and only admits requester UID 1000. Respect a lower configured limit.
@@ -66,21 +66,21 @@ This document defines the current implementation interfaces. It supersedes confl
 [[nodiscard]] auto Broker::mint_direct_queued_controller_capability_internal(
     VerifiedDirectQueuedPrepare& prepared, RootSelectedDirectQueuedRole role)
     -> Result<RootValidatedDirectQueuedControllerCapability>;
-[[nodiscard]] auto Broker::mint_direct_queued_historical_association_internal(
-    const VerifiedDirectQueuedPrepare& prepared)
-    -> Result<DirectQueuedHistoricalAssociation>;
+[[nodiscard]] auto Broker::mint_direct_queued_native_association_internal(
+    const VerifiedDirectQueuedPrecommitAuthority& authority, const OwnedJob& job)
+    -> Result<DirectQueuedNativeAssociation>;
 [[nodiscard]] auto Broker::make_direct_queued_outcome_publisher_internal(
-    DirectQueuedHistoricalAssociation association, OutcomeStore& outcomes)
+    DirectQueuedNativeAssociation association, OutcomeStore& outcomes)
     -> Result<std::unique_ptr<DirectQueuedOutcomePublisher>>;
 ```
 
 - Produces capability checks `verify_precommit()` for internal state transitions, `verify_precommit_sender(const KernelPeer&)`, `verify_original_owner_turn(const KernelPeer&)`, and `verify_result_recipient(const KernelPeer&)`, each returning `Result<void>`. The capability retains its immutable notice. Sender checks compare the current kernel-captured peer with the retained F or original owner; checking only retained peers is insufficient.
-- Produces value-owned `DirectQueuedHistoricalAssociation`; it contains immutable request, route, ticket, signed challenge, canonical invocation digest, original S2 scope identity, and `OwnedJob` identity. Only Broker's verified-preparation factory may construct it; it has no wire decoder. It retains no pointer, reference, or view into a moved capability or preparation record.
-- The private historical association and publisher can be created from the retained verified preparation before and independently of live-F capability creation. They may project only matching Launcher/OutcomeStore-confirmed results. Capability failure cannot remove the cancellation-publication path.
+- Produces value-owned `DirectQueuedNativeAssociation`; it contains immutable request, route, ticket, notice, canonical invocation and digest, original S2 scope, expected original owner, and exact `OwnedJob` identity. Only Broker's earlier verified-preparation authority and the retained native job may construct it; it has no wire decoder. It retains no pointer, reference, or view into a moved capability or preparation record.
+- The native association and publisher exist before and independently of target signing or late capability creation. The reservation separately retains an optional real `SignedChallengeV2` supplement after successful signing. Late verified preparation, capability matching, and approval require that supplement; native cancellation publication never does. They may project only matching Launcher/OutcomeStore-confirmed results.
 
 - [ ] Write RED tests that reject a forged, copied, stale, wrong-UID/PID/start/cgroup, wrong-route, wrong-ticket, wrong-notice, or old-witness capability. Include a legitimate same-PID new role with a new generation.
 - [ ] Write RED tests that allow only the retained original S2 owner to attach TATQ and allow only the current exact F role to request a direct result.
-- [ ] Implement the sealed types and Broker factories. Capability minting consumes `prepared` only on success. Create the historical association/publisher independently first; if either construction fails, retain the verified preparation and retry without dropping its job. Historical publication state must not consult a live role, guard, deadline, or queue record.
+- [ ] Implement the sealed types and Broker factories. Capability minting consumes late `prepared` only on success and requires its real signed supplement, confirmed writer binding, and prebound protection proof. Create the native association/publisher from the earlier authority and retained job before signing; if construction fails, retain that reservation and retry without dropping its job. Native publication must not consult a live role, guard, deadline, queue record, or signed supplement.
 - [ ] Run `privilege_queued_command_test` and `privilege_broker_test` to GREEN.
 
 ### Task 2: Add a direct TargetController endpoint
@@ -112,7 +112,7 @@ This document defines the current implementation interfaces. It supersedes confl
 
 - `TargetController` owns `std::unique_ptr<DirectQueuedOutcomePublisher> direct_publisher_`. All fallible validation, descriptor setup and allocation precede capability/publisher adoption. Any returned error leaves both in/out owners intact in the preparation record. The final moves and optional reset must be non-throwing. No separately fallible endpoint factory may consume the sole capability first.
 - The three controller sender methods delegate to the sealed direct endpoint and refuse other endpoint kinds. Internal tick/source/deadline transitions use retained-state verification without a caller parameter. Every incoming direct seat, turn or result request must use the corresponding current-peer method.
-- Produces a move-only `DirectQueuedPrecommitWatch` in `queued_command`. Only the sealed capability may mint it. The watch owns a duplicate of the actual parked F socket and retains the exact witness, the value-owned notice, and the shared original-owner guard. That guard already owns the kernel-captured F and original-owner peers and their pidfds. It has no pointer into a moved capability or preparation record, no wire decoder, and no caller-supplied callback.
+- Produces a move-only `DirectQueuedPrecommitWatch` in `queued_command`. Only the sealed capability or the earlier Broker-verified preparation authority described in Task 3 may mint it. The watch owns a duplicate of the actual parked F socket and retains the exact witness, the value-owned notice, and the shared original-owner guard. That guard already owns the kernel-captured F and original-owner peers and their pidfds. It has no pointer into a moved capability or preparation record, no wire decoder, and no caller-supplied callback.
 - The watch checks socket half-close, witness revocation, both retained peers' PID/start/cgroup identity, the original remote route, the guard notice, and deadlines. Its `noexcept` liveness boundary catches guard and classification exceptions and returns false. Factory allocation and descriptor preparation precede capability/publisher adoption.
 - `PrecommitSources` retains and duplicates this sealed watch alongside its existing root eventfd/socketpair. Store the notice in immutable shared state prepared before adoption, so later duplication need not allocate or copy notice bytes. Any failure at a `noexcept` duplication boundary becomes a returned error, preserves the original source/controller owner, and never terminates the process. Test guard-check exceptions and duplication failure explicitly.
 - The source `live()` check includes the watch, so Launcher's existing checks before and after Polkit registration observe direct liveness without waiting for a controller tick. Existing scoped-relay sources keep their current behavior. Launcher already links `queued_command`; no Broker-to-Launcher dependency cycle is needed.
@@ -132,19 +132,33 @@ The harness observes the same Broker's exclusive OutcomeStore ownership and the 
 
 ### Task 3: Retain the exact job before direct composition can fail
 
+Strict-mode integration requires protection before challenge exposure. `prepare_and_sign_onward_internal` calls its binder before `approval_challenge_v2`, and production requires live sources at that point. `Launcher::bind_precommit_sources` binds once. A controller created after PIPB must therefore inherit the already-bound protection rather than create and bind another source. Never select disposable-guest compatibility to bypass this ordering.
+
+This amendment governs the remaining Tasks 3–5 and supersedes any earlier assumption that direct protection can first bind after PIPB. Keep the public `create_direct` signature and wire protocol unchanged where possible; change private ownership and proof phases to meet the following contract.
+
+- Reserve a fixed server preparation slot before native preflight/PREPARE claim. Broker mints `VerifiedDirectQueuedPrecommitAuthority` only from the actual released F role/witness, stored delivery/ticket, current POR guard/notice, verified attestation, canonical invocation, and actual original owner/S2. This earlier sealed value authorizes preparation protection, not execution or a fabricated target challenge.
+- The real native binder first retains the exact returned `OwnedJob` in that slot, then creates and binds one `DirectQueuedPrecommitProtection`: root eventfd, root protective socketpair, and sources containing the sealed watch. Every later failure leaves a job/protection owner for exact cancellation and publication retry.
+- The late verified preparation and capability retain proof of that successful native binding. `create_direct` adopts the same protection and marks sources bound without rebinding. It must reject missing, foreign, or mismatched job/protection proof before adoption; it cannot silently ignore native bind failure or close the original protective peer.
+- Split the historical evidence into an immutable native association and an optional real signed-challenge supplement held separately by the reservation. The native association contains request, ticket, route, scope, actual expected owner, notice, canonical invocation, and held-job identity. It permits native cancellation/query publication when source binding or signing fails before a target challenge exists. Execution-capability matching and approval require the real signed supplement; the native publisher never does. Never construct a placeholder signed challenge or a public bare-ID/result writer.
+- Separate writer-binding completion from preparation ownership consumption. The current output-binding success flag must not make later capability minting impossible. Mint the capability only after actual native writer binding is confirmed.
+- After successful writer binding, transfer or close the queue's command-owned writer originals while retaining receipt, ticket, and status metadata. Launcher retains its bound copies. This lets the original requester observe stdout/stderr EOF without waiting for queue eviction. Never replace the original endpoints or close borrowed S2, reader, shell, or parent descriptors.
+- Integrate direct routing and every cleanup path as one coherent server slice. Pending cancellation or publication failure retains its exact owner; committed direct jobs continue polling after F loss. Preserve scoped-relay behavior and Broker/Launcher/OutcomeStore/operations lifetime ordering.
+
 **Files:**
 
-- Modify: `privilege/native/broker_server.cpp`
-- Test: `tests/native/privilege/broker_server_test.cpp`
+- Modify: `privilege/native/broker_server.cpp`, `privilege/native/broker.hpp`, `privilege/native/broker.cpp`, `privilege/native/queued_command.hpp`, `privilege/native/queued_command.cpp`, `privilege/native/target_controller.hpp`, `privilege/native/target_controller.cpp`, `privilege/native/launcher.hpp`, `privilege/native/launcher.cpp`; corresponding headers and narrow CMake test dependencies only when genuinely needed.
+- Test: `tests/native/privilege/broker_server_test.cpp`, `tests/native/privilege/broker_test.cpp`, `tests/native/privilege/queued_command_test.cpp`, `tests/native/privilege/target_controller_test.cpp`, `tests/native/privilege/launcher_test.cpp`
 
 **Interfaces:**
 
 - Consumes the capability and controller factories from Tasks 1–2, retained writers, and the existing verified PREPARE path.
-- Produces a private fixed 16-slot `DirectQueuedPreparation` with `selected_role`, `operations`, `prepared`, `historical_association`, `capability`, `deadline`, `publisher`, and `constructed_controller` ownership.
+- Produces a private fixed 16-slot `DirectQueuedPreparation` with `selected_role`, `operations`, earlier authority, retained native job, native association, protection, optional signed supplement, late `prepared`, `capability`, `deadline`, `publisher`, and `constructed_controller` ownership. Each transfer leaves exactly one active cancellation/polling owner.
+- Also owns the earlier verified preparation authority, native job association, and already-bound protection until the controller takes ownership. Tests must prove binding precedes challenge exposure, happens once, and transfers the same protection; signing failure must retain cancellation ownership without a signed supplement.
+- Write real pipe regressions for writer EOF while receipt/status remain queryable, and separate writer-bound versus capability-consumed phases. Test foreign protection rejection and failed cancellation/query retry without replay.
 
-- [ ] Write RED tests for each failure after PREPARE claim: role/capability creation, writer binding, deadline lookup, source binding, publisher construction, controller construction, and ControllerEntry insertion.
-- [ ] Implement preclaim slot reservation and allocate the role duplicates and operations before claim where possible. Move `VerifiedDirectQueuedPrepare` into the reserved record immediately after claim, before any later failure point.
-- [ ] Create the historical association/publisher from the retained verified preparation before attempting the live-F capability. If publication setup fails, keep the preparation and retry that setup. Implement retry-driven exact `Launcher::cancel_job(request_id)` cancellation. Publish confirmed cancellation through the historical path even if capability creation failed. Retain the record on durable failure or a possible commitment; return Unknown/refusal rather than inventing `NotStarted`.
+- [ ] Write RED tests for role/authority setup, native preparation, source binding, signing, writer binding, deadline lookup, publisher/controller construction, and ControllerEntry insertion failures. Distinguish failure before a job exists from every failure after the binder retains the native job.
+- [ ] Reserve the slot and allocate role duplicates and operations before claim where possible. Retain `OwnedJob` immediately in the native binder before source binding or challenge exposure. Retain the late `VerifiedDirectQueuedPrepare` only after the real signed supplement and native job are verified; do not treat this late proof as the first job owner.
+- [ ] Create the native association/publisher from the earlier verified authority and retained job before signing. If setup fails, keep that reservation and retry. Drive exact `Launcher::cancel_job(request_id)` retries and publish only confirmed native cancellation, even when no signed supplement or late capability exists. Durable failure or possible commitment retains the owner and returns Unknown/refusal, never invented `NotStarted`.
 - [ ] Insert an empty `ControllerEntry` before noexcept unique-pointer moves. Keep a constructed controller in the preparation record until insertion succeeds. Run `privilege_broker_server_test` to GREEN.
 
 ### Task 4: Publish native outcomes and route direct approval safely
@@ -156,7 +170,7 @@ The harness observes the same Broker's exclusive OutcomeStore ownership and the 
 
 **Interfaces:**
 
-- Consumes `DirectQueuedHistoricalAssociation`, `DirectQueuedOutcomePublisher`, the retained direct controller, existing seat freshness, `OfflineApprovalVerifier`, and the installed `OutcomeStore`.
+- Consumes `DirectQueuedNativeAssociation`, `DirectQueuedOutcomePublisher`, the retained direct controller with its real signed supplement, existing seat freshness, `OfflineApprovalVerifier`, and the installed `OutcomeStore`.
 - Produces private:
 
 ```cpp
