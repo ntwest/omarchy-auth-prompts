@@ -873,6 +873,56 @@ def test_frontend_output_mismatch_retains_observed_bounded_bytes_in_failure_note
     )
 
 
+def test_frontend_evidence_accepts_the_captured_output_case_bytes_only(
+    tmp_path: Path,
+) -> None:
+    """The output-case reader accepts the captured ls bytes but rejects altered evidence."""
+    coordinator = _load_coordinator()
+    stdout = b"/root/omarchy-privilege-output-proof/present\n"
+    stderr = (
+        b"ls: cannot access '/root/omarchy-privilege-output-proof/absent': "
+        b"No such file or directory\n"
+    )
+    contents = (
+        _frontend_status()
+        .replace(b"terminal_code=0\n", b"terminal_code=2\n")
+        .replace(
+            b"stdout_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            f"stdout_sha256={hashlib.sha256(stdout).hexdigest()}".encode(),
+        )
+        .replace(
+            b"stderr_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            f"stderr_sha256={hashlib.sha256(stderr).hexdigest()}".encode(),
+        )
+        .replace(
+            b"stdout_base64=\n",
+            b"stdout_base64=L3Jvb3Qvb21hcmNoeS1wcml2aWxlZ2Utb3V0cHV0LXByb29mL3ByZXNlbnQK\n",
+        )
+        .replace(
+            b"stderr_base64=\n",
+            b"stderr_base64=bHM6IGNhbm5vdCBhY2Nlc3MgJy9yb290L29tYXJjaH"
+            b"ktcHJpdmlsZWdlLW91dHB1dC1wcm9vZi9hYnNlbnQnOiBObyBzdWNoIGZpbGUgb3Ig"
+            b"ZGlyZWN0b3J5Cg==\n",
+        )
+    )
+    status = tmp_path / "frontend-status"
+    _write_frontend_status(status, contents)
+
+    observed = coordinator._frontend_evidence(status, case="output")
+
+    assert observed.terminal_code == 2
+    assert observed.stdout == stdout
+    assert observed.stderr == stderr
+    for altered in (
+        contents.replace(b"terminal_code=2\n", b"terminal_code=0\n"),
+        contents.replace(b"stderr_base64=", b"stderr_base64=AA"),
+        contents.replace(b"stdout_base64=", b"stdout_base64=AA"),
+    ):
+        _write_frontend_status(status, altered)
+        with pytest.raises(coordinator.CoordinatorError):
+            coordinator._frontend_evidence(status, case="output")
+
+
 def test_scope_stdio_uses_the_native_pipes_direction_contract() -> None:
     """PIPES gets stdin read plus stdout/stderr write endpoints, never FIFO O_RDWR."""
     coordinator = _load_coordinator()
@@ -1175,7 +1225,7 @@ def test_output_case_keeps_the_two_path_ls_contract_and_exit_two() -> None:
 
     assert stdout == b"/root/omarchy-privilege-output-proof/present\n"
     assert stderr == (
-        b"/usr/bin/ls: cannot access '/root/omarchy-privilege-output-proof/absent': "
+        b"ls: cannot access '/root/omarchy-privilege-output-proof/absent': "
         b"No such file or directory\n"
     )
     assert code == 2

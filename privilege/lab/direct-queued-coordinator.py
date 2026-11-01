@@ -3399,9 +3399,7 @@ def _expected_leaf_output(case: ProofCase) -> tuple[bytes, bytes, int]:
         absent = b"/root/omarchy-privilege-output-proof/absent"
         return (
             b"/root/omarchy-privilege-output-proof/present\n",
-            b"/usr/bin/ls: cannot access '"
-            + absent
-            + b"': No such file or directory\n",
+            b"ls: cannot access '" + absent + b"': No such file or directory\n",
             2,
         )
     raise CoordinatorError("negative proof case has no positive output contract")
