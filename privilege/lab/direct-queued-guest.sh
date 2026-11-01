@@ -141,15 +141,14 @@ direct_prepare_user_runtime() {
 
 direct_emit_report_frames() {
 	local frames=$1 line
-	# Wait for PID 1 to stop console status rendering before the journal frames.
-	# SetShowStatus's synchronous reply prevents an erase-line/status overlay.
+	# Keep console status disabled through guest shutdown. Journal forwarding can
+	# lag this function, so restoring it here can prefix a trusted frame with
+	# an erase-line status overlay after the frame was printed.
 	busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
 		org.freedesktop.systemd1.Manager SetShowStatus s no || return
 	while IFS= read -r line; do
 		printf 'OMARCHY_PRIVILEGE_LAB %s\n' "$line" || return
 	done <"$frames" || return
-	busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
-		org.freedesktop.systemd1.Manager SetShowStatus s ''
 }
 
 direct_failed() {

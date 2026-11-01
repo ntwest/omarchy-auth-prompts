@@ -233,10 +233,10 @@ def _emit_report_frames(
     return result, trace.read_text(encoding="ascii")
 
 
-def test_guest_report_frames_disable_status_until_every_frame_is_emitted(
+def test_guest_report_frames_leave_status_disabled_for_shutdown(
     tmp_path: Path,
 ) -> None:
-    """One synchronous status disable brackets the complete trusted-frame print."""
+    """Status remains disabled while journal forwarding and shutdown finish."""
     (tmp_path / ".nobackup").touch()
     result, trace = _emit_report_frames(
         tmp_path=tmp_path,
@@ -250,10 +250,7 @@ def test_guest_report_frames_disable_status_until_every_frame_is_emitted(
         "OMARCHY_PRIVILEGE_LAB handoff_observer_log_begin bytes=0 chunks=0 sha256="
         + _FRAME_DIGEST
         + "\nOMARCHY_PRIVILEGE_LAB handoff_observer_log_end\n"
-        "OMARCHY_PRIVILEGE_LAB handoff_observer_log_sha256="
-        + _FRAME_DIGEST
-        + "\nbusctl <call> <org.freedesktop.systemd1> </org/freedesktop/systemd1> "
-        "<org.freedesktop.systemd1.Manager> <SetShowStatus> <s> <>\n"
+        "OMARCHY_PRIVILEGE_LAB handoff_observer_log_sha256=" + _FRAME_DIGEST + "\n"
     )
 
 
@@ -265,24 +262,12 @@ def test_guest_report_frames_disable_status_until_every_frame_is_emitted(
             "busctl <call> <org.freedesktop.systemd1> </org/freedesktop/systemd1> "
             "<org.freedesktop.systemd1.Manager> <SetShowStatus> <s> <no>\n",
         ),
-        (
-            "reset",
-            "busctl <call> <org.freedesktop.systemd1> </org/freedesktop/systemd1> "
-            "<org.freedesktop.systemd1.Manager> <SetShowStatus> <s> <no>\n"
-            "OMARCHY_PRIVILEGE_LAB handoff_observer_log_begin bytes=0 chunks=0 sha256="
-            + _FRAME_DIGEST
-            + "\nOMARCHY_PRIVILEGE_LAB handoff_observer_log_end\n"
-            "OMARCHY_PRIVILEGE_LAB handoff_observer_log_sha256="
-            + _FRAME_DIGEST
-            + "\nbusctl <call> <org.freedesktop.systemd1> </org/freedesktop/systemd1> "
-            "<org.freedesktop.systemd1.Manager> <SetShowStatus> <s> <>\n",
-        ),
     ],
 )
-def test_guest_report_frames_fail_when_status_bracketing_fails(
+def test_guest_report_frames_fail_when_status_disable_fails(
     tmp_path: Path, failure: str, expected_trace: str
 ) -> None:
-    """A status transition failure leaves the caller with a nonzero result."""
+    """A status disable failure leaves the caller with a nonzero result."""
     (tmp_path / ".nobackup").touch()
     result, trace = _emit_report_frames(
         tmp_path=tmp_path,
