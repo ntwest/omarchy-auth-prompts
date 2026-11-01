@@ -1,7 +1,6 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-11-01"
+kind: archive
+status: retired
 created_at: "2026-11-01T03:18:46Z"
 owner: "ntw"
 branch: "ssh-seat-signing-design"
@@ -11,7 +10,12 @@ base_commit: "a874dd029786bd5656c461ba3b4d9b50c2e889b1"
 supersedes: "2026-10-31-203512-activation-prerequisites-integrated.md"
 handoff_reason: "material_resume_change"
 host: "codex"
+created: "2026-11-01"
+last_verified: "2026-11-01"
 ---
+
+> **Retired — superseded by `docs/handoff/2026-11-01-100130-native-direct-execution-next.md`.**
+
 
 # Launcher guest proof needs Broker-owned output binding
 

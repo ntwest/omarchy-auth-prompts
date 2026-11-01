@@ -18,7 +18,7 @@ last_verified: 2026-10-31
 
 This is a coordination plan. It defines ownership, dependencies, contracts and acceptance. Each track needs a reviewed implementation plan with exact new signatures and tests before product code starts. The ordinary-SSH entry proposal also needs a design amendment; the current design explicitly excludes plain SSH scope propagation.
 
-The owner resumed source integration on October 31. The [active handoff](../handoff/2026-11-01-031846-launcher-proof-needs-broker-output.md) records the reviewed activation prerequisites, exact evidence and remaining work. Task F remains unfinished. Older unchecked task boxes preserve task detail; they do not establish that accepted component code is missing.
+The owner resumed source integration on October 31. The [active handoff](../handoff/2026-11-01-100130-native-direct-execution-next.md) records the accepted source slices, exact evidence and remaining native execution work. Task F remains unfinished. Older unchecked task boxes preserve task detail; they do not establish that accepted component code is missing.
 
 ## Global Constraints
 

@@ -30,7 +30,7 @@ The initial audit found the privilege coordinator 765 commits ahead of master an
 
 The archived October 29 privilege handoff (`/mnt/work/worktrees/omarchy-auth-prompts/ssh-seat-signing-design/docs/_archive/handoff/2026-10-29-190237-parallel-build-paused.md`) records the earlier checkpoint. PAHT source from `a85c039`, `0e12a45` and `cf51f79` is now ported and reviewed in the coordinator candidate. Most other listed worker outputs were already integrated. Source ports do not merge worker ancestry; inspect current diffs before selecting further commits.
 
-The resumed checkpoint is recorded in `/mnt/work/worktrees/omarchy-auth-prompts/ssh-seat-signing-design/docs/handoff/2026-11-01-031846-launcher-proof-needs-broker-output.md`. Its proof limits and resume steps take precedence over the archived pause instructions.
+The resumed checkpoint is recorded in `/mnt/work/worktrees/omarchy-auth-prompts/ssh-seat-signing-design/docs/handoff/2026-11-01-100130-native-direct-execution-next.md`. Its proof limits and resume steps take precedence over the archived pause instructions.
 
 Three dirty worktrees contain additional authored tracks:
 
