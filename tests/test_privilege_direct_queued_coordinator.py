@@ -15,6 +15,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass, field, replace
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -792,6 +793,77 @@ def test_root_public_runtime_creation_survives_a_restrictive_umask(
 
     assert path.is_file()
     assert runtime.stat().st_mode & 0o777 == 0o711
+    assert path.stat().st_mode & 0o777 == 0o644
+    assert path.read_bytes() == coordinator._public_configuration_document(
+        configuration
+    )
+
+
+def test_root_service_close_releases_a_pending_real_unix_accept(tmp_path: Path) -> None:
+    """Closing before frontend connect leaves no blocked non-daemon service thread."""
+    coordinator = _load_coordinator()
+    service = coordinator._RootSeatService(
+        assets=object(),
+        configuration=object(),
+        runtime=tmp_path,
+        broker_observer=object(),
+        broker_evidence=object(),
+        direct_observer=object(),
+    )
+    service.start()
+    thread = threading.Thread(target=service.serve_once)
+    thread.start()
+    service.close()
+    thread.join(timeout=1)
+    assert not thread.is_alive()
+    service.require_service_healthy()
+
+
+def test_root_service_does_not_publish_a_socket_accepted_during_close(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An accepted real socket cannot become teardown-owned after close has begun."""
+    coordinator = _load_coordinator()
+    service = coordinator._RootSeatService(
+        assets=object(),
+        configuration=object(),
+        runtime=tmp_path,
+        broker_observer=object(),
+        broker_evidence=object(),
+        direct_observer=object(),
+    )
+    service.start()
+    service.pin_frontend(os.getpid())
+    publish_entered = threading.Event()
+    release_publish = threading.Event()
+    original_publish = service._publish_accepted_connection
+
+    def publish_after_close(connected: socket.socket) -> bool:
+        publish_entered.set()
+        assert release_publish.wait(timeout=1)
+        return original_publish(connected)
+
+    monkeypatch.setattr(service, "_publish_accepted_connection", publish_after_close)
+    server = threading.Thread(target=service.serve_once)
+    server.start()
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+    try:
+        client.connect(os.fspath(tmp_path / "root-seat.sock"))
+        assert publish_entered.wait(timeout=1)
+        closer = threading.Thread(target=service.close)
+        closer.start()
+        closer.join(timeout=1)
+        assert not closer.is_alive()
+        release_publish.set()
+        server.join(timeout=1)
+        assert not server.is_alive()
+        service.require_service_healthy()
+    finally:
+        release_publish.set()
+        client.close()
+        service.close()
+        server.join(timeout=1)
 
 
 def test_capture_thread_start_failure_resumes_and_closes_the_pinned_polkit(

@@ -797,6 +797,7 @@ def _write_public_configuration(
         contents = _public_configuration_document(configuration)
         if os.write(descriptor, contents) != len(contents):
             raise CoordinatorError("frontend public configuration write was partial")
+        os.fchmod(descriptor, 0o644)
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
@@ -1169,6 +1170,7 @@ class _RootSeatService:
         self._connected: socket.socket | None = None
         self._connection_lock = threading.Lock()
         self._serve_error: BaseException | None = None
+        self._closing = threading.Event()
 
     @property
     def path(self) -> Path:
@@ -1188,6 +1190,8 @@ class _RootSeatService:
         except BaseException:
             listener.close()
             raise
+        listener.settimeout(0.1)
+        self._closing.clear()
         self._listener = listener
 
     def pin_frontend(self, pid: int) -> None:
@@ -1210,12 +1214,24 @@ class _RootSeatService:
         """Serve the one frontend connection until it closes, with no descriptor relay."""
         listener = self._listener
         if listener is None:
+            if self._closing.is_set():
+                return
             raise CoordinatorError("root seat service was not started")
         connected: socket.socket | None = None
         try:
-            connected, _address = listener.accept()
-            with self._connection_lock:
-                self._connected = connected
+            while True:
+                try:
+                    connected, _address = listener.accept()
+                    break
+                except TimeoutError:
+                    if self._closing.is_set():
+                        return
+                except OSError:
+                    if self._closing.is_set():
+                        return
+                    raise
+            if not self._publish_accepted_connection(connected):
+                return
             credentials = connected.getsockopt(
                 socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
             )
@@ -1245,7 +1261,8 @@ class _RootSeatService:
                 else:
                     raise CoordinatorError("root seat service operation is unknown")
         except BaseException as error:
-            self._serve_error = error
+            if not self._closing.is_set():
+                self._serve_error = error
         finally:
             if connected is not None:
                 connected.close()
@@ -1258,14 +1275,23 @@ class _RootSeatService:
         if self._serve_error is not None:
             raise CoordinatorError("root seat service failed") from self._serve_error
 
+    def _publish_accepted_connection(self, connected: socket.socket) -> bool:
+        """Atomically retain an accepted connection unless teardown already started."""
+        with self._connection_lock:
+            if self._closing.is_set():
+                return False
+            self._connected = connected
+            return True
+
     def close(self) -> None:
         """Close root's listener and remove only its own socket name."""
+        with self._connection_lock:
+            self._closing.set()
+            connected = self._connected
+            self._connected = None
         if self._listener is not None:
             self._listener.close()
             self._listener = None
-        with self._connection_lock:
-            connected = self._connected
-            self._connected = None
         if connected is not None:
             # The frontend may have closed its owned connection before teardown.
             with suppress(OSError):
