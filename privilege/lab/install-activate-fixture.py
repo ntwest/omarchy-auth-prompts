@@ -7,6 +7,7 @@ import base64
 import binascii
 import hashlib
 import json
+import os
 import stat
 import sys
 from pathlib import Path
@@ -110,6 +111,174 @@ def _sha256(contents: bytes) -> str:
     if not isinstance(digest, str):
         raise ValueError("enrollment fixture digest is invalid")
     return digest
+
+
+def _is_document_object(value: object) -> TypeGuard[dict[str, object]]:
+    return isinstance(value, dict)
+
+
+def _is_document_array(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _document_string(document: dict[str, object], *, field: str, label: str) -> str:
+    value = document.get(field)
+    if not isinstance(value, str):
+        raise ValueError(f"{label} is invalid")
+    return value
+
+
+def _target_route_binding(
+    contents: bytes, *, main_public: bytes, laptop_public: bytes
+) -> tuple[str, str, str]:
+    try:
+        document: object = json.loads(contents)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("public enrollment is invalid") from error
+    if not _is_document_object(document):
+        raise ValueError("public enrollment is invalid")
+    machines = document.get("machines")
+    routes = document.get("routes")
+    if not _is_document_array(machines) or not _is_document_array(routes):
+        raise ValueError("public enrollment is invalid")
+    pins: dict[str, str] = {}
+    for record in machines:
+        if not _is_document_object(record):
+            raise ValueError("public enrollment machine is invalid")
+        machine_id = _document_string(
+            record, field="id", label="public enrollment machine ID"
+        )
+        pin = _document_string(
+            record, field="broker_public_key", label="public enrollment broker pin"
+        )
+        if machine_id in pins:
+            raise ValueError("public enrollment machine is duplicated")
+        pins[machine_id] = pin
+    expected_main = base64.b64encode(main_public).decode("ascii")
+    expected_laptop = base64.b64encode(laptop_public).decode("ascii")
+    if pins.get("main") != expected_main or pins.get("laptop") != expected_laptop:
+        raise ValueError("public enrollment broker pins differ")
+
+    target_routes: list[dict[str, object]] = []
+    for record in routes:
+        if not _is_document_object(record):
+            raise ValueError("public enrollment route is invalid")
+        if (
+            record.get("requester"),
+            record.get("target"),
+            record.get("seat"),
+        ) == ("main", "main", "laptop"):
+            target_routes.append(record)
+    if len(target_routes) != 1:
+        raise ValueError("target-role public enrollment route is invalid")
+    route_id = _document_string(
+        target_routes[0], field="route_id", label="target-role route ID"
+    )
+    if len(route_id) != 32:
+        raise ValueError("target-role route ID is invalid")
+    try:
+        route_id_bytes = bytes.fromhex(route_id)
+    except ValueError as error:
+        raise ValueError("target-role route ID is invalid") from error
+    if len(route_id_bytes) != 16:
+        raise ValueError("target-role route ID is invalid")
+    return route_id, expected_main, expected_laptop
+
+
+def _plan_proof_binding(contents: bytes) -> tuple[str, str, str, str, dict[str, str]]:
+    try:
+        document: object = json.loads(contents)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("enrollment plan is invalid") from error
+    if not _is_document_object(document):
+        raise ValueError("enrollment plan is invalid")
+    source = _document_string(
+        document, field="profile_source_sha256", label="profile source SHA-256"
+    )
+    review = _document_string(
+        document, field="profile_review_sha256", label="profile review SHA-256"
+    )
+    public_enrollment = _document_string(
+        document,
+        field="public_enrollment_sha256",
+        label="public enrollment SHA-256",
+    )
+    root_policy = _document_string(
+        document, field="root_policy_sha256", label="root policy SHA-256"
+    )
+    owner_handles = document.get("owner_handles")
+    if not _is_document_object(owner_handles) or set(owner_handles) != {"0406", "0407"}:
+        raise ValueError("enrollment owner handles are invalid")
+    result: dict[str, str] = {}
+    for label in ("0406", "0407"):
+        result[label] = _document_string(
+            owner_handles, field=label, label="enrollment owner handle SHA-256"
+        )
+    return source, review, public_enrollment, root_policy, result
+
+
+def _root_profile_binding(contents: bytes) -> tuple[str, int]:
+    try:
+        document: object = json.loads(contents)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("root policy is invalid") from error
+    if not _is_document_object(document):
+        raise ValueError("root policy is invalid")
+    boot = _document_string(
+        document, field="boot_identity", label="profile boot SHA-256"
+    )
+    generation = document.get("policy_generation")
+    if isinstance(generation, bool) or not isinstance(generation, int):
+        raise ValueError("profile generation is invalid")
+    return boot, generation
+
+
+def _read_private_regular_single_link(path: Path) -> bytes:
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+    descriptor = os.open(path, flags)
+    try:
+        details = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or stat.S_IMODE(details.st_mode) != 0o600
+            or details.st_nlink != 1
+            or details.st_uid != os.geteuid()
+            or details.st_gid != os.getegid()
+            or details.st_size > _OPENSSH_MAX_ARMOR_BYTES
+        ):
+            raise ValueError("frozen seat private key is unsafe")
+        contents = os.read(descriptor, _OPENSSH_MAX_ARMOR_BYTES + 1)
+        if len(contents) > _OPENSSH_MAX_ARMOR_BYTES:
+            raise ValueError("frozen seat private key is too large")
+        return contents
+    finally:
+        os.close(descriptor)
+
+
+def _write_proof_artifact(path: Path, contents: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        written = 0
+        while written < len(contents):
+            count = os.write(descriptor, contents[written:])
+            if count <= 0:
+                raise OSError("proof asset write failed")
+            written += count
+        os.fchmod(descriptor, 0o600)
+    finally:
+        os.close(descriptor)
+    details = path.lstat()
+    if (
+        not stat.S_ISREG(details.st_mode)
+        or stat.S_IMODE(details.st_mode) != 0o600
+        or details.st_nlink != 1
+        or details.st_uid != os.geteuid()
+        or details.st_gid != os.getegid()
+    ):
+        raise ValueError("proof asset is unsafe")
+    if path.read_bytes() != contents:
+        raise ValueError("proof asset differs after write")
 
 
 class _Reader:
@@ -292,10 +461,108 @@ def _signable_owner_key(path: Path) -> tuple[str, str, bytes]:
     return public_text, fingerprint, raw
 
 
+def _freeze_target_role_proof_assets(
+    *,
+    plan_directory: Path,
+    plan_sha256: str,
+    main_public: bytes,
+    laptop_private: Path,
+    laptop_public: bytes,
+) -> None:
+    plan_path = plan_directory / "plan.json"
+    plan_contents = plan_path.read_bytes()
+    if _sha256(plan_contents) != plan_sha256:
+        raise ValueError("enrollment plan differs after write")
+    (
+        source,
+        review,
+        enrolled_public_enrollment,
+        enrolled_root_policy,
+        enrolled_owner_handles,
+    ) = _plan_proof_binding(plan_contents)
+
+    public_path = plan_directory / "public-enrollment-v2.json"
+    public_contents = public_path.read_bytes()
+    if _sha256(public_contents) != enrolled_public_enrollment:
+        raise ValueError("public enrollment differs after write")
+    route_id, target_pin, seat_pin = _target_route_binding(
+        public_contents, main_public=main_public, laptop_public=laptop_public
+    )
+    root_contents = (plan_directory / "root-policy-v1.json").read_bytes()
+    if _sha256(root_contents) != enrolled_root_policy:
+        raise ValueError("root policy differs after write")
+    profile_boot, profile_generation = _root_profile_binding(root_contents)
+    actual_owner_handles = {
+        label: _sha256((plan_directory / f"owner-{label}").read_bytes())
+        for label in ("0406", "0407")
+    }
+    if actual_owner_handles != enrolled_owner_handles:
+        raise ValueError("enrollment owner handles differ after write")
+
+    proof_assets = _STAGING / "proof-assets"
+    proof_assets.mkdir(mode=0o700, exist_ok=False)
+    (proof_assets / ".nobackup").touch()
+    proof_root = proof_assets / plan_sha256
+    proof_root.mkdir(mode=0o700)
+    (proof_root / ".nobackup").touch()
+    proof_assets_details = proof_assets.lstat()
+    proof_root_details = proof_root.lstat()
+    if (
+        not stat.S_ISDIR(proof_assets_details.st_mode)
+        or stat.S_IMODE(proof_assets_details.st_mode) != 0o700
+        or proof_assets_details.st_uid != os.geteuid()
+        or proof_assets_details.st_gid != os.getegid()
+        or not stat.S_ISDIR(proof_root_details.st_mode)
+        or stat.S_IMODE(proof_root_details.st_mode) != 0o700
+        or proof_root_details.st_uid != os.geteuid()
+        or proof_root_details.st_gid != os.getegid()
+    ):
+        raise ValueError("proof asset directory is unsafe")
+
+    seat_private_key = proof_root / "seat-broker-ed25519"
+    laptop_private.rename(seat_private_key)
+    seat_private_key.chmod(0o600)
+    seat_private_key_contents = _read_private_regular_single_link(seat_private_key)
+    if _derived_public(seat_private_key) != "ssh-ed25519 " + seat_pin:
+        raise ValueError("frozen seat private key does not match its public pin")
+
+    manifest = {
+        "version": 1,
+        "enrollment_plan_sha256": plan_sha256,
+        "public_enrollment_sha256": _sha256(public_contents),
+        "route_id": route_id,
+        "target_broker_pin": target_pin,
+        "seat_broker_pin": seat_pin,
+        "profile_source_sha256": source,
+        "profile_review_sha256": review,
+        "profile_boot_sha256": profile_boot,
+        "profile_generation": profile_generation,
+        "owner_handles_sha256": actual_owner_handles,
+        "seat_private_key_sha256": _sha256(seat_private_key_contents),
+    }
+    manifest_contents = (
+        json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("ascii")
+        + b"\n"
+    )
+    manifest_path = proof_root / "proof-assets.json"
+    _write_proof_artifact(manifest_path, manifest_contents)
+    manifest_sha256 = _sha256(manifest_path.read_bytes())
+    _write_proof_artifact(
+        proof_root / "proof-assets.sha256",
+        f"{manifest_sha256}  proof-assets.json\n".encode("ascii"),
+    )
+
+
 def materialize(
-    *, candidate_sha256: str, profile_directory: Path, signable_owner_keys: bool = False
+    *,
+    candidate_sha256: str,
+    profile_directory: Path,
+    signable_owner_keys: bool = False,
+    target_role_proof: bool = False,
 ) -> str:
-    """Render an initial-enrollment plan with only laptop/laptop/main local route."""
+    """Render a guarded local enrollment plan, with an optional Main target role."""
+    if target_role_proof and not signable_owner_keys:
+        raise ValueError("target-role proof requires signable owner keys")
     _require_lab_guest()
     sys.path.insert(0, str(_STAGING / candidate_sha256 / "user/lib"))
     from privilege_enrollment_builder import (
@@ -346,9 +613,9 @@ def materialize(
             ),
             routes=(
                 RouteDefinition(
-                    requester="laptop",
-                    target="laptop",
-                    seat="main",
+                    requester="main" if target_role_proof else "laptop",
+                    target="main" if target_role_proof else "laptop",
+                    seat="laptop" if target_role_proof else "main",
                     address="127.0.0.1",
                     port=22,
                     server_host_public_key="ssh-ed25519 "
@@ -404,6 +671,14 @@ def materialize(
         output.chmod(0o600)
     (directory / "plan.json").write_bytes(plan_bytes)
     (directory / "plan.json").chmod(0o600)
+    if target_role_proof:
+        _freeze_target_role_proof_assets(
+            plan_directory=directory,
+            plan_sha256=plan_sha256,
+            main_public=main_public,
+            laptop_private=laptop_private,
+            laptop_public=laptop_public,
+        )
     if stat.S_IMODE(bootstrap.stat().st_mode) != 0o600:
         raise ValueError("software broker key is not private")
     return plan_sha256
@@ -413,9 +688,15 @@ def main() -> int:
     """Materialize one guarded plan from the command-line candidate and profile."""
     arguments = sys.argv[1:]
     signable_owner_keys = False
-    if arguments[:1] == ["--signable-owner-keys"]:
-        signable_owner_keys = True
-        arguments = arguments[1:]
+    target_role_proof = False
+    while arguments[:1] in (["--signable-owner-keys"], ["--target-role-proof"]):
+        flag = arguments.pop(0)
+        if flag == "--signable-owner-keys" and not signable_owner_keys:
+            signable_owner_keys = True
+        elif flag == "--target-role-proof" and not target_role_proof:
+            target_role_proof = True
+        else:
+            return 64
     if len(arguments) != 2:
         return 64
     try:
@@ -424,6 +705,7 @@ def main() -> int:
                 candidate_sha256=arguments[0],
                 profile_directory=Path(arguments[1]),
                 signable_owner_keys=signable_owner_keys,
+                target_role_proof=target_role_proof,
             )
         )
     except (OSError, ValueError, json.JSONDecodeError) as error:

@@ -45,6 +45,7 @@ class _FixtureModule(Protocol):
         candidate_sha256: str,
         profile_directory: Path,
         signable_owner_keys: bool = False,
+        target_role_proof: bool = False,
     ) -> str: ...
 
 
@@ -273,11 +274,36 @@ def test_encoder_writes_the_sk_dummy_signable_secret_and_public(
 
 
 @pytest.mark.parametrize(
-    ("arguments", "expected_signable"),
+    ("arguments", "expected_signable", "expected_target_role_proof"),
     [
-        pytest.param(["candidate", "profile"], False, id="legacy"),
+        pytest.param(["candidate", "profile"], False, False, id="legacy"),
         pytest.param(
-            ["--signable-owner-keys", "candidate", "profile"], True, id="signable"
+            ["--signable-owner-keys", "candidate", "profile"],
+            True,
+            False,
+            id="signable",
+        ),
+        pytest.param(
+            [
+                "--signable-owner-keys",
+                "--target-role-proof",
+                "candidate",
+                "profile",
+            ],
+            True,
+            True,
+            id="target-role",
+        ),
+        pytest.param(
+            [
+                "--target-role-proof",
+                "--signable-owner-keys",
+                "candidate",
+                "profile",
+            ],
+            True,
+            True,
+            id="target-role-reversed",
         ),
     ],
 )
@@ -286,17 +312,26 @@ def test_cli_preserves_legacy_arguments_and_opt_in_flag(
     capsys: CaptureFixture[str],
     arguments: Sequence[str],
     expected_signable: bool,
+    expected_target_role_proof: bool,
 ) -> None:
     module = _load_module(monkeypatch)
-    calls: list[tuple[str, Path, bool]] = []
+    calls: list[tuple[str, Path, bool, bool]] = []
 
     def materialize(
         *,
         candidate_sha256: str,
         profile_directory: Path,
         signable_owner_keys: bool = False,
+        target_role_proof: bool = False,
     ) -> str:
-        calls.append((candidate_sha256, profile_directory, signable_owner_keys))
+        calls.append(
+            (
+                candidate_sha256,
+                profile_directory,
+                signable_owner_keys,
+                target_role_proof,
+            )
+        )
         return "plan"
 
     monkeypatch.setattr(module, "materialize", materialize)
@@ -304,7 +339,9 @@ def test_cli_preserves_legacy_arguments_and_opt_in_flag(
 
     assert module.main() == 0
     assert capsys.readouterr().out == "plan\n"
-    assert calls == [("candidate", Path("profile"), expected_signable)]
+    assert calls == [
+        ("candidate", Path("profile"), expected_signable, expected_target_role_proof)
+    ]
 
 
 @pytest.mark.parametrize(
