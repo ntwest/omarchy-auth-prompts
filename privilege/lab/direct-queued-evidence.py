@@ -76,6 +76,9 @@ class _ObservedOutcome(Protocol):
     @property
     def owner(self) -> _NativeOwner | None: ...
 
+    @property
+    def committed_child(self) -> object | None: ...
+
 
 class _ObservedAuthentication(Protocol):
     @property
@@ -251,22 +254,21 @@ def _verify_authentication(
     )
 
 
-def _verify_outcome(
-    outcome: _ObservedOutcome, expected: ExpectedNativeEvidence
+def _verify_outcome_binding(
+    outcome: _ObservedOutcome,
+    expected: ExpectedNativeEvidence,
+    *,
+    label: str,
 ) -> None:
-    _verify_raw_integrity(outcome.raw_bytes, outcome.raw_sha256, label="outcome")
-    if not _is_exact_state(outcome.state, name="EXITED", value=4):
-        _refuse("outcome is not terminal exited evidence")
-    if outcome.code != expected.expected_exit_code:
-        _refuse("outcome exit code does not match expected evidence")
+    _verify_raw_integrity(outcome.raw_bytes, outcome.raw_sha256, label=label)
     if outcome.request_id != expected.request_id:
-        _refuse("outcome request ID does not match expected evidence")
+        _refuse(f"{label} request ID does not match expected evidence")
     if outcome.boot_id != expected.current_boot_uuid:
-        _refuse("outcome boot UUID does not match expected evidence")
-    _require_positive(outcome.captured_monotonic_ns, field="outcome capture time")
+        _refuse(f"{label} boot UUID does not match expected evidence")
+    _require_positive(outcome.captured_monotonic_ns, field=f"{label} capture time")
     owner = outcome.owner
     if owner is None:
-        _refuse("outcome has no request owner")
+        _refuse(f"{label} has no request owner")
     for field, observed, required in (
         ("route ID", owner.route_id, expected.route_id),
         ("scope ID", owner.scope_id, expected.scope_id),
@@ -286,7 +288,34 @@ def _verify_outcome(
         ),
     ):
         if observed != required:
-            _refuse(f"outcome owner {field} does not match expected evidence")
+            _refuse(f"{label} owner {field} does not match expected evidence")
+
+
+def _verify_outcome(
+    outcome: _ObservedOutcome, expected: ExpectedNativeEvidence
+) -> None:
+    _verify_outcome_binding(outcome, expected, label="outcome")
+    if not _is_exact_state(outcome.state, name="EXITED", value=4):
+        _refuse("outcome is not terminal exited evidence")
+    if outcome.code != expected.expected_exit_code:
+        _refuse("outcome exit code does not match expected evidence")
+
+
+def _verify_precommit_outcome(
+    outcome: _ObservedOutcome,
+    expected: ExpectedNativeEvidence,
+    *,
+    state_name: str,
+    state_value: int,
+    label: str,
+) -> None:
+    _verify_outcome_binding(outcome, expected, label=label)
+    if not _is_exact_state(outcome.state, name=state_name, value=state_value):
+        _refuse(f"{label} state is not {state_name.lower()}")
+    if outcome.code != 0:
+        _refuse(f"{label} code is not zero")
+    if outcome.committed_child is not None:
+        _refuse(f"{label} unexpectedly has a committed child")
 
 
 def verify_native_evidence(
@@ -326,3 +355,66 @@ def verify_native_evidence(
         _refuse("authentication observations are not chronologically ordered")
     if outcome.captured_monotonic_ns < prepared_authentication.captured_monotonic_ns:
         _refuse("terminal outcome was observed before prepared authentication")
+
+
+def verify_precommit_loss_evidence(
+    prepared_outcome: _ObservedOutcome,
+    cancelled_outcome: _ObservedOutcome,
+    prepared_authentication: _ObservedAuthentication,
+    authenticating_authentication: _ObservedAuthentication,
+    settled_authentication: _ObservedAuthentication,
+    expected: ExpectedNativeEvidence,
+) -> None:
+    """Refuse unless root observations prove a pre-commit native cancellation."""
+    _validate_expected_evidence(expected)
+    if expected.expected_exit_code != 0:
+        _refuse("pre-commit loss expected code must be zero")
+    _verify_precommit_outcome(
+        prepared_outcome,
+        expected,
+        state_name="PREPARED",
+        state_value=1,
+        label="prepared outcome",
+    )
+    _verify_precommit_outcome(
+        cancelled_outcome,
+        expected,
+        state_name="CANCELLED",
+        state_value=2,
+        label="cancelled outcome",
+    )
+    _verify_authentication(
+        prepared_authentication,
+        expected,
+        state_name="PREPARED",
+        label="prepared authentication",
+    )
+    _verify_authentication(
+        authenticating_authentication,
+        expected,
+        state_name="AUTHENTICATING",
+        label="authenticating authentication",
+    )
+    _verify_authentication(
+        settled_authentication,
+        expected,
+        state_name="SETTLED",
+        label="settled authentication",
+    )
+    if (
+        prepared_outcome.captured_monotonic_ns
+        > prepared_authentication.captured_monotonic_ns
+    ):
+        _refuse("prepared outcome was observed after prepared authentication")
+    if (
+        prepared_authentication.captured_monotonic_ns
+        > authenticating_authentication.captured_monotonic_ns
+        or authenticating_authentication.captured_monotonic_ns
+        > settled_authentication.captured_monotonic_ns
+    ):
+        _refuse("authentication observations are not chronologically ordered")
+    if (
+        cancelled_outcome.captured_monotonic_ns
+        < authenticating_authentication.captured_monotonic_ns
+    ):
+        _refuse("cancelled outcome was observed before authenticating authentication")

@@ -72,7 +72,7 @@ class _Outcome:
     recorded_wall_ns: int
     expiry_wall_ns: int
     owner: _Owner | None
-    committed_child: None = None
+    committed_child: object | None = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +134,16 @@ class _Validator(Protocol):
         expected: _ExpectedNativeEvidence,
     ) -> None: ...
 
+    def verify_precommit_loss_evidence(
+        self,
+        prepared_outcome: _Outcome,
+        cancelled_outcome: _Outcome,
+        prepared_authentication: _Authentication,
+        authenticating_authentication: _Authentication,
+        settled_authentication: _Authentication,
+        expected: _ExpectedNativeEvidence,
+    ) -> None: ...
+
 
 def _is_validator(module: ModuleType) -> TypeGuard[_Validator]:
     return all(
@@ -142,6 +152,7 @@ def _is_validator(module: ModuleType) -> TypeGuard[_Validator]:
             "ExpectedNativeEvidence",
             "NativeEvidenceError",
             "verify_native_evidence",
+            "verify_precommit_loss_evidence",
         )
     )
 
@@ -202,6 +213,30 @@ def _outcome(*, code: int = 0, captured_monotonic_ns: int = 140) -> _Outcome:
     )
 
 
+def _prepared_outcome(*, code: int = 0, captured_monotonic_ns: int = 90) -> _Outcome:
+    raw_bytes, raw_sha256, captured = _observed(
+        b"prepared outcome observation is not native authority", captured_monotonic_ns
+    )
+    return replace(
+        _outcome(code=code, captured_monotonic_ns=captured),
+        raw_bytes=raw_bytes,
+        raw_sha256=raw_sha256,
+        state=_OutcomeState.PREPARED,
+    )
+
+
+def _cancelled_outcome(*, code: int = 0, captured_monotonic_ns: int = 130) -> _Outcome:
+    raw_bytes, raw_sha256, captured = _observed(
+        b"cancelled outcome observation is not native authority", captured_monotonic_ns
+    )
+    return replace(
+        _outcome(code=code, captured_monotonic_ns=captured),
+        raw_bytes=raw_bytes,
+        raw_sha256=raw_sha256,
+        state=_OutcomeState.CANCELLED,
+    )
+
+
 def _authentication(
     state: _AuthenticationState, captured_monotonic_ns: int
 ) -> _Authentication:
@@ -259,12 +294,271 @@ def _verify_valid(validator: _Validator, *, code: int = 0) -> None:
     )
 
 
+def _verify_precommit_loss(
+    validator: _Validator,
+    *,
+    prepared_outcome: _Outcome | None = None,
+    cancelled_outcome: _Outcome | None = None,
+    prepared_authentication: _Authentication | None = None,
+    authenticating_authentication: _Authentication | None = None,
+    settled_authentication: _Authentication | None = None,
+    expected_code: int = 0,
+) -> None:
+    validator.verify_precommit_loss_evidence(
+        _prepared_outcome() if prepared_outcome is None else prepared_outcome,
+        _cancelled_outcome() if cancelled_outcome is None else cancelled_outcome,
+        (
+            _authentication(_AuthenticationState.PREPARED, 100)
+            if prepared_authentication is None
+            else prepared_authentication
+        ),
+        (
+            _authentication(_AuthenticationState.AUTHENTICATING, 110)
+            if authenticating_authentication is None
+            else authenticating_authentication
+        ),
+        (
+            _authentication(_AuthenticationState.SETTLED, 120)
+            if settled_authentication is None
+            else settled_authentication
+        ),
+        _expected(validator, code=expected_code),
+    )
+
+
 @pytest.mark.parametrize("code", [0, 2])
 def test_verify_native_evidence_accepts_terminal_zero_or_two(
     validator: _Validator, code: int
 ) -> None:
     """A correct terminal native observation supports either permitted exit code."""
     _verify_valid(validator, code=code)
+
+
+def test_verify_precommit_loss_evidence_accepts_exact_cancelled_lifecycle(
+    validator: _Validator,
+) -> None:
+    """A root-observed cancellation can prove NotStarted without execution evidence."""
+    _verify_precommit_loss(validator)
+
+
+@pytest.mark.parametrize(
+    ("record", "state"),
+    [
+        ("prepared", _OutcomeState.CANCELLED),
+        ("cancelled", _OutcomeState.UNKNOWN),
+        ("cancelled", _OutcomeState.COMMITTED),
+        ("cancelled", _OutcomeState.EXITED),
+    ],
+)
+def test_verify_precommit_loss_evidence_rejects_wrong_outcome_states(
+    validator: _Validator, record: str, state: _OutcomeState
+) -> None:
+    """The pre-commit path requires a PREPARED record followed by CANCELLED."""
+    prepared_outcome = (
+        replace(_prepared_outcome(), state=state) if record == "prepared" else None
+    )
+    cancelled_outcome = (
+        None if record == "prepared" else replace(_cancelled_outcome(), state=state)
+    )
+    with pytest.raises(validator.NativeEvidenceError):
+        _verify_precommit_loss(
+            validator,
+            prepared_outcome=prepared_outcome,
+            cancelled_outcome=cancelled_outcome,
+        )
+
+
+@pytest.mark.parametrize(
+    ("prepared_outcome", "cancelled_outcome", "expected_code"),
+    [
+        (_prepared_outcome(code=1), None, 0),
+        (None, _cancelled_outcome(code=1), 0),
+        (None, None, 2),
+    ],
+)
+def test_verify_precommit_loss_evidence_rejects_nonzero_codes(
+    validator: _Validator,
+    prepared_outcome: _Outcome | None,
+    cancelled_outcome: _Outcome | None,
+    expected_code: int,
+) -> None:
+    """Cancellation has code zero and does not reuse the normal exit-two contract."""
+    with pytest.raises(validator.NativeEvidenceError):
+        _verify_precommit_loss(
+            validator,
+            prepared_outcome=prepared_outcome,
+            cancelled_outcome=cancelled_outcome,
+            expected_code=expected_code,
+        )
+
+
+@pytest.mark.parametrize("record", ["prepared", "cancelled"])
+def test_verify_precommit_loss_evidence_rejects_a_committed_child(
+    validator: _Validator, record: str
+) -> None:
+    """Neither pre-commit OAPR may carry an execution child identity."""
+    prepared_outcome = (
+        replace(_prepared_outcome(), committed_child=object())
+        if record == "prepared"
+        else None
+    )
+    cancelled_outcome = (
+        None
+        if record == "prepared"
+        else replace(_cancelled_outcome(), committed_child=object())
+    )
+    with pytest.raises(validator.NativeEvidenceError):
+        _verify_precommit_loss(
+            validator,
+            prepared_outcome=prepared_outcome,
+            cancelled_outcome=cancelled_outcome,
+        )
+
+
+@pytest.mark.parametrize("record", ["prepared", "cancelled", "authenticating"])
+def test_verify_precommit_loss_evidence_rejects_tampered_raw_record_hash(
+    validator: _Validator, record: str
+) -> None:
+    """Every retained record must bind its exact consumed raw bytes to its SHA-256."""
+    prepared_outcome = (
+        replace(_prepared_outcome(), raw_sha256="0" * 64)
+        if record == "prepared"
+        else None
+    )
+    cancelled_outcome = (
+        replace(_cancelled_outcome(), raw_sha256="0" * 64)
+        if record == "cancelled"
+        else None
+    )
+    authenticating_authentication = (
+        replace(
+            _authentication(_AuthenticationState.AUTHENTICATING, 110),
+            raw_sha256="0" * 64,
+        )
+        if record == "authenticating"
+        else None
+    )
+    with pytest.raises(validator.NativeEvidenceError):
+        _verify_precommit_loss(
+            validator,
+            prepared_outcome=prepared_outcome,
+            cancelled_outcome=cancelled_outcome,
+            authenticating_authentication=authenticating_authentication,
+        )
+
+
+@pytest.mark.parametrize(
+    ("record", "field", "value"),
+    [
+        ("prepared", "route_id", bytes(range(81, 97))),
+        ("cancelled", "requester_key", b"different-pinned-key"),
+        ("prepared", "original_caller_start_identity", 123_457),
+    ],
+)
+def test_verify_precommit_loss_evidence_rejects_tampered_owner_binding(
+    validator: _Validator, record: str, field: str, value: bytes | int
+) -> None:
+    """Both OAPR snapshots must retain the root-pinned request owner."""
+    prepared = _prepared_outcome()
+    cancelled = _cancelled_outcome()
+    assert prepared.owner is not None
+    assert cancelled.owner is not None
+    prepared_outcome = (
+        replace(prepared, owner=replace(prepared.owner, **{field: value}))
+        if record == "prepared"
+        else None
+    )
+    cancelled_outcome = (
+        None
+        if record == "prepared"
+        else replace(cancelled, owner=replace(cancelled.owner, **{field: value}))
+    )
+    with pytest.raises(validator.NativeEvidenceError):
+        _verify_precommit_loss(
+            validator,
+            prepared_outcome=prepared_outcome,
+            cancelled_outcome=cancelled_outcome,
+        )
+
+
+@pytest.mark.parametrize(
+    ("record", "field", "value"),
+    [
+        ("prepared", "boot_id", bytes(range(97, 129))),
+        ("authenticating", "policy_generation", 6),
+        ("settled", "profile_epoch", 6),
+    ],
+)
+def test_verify_precommit_loss_evidence_rejects_tampered_authentication_binding(
+    validator: _Validator, record: str, field: str, value: bytes | int
+) -> None:
+    """Each retained authentication state repeats the root's boot and policy facts."""
+    prepared_authentication = (
+        replace(_authentication(_AuthenticationState.PREPARED, 100), **{field: value})
+        if record == "prepared"
+        else None
+    )
+    authenticating_authentication = (
+        replace(
+            _authentication(_AuthenticationState.AUTHENTICATING, 110), **{field: value}
+        )
+        if record == "authenticating"
+        else None
+    )
+    settled_authentication = (
+        replace(_authentication(_AuthenticationState.SETTLED, 120), **{field: value})
+        if record == "settled"
+        else None
+    )
+    with pytest.raises(validator.NativeEvidenceError):
+        _verify_precommit_loss(
+            validator,
+            prepared_authentication=prepared_authentication,
+            authenticating_authentication=authenticating_authentication,
+            settled_authentication=settled_authentication,
+        )
+
+
+@pytest.mark.parametrize(
+    (
+        "prepared_capture",
+        "cancelled_capture",
+        "prepared_auth_capture",
+        "authenticating_capture",
+        "settled_capture",
+    ),
+    [
+        (101, 130, 100, 110, 120),
+        (90, 109, 100, 110, 120),
+        (90, 130, 100, 120, 110),
+    ],
+)
+def test_verify_precommit_loss_evidence_rejects_impossible_capture_order(
+    validator: _Validator,
+    prepared_capture: int,
+    cancelled_capture: int,
+    prepared_auth_capture: int,
+    authenticating_capture: int,
+    settled_capture: int,
+) -> None:
+    """The retained observations must follow the one-request pre-commit timeline."""
+    with pytest.raises(validator.NativeEvidenceError):
+        _verify_precommit_loss(
+            validator,
+            prepared_outcome=_prepared_outcome(captured_monotonic_ns=prepared_capture),
+            cancelled_outcome=_cancelled_outcome(
+                captured_monotonic_ns=cancelled_capture
+            ),
+            prepared_authentication=_authentication(
+                _AuthenticationState.PREPARED, prepared_auth_capture
+            ),
+            authenticating_authentication=_authentication(
+                _AuthenticationState.AUTHENTICATING, authenticating_capture
+            ),
+            settled_authentication=_authentication(
+                _AuthenticationState.SETTLED, settled_capture
+            ),
+        )
 
 
 @pytest.mark.parametrize(
