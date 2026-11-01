@@ -1,0 +1,707 @@
+"""Unit contracts for the root-owned direct queued guest coordinator.
+
+These tests exercise only argument and construction boundaries.  They never
+start a Broker, guest, hardware provider, SSH connection, or root service.
+"""
+
+from __future__ import annotations
+
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import struct
+import subprocess
+from dataclasses import dataclass, field, replace
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+from privilege_enrollment import (
+    KeyEnrollment,
+    MachineEnrollment,
+    PrivilegeEnrollment,
+    RouteEnrollment,
+)
+from privilege_protocol import PublicKey
+from privilege_target_exchange import (
+    SignedTargetExecutionResult,
+    TargetExchangeOperation,
+    TargetExecutionOutcome,
+    TargetExecutionResult,
+    TargetOutcomeKind,
+    encode_target_execution_result_record,
+)
+
+_REPOSITORY = Path(__file__).resolve().parents[1]
+_COORDINATOR_PATH = _REPOSITORY / "privilege/lab/direct-queued-coordinator.py"
+
+
+def _frontend_status() -> bytes:
+    """Return a structurally valid status file for safe-reader boundary tests only."""
+    return (
+        b"leaf_peer_pid=41\n"
+        b"frontend_listener_socket_inode=42\n"
+        b"request_id=0102030405060708090a0b0c0d0e0f10\n"
+        b"terminal_code=0\n"
+        b"terminal_status=3\n"
+        b"native_terminal_status=3\n"
+        b"stdout_pipe_inode=43\n"
+        b"stderr_pipe_inode=44\n"
+        b"stdout_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
+        b"stderr_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
+        b"stdout_base64=\n"
+        b"stderr_base64=\n"
+        b"stdout_eof=1\n"
+        b"stderr_eof=1\n"
+        b"target_record_base64=eHh4eHh4eHh4eHg=\n"
+        b"target_signature_base64=c2ln\n"
+        b"target_signer_base64=cGlu\n"
+    )
+
+
+def _write_frontend_status(path: Path, contents: bytes) -> None:
+    """Create one UID-1000 root-readable status file with the production mode."""
+    path.write_bytes(contents)
+    path.chmod(0o600)
+
+
+def _security_key(seed: int) -> tuple[str, str]:
+    kind = b"sk-ssh-ed25519@openssh.com"
+    blob = b"".join(
+        (
+            struct.pack(">I", len(kind)),
+            kind,
+            struct.pack(">I", 32),
+            bytes((seed,)) * 32,
+            struct.pack(">I", 4),
+            b"ssh:",
+        )
+    )
+    public_key = f"{kind.decode('ascii')} {base64.b64encode(blob).decode('ascii')}"
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode(
+        "ascii"
+    ).rstrip("=")
+    return public_key, fingerprint
+
+
+@dataclass(slots=True)
+class _ApprovalOperation:
+    """A narrow approval boundary used to prove target commit ordering."""
+
+    events: list[str]
+    approval: object
+    after_failure: Exception | None = None
+    after_target: Exception | None = None
+
+    def approve(self) -> object:
+        self.events.append("approve")
+        return self.approval
+
+    def check(self) -> None:
+        self.events.append("freshness-check")
+
+    def close_after_failure(self) -> Exception | None:
+        self.events.append("close-after-failure")
+        return self.after_failure
+
+    def finish_after_target(self) -> Exception | None:
+        self.events.append("finish-after-target")
+        return self.after_target
+
+
+@dataclass(slots=True)
+class _Target:
+    """The target boundary records whether freshness remained live through commit."""
+
+    events: list[str]
+    result: object
+    approvals: list[object] = field(default_factory=list)
+
+    def approve(self, approval: object) -> object:
+        self.events.append("target-approve")
+        self.approvals.append(approval)
+        return self.result
+
+
+@dataclass(slots=True)
+class _DirectProofBoundary:
+    """The existing leaf module remains the sole preparation-to-seat seam."""
+
+    events: list[str]
+    operation: _ApprovalOperation
+
+    def open_verified_seat_approval(
+        self,
+        *,
+        controller: object,
+        session: object,
+        target: object,
+        after_prepare: object,
+    ) -> _ApprovalOperation:
+        del controller, session, target, after_prepare
+        self.events.append("prepare-then-open-seat")
+        return self.operation
+
+
+def _load_coordinator() -> ModuleType:
+    if not _COORDINATOR_PATH.is_file():
+        pytest.fail("direct queued guest coordinator has not been implemented")
+    module = ModuleType("direct_queued_coordinator")
+    SourceFileLoader(module.__name__, str(_COORDINATOR_PATH)).exec_module(module)
+    return module
+
+
+def test_coordinator_rejects_a_non_root_caller_before_opening_proof_assets(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A host invocation must fail before it reads or mutates any supplied path."""
+    coordinator = _load_coordinator()
+    assets = tmp_path / "missing-assets"
+    report = tmp_path / "report.json"
+    monkeypatch.setattr(coordinator.os, "geteuid", lambda: 1_000)
+
+    assert (
+        coordinator.main(
+            (
+                "coordinator",
+                "--case",
+                "true",
+                "--assets",
+                str(assets),
+                "--report",
+                str(report),
+            )
+        )
+        == 69
+    )
+    assert not report.exists()
+
+
+def test_production_clients_use_the_fixed_local_channel_and_native_verifier() -> None:
+    """The positive composition may construct only production direct clients."""
+    coordinator = _load_coordinator()
+    configuration = coordinator.PublicRouteConfiguration(
+        route_id=bytes(range(1, 17)),
+        requester_identity=b"main",
+        target_identity=b"main",
+        requester_broker_pin=PublicKey(b"requester-broker-pin"),
+        target_broker_pin=PublicKey(b"target-broker-pin"),
+        selected_key_fingerprint="SHA256:" + "A" * 43,
+    )
+
+    target, controller = coordinator.production_direct_clients(configuration)
+
+    assert type(target).__name__ == "TargetExchangeClient"
+    assert type(controller).__name__ == "DirectQueuedControllerClient"
+    assert type(target._channel.channel).__name__ == "LocalBrokerChannel"
+    assert type(target._verifier).__name__ == "NativeTargetExchangeSignatureVerifier"
+    assert type(controller._channel).__name__ == "_LocalPacketExchange"
+
+
+def test_frontend_public_configuration_round_trips_without_private_assets() -> None:
+    """The root-to-frontend file carries explicit public enrollment fields only."""
+    coordinator = _load_coordinator()
+    configuration = coordinator.PublicRouteConfiguration(
+        route_id=bytes(range(1, 17)),
+        requester_identity=b"main",
+        target_identity=b"main",
+        requester_broker_pin=PublicKey(b"requester-broker-pin"),
+        target_broker_pin=PublicKey(b"target-broker-pin"),
+        selected_key_fingerprint="SHA256:" + "B" * 43,
+    )
+
+    encoded = coordinator._public_configuration_document(configuration)
+
+    assert coordinator._decode_public_configuration(encoded) == configuration
+    assert b"seat_private_key" not in encoded
+    assert b"private" not in encoded
+
+
+def test_scope_stdio_uses_the_native_pipes_direction_contract() -> None:
+    """PIPES gets stdin read plus stdout/stderr write endpoints, never FIFO O_RDWR."""
+    coordinator = _load_coordinator()
+    stdio = coordinator._ScopeStdio.create()
+    try:
+        stdin_fd, stdout_fd, stderr_fd = stdio.scope_descriptors
+        assert os.O_ACCMODE & fcntl.fcntl(stdin_fd, fcntl.F_GETFL) == os.O_RDONLY
+        assert os.O_ACCMODE & fcntl.fcntl(stdout_fd, fcntl.F_GETFL) == os.O_WRONLY
+        assert os.O_ACCMODE & fcntl.fcntl(stderr_fd, fcntl.F_GETFL) == os.O_WRONLY
+        assert len({stdin_fd, stdout_fd, stderr_fd}) == 3
+    finally:
+        stdio.close()
+
+
+def test_root_phase_packet_binds_early_pipe_metadata_without_descriptors() -> None:
+    """Changing a PIRA pipe number, device, or inode rejects the root barrier packet."""
+    coordinator = _load_coordinator()
+    packet = coordinator._root_phase_packet(
+        phase="pira",
+        request_id=bytes(range(1, 17)),
+        route_id=bytes(range(17, 33)),
+        ticket_digest=bytes(range(32)),
+        leaf_pid=412,
+        leaf_client_socket_inode=99,
+        frontend_listener_socket_inode=100,
+        launcher_pid=413,
+        launcher_start_identity=414,
+        scope_id=bytes(range(33, 49)),
+        stdout_read_fd=41,
+        stdout_pipe_device=73,
+        stdout_pipe_inode=101,
+        stderr_read_fd=42,
+        stderr_pipe_device=73,
+        stderr_pipe_inode=102,
+    )
+
+    observed = coordinator._decode_root_phase_packet(packet)
+
+    assert observed.phase == "pira"
+    assert observed.leaf_pid == 412
+    assert observed.leaf_client_socket_inode == 99
+    assert observed.frontend_listener_socket_inode == 100
+    assert observed.scope_id == bytes(range(33, 49))
+    assert (
+        observed.stdout_read_fd,
+        observed.stdout_pipe_device,
+        observed.stdout_pipe_inode,
+    ) == (41, 73, 101)
+    assert (
+        observed.stderr_read_fd,
+        observed.stderr_pipe_device,
+        observed.stderr_pipe_inode,
+    ) == (42, 73, 102)
+    assert b"SCM_RIGHTS" not in packet
+
+
+def test_output_case_keeps_the_two_path_ls_contract_and_exit_two() -> None:
+    """Changing either output path or treating ls's deliberate failure as success breaks proof."""
+    coordinator = _load_coordinator()
+
+    stdout, stderr, code = coordinator._expected_leaf_output("output")
+
+    assert stdout == b"/root/omarchy-privilege-output-proof/present\n"
+    assert stderr == (
+        b"/usr/bin/ls: cannot access '/root/omarchy-privilege-output-proof/absent': "
+        b"No such file or directory\n"
+    )
+    assert code == 2
+
+
+def test_frontend_status_reader_refuses_a_symlink_or_oversized_file(
+    tmp_path: Path,
+) -> None:
+    """Root consumes only a small regular single-link status file through O_NOFOLLOW."""
+    coordinator = _load_coordinator()
+    target = tmp_path / "target"
+    _write_frontend_status(target, _frontend_status())
+    link = tmp_path / "status"
+    link.symlink_to(target)
+
+    with pytest.raises(coordinator.CoordinatorError, match="unavailable"):
+        coordinator._frontend_evidence_bytes(link)
+
+    oversized = tmp_path / "oversized"
+    _write_frontend_status(
+        oversized, b"x" * (coordinator._MAX_FRONTEND_EVIDENCE_BYTES + 1)
+    )
+    with pytest.raises(coordinator.CoordinatorError, match="unsafe"):
+        coordinator._frontend_evidence_bytes(oversized)
+
+
+def test_frontend_status_reader_rejects_a_mutation_after_its_fd_is_opened(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A path rewrite during the FD read cannot produce a root-accepted status."""
+    coordinator = _load_coordinator()
+    status = tmp_path / "status"
+    _write_frontend_status(status, _frontend_status())
+    original_read = coordinator.os.read
+    changed = False
+
+    def read(descriptor: int, size: int) -> bytes:
+        nonlocal changed
+        contents = original_read(descriptor, size)
+        if not changed:
+            changed = True
+            _write_frontend_status(status, _frontend_status() + b"changed=1\n")
+        return contents
+
+    monkeypatch.setattr(coordinator.os, "read", read)
+
+    with pytest.raises(coordinator.CoordinatorError, match="changed while root consumed"):
+        coordinator._frontend_evidence_bytes(status)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("leaf_peer_pid", 0),
+        ("leaf_peer_pid", 99),
+        ("frontend_listener_socket_inode", 0),
+        ("frontend_listener_socket_inode", 99),
+        ("stdout_pipe_inode", 0),
+        ("stdout_pipe_inode", 99),
+        ("stderr_pipe_inode", 0),
+        ("stderr_pipe_inode", 99),
+    ],
+)
+def test_root_rejects_final_frontend_leaf_or_pipe_identity_drift(
+    field: str, value: int
+) -> None:
+    """F cannot replace root-pinned original-leaf or two-stream identities in its status."""
+    coordinator = _load_coordinator()
+
+    @dataclass(frozen=True)
+    class _Leaf:
+        pid: int = 41
+
+    service = object.__new__(coordinator._RootSeatService)
+    service._pira = coordinator._RootPiraObservation(
+        phase="pira",
+        request_id=bytes(range(1, 17)),
+        route_id=bytes(range(17, 33)),
+        ticket_digest=bytes(range(32)),
+        leaf_pid=41,
+        leaf_client_socket_inode=42,
+        frontend_listener_socket_inode=43,
+        launcher_pid=44,
+        launcher_start_identity=45,
+        scope_id=bytes(range(33, 49)),
+        stdout_read_fd=46,
+        stdout_pipe_device=47,
+        stdout_pipe_inode=48,
+        stderr_read_fd=49,
+        stderr_pipe_device=47,
+        stderr_pipe_inode=50,
+    )
+    service._leaf_identity = _Leaf()
+    evidence = coordinator._FrontendEvidence(
+        leaf_peer_pid=41,
+        frontend_listener_socket_inode=43,
+        request_id=bytes(range(1, 17)),
+        terminal_code=0,
+        terminal_status=3,
+        native_terminal_status=3,
+        stdout_pipe_inode=48,
+        stderr_pipe_inode=50,
+        stdout=b"",
+        stderr=b"",
+        stdout_sha256=hashlib.sha256(b"").hexdigest(),
+        stderr_sha256=hashlib.sha256(b"").hexdigest(),
+        stdout_eof=True,
+        stderr_eof=True,
+        target_record=b"x" * 11,
+        target_signature=b"signature",
+        target_signer=b"target-pin",
+    )
+    evidence = replace(evidence, **{field: value})
+
+    with pytest.raises(coordinator.CoordinatorError, match="root-pinned leaf"):
+        service.verify_frontend_binding(evidence)
+
+
+def test_root_signer_passes_the_installed_0407_private_handle_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The helper loads a private key path, so a bare owner label must never reach it."""
+    coordinator = _load_coordinator()
+    observed: list[tuple[str, ...]] = []
+
+    def run(arguments: tuple[str, ...], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        observed.append(arguments)
+        return subprocess.CompletedProcess(arguments, 0, b"signature", b"")
+
+    monkeypatch.setattr(coordinator.subprocess, "run", run)
+
+    assert coordinator._approval_signature(record=b"PAP2") == b"signature"
+    assert observed[0][4] == "/etc/omarchy-privilege/handles/0407"
+
+
+def test_root_rechecks_the_signed_terminal_result_against_its_challenge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A terminal result with a changed nonce cannot be rescued by a valid signature."""
+    coordinator = _load_coordinator()
+    route_id = bytes(range(1, 17))
+    request_id = bytes(range(17, 33))
+    nonce = bytes(range(33, 65))
+    digest = bytes(range(65, 97))
+    state = TargetExecutionResult(
+        operation=TargetExchangeOperation.ACTIVE_RESULT,
+        outcome=TargetExecutionOutcome(
+            request_id=request_id,
+            route_id=route_id,
+            target_preflight_nonce=nonce,
+            challenge_digest=digest,
+            kind=TargetOutcomeKind.EXITED,
+            code=2,
+        ),
+    )
+    record = encode_target_execution_result_record(state)
+    evidence = coordinator._FrontendEvidence(
+        leaf_peer_pid=17,
+        frontend_listener_socket_inode=18,
+        request_id=request_id,
+        terminal_code=2,
+        terminal_status=3,
+        native_terminal_status=3,
+        stdout_pipe_inode=19,
+        stderr_pipe_inode=20,
+        stdout=b"present\n",
+        stderr=b"missing\n",
+        stdout_sha256=hashlib.sha256(b"present\n").hexdigest(),
+        stderr_sha256=hashlib.sha256(b"missing\n").hexdigest(),
+        stdout_eof=True,
+        stderr_eof=True,
+        target_record=record,
+        target_signature=b"signature",
+        target_signer=b"target-pin",
+    )
+    configuration = coordinator.PublicRouteConfiguration(
+        route_id=route_id,
+        requester_identity=b"main",
+        target_identity=b"main",
+        requester_broker_pin=PublicKey(b"requester-pin"),
+        target_broker_pin=PublicKey(b"target-pin"),
+        selected_key_fingerprint="SHA256:" + "D" * 43,
+    )
+
+    class _Verifier:
+        def verify_result(
+            self, _result: SignedTargetExecutionResult, **_kwargs: object
+        ) -> bool:
+            return True
+
+    monkeypatch.setattr(coordinator, "NativeTargetExchangeSignatureVerifier", _Verifier)
+    binding = coordinator._TargetChallengeBinding(
+        request_id=request_id,
+        route_id=route_id,
+        target_preflight_nonce=nonce,
+        challenge_digest=digest,
+    )
+
+    coordinator._verify_frontend_terminal_result(
+        evidence=evidence, configuration=configuration, challenge=binding
+    )
+    changed_nonce = coordinator._TargetChallengeBinding(
+        request_id=request_id,
+        route_id=route_id,
+        target_preflight_nonce=bytes(reversed(nonce)),
+        challenge_digest=digest,
+    )
+    with pytest.raises(coordinator.CoordinatorError, match="changed the root challenge"):
+        coordinator._verify_frontend_terminal_result(
+            evidence=evidence, configuration=configuration, challenge=changed_nonce
+        )
+
+
+def test_pinned_polkit_cleanup_resumes_by_pidfd_before_identity_check_or_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A capture failure cannot leave the pinned daemon stopped when validation also fails."""
+    coordinator = _load_coordinator()
+    events: list[str] = []
+
+    @dataclass(frozen=True)
+    class _Process:
+        pid: int = 41
+        pidfd: int = 71
+
+    class _Observer:
+        def require_process_unchanged(self, _process: _Process) -> None:
+            events.append("validate")
+            raise RuntimeError("identity drift")
+
+        def close_process_identity(self, _process: _Process) -> None:
+            events.append("close")
+
+    def resume(pidfd: int, signal_number: int) -> None:
+        assert (pidfd, signal_number) == (71, coordinator.signal.SIGCONT)
+        events.append("resume")
+
+    monkeypatch.setattr(coordinator.signal, "pidfd_send_signal", resume)
+    primary = RuntimeError("raw authentication read failed")
+
+    returned = coordinator._resume_pinned_polkit(_Observer(), _Process(), primary)
+
+    assert returned is primary
+    assert events == ["resume", "validate", "close"]
+    assert any("identity drift" in note for note in primary.__notes__)
+
+
+def test_root_public_runtime_creation_survives_a_restrictive_umask(
+    tmp_path: Path,
+) -> None:
+    """A root proof runtime owns directory creation once and restores its public traversal mode."""
+    coordinator = _load_coordinator()
+    configuration = coordinator.PublicRouteConfiguration(
+        route_id=bytes(range(1, 17)),
+        requester_identity=b"main",
+        target_identity=b"main",
+        requester_broker_pin=PublicKey(b"requester-broker-pin"),
+        target_broker_pin=PublicKey(b"target-broker-pin"),
+        selected_key_fingerprint="SHA256:" + "C" * 43,
+    )
+    runtime = tmp_path / "runtime"
+    old_umask = os.umask(0o077)
+    try:
+        path = coordinator._write_public_configuration(
+            directory=runtime, configuration=configuration
+        )
+    finally:
+        os.umask(old_umask)
+
+    assert path.is_file()
+    assert runtime.stat().st_mode & 0o777 == 0o711
+
+
+def test_capture_thread_start_failure_resumes_and_closes_the_pinned_polkit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A thread-start failure cannot strand the daemon stopped after pidfd STOP."""
+    coordinator = _load_coordinator()
+    events: list[str] = []
+
+    @dataclass(frozen=True)
+    class _Process:
+        pid: int = 41
+        pidfd: int = 71
+
+    class _Observer:
+        def require_process_unchanged(self, _process: _Process) -> None:
+            events.append("validate")
+
+        def close_process_identity(self, _process: _Process) -> None:
+            events.append("close")
+
+    class _Thread:
+        def start(self) -> None:
+            raise RuntimeError("thread start failed")
+
+    def resume(_pidfd: int, _signal: int) -> None:
+        events.append("resume")
+
+    monkeypatch.setattr(coordinator.signal, "pidfd_send_signal", resume)
+    with pytest.raises(RuntimeError, match="thread start failed"):
+        coordinator._start_capture_thread(_Thread(), _Observer(), _Process())
+    assert events == ["resume", "validate", "close"]
+
+
+def test_frozen_candidate_broker_hash_requires_the_native_broker_role(
+    tmp_path: Path,
+) -> None:
+    """A process-derived hash cannot replace the frozen candidate's native Broker pin."""
+    coordinator = _load_coordinator()
+    manifest = tmp_path / "manifest.json"
+    document: dict[str, object] = {
+        "version": 1,
+        "state": "inactive-unavailable",
+        "proof_provider": False,
+        "required_local_inputs": [],
+        "unavailable_roles": [],
+        "artifacts": {
+            "native_broker": {
+                "path": "native/privilege-broker",
+                "sha256": "a" * 64,
+                "payload": "root",
+                "owner": "root",
+                "mode": 0o700,
+            }
+        },
+    }
+    manifest.write_text(json.dumps(document, separators=(",", ":")), encoding="ascii")
+
+    assert coordinator._frozen_broker_sha256(manifest) == "a" * 64
+    document["artifacts"] = {}
+    manifest.write_text(json.dumps(document, separators=(",", ":")), encoding="ascii")
+    with pytest.raises(coordinator.CoordinatorError, match="native Broker"):
+        coordinator._frozen_broker_sha256(manifest)
+
+
+def test_public_route_configuration_selects_only_main_main_laptop_0407() -> None:
+    """The frontend receives public facts from the one frozen topology only."""
+    coordinator = _load_coordinator()
+    main = MachineEnrollment("main", "omarchy-main", PublicKey(b"main-broker-pin"))
+    laptop = MachineEnrollment(
+        "laptop", "omarchy-legion-laptop", PublicKey(b"laptop-broker-pin")
+    )
+    public_key, fingerprint = _security_key(7)
+    key = KeyEnrollment(fingerprint, "0407", public_key)
+    route = RouteEnrollment(
+        route_id=bytes(range(1, 17)),
+        requester="main",
+        target="main",
+        seat="laptop",
+        allowed_fingerprints=(key.fingerprint,),
+        address="127.0.0.1",
+        port=22,
+        host_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFIXTUREHOSTKEY main",
+        identity_files={key.fingerprint: Path("/home/ntw/.ssh/id_ed25519_sk_ntw_0407")},
+    )
+    enrollment = PrivilegeEnrollment(
+        machines={"main": main, "laptop": laptop},
+        keys={key.fingerprint: key},
+        routes={("main", "main", "laptop"): route},
+        local_machine="main",
+    )
+
+    configuration = coordinator.public_route_configuration(enrollment)
+
+    assert configuration.route_id == route.route_id
+    assert configuration.requester_broker_pin == main.broker_public_key
+    assert configuration.target_broker_pin == main.broker_public_key
+    assert configuration.selected_key_fingerprint == key.fingerprint
+
+
+def test_confirmed_target_result_precedes_freshness_pump_shutdown() -> None:
+    """The target gets one returned approval before the frontend stops freshness."""
+    coordinator = _load_coordinator()
+    events: list[str] = []
+    approval = object()
+    result = object()
+    operation = _ApprovalOperation(events, approval)
+    target = _Target(events, result)
+
+    returned = coordinator.commit_target_after_approval(
+        operation=operation, target=target
+    )
+
+    assert returned is result
+    assert target.approvals == [approval]
+    assert events == [
+        "approve",
+        "freshness-check",
+        "target-approve",
+        "finish-after-target",
+    ]
+
+
+def test_frontend_composes_existing_preparation_seam_before_target_commit() -> None:
+    """The coordinator uses the leaf module's one-shot preparation seam unchanged."""
+    coordinator = _load_coordinator()
+    events: list[str] = []
+    operation = _ApprovalOperation(events, object())
+    target = _Target(events, object())
+    boundary = _DirectProofBoundary(events, operation)
+
+    result = coordinator.run_prepared_frontend_approval(
+        proof_boundary=boundary,
+        controller=object(),
+        session=object(),
+        target=target,
+        after_prepare=object(),
+    )
+
+    assert result is target.result
+    assert events == [
+        "prepare-then-open-seat",
+        "approve",
+        "freshness-check",
+        "target-approve",
+        "finish-after-target",
+    ]

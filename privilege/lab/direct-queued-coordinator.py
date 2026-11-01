@@ -1,0 +1,3100 @@
+#!/usr/bin/python3 -I
+"""Root-only orchestration entry for the isolated direct queued guest proof.
+
+The coordinator is not a Broker, outcome owner, or proxy for target output.
+It only composes installed client boundaries and records observed evidence.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import grp
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Literal,
+    Protocol,
+    TypeGuard,
+    final,
+    runtime_checkable,
+)
+
+from privilege_direct_queued_controller import (
+    DirectQueuedControllerClient,
+    DirectQueuedControllerRoute,
+)
+from privilege_local_channel import LocalBrokerChannel
+from privilege_target_client import TargetExchangeClient, TargetExchangeRoute
+from privilege_target_verifier import NativeTargetExchangeSignatureVerifier
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+    from types import ModuleType
+
+    from privilege_direct_queued_controller import PreparedDirectQueuedCommand
+    from privilege_enrollment import PrivilegeEnrollment
+    from privilege_protocol import PublicKey
+    from privilege_seat_v2 import ApprovalV2
+    from privilege_seat_wire import SignedSeatBootProof, SignedSeatObservation
+    from privilege_target_client import TargetApproval
+    from privilege_target_exchange import SignedTargetExecutionResult
+
+type ProofCase = Literal[
+    "true",
+    "output",
+    "frontend-precommit-loss",
+    "owner-precommit-loss",
+    "frontend-postcommit-loss",
+]
+
+_GUEST_MARKER: Final = Path("/etc/omarchy-privilege-lab-guest")
+_GUEST_PRODUCT: Final = Path("/sys/class/dmi/id/product_name")
+_GUEST_SERIAL: Final = Path("/sys/class/dmi/id/product_serial")
+_GUEST_PREPARED: Final = Path("/var/lib/omarchy-privilege-lab-prepared")
+_FROZEN_CANDIDATE_MANIFEST: Final = Path(
+    "/run/omarchy-privilege-lab-direct-seed/candidate/manifest.json"
+)
+_INSTALLED_BROKER: Final = Path("/usr/libexec/omarchy-privilege/privilege-broker")
+_RUNTIME: Final = Path("/run/omarchy-privilege-lab-direct")
+_PROOF_SIGNER: Final = Path(
+    "/usr/local/libexec/omarchy-privilege-lab-direct/crypto/proof-signer"
+)
+_PROOF_PROVIDER: Final = Path(
+    "/usr/local/libexec/omarchy-privilege-lab-direct/crypto/"
+    "regress/misc/sk-dummy/sk-dummy.so"
+)
+_SK_HELPER: Final = Path(
+    "/usr/local/libexec/omarchy-privilege-lab-direct/crypto/ssh-sk-helper"
+)
+_BROKER_SIGNER: Final = Path("/usr/libexec/omarchy-privilege/privilege-broker-sign")
+_INVOCATION_INSPECTOR: Final = Path(
+    "/usr/libexec/omarchy-privilege/privilege-invocation-inspect"
+)
+_SEAT_SOCKET_NAME: Final = "root-seat.sock"
+_PUBLIC_CONFIGURATION_NAME: Final = "frontend-public.json"
+_MAX_RPC_BYTES: Final = 65_536
+_MAX_FRONTEND_EVIDENCE_BYTES: Final = 65_536
+_FRONTEND_UID: Final = 1_000
+_FRONTEND_GID: Final = 1_000
+_HOST_REFUSAL = 69
+_ROOT_PHASE_MAGIC: Final = b"DQOB\x01"
+_ROOT_PHASE_PIRA: Final = b"pira"
+
+
+class CoordinatorError(RuntimeError):
+    """The isolated coordinator cannot establish a required verified boundary."""
+
+
+@dataclass(frozen=True, slots=True)
+class _RootPiraObservation:
+    """A descriptor-free PIRA barrier report from the pinned UID-1000 frontend."""
+
+    phase: Literal["pira"]
+    request_id: bytes
+    route_id: bytes
+    ticket_digest: bytes
+    leaf_pid: int
+    leaf_client_socket_inode: int
+    frontend_listener_socket_inode: int
+    launcher_pid: int
+    launcher_start_identity: int
+    scope_id: bytes
+    stdout_read_fd: int
+    stdout_pipe_device: int
+    stdout_pipe_inode: int
+    stderr_read_fd: int
+    stderr_pipe_device: int
+    stderr_pipe_inode: int
+
+
+@dataclass(frozen=True, slots=True)
+class _TargetChallengeBinding:
+    """The root-verified target challenge facts a terminal PTXR must retain."""
+
+    request_id: bytes
+    route_id: bytes
+    target_preflight_nonce: bytes
+    challenge_digest: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _FrontendEvidence:
+    """Bounded evidence F retained after the original leaf drained both streams."""
+
+    leaf_peer_pid: int
+    frontend_listener_socket_inode: int
+    request_id: bytes
+    terminal_code: int
+    terminal_status: int
+    native_terminal_status: int
+    stdout_pipe_inode: int
+    stderr_pipe_inode: int
+    stdout: bytes
+    stderr: bytes
+    stdout_sha256: str
+    stderr_sha256: str
+    stdout_eof: bool
+    stderr_eof: bool
+    target_record: bytes
+    target_signature: bytes
+    target_signer: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _BrokerExpectation:
+    """The systemd-selected Broker identity handed to the read-only observer."""
+
+    pid: int
+    start_time: int
+    executable_sha256: str
+
+
+class _ObservedProcess(Protocol):
+    pid: int
+    pidfd: int
+    start_time: int
+    executable_sha256: str
+    real_uid: int
+    effective_uid: int
+
+
+class _ObservedBroker(Protocol):
+    identity: _ObservedProcess
+
+
+class _ThreadStarter(Protocol):
+    def start(self) -> None:
+        """Start the already constructed capture thread."""
+        ...
+
+
+class _RawNativeRecord(Protocol):
+    raw_bytes: bytes
+    raw_sha256: str
+    captured_monotonic_ns: int
+
+
+class _NativeState(Protocol):
+    name: str
+
+
+class _ObservedNativeOutcome(_RawNativeRecord, Protocol):
+    request_id: bytes
+    state: _NativeState
+    code: int
+    boot_id: bytes
+    owner: object | None
+
+
+class _ObservedNativeAuthentication(_RawNativeRecord, Protocol):
+    request_id: bytes
+    route_id: bytes
+    scope_id: bytes
+    caller_uid: int
+    caller_pid: int
+    caller_start_identity: int
+    caller_cgroup: int
+    broker_pid: int
+    broker_start_identity: int
+    boot_id: bytes
+    profile_epoch: int
+    policy_generation: int
+    state: _NativeState
+
+
+@runtime_checkable
+class _QueuedProofObserver(Protocol):
+    def observe_process_identity(self, pid: int) -> _ObservedProcess:
+        """Pin one process through the read-only procfs observer."""
+        ...
+
+    def close_process_identity(self, identity: _ObservedProcess) -> None:
+        """Release a caller-owned observer pidfd."""
+        ...
+
+    def observe_installed_broker(
+        self, expectation: _BrokerExpectation
+    ) -> _ObservedBroker:
+        """Observe the installed Broker, lock and listener without changing them."""
+        ...
+
+    def close_broker_owner_evidence(self, evidence: _ObservedBroker) -> None:
+        """Release the successful Broker observation pidfd."""
+        ...
+
+    def require_process_unchanged(self, identity: _ObservedProcess) -> None:
+        """Recheck an already pinned process identity."""
+        ...
+
+
+@runtime_checkable
+class _DirectQueuedObserver(Protocol):
+    def observe_outcome(self, request_id: bytes) -> _ObservedNativeOutcome:
+        """Read a descriptor-bound OAPR record only."""
+        ...
+
+    def observe_authentication(self, request_id: bytes) -> _ObservedNativeAuthentication:
+        """Read a descriptor-bound authentication record only."""
+        ...
+
+
+class _ExpectedNativeEvidenceFactory(Protocol):
+    """Construct the sibling verifier's expected-record value without importing it globally."""
+
+    def __call__(
+        self,
+        *,
+        request_id: bytes,
+        route_id: bytes,
+        scope_id: bytes,
+        caller_uid: int,
+        caller_pid: int,
+        caller_start_identity: int,
+        caller_cgroup: int,
+        broker_pid: int,
+        broker_start_identity: int,
+        requester_broker_pinned_key: bytes,
+        current_boot_uuid: bytes,
+        current_boot_sha256: bytes,
+        profile_epoch: int,
+        policy_generation: int,
+        expected_exit_code: int,
+    ) -> object:
+        """Return the pure verifier's opaque expected-evidence value."""
+        ...
+
+
+class _NativeEvidenceRuntime(Protocol):
+    """The narrow dynamic surface of the sibling pure native-evidence verifier."""
+
+    ExpectedNativeEvidence: _ExpectedNativeEvidenceFactory
+
+    def verify_native_evidence(
+        self,
+        outcome: object,
+        prepared_authentication: object,
+        authenticating_authentication: object,
+        settled_authentication: object,
+        expected: object,
+    ) -> None:
+        """Raise if the consumed native records cannot support this result."""
+        ...
+
+
+def _is_queued_proof_observer(module: ModuleType) -> TypeGuard[_QueuedProofObserver]:
+    return isinstance(module, _QueuedProofObserver)
+
+
+def _is_direct_queued_observer(module: ModuleType) -> TypeGuard[_DirectQueuedObserver]:
+    return isinstance(module, _DirectQueuedObserver)
+
+
+def _is_native_evidence_runtime(module: ModuleType) -> TypeGuard[_NativeEvidenceRuntime]:
+    """Check the two callable dynamic exports without accepting arbitrary module state."""
+    return callable(getattr(module, "ExpectedNativeEvidence", None)) and callable(
+        getattr(module, "verify_native_evidence", None)
+    )
+
+
+def _json_object(value: object) -> TypeGuard[dict[str, object]]:
+    """Narrow JSON data without letting dynamic JSON values escape this boundary."""
+    return isinstance(value, dict)
+
+
+@dataclass(frozen=True, slots=True)
+class _CoordinatorArguments:
+    case: ProofCase
+    assets: Path
+    report: Path
+
+
+@dataclass(frozen=True, slots=True)
+class _FrontendArguments:
+    case: ProofCase
+    config: Path
+    proof_runtime: Path
+    runtime_lib: Path
+    seat_socket: Path
+    status: Path
+
+
+@dataclass(frozen=True, slots=True)
+class _LeafArguments:
+    case: ProofCase
+    notification: Path
+    nonce: str
+    proof_runtime: Path
+    route: str
+
+
+class _ApprovalOperation(Protocol):
+    """The approval operation lifetime that must surround target commit."""
+
+    def approve(self) -> TargetApproval:
+        """Return the exact target-bound approval record and signature."""
+        ...
+
+    def check(self) -> None:
+        """Raise when the target freshness chain is no longer continuous."""
+        ...
+
+    def close_after_failure(self) -> Exception | None:
+        """Stop freshness without replacing the preceding commit failure."""
+        ...
+
+    def finish_after_target(self) -> Exception | None:
+        """Stop freshness only after a verified target result exists."""
+        ...
+
+
+class _ApprovalTarget(Protocol):
+    """The one target operation that consumes a verified hardware approval."""
+
+    def approve(self, approval: TargetApproval) -> SignedTargetExecutionResult:
+        """Return the one signed target result without retrying the approval."""
+        ...
+
+
+class _FrozenAssets(Protocol):
+    """The root-only fields the coordinator needs from the validated bundle."""
+
+    proof_root: Path
+    route_id: str
+    target_broker_pin: str
+    seat_broker_pin: str
+    profile_boot_sha256: str
+    profile_generation: int
+    seat_private_key: bytes
+
+
+class _LeafNotification(Protocol):
+    """The frontend-facing listener contract owned by the existing leaf code."""
+
+    @property
+    def path(self) -> Path:
+        """Return the leaf notification path embedded before scope release."""
+        ...
+
+    def accept_original_leaf(self) -> _LeafPeer:
+        """Accept the original UID-1000 requester."""
+        ...
+
+    def receive_receipt(
+        self, *, expected_request_id: bytes, expected_route_id: bytes
+    ) -> bytes:
+        """Receive the PIRA digest."""
+        ...
+
+    def receive_receipt_unbound(self) -> _LeafReceipt:
+        """Receive the one original PIRA before PIPB begins."""
+        ...
+
+    def send_prepared(
+        self, *, request_id: bytes, route_id: bytes, challenge_digest: bytes
+    ) -> None:
+        """Send the PIPB binding."""
+        ...
+
+    def receive_turn_attached(
+        self, *, expected_request_id: bytes, expected_route_id: bytes
+    ) -> None:
+        """Receive the original leaf's TATQ acknowledgement."""
+        ...
+
+    def receive_output(
+        self,
+        *,
+        expected_request_id: bytes,
+        expected_route_id: bytes,
+        expected_ticket_digest: bytes,
+    ) -> _LeafOutput:
+        """Receive its bounded structured terminal evidence."""
+        ...
+
+    def close(self) -> None:
+        """Close this listener only."""
+        ...
+
+
+class _LeafPeer(Protocol):
+    """Kernel identity metadata the frontend may report but cannot forge."""
+
+    pid: int
+    accepted_socket_inode: int
+    client_socket_inode: int
+
+
+class _LeafReceipt(Protocol):
+    """The descriptor-free PIRA binding reported by the original leaf."""
+
+    request_id: bytes
+    route_id: bytes
+    ticket_digest: bytes
+    stdout_read_fd: int
+    stdout_pipe_device: int
+    stdout_pipe_inode: int
+    stderr_read_fd: int
+    stderr_pipe_device: int
+    stderr_pipe_inode: int
+
+
+class _ScopePrepared(Protocol):
+    @property
+    def launcher_pid(self) -> int:
+        """Return the pinned native launcher PID."""
+        ...
+
+    @property
+    def launcher_start_identity(self) -> int:
+        """Return the pinned native launcher start identity."""
+        ...
+
+    @property
+    def scope_id(self) -> bytes:
+        """Return the native scope identifier."""
+        ...
+
+
+class _ScopeWithPrepared(Protocol):
+    @property
+    def prepared(self) -> _ScopePrepared:
+        """Return the bound native scope preparation."""
+        ...
+
+
+class _LeafOutput(Protocol):
+    """Structured byte evidence sent after the leaf itself drained output."""
+
+    stdout: bytes
+    stderr: bytes
+    stdout_sha256: bytes
+    stderr_sha256: bytes
+    stdout_pipe_inode: int
+    stderr_pipe_inode: int
+    stdout_eof: bool
+    stderr_eof: bool
+    terminal_status: int
+    terminal_code: int | None
+
+
+class _LeafNotificationFactory(Protocol):
+    """The existing listener factory."""
+
+    def create(self, *, directory: Path, nonce: bytes) -> _LeafNotification:
+        """Create one listener beneath a UID-1000 directory."""
+        ...
+
+
+@runtime_checkable
+class _DirectProofBoundary(Protocol):
+    """The existing driver module's sole verified preparation-to-seat entry point."""
+
+    def open_verified_seat_approval(
+        self,
+        *,
+        controller: DirectQueuedControllerClient,
+        session: object,
+        target: TargetExchangeClient,
+        after_prepare: Callable[[PreparedDirectQueuedCommand], None] | None,
+    ) -> _ApprovalOperation:
+        """Consume one prepared command before the seat session can open."""
+        ...
+
+
+@runtime_checkable
+class _DirectProofRuntime(_DirectProofBoundary, Protocol):
+    """The reviewed dynamic module surface used by this coordinator only."""
+
+    LeafNotificationListener: _LeafNotificationFactory
+
+    def validate_frozen_proof_assets(
+        self,
+        *,
+        proof_root: Path,
+        plan_sha256: str,
+        expected_public_enrollment_sha256: str,
+        expected_route_id: str,
+        expected_target_broker_pin: str,
+        expected_seat_broker_pin: str,
+        expected_profile_source_sha256: str,
+        expected_profile_review_sha256: str,
+        expected_profile_boot_sha256: str,
+        expected_profile_generation: int,
+        expected_owner_handles_sha256: Mapping[str, str],
+        expected_uid: int,
+        expected_gid: int,
+    ) -> _FrozenAssets:
+        """Validate root-only frozen assets before F can start."""
+        ...
+
+    def run_original_leaf(
+        self,
+        *,
+        notification_path: Path,
+        nonce: bytes,
+        route_id: bytes,
+        invocation: object,
+    ) -> None:
+        """Run the already implemented original requester leaf."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class _LocalTargetExchangeChannel:
+    """Adapt the production local broker's parameter label to the PTX protocol."""
+
+    channel: LocalBrokerChannel
+
+    def exchange(self, request: bytes) -> bytes:
+        """Exchange one canonical target packet through the fixed local Broker socket."""
+        return self.channel.exchange(request)
+
+
+class TargetCommitCleanupError(RuntimeError):
+    """A signed target result exists, but its required freshness cleanup failed."""
+
+    result: SignedTargetExecutionResult
+
+    def __init__(
+        self, *, result: SignedTargetExecutionResult, cleanup: Exception
+    ) -> None:
+        super().__init__("target committed but the seat freshness pump did not stop")
+        self.result = result
+
+
+@dataclass(frozen=True, slots=True)
+class PublicRouteConfiguration:
+    """The only enrollment facts that cross from root to UID-1000 frontend."""
+
+    route_id: bytes
+    requester_identity: bytes
+    target_identity: bytes
+    requester_broker_pin: PublicKey
+    target_broker_pin: PublicKey
+    selected_key_fingerprint: str
+
+    def __post_init__(self) -> None:
+        if (
+            len(self.route_id) != 16
+            or not any(self.route_id)
+            or self.requester_identity != b"main"
+            or self.target_identity != b"main"
+            or not self.requester_broker_pin.value
+            or not self.target_broker_pin.value
+            or not self.selected_key_fingerprint.startswith("SHA256:")
+        ):
+            raise ValueError("direct queued public route configuration is invalid")
+
+
+def production_direct_clients(
+    configuration: PublicRouteConfiguration,
+) -> tuple[TargetExchangeClient, DirectQueuedControllerClient]:
+    """Construct the fixed production exchange and one-shot controller clients."""
+    target = TargetExchangeClient(
+        route=TargetExchangeRoute(
+            route_id=configuration.route_id,
+            target_identity=configuration.target_identity,
+            requester_identity=configuration.requester_identity,
+            target_broker_pin=configuration.target_broker_pin,
+        ),
+        channel=_LocalTargetExchangeChannel(LocalBrokerChannel()),
+        verifier=NativeTargetExchangeSignatureVerifier(),
+    )
+    controller = DirectQueuedControllerClient(
+        route=DirectQueuedControllerRoute(
+            route_id=configuration.route_id,
+            requester_broker_pin=configuration.requester_broker_pin,
+            target_broker_pin=configuration.target_broker_pin,
+            target=target,
+        )
+    )
+    return target, controller
+
+
+def public_route_configuration(
+    enrollment: PrivilegeEnrollment,
+) -> PublicRouteConfiguration:
+    """Select the one guest-proof topology without exposing any private asset."""
+    selected = enrollment.select_by_key_label(
+        requester="main",
+        target="main",
+        seat="laptop",
+        key_label="0407",
+    )
+    if (
+        selected.requester.machine_id != "main"
+        or selected.target.machine_id != "main"
+        or selected.seat.machine_id != "laptop"
+        or selected.key.label != "0407"
+    ):
+        raise ValueError("direct queued selected route changed topology")
+    return PublicRouteConfiguration(
+        route_id=selected.route_id,
+        requester_identity=selected.requester.machine_id.encode("ascii"),
+        target_identity=selected.target.machine_id.encode("ascii"),
+        requester_broker_pin=selected.requester.broker_public_key,
+        target_broker_pin=selected.target.broker_public_key,
+        selected_key_fingerprint=selected.key.fingerprint,
+    )
+
+
+def _require_isolated_guest() -> None:
+    """Refuse before any proof mutation unless this is the disposable guest."""
+    try:
+        marker = _GUEST_MARKER.read_text(encoding="ascii").strip()
+        product = _GUEST_PRODUCT.read_text(encoding="ascii").strip()
+        serial = _GUEST_SERIAL.read_text(encoding="ascii").strip()
+    except OSError as error:
+        raise CoordinatorError("isolated guest identity is unavailable") from error
+    if (
+        os.geteuid() != 0
+        or marker != "omarchy-privilege-lab-v1"
+        or product != "PrivilegeLab"
+        or serial != "omarchy-privilege-lab-v1"
+        or not _GUEST_PREPARED.is_file()
+        or Path("/sys/bus/usb/devices/usb1").exists()
+    ):
+        raise CoordinatorError("coordinator refuses outside the isolated guest")
+    interfaces = tuple(
+        entry.name for entry in Path("/sys/class/net").iterdir() if entry.name != "lo"
+    )
+    if interfaces:
+        raise CoordinatorError("coordinator refuses a guest with a network interface")
+
+
+def _public_configuration_document(configuration: PublicRouteConfiguration) -> bytes:
+    """Encode only explicit public enrollment values for the UID-1000 frontend."""
+    values = (
+        (
+            "requester_broker_pin",
+            base64.b64encode(configuration.requester_broker_pin.value).decode("ascii"),
+        ),
+        ("requester_identity", configuration.requester_identity.decode("ascii")),
+        ("route_id", configuration.route_id.hex()),
+        ("selected_key_fingerprint", configuration.selected_key_fingerprint),
+        (
+            "target_broker_pin",
+            base64.b64encode(configuration.target_broker_pin.value).decode("ascii"),
+        ),
+        ("target_identity", configuration.target_identity.decode("ascii")),
+    )
+    return b"".join(f"{name}={value}\n".encode("ascii") for name, value in values)
+
+
+def _decode_public_configuration(contents: bytes) -> PublicRouteConfiguration:
+    """Decode the exact root-authored public frontend configuration."""
+    from privilege_protocol import PublicKey
+
+    try:
+        lines = contents.decode("ascii").splitlines()
+    except UnicodeDecodeError as error:
+        raise CoordinatorError("frontend public configuration is invalid") from error
+    expected = (
+        "requester_broker_pin",
+        "requester_identity",
+        "route_id",
+        "selected_key_fingerprint",
+        "target_broker_pin",
+        "target_identity",
+    )
+    if len(lines) != len(expected):
+        raise CoordinatorError("frontend public configuration has unexpected fields")
+    text_values: dict[str, str] = {}
+    for name, line in zip(expected, lines, strict=True):
+        prefix = f"{name}="
+        if not line.startswith(prefix):
+            raise CoordinatorError(
+                "frontend public configuration has unexpected fields"
+            )
+        value = line.removeprefix(prefix)
+        if not value or "\x00" in value:
+            raise CoordinatorError("frontend public configuration has invalid values")
+        text_values[name] = value
+    try:
+        route_id = bytes.fromhex(text_values["route_id"])
+        requester_pin = PublicKey(
+            base64.b64decode(text_values["requester_broker_pin"], validate=True)
+        )
+        target_pin = PublicKey(
+            base64.b64decode(text_values["target_broker_pin"], validate=True)
+        )
+        requester = text_values["requester_identity"].encode("ascii")
+        target = text_values["target_identity"].encode("ascii")
+    except (UnicodeEncodeError, ValueError) as error:
+        raise CoordinatorError("frontend public configuration is malformed") from error
+    return PublicRouteConfiguration(
+        route_id=route_id,
+        requester_identity=requester,
+        target_identity=target,
+        requester_broker_pin=requester_pin,
+        target_broker_pin=target_pin,
+        selected_key_fingerprint=text_values["selected_key_fingerprint"],
+    )
+
+
+def _write_public_configuration(
+    *, directory: Path, configuration: PublicRouteConfiguration
+) -> Path:
+    """Create the root-owned, UID-1000-readable configuration without key bytes."""
+    directory.mkdir(mode=0o711)
+    directory.chmod(0o711)
+    path = directory / _PUBLIC_CONFIGURATION_NAME
+    descriptor = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+        0o644,
+    )
+    try:
+        contents = _public_configuration_document(configuration)
+        if os.write(descriptor, contents) != len(contents):
+            raise CoordinatorError("frontend public configuration write was partial")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return path
+
+
+def commit_target_after_approval(
+    *, operation: _ApprovalOperation, target: _ApprovalTarget
+) -> SignedTargetExecutionResult:
+    """Keep target freshness active through one non-retryable target approval."""
+    approval = operation.approve()
+    operation.check()
+    try:
+        result = target.approve(approval)
+    except BaseException as error:
+        cleanup = operation.close_after_failure()
+        if cleanup is not None:
+            error.add_note(f"seat freshness cleanup also failed: {cleanup}")
+        raise
+    cleanup = operation.finish_after_target()
+    if cleanup is not None:
+        raise TargetCommitCleanupError(result=result, cleanup=cleanup) from cleanup
+    return result
+
+
+def run_prepared_frontend_approval(
+    *,
+    proof_boundary: _DirectProofBoundary,
+    controller: DirectQueuedControllerClient,
+    session: object,
+    target: TargetExchangeClient,
+    after_prepare: Callable[[PreparedDirectQueuedCommand], None] | None,
+) -> SignedTargetExecutionResult:
+    """Compose the existing one-shot preparation seam with the target commit order."""
+    operation = proof_boundary.open_verified_seat_approval(
+        controller=controller,
+        session=session,
+        target=target,
+        after_prepare=after_prepare,
+    )
+    return commit_target_after_approval(operation=operation, target=target)
+
+
+def _packet_receive(endpoint: socket.socket) -> bytes:
+    """Receive one descriptor-free bounded private RPC packet."""
+    packet, ancillary, flags, _address = endpoint.recvmsg(_MAX_RPC_BYTES, 0)
+    if not packet or ancillary or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+        raise CoordinatorError("private seat RPC packet is unsafe")
+    return packet
+
+
+def _packet_send(endpoint: socket.socket, packet: bytes) -> None:
+    """Send one complete descriptor-free bounded private RPC packet."""
+    if (
+        not packet
+        or len(packet) > _MAX_RPC_BYTES
+        or endpoint.send(packet) != len(packet)
+    ):
+        raise CoordinatorError("private seat RPC packet was not sent")
+
+
+def _rpc_fields(packet: bytes, *, magic: bytes, count: int) -> tuple[bytes, ...]:
+    """Decode an exact bounded private field packet with no ambient authority."""
+    if not packet.startswith(magic):
+        raise CoordinatorError("private seat RPC operation is invalid")
+    offset = len(magic)
+    fields: list[bytes] = []
+    for _ in range(count):
+        if offset + 4 > len(packet):
+            raise CoordinatorError("private seat RPC is truncated")
+        size = int.from_bytes(packet[offset : offset + 4], "big")
+        offset += 4
+        if not 0 < size <= _MAX_RPC_BYTES or offset + size > len(packet):
+            raise CoordinatorError("private seat RPC field is invalid")
+        fields.append(packet[offset : offset + size])
+        offset += size
+    if offset != len(packet):
+        raise CoordinatorError("private seat RPC has trailing data")
+    return tuple(fields)
+
+
+def _rpc_packet(magic: bytes, fields: tuple[bytes, ...]) -> bytes:
+    """Encode a private field packet and keep every field below the wire bound."""
+    if not magic or any(not field or len(field) > _MAX_RPC_BYTES for field in fields):
+        raise CoordinatorError("private seat RPC fields are invalid")
+    packet = magic + b"".join(len(field).to_bytes(4, "big") + field for field in fields)
+    if len(packet) > _MAX_RPC_BYTES:
+        raise CoordinatorError("private seat RPC exceeds its bound")
+    return packet
+
+
+def _root_phase_integer(value: object, *, size: int, label: str) -> bytes:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 < value < 1 << (8 * size)
+    ):
+        raise CoordinatorError(f"root phase {label} is invalid")
+    return value.to_bytes(size, "big")
+
+
+def _root_phase_identifier(value: object, *, size: int, label: str) -> bytes:
+    if not isinstance(value, bytes) or len(value) != size or not any(value):
+        raise CoordinatorError(f"root phase {label} is invalid")
+    return value
+
+
+def _root_phase_packet(
+    *,
+    phase: Literal["pira"],
+    request_id: bytes,
+    route_id: bytes,
+    ticket_digest: bytes,
+    leaf_pid: int,
+    leaf_client_socket_inode: int,
+    frontend_listener_socket_inode: int,
+    launcher_pid: int,
+    launcher_start_identity: int,
+    scope_id: bytes,
+    stdout_read_fd: int,
+    stdout_pipe_device: int,
+    stdout_pipe_inode: int,
+    stderr_read_fd: int,
+    stderr_pipe_device: int,
+    stderr_pipe_inode: int,
+) -> bytes:
+    """Encode the one descriptor-free PIRA observation barrier request."""
+    if phase != "pira":
+        raise CoordinatorError("root phase is invalid")
+    return _rpc_packet(
+        _ROOT_PHASE_MAGIC,
+        (
+            _ROOT_PHASE_PIRA,
+            _root_phase_identifier(request_id, size=16, label="request ID"),
+            _root_phase_identifier(route_id, size=16, label="route ID"),
+            _root_phase_identifier(ticket_digest, size=32, label="ticket digest"),
+            _root_phase_integer(leaf_pid, size=4, label="leaf PID"),
+            _root_phase_integer(
+                leaf_client_socket_inode, size=8, label="leaf client socket inode"
+            ),
+            _root_phase_integer(
+                frontend_listener_socket_inode,
+                size=8,
+                label="frontend listener socket inode",
+            ),
+            _root_phase_integer(launcher_pid, size=4, label="launcher PID"),
+            _root_phase_integer(
+                launcher_start_identity, size=8, label="launcher start"
+            ),
+            _root_phase_identifier(scope_id, size=16, label="scope ID"),
+            _root_phase_integer(stdout_read_fd, size=4, label="stdout reader FD"),
+            _root_phase_integer(stdout_pipe_device, size=8, label="stdout pipe device"),
+            _root_phase_integer(stdout_pipe_inode, size=8, label="stdout pipe inode"),
+            _root_phase_integer(stderr_read_fd, size=4, label="stderr reader FD"),
+            _root_phase_integer(stderr_pipe_device, size=8, label="stderr pipe device"),
+            _root_phase_integer(stderr_pipe_inode, size=8, label="stderr pipe inode"),
+        ),
+    )
+
+
+def _decode_root_phase_packet(packet: bytes) -> _RootPiraObservation:
+    """Decode an exact PIRA barrier report without accepting descriptor transport."""
+    fields = _rpc_fields(packet, magic=_ROOT_PHASE_MAGIC, count=16)
+    if fields[0] != _ROOT_PHASE_PIRA:
+        raise CoordinatorError("root phase is invalid")
+    request_id = _root_phase_identifier(fields[1], size=16, label="request ID")
+    route_id = _root_phase_identifier(fields[2], size=16, label="route ID")
+    ticket_digest = _root_phase_identifier(fields[3], size=32, label="ticket digest")
+    if (
+        len(fields[4]) != 4
+        or len(fields[5]) != 8
+        or len(fields[6]) != 8
+        or len(fields[7]) != 4
+        or len(fields[8]) != 8
+        or len(fields[9]) != 16
+        or len(fields[10]) != 4
+        or len(fields[11]) != 8
+        or len(fields[12]) != 8
+        or len(fields[13]) != 4
+        or len(fields[14]) != 8
+        or len(fields[15]) != 8
+    ):
+        raise CoordinatorError("root phase fields are invalid")
+    scope_id = _root_phase_identifier(fields[9], size=16, label="scope ID")
+    leaf_pid = int.from_bytes(fields[4], "big")
+    leaf_client_socket_inode = int.from_bytes(fields[5], "big")
+    frontend_listener_socket_inode = int.from_bytes(fields[6], "big")
+    launcher_pid = int.from_bytes(fields[7], "big")
+    launcher_start = int.from_bytes(fields[8], "big")
+    stdout_read = int.from_bytes(fields[10], "big")
+    stdout_device = int.from_bytes(fields[11], "big")
+    stdout_inode = int.from_bytes(fields[12], "big")
+    stderr_read = int.from_bytes(fields[13], "big")
+    stderr_device = int.from_bytes(fields[14], "big")
+    stderr_inode = int.from_bytes(fields[15], "big")
+    for value, label in (
+        (leaf_pid, "leaf PID"),
+        (leaf_client_socket_inode, "leaf client socket inode"),
+        (frontend_listener_socket_inode, "frontend listener socket inode"),
+        (launcher_pid, "launcher PID"),
+        (launcher_start, "launcher start"),
+        (stdout_read, "stdout reader FD"),
+        (stdout_device, "stdout pipe device"),
+        (stdout_inode, "stdout pipe inode"),
+        (stderr_read, "stderr reader FD"),
+        (stderr_device, "stderr pipe device"),
+        (stderr_inode, "stderr pipe inode"),
+    ):
+        _root_phase_integer(value, size=8, label=label)
+    if (stdout_device, stdout_inode) == (stderr_device, stderr_inode):
+        raise CoordinatorError("root phase pipe identities alias")
+    return _RootPiraObservation(
+        phase="pira",
+        request_id=request_id,
+        route_id=route_id,
+        ticket_digest=ticket_digest,
+        leaf_pid=leaf_pid,
+        leaf_client_socket_inode=leaf_client_socket_inode,
+        frontend_listener_socket_inode=frontend_listener_socket_inode,
+        launcher_pid=launcher_pid,
+        launcher_start_identity=launcher_start,
+        scope_id=scope_id,
+        stdout_read_fd=stdout_read,
+        stdout_pipe_device=stdout_device,
+        stdout_pipe_inode=stdout_inode,
+        stderr_read_fd=stderr_read,
+        stderr_pipe_device=stderr_device,
+        stderr_pipe_inode=stderr_inode,
+    )
+
+
+def _run_signer(
+    *,
+    executable: Path,
+    arguments: tuple[str, ...],
+    frame: bytes,
+    environment: dict[str, str],
+) -> bytes:
+    """Run one fixed helper once and reject every incomplete signing response."""
+    try:
+        completed = subprocess.run(
+            (os.fspath(executable), *arguments),
+            input=frame,
+            capture_output=True,
+            check=False,
+            env=environment,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CoordinatorError("seat signing helper is unavailable") from error
+    if completed.returncode != 0 or not completed.stdout or completed.stderr:
+        raise CoordinatorError("seat signing helper refused the canonical record")
+    return completed.stdout
+
+
+def _root_environment() -> dict[str, str]:
+    """Return the fixed environment required by the staged proof signer."""
+    return {
+        "DISPLAY": ":proof",
+        "PATH": "/usr/bin:/bin",
+        "SSH_SK_HELPER": os.fspath(_SK_HELPER),
+        "SSH_SK_PROVIDER": os.fspath(_PROOF_PROVIDER),
+    }
+
+
+def _broker_signature(*, assets: _FrozenAssets, purpose: str, record: bytes) -> bytes:
+    """Sign SBP or SOB with the installed broker signer and root-only frozen key."""
+    key_fd, key_name = tempfile.mkstemp(prefix="seat-key-", dir=assets.proof_root)
+    key_path = Path(key_name)
+    try:
+        os.fchmod(key_fd, 0o600)
+        if os.write(key_fd, assets.seat_private_key) != len(assets.seat_private_key):
+            raise CoordinatorError("frozen seat key write was partial")
+        os.fsync(key_fd)
+    finally:
+        os.close(key_fd)
+    try:
+        return _run_signer(
+            executable=_BROKER_SIGNER,
+            arguments=("--purpose", purpose, "--key", os.fspath(key_path)),
+            frame=record,
+            environment={"PATH": "/usr/bin:/bin"},
+        )
+    finally:
+        try:
+            key_path.unlink()
+        except OSError as error:
+            raise CoordinatorError("root frozen seat key cleanup failed") from error
+
+
+def _approval_signature(*, record: bytes) -> bytes:
+    """Sign a verified PAP2 record through the staged dummy-provider helper only."""
+    admission_read, admission_write = os.pipe2(os.O_CLOEXEC)
+    pin_read, pin_write = os.pipe2(os.O_CLOEXEC)
+    try:
+        if os.write(admission_write, b"A") != 1 or os.write(pin_write, b"1234") != 4:
+            raise CoordinatorError("proof signer input pipe write was partial")
+    finally:
+        os.close(admission_write)
+        os.close(pin_write)
+    try:
+        arguments = (
+            "--purpose",
+            "approval-v2",
+            "--handle",
+            "/etc/omarchy-privilege/handles/0407",
+            "--provider",
+            os.fspath(_PROOF_PROVIDER),
+            "--admission-fd",
+            str(admission_read),
+            "--pin-fd",
+            str(pin_read),
+        )
+        try:
+            completed = subprocess.run(
+                (os.fspath(_PROOF_SIGNER), *arguments),
+                input=record,
+                capture_output=True,
+                check=False,
+                env=_root_environment(),
+                pass_fds=(admission_read, pin_read),
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise CoordinatorError("staged approval signer is unavailable") from error
+        if completed.returncode != 0 or not completed.stdout or completed.stderr:
+            raise CoordinatorError("staged approval signer refused verified PAP2")
+        return completed.stdout
+    finally:
+        os.close(admission_read)
+        os.close(pin_read)
+
+
+@final
+class _RootSeatService:
+    """Root's narrow software-seat RPC; it neither reads output nor owns outcomes."""
+
+    def __init__(
+        self,
+        *,
+        assets: _FrozenAssets,
+        configuration: PublicRouteConfiguration,
+        runtime: Path,
+        broker_observer: _QueuedProofObserver,
+        broker_evidence: _ObservedBroker,
+        direct_observer: _DirectQueuedObserver,
+    ) -> None:
+        self._assets = assets
+        self._configuration = configuration
+        self._path = runtime / _SEAT_SOCKET_NAME
+        self._listener: socket.socket | None = None
+        self._frontend_pid: int | None = None
+        self._frontend_start: int | None = None
+        self._frontend_pidfd: int | None = None
+        self._broker_observer = broker_observer
+        self._broker_evidence = broker_evidence
+        self._direct_observer = direct_observer
+        self._pira: _RootPiraObservation | None = None
+        self._prepared_outcome: _RawNativeRecord | None = None
+        self._prepared_authentication: _RawNativeRecord | None = None
+        self._authenticating: _RawNativeRecord | None = None
+        self._authentication_error: BaseException | None = None
+        self._authentication_thread: threading.Thread | None = None
+        self._leaf_identity: _ObservedProcess | None = None
+        self._launcher_identity: _ObservedProcess | None = None
+        self._leaf_cgroup: int | None = None
+        self._launcher_cgroup: int | None = None
+        self._broker_writers: tuple[int, int] | None = None
+        self._target_challenge: _TargetChallengeBinding | None = None
+        self._connected: socket.socket | None = None
+        self._connection_lock = threading.Lock()
+        self._serve_error: BaseException | None = None
+
+    @property
+    def path(self) -> Path:
+        """Return the single frontend-connectable RPC socket path."""
+        return self._path
+
+    def start(self) -> None:
+        """Bind one UID-1000-connectable SeqPacket service before launching frontend."""
+        listener = socket.socket(
+            socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC
+        )
+        try:
+            listener.bind(os.fspath(self._path))
+            os.chown(self._path, _FRONTEND_UID, _FRONTEND_GID)
+            self._path.chmod(0o600)
+            listener.listen(1)
+        except BaseException:
+            listener.close()
+            raise
+        self._listener = listener
+
+    def pin_frontend(self, pid: int) -> None:
+        """Pin the exact root-spawned frontend before accepting its queued connect."""
+        if self._listener is None or self._frontend_pidfd is not None or pid <= 1:
+            raise CoordinatorError("root seat frontend pin is unavailable")
+        try:
+            stat_record = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+            start = int(stat_record[stat_record.rfind(")") + 2 :].split()[19])
+            pidfd = os.pidfd_open(pid)
+        except (OSError, ValueError, IndexError) as error:
+            raise CoordinatorError(
+                "root seat frontend identity is unavailable"
+            ) from error
+        self._frontend_pid = pid
+        self._frontend_start = start
+        self._frontend_pidfd = pidfd
+
+    def serve_once(self) -> None:
+        """Serve the one frontend connection until it closes, with no descriptor relay."""
+        listener = self._listener
+        if listener is None:
+            raise CoordinatorError("root seat service was not started")
+        connected: socket.socket | None = None
+        try:
+            connected, _address = listener.accept()
+            with self._connection_lock:
+                self._connected = connected
+            credentials = connected.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+            )
+            pid, uid, _gid = struct.unpack("3i", credentials)
+            if (
+                uid != _FRONTEND_UID
+                or pid != self._frontend_pid
+                or self._frontend_start is None
+                or self._frontend_start != self._process_start(pid)
+            ):
+                raise CoordinatorError(
+                    "root seat service peer is not the pinned frontend"
+                )
+            while True:
+                try:
+                    packet = _packet_receive(connected)
+                except CoordinatorError:
+                    return
+                if packet.startswith(b"SSQ\x01"):
+                    self._serve_signing(connected, packet)
+                elif packet.startswith(b"DQPA\x01"):
+                    self._serve_approval(connected, packet)
+                elif packet.startswith(_ROOT_PHASE_MAGIC):
+                    self._serve_pira_observation(connected, packet)
+                elif packet.startswith(b"DQOP\x01"):
+                    self._serve_prepared_observation(connected, packet)
+                else:
+                    raise CoordinatorError("root seat service operation is unknown")
+        except BaseException as error:
+            self._serve_error = error
+        finally:
+            if connected is not None:
+                connected.close()
+                with self._connection_lock:
+                    if self._connected is connected:
+                        self._connected = None
+
+    def require_service_healthy(self) -> None:
+        """Surface a root service failure recorded by its owned worker thread."""
+        if self._serve_error is not None:
+            raise CoordinatorError("root seat service failed") from self._serve_error
+
+    def close(self) -> None:
+        """Close root's listener and remove only its own socket name."""
+        if self._listener is not None:
+            self._listener.close()
+            self._listener = None
+        with self._connection_lock:
+            connected = self._connected
+            self._connected = None
+        if connected is not None:
+            # The frontend may have closed its owned connection before teardown.
+            with suppress(OSError):
+                connected.shutdown(socket.SHUT_RDWR)
+            connected.close()
+        self._path.unlink(missing_ok=True)
+        if self._frontend_pidfd is not None:
+            os.close(self._frontend_pidfd)
+            self._frontend_pidfd = None
+        for identity in (self._leaf_identity, self._launcher_identity):
+            if identity is not None:
+                self._broker_observer.close_process_identity(identity)
+        self._leaf_identity = self._launcher_identity = None
+
+    def native_evidence(self) -> dict[str, object]:
+        """Render only root-observed Broker and pipe facts for the final report."""
+        broker = self._broker_evidence.identity
+        if self._pira is None or self._broker_writers is None:
+            raise CoordinatorError("root did not observe the PIRA barrier")
+        thread = self._authentication_thread
+        if thread is not None:
+            thread.join(timeout=15.0)
+            if thread.is_alive():
+                raise CoordinatorError("root authentication observation did not finish")
+        if self._authentication_error is not None:
+            raise CoordinatorError(
+                "root authentication observation failed"
+            ) from self._authentication_error
+        if self._authenticating is None:
+            raise CoordinatorError("root did not capture AUTHENTICATING")
+        return {
+            "broker_pid": broker.pid,
+            "broker_start_identity": broker.start_time,
+            "broker_executable_sha256": broker.executable_sha256,
+            "leaf_pid": self._pira.leaf_pid,
+            "scope_launcher_pid": self._pira.launcher_pid,
+            "scope_launcher_start_identity": self._pira.launcher_start_identity,
+            "scope_id": self._pira.scope_id.hex(),
+            "leaf_start_identity": self._leaf_identity.start_time
+            if self._leaf_identity is not None
+            else None,
+            "leaf_cgroup": self._leaf_cgroup,
+            "scope_launcher_cgroup": self._launcher_cgroup,
+            "stdout_leaf_read_fd": self._pira.stdout_read_fd,
+            "stderr_leaf_read_fd": self._pira.stderr_read_fd,
+            "broker_output_write_fds": list(self._broker_writers),
+            "prepared_outcome": _raw_native_record(self._prepared_outcome)
+            if self._prepared_outcome is not None
+            else None,
+            "prepared_authentication": _raw_native_record(self._prepared_authentication)
+            if self._prepared_authentication is not None
+            else None,
+            "authenticating": _raw_native_record(self._authenticating),
+        }
+
+    def verify_native_terminal_evidence(
+        self,
+        *,
+        verifier: _NativeEvidenceRuntime,
+        outcome: _ObservedNativeOutcome,
+        settled_authentication: _ObservedNativeAuthentication,
+        expected_exit_code: int,
+    ) -> None:
+        """Bind root-captured PREPARED/AUTHENTICATING records to the terminal ledger."""
+        self.native_evidence()
+        if (
+            self._pira is None
+            or self._prepared_authentication is None
+            or self._authenticating is None
+            or self._leaf_identity is None
+            or self._leaf_cgroup is None
+        ):
+            raise CoordinatorError("root native evidence is incomplete")
+        boot_uuid, boot_sha256 = _current_boot_evidence()
+        profile_epoch = _current_profile_epoch()
+        if profile_epoch != self._assets.profile_generation:
+            raise CoordinatorError("root profile epoch changed from the frozen policy")
+        expected = verifier.ExpectedNativeEvidence(
+            request_id=self._pira.request_id,
+            route_id=self._pira.route_id,
+            scope_id=self._pira.scope_id,
+            caller_uid=_FRONTEND_UID,
+            caller_pid=self._leaf_identity.pid,
+            caller_start_identity=self._leaf_identity.start_time,
+            caller_cgroup=self._leaf_cgroup,
+            broker_pid=self._broker_evidence.identity.pid,
+            broker_start_identity=self._broker_evidence.identity.start_time,
+            requester_broker_pinned_key=self._configuration.requester_broker_pin.value,
+            current_boot_uuid=boot_uuid,
+            current_boot_sha256=boot_sha256,
+            profile_epoch=profile_epoch,
+            policy_generation=self._assets.profile_generation,
+            expected_exit_code=expected_exit_code,
+        )
+        try:
+            verifier.verify_native_evidence(
+                outcome,
+                self._prepared_authentication,
+                self._authenticating,
+                settled_authentication,
+                expected,
+            )
+        except ValueError as error:
+            raise CoordinatorError("native terminal records do not prove this result") from error
+
+    def verify_frontend_binding(self, evidence: _FrontendEvidence) -> None:
+        """Rebind F's final leaf and stream claims to root-pinned PIRA observations."""
+        if self._pira is None or self._leaf_identity is None:
+            raise CoordinatorError("root final frontend binding has no PIRA observation")
+        if (
+            evidence.leaf_peer_pid <= 1
+            or evidence.frontend_listener_socket_inode <= 0
+            or evidence.stdout_pipe_inode <= 0
+            or evidence.stderr_pipe_inode <= 0
+            or evidence.leaf_peer_pid != self._pira.leaf_pid
+            or evidence.leaf_peer_pid != self._leaf_identity.pid
+            or evidence.frontend_listener_socket_inode
+            != self._pira.frontend_listener_socket_inode
+            or evidence.stdout_pipe_inode != self._pira.stdout_pipe_inode
+            or evidence.stderr_pipe_inode != self._pira.stderr_pipe_inode
+        ):
+            raise CoordinatorError("frontend final evidence changed root-pinned leaf bindings")
+
+    def _arm_authentication_capture(self, request_id: bytes) -> None:
+        """Pause the real polkit daemon before approval and capture its ledger transition."""
+        if self._authentication_thread is not None:
+            raise CoordinatorError("root authentication capture already exists")
+        polkit = self._broker_observer.observe_process_identity(
+            _systemd_main_pid("polkit.service")
+        )
+        try:
+            signal.pidfd_send_signal(polkit.pidfd, signal.SIGSTOP)
+        except OSError as error:
+            self._broker_observer.close_process_identity(polkit)
+            raise CoordinatorError(
+                "root cannot pause the pinned polkit daemon"
+            ) from error
+
+        def capture() -> None:
+            try:
+                deadline = time.monotonic() + 15.0
+                while True:
+                    try:
+                        observed = self._direct_observer.observe_authentication(
+                            request_id
+                        )
+                    except FileNotFoundError:
+                        observed = None
+                    if observed is not None and observed.state.name == "AUTHENTICATING":
+                        self._authenticating = observed
+                        return
+                    if time.monotonic() >= deadline:
+                        raise CoordinatorError("root did not observe AUTHENTICATING")
+                    time.sleep(0.02)
+            except BaseException as error:
+                self._authentication_error = error
+            finally:
+                self._authentication_error = _resume_pinned_polkit(
+                    self._broker_observer,
+                    polkit,
+                    self._authentication_error,
+                )
+
+        thread = threading.Thread(target=capture, name="root-authentication-observer")
+        self._authentication_thread = thread
+        _start_capture_thread(thread, self._broker_observer, polkit)
+
+    def _serve_prepared_observation(
+        self, connected: socket.socket, packet: bytes
+    ) -> None:
+        """Read both native PREPARED records before F exposes PIPB to the leaf."""
+        if self._pira is None or self._prepared_outcome is not None:
+            raise CoordinatorError("root prepared observation is unavailable")
+        request_id, route_id = _rpc_fields(packet, magic=b"DQOP\x01", count=2)
+        if request_id != self._pira.request_id or route_id != self._pira.route_id:
+            raise CoordinatorError("root prepared observation changed PIRA binding")
+        outcome = self._direct_observer.observe_outcome(request_id)
+        authentication = self._direct_observer.observe_authentication(request_id)
+        if outcome.state.name != "PREPARED" or authentication.state.name != "PREPARED":
+            raise CoordinatorError("root did not observe both native PREPARED records")
+        self.recapture_broker_owner()
+        self._prepared_outcome = outcome
+        self._prepared_authentication = authentication
+        _packet_send(connected, _rpc_packet(b"DQOK\x01", (b"prepared",)))
+
+    def _serve_pira_observation(self, connected: socket.socket, packet: bytes) -> None:
+        """Block PIPB until root independently sees both leaf readers and Broker writers."""
+        if self._pira is not None:
+            raise CoordinatorError("root PIRA observation already exists")
+        observed = _decode_root_phase_packet(packet)
+        leaf = self._broker_observer.observe_process_identity(observed.leaf_pid)
+        launcher = self._broker_observer.observe_process_identity(observed.launcher_pid)
+        try:
+            if (
+                leaf.real_uid != _FRONTEND_UID
+                or leaf.effective_uid != _FRONTEND_UID
+                or launcher.real_uid != _FRONTEND_UID
+                or launcher.effective_uid != _FRONTEND_UID
+                or launcher.start_time != observed.launcher_start_identity
+                or not _process_has_socket(
+                    pid=leaf.pid, inode=observed.leaf_client_socket_inode
+                )
+            ):
+                raise CoordinatorError("root scope launcher identity changed")
+            leaf_cgroup = _process_cgroup_inode(leaf.pid)
+            launcher_cgroup = _process_cgroup_inode(launcher.pid)
+            if leaf_cgroup != launcher_cgroup:
+                raise CoordinatorError("root leaf is outside the observed S2 cgroup")
+            if self._frontend_pid is None or any(
+                _process_has_pipe(pid=pid, device=device, inode=inode)
+                for pid in (os.getpid(), self._frontend_pid)
+                for device, inode in (
+                    (observed.stdout_pipe_device, observed.stdout_pipe_inode),
+                    (observed.stderr_pipe_device, observed.stderr_pipe_inode),
+                )
+            ):
+                raise CoordinatorError(
+                    "root or frontend retained a command pipe reader"
+                )
+            if not _process_has_socket(
+                pid=self._frontend_pid,
+                inode=observed.frontend_listener_socket_inode,
+            ):
+                raise CoordinatorError("frontend listener socket does not match PIRA")
+            _checked_pipe_fd(
+                pid=leaf.pid,
+                descriptor=observed.stdout_read_fd,
+                device=observed.stdout_pipe_device,
+                inode=observed.stdout_pipe_inode,
+                writable=False,
+            )
+            _checked_pipe_fd(
+                pid=leaf.pid,
+                descriptor=observed.stderr_read_fd,
+                device=observed.stderr_pipe_device,
+                inode=observed.stderr_pipe_inode,
+                writable=False,
+            )
+            self.recapture_broker_owner()
+            writers = (
+                _broker_pipe_writer(
+                    broker_pid=self._broker_evidence.identity.pid,
+                    device=observed.stdout_pipe_device,
+                    inode=observed.stdout_pipe_inode,
+                ),
+                _broker_pipe_writer(
+                    broker_pid=self._broker_evidence.identity.pid,
+                    device=observed.stderr_pipe_device,
+                    inode=observed.stderr_pipe_inode,
+                ),
+            )
+        except BaseException:
+            self._broker_observer.close_process_identity(leaf)
+            self._broker_observer.close_process_identity(launcher)
+            raise
+        self._pira = observed
+        self._leaf_identity = leaf
+        self._launcher_identity = launcher
+        self._leaf_cgroup = leaf_cgroup
+        self._launcher_cgroup = launcher_cgroup
+        self._broker_writers = writers
+        _packet_send(connected, _rpc_packet(b"DQOA\x01", (b"pira",)))
+
+    def recapture_broker_owner(self) -> None:
+        """Recheck the fixed OFD and listener ownership with the original frozen identity."""
+        identity = self._broker_evidence.identity
+        refreshed = _observe_installed_broker(
+            self._broker_observer,
+            _BrokerExpectation(
+                pid=identity.pid,
+                start_time=identity.start_time,
+                executable_sha256=identity.executable_sha256,
+            ),
+        )
+        self._broker_observer.close_broker_owner_evidence(refreshed)
+
+    def target_challenge_binding(self) -> _TargetChallengeBinding:
+        """Return the one root-verified challenge that a final PTXR must bind."""
+        if self._target_challenge is None:
+            raise CoordinatorError("root did not verify a target challenge")
+        return self._target_challenge
+
+    @staticmethod
+    def _process_start(pid: int) -> int:
+        """Read the procfs start identity for the already pidfd-pinned frontend."""
+        try:
+            record = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+            return int(record[record.rfind(")") + 2 :].split()[19])
+        except (OSError, ValueError, IndexError) as error:
+            raise CoordinatorError("root seat frontend identity changed") from error
+
+    def _serve_signing(self, connected: socket.socket, packet: bytes) -> None:
+        from privilege_protocol import BrokerPurpose, PublicKey, verify_broker_record
+        from privilege_protocol_v2 import (
+            approval_record_v2_for_challenge,
+            decode_challenge_v2,
+        )
+        from privilege_seat_signing_wire import (
+            SeatSigningBootProofRequest,
+            SeatSigningBootProofSuccess,
+            SeatSigningObservationSuccess,
+            decode_seat_signing_request,
+            encode_seat_signing_response,
+        )
+        from privilege_seat_wire import (
+            SeatBootProof,
+            SeatObservation,
+            SeatObservationState,
+            SignedSeatBootProof,
+            SignedSeatObservation,
+            encode_seat_boot_proof_record,
+            encode_seat_observation_record,
+        )
+
+        request = decode_seat_signing_request(packet)
+        if isinstance(request, SeatSigningBootProofRequest):
+            verified = verify_broker_record(
+                request.target_challenge_record,
+                request.target_challenge_signature,
+                self._configuration.target_broker_pin,
+                BrokerPurpose.CHALLENGE_V2,
+            )
+            challenge = decode_challenge_v2(verified.record)
+            if (
+                verified.record != request.target_challenge_record
+                or challenge.route_id != self._configuration.route_id
+                or challenge.requester != self._configuration.requester_identity
+                or challenge.target != self._configuration.target_identity
+                or challenge.seat != b"laptop"
+                or challenge.selected_key.decode("ascii")
+                != self._configuration.selected_key_fingerprint
+            ):
+                raise CoordinatorError("seat boot proof challenge changed enrollment")
+            binding = _TargetChallengeBinding(
+                request_id=challenge.request_id,
+                route_id=challenge.route_id,
+                target_preflight_nonce=challenge.target_preflight_nonce,
+                challenge_digest=approval_record_v2_for_challenge(challenge).challenge_digest,
+            )
+            if self._target_challenge is None:
+                self._target_challenge = binding
+            elif self._target_challenge != binding:
+                raise CoordinatorError("root target challenge changed during one proof")
+            try:
+                seat_boot = bytes.fromhex(self._assets.profile_boot_sha256)
+            except ValueError as error:
+                raise CoordinatorError(
+                    "frozen seat boot identity is invalid"
+                ) from error
+            proof = SeatBootProof(
+                request_id=challenge.request_id,
+                route_id=challenge.route_id,
+                target_preflight_nonce=challenge.target_preflight_nonce,
+                target_broker=self._configuration.target_broker_pin,
+                target_route=PublicKey(challenge.target),
+                seat_broker=PublicKey(
+                    base64.b64decode(self._assets.seat_broker_pin, validate=True)
+                ),
+                seat_route=PublicKey(challenge.seat),
+                target_boot_identity=challenge.broker_boot_identity,
+                seat_boot_identity=seat_boot,
+            )
+            record = encode_seat_boot_proof_record(proof)
+            response = SeatSigningBootProofSuccess(
+                SignedSeatBootProof(
+                    proof=proof,
+                    signature=_broker_signature(
+                        assets=self._assets,
+                        purpose="seat-boot-proof-v1",
+                        record=record,
+                    ),
+                )
+            )
+        else:
+            observation = SeatObservation(
+                context=request.challenge.context,
+                freshness_nonce=request.challenge.freshness_nonce,
+                sequence=request.challenge.sequence,
+                state=SeatObservationState.UNLOCKED,
+            )
+            record = encode_seat_observation_record(observation)
+            response = SeatSigningObservationSuccess(
+                SignedSeatObservation(
+                    observation=observation,
+                    signature=_broker_signature(
+                        assets=self._assets,
+                        purpose="seat-observation-v1",
+                        record=record,
+                    ),
+                )
+            )
+        _packet_send(connected, encode_seat_signing_response(response))
+
+    def _serve_approval(self, connected: socket.socket, packet: bytes) -> None:
+        from privilege_origin_v2 import (
+            OriginProofEnrollment,
+            OriginProofSidecar,
+            OriginProofVerifier,
+        )
+        from privilege_protocol_v2 import (
+            approval_record_v2_for_challenge,
+            decode_challenge_v2,
+            encode_approval_record_v2,
+        )
+        from privilege_target_admission_probe import (
+            SignedTargetAdmissionProbe,
+            decode_target_admission_probe,
+        )
+        from privilege_target_verifier import NativeTargetExchangeSignatureVerifier
+
+        (
+            frame,
+            _signature,
+            origin_record,
+            origin_signature,
+            probe_record,
+            probe_signature,
+        ) = _rpc_fields(packet, magic=b"DQPA\x01", count=6)
+        challenge = decode_challenge_v2(frame)
+        if (
+            challenge.route_id != self._configuration.route_id
+            or challenge.requester != self._configuration.requester_identity
+            or challenge.target != self._configuration.target_identity
+            or challenge.seat != b"laptop"
+            or challenge.selected_key.decode("ascii")
+            != self._configuration.selected_key_fingerprint
+        ):
+            raise CoordinatorError("PAP2 challenge changed enrollment")
+        origin = OriginProofVerifier(
+            enrollment=OriginProofEnrollment(
+                requester_broker=self._configuration.requester_broker_pin,
+                route_id=self._configuration.route_id,
+            )
+        ).verify(challenge, OriginProofSidecar(origin_record, origin_signature))
+        if origin is None:
+            raise CoordinatorError("PAP2 origin proof is not native-verified")
+        probe = decode_target_admission_probe(probe_record)
+        signed_probe = SignedTargetAdmissionProbe(
+            probe=probe,
+            record=probe_record,
+            signature=probe_signature,
+            signer=self._configuration.target_broker_pin,
+        )
+        approval = approval_record_v2_for_challenge(challenge)
+        if not NativeTargetExchangeSignatureVerifier().verify_admission_probe(
+            signed_probe,
+            broker_pin=self._configuration.target_broker_pin,
+            route_id=challenge.route_id,
+            request_id=challenge.request_id,
+            seat_nonce=probe.seat_nonce,
+            challenge_digest=approval.challenge_digest,
+            target_boot_identity=challenge.broker_boot_identity,
+        ):
+            raise CoordinatorError("PAP2 target admission is not native-verified")
+        self._arm_authentication_capture(challenge.request_id)
+        _packet_send(
+            connected,
+            _rpc_packet(
+                b"DQPR\x01",
+                (_approval_signature(record=encode_approval_record_v2(approval)),),
+            ),
+        )
+
+
+@final
+class _FrontendSeatClient:
+    """UID-1000 client for root's fixed signing socket; it passes no FDs onward."""
+
+    def __init__(self, *, path: Path, configuration: PublicRouteConfiguration) -> None:
+        self._configuration = configuration
+        self._endpoint = socket.socket(
+            socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC
+        )
+        self._endpoint.connect(os.fspath(path))
+        self._exchange_lock = threading.Lock()
+
+    def close(self) -> None:
+        """Close this frontend-owned private connection."""
+        self._endpoint.close()
+
+    def _exchange(self, packet: bytes) -> bytes:
+        """Keep each request/reply pair atomic across the freshness worker and main flow."""
+        with self._exchange_lock:
+            _packet_send(self._endpoint, packet)
+            return _packet_receive(self._endpoint)
+
+    def boot_proof(self, request: object) -> SignedSeatBootProof:
+        from privilege_seat_signing_wire import (
+            SeatSigningBootProofRequest,
+            SeatSigningBootProofSuccess,
+            SeatSigningOperation,
+            decode_seat_signing_response,
+            encode_seat_signing_request,
+        )
+
+        if not isinstance(request, SeatSigningBootProofRequest):
+            raise CoordinatorError("frontend seat boot request is invalid")
+        reply = self._exchange(encode_seat_signing_request(request))
+        response = decode_seat_signing_response(
+            reply, expected=SeatSigningOperation.BOOT_PROOF
+        )
+        if not isinstance(response, SeatSigningBootProofSuccess):
+            raise CoordinatorError("root refused the verified seat boot proof")
+        return response.proof
+
+    def observation(self, challenge: object) -> SignedSeatObservation:
+        from privilege_seat_signing_wire import (
+            SeatSigningObservationRequest,
+            SeatSigningObservationSuccess,
+            SeatSigningOperation,
+            decode_seat_signing_response,
+            encode_seat_signing_request,
+        )
+        from privilege_seat_wire import SeatFreshnessChallenge
+
+        if not isinstance(challenge, SeatFreshnessChallenge):
+            raise CoordinatorError("frontend seat freshness challenge is invalid")
+        reply = self._exchange(
+            encode_seat_signing_request(SeatSigningObservationRequest(challenge))
+        )
+        response = decode_seat_signing_response(
+            reply, expected=SeatSigningOperation.OBSERVATION
+        )
+        if not isinstance(response, SeatSigningObservationSuccess):
+            raise CoordinatorError("root refused the verified seat observation")
+        return response.observation
+
+    def approval(
+        self,
+        *,
+        frame: bytes,
+        signature: bytes,
+        origin_record: bytes,
+        origin_signature: bytes,
+        probe_record: bytes,
+        probe_signature: bytes,
+    ) -> bytes:
+        """Request exactly one PAP2 only after the frontend verified target admission."""
+        reply = self._exchange(
+            _rpc_packet(
+                b"DQPA\x01",
+                (
+                    frame,
+                    signature,
+                    origin_record,
+                    origin_signature,
+                    probe_record,
+                    probe_signature,
+                ),
+            )
+        )
+        (pap_signature,) = _rpc_fields(reply, magic=b"DQPR\x01", count=1)
+        return pap_signature
+
+    def observe_pira(
+        self,
+        *,
+        receipt: _LeafReceipt,
+        leaf_pid: int,
+        leaf_client_socket_inode: int,
+        frontend_listener_socket_inode: int,
+        scope: _ScopeWithPrepared,
+    ) -> None:
+        """Require root's independent pre-PIPB pipe observation without passing FDs."""
+        prepared = scope.prepared
+        packet = _root_phase_packet(
+            phase="pira",
+            request_id=receipt.request_id,
+            route_id=receipt.route_id,
+            ticket_digest=receipt.ticket_digest,
+            leaf_pid=leaf_pid,
+            leaf_client_socket_inode=leaf_client_socket_inode,
+            frontend_listener_socket_inode=frontend_listener_socket_inode,
+            launcher_pid=prepared.launcher_pid,
+            launcher_start_identity=prepared.launcher_start_identity,
+            scope_id=prepared.scope_id,
+            stdout_read_fd=receipt.stdout_read_fd,
+            stdout_pipe_device=receipt.stdout_pipe_device,
+            stdout_pipe_inode=receipt.stdout_pipe_inode,
+            stderr_read_fd=receipt.stderr_read_fd,
+            stderr_pipe_device=receipt.stderr_pipe_device,
+            stderr_pipe_inode=receipt.stderr_pipe_inode,
+        )
+        reply = self._exchange(packet)
+        (phase,) = _rpc_fields(reply, magic=b"DQOA\x01", count=1)
+        if phase != _ROOT_PHASE_PIRA:
+            raise CoordinatorError("root refused the PIRA observation barrier")
+
+    def observe_prepared(self, *, request_id: bytes, route_id: bytes) -> None:
+        """Require root's raw OAPR and ledger reads before PIPB reaches the leaf."""
+        reply = self._exchange(_rpc_packet(b"DQOP\x01", (request_id, route_id)))
+        (phase,) = _rpc_fields(reply, magic=b"DQOK\x01", count=1)
+        if phase != b"prepared":
+            raise CoordinatorError("root refused the prepared observation barrier")
+
+
+@final
+class _SoftwareSeatController:
+    """Frontend adapter that probes pending target state before one root PAP2 RPC."""
+
+    def __init__(
+        self,
+        *,
+        target: TargetExchangeClient,
+        configuration: PublicRouteConfiguration,
+        client: _FrontendSeatClient,
+    ) -> None:
+        self._target = target
+        self._configuration = configuration
+        self._client = client
+
+    def run(self, envelope: object, origin_sidecar: object) -> ApprovalV2:
+        from privilege_challenge_v2 import SignedChallengeV2Envelope
+        from privilege_origin_v2 import OriginProofSidecar
+        from privilege_protocol_v2 import (
+            approval_record_v2_for_challenge,
+            decode_challenge_v2,
+            encode_approval_record_v2,
+        )
+        from privilege_seat_v2 import ApprovalV2
+        from privilege_target_exchange import SignedTargetChallenge
+
+        if not isinstance(envelope, SignedChallengeV2Envelope) or not isinstance(
+            origin_sidecar, OriginProofSidecar
+        ):
+            raise CoordinatorError("frontend PAP2 inputs are invalid")
+        challenge = decode_challenge_v2(envelope.frame)
+        signed = SignedTargetChallenge(
+            challenge=challenge,
+            frame=envelope.frame,
+            signature=envelope.signature,
+            signer=self._configuration.target_broker_pin,
+            origin_record=origin_sidecar.record,
+            origin_signature=origin_sidecar.signature,
+            origin_signer=self._configuration.requester_broker_pin,
+        )
+        probe = self._target.admission_probe(
+            challenge=signed, seat_nonce=os.urandom(32)
+        )
+        signature = self._client.approval(
+            frame=envelope.frame,
+            signature=envelope.signature,
+            origin_record=origin_sidecar.record,
+            origin_signature=origin_sidecar.signature,
+            probe_record=probe.record,
+            probe_signature=probe.signature,
+        )
+        return ApprovalV2(
+            approval_record=encode_approval_record_v2(
+                approval_record_v2_for_challenge(challenge)
+            ),
+            signature=signature,
+        )
+
+
+def _load_direct_proof(path: Path) -> _DirectProofRuntime:
+    """Load the adjacent reviewed leaf implementation without changing sys.path globally."""
+    specification = importlib.util.spec_from_file_location(
+        "direct_queued_proof_runtime", path
+    )
+    if specification is None or specification.loader is None:
+        raise CoordinatorError("direct queued proof runtime cannot be loaded")
+    module = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(module)
+    if not isinstance(module, _DirectProofRuntime):
+        raise CoordinatorError("direct queued proof runtime has an unexpected surface")
+    return module
+
+
+def _load_observer(
+    path: Path, *, queued: bool
+) -> _QueuedProofObserver | _DirectQueuedObserver:
+    """Load one adjacent read-only observer with no import-path mutation."""
+    specification = importlib.util.spec_from_file_location(
+        path.stem.replace("-", "_"), path
+    )
+    if specification is None or specification.loader is None:
+        raise CoordinatorError("root observer cannot be loaded")
+    module = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(module)
+    if queued and _is_queued_proof_observer(module):
+        return module
+    if not queued and _is_direct_queued_observer(module):
+        return module
+    raise CoordinatorError("root observer has an unexpected surface")
+
+
+def _load_native_evidence(path: Path) -> _NativeEvidenceRuntime:
+    """Load the pure sibling verifier without changing this process's import path."""
+    specification = importlib.util.spec_from_file_location(
+        path.stem.replace("-", "_"), path
+    )
+    if specification is None or specification.loader is None:
+        raise CoordinatorError("root native evidence verifier cannot be loaded")
+    module = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(module)
+    if not _is_native_evidence_runtime(module):
+        raise CoordinatorError("root native evidence verifier has an unexpected surface")
+    return module
+
+
+def _systemd_main_pid(unit: str) -> int:
+    """Read an installed service's systemd MainPID before a root observation."""
+    try:
+        completed = subprocess.run(
+            ("/usr/bin/systemctl", "show", "--value", "--property", "MainPID", unit),
+            capture_output=True,
+            check=False,
+            env={"PATH": "/usr/bin:/bin"},
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CoordinatorError("installed service identity is unavailable") from error
+    if completed.returncode != 0 or completed.stderr:
+        raise CoordinatorError("installed service identity is unavailable")
+    try:
+        text = completed.stdout.decode("ascii").strip()
+        pid = int(text)
+    except (UnicodeDecodeError, ValueError) as error:
+        raise CoordinatorError("installed service MainPID is invalid") from error
+    if pid <= 1:
+        raise CoordinatorError("installed service MainPID is invalid")
+    return pid
+
+
+def _frozen_broker_sha256(manifest_path: Path = _FROZEN_CANDIDATE_MANIFEST) -> str:
+    """Read the frozen candidate's one canonical native-Broker artifact hash."""
+    try:
+        document: object = json.loads(manifest_path.read_text(encoding="ascii"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise CoordinatorError("frozen candidate manifest is unavailable") from error
+    if not _json_object(document) or set(document) != {
+        "artifacts",
+        "proof_provider",
+        "required_local_inputs",
+        "state",
+        "unavailable_roles",
+        "version",
+    }:
+        raise CoordinatorError("frozen candidate manifest is invalid")
+    artifacts = document.get("artifacts")
+    if not _json_object(artifacts):
+        raise CoordinatorError("frozen candidate manifest is invalid")
+    broker = artifacts.get("native_broker")
+    if not _json_object(broker) or set(broker) != {
+        "mode",
+        "owner",
+        "path",
+        "payload",
+        "sha256",
+    }:
+        raise CoordinatorError("frozen candidate native Broker is invalid")
+    digest = broker.get("sha256")
+    if (
+        broker.get("path") != "native/privilege-broker"
+        or not isinstance(digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+    ):
+        raise CoordinatorError("frozen candidate native Broker is invalid")
+    return digest
+
+
+def _observe_installed_broker(
+    observer: _QueuedProofObserver, expectation: _BrokerExpectation | None = None
+) -> _ObservedBroker:
+    """Acquire root's one retained, read-only installed-Broker observation."""
+    if expectation is not None:
+        return observer.observe_installed_broker(expectation)
+    pid = _systemd_main_pid("omarchy-privilege-broker.service")
+    identity = observer.observe_process_identity(pid)
+    try:
+        try:
+            executable = Path(f"/proc/{pid}/exe").resolve(strict=True)
+        except OSError as error:
+            raise CoordinatorError(
+                "installed Broker executable is unavailable"
+            ) from error
+        if executable != _INSTALLED_BROKER:
+            raise CoordinatorError("installed Broker executable path changed")
+        return observer.observe_installed_broker(
+            _BrokerExpectation(
+                pid=identity.pid,
+                start_time=identity.start_time,
+                executable_sha256=_frozen_broker_sha256(),
+            )
+        )
+    finally:
+        observer.close_process_identity(identity)
+
+
+def _checked_pipe_fd(
+    *, pid: int, descriptor: int, device: int, inode: int, writable: bool
+) -> None:
+    """Check one process-owned anonymous pipe end through read-only procfs metadata."""
+    try:
+        metadata = Path(f"/proc/{pid}/fd/{descriptor}").stat()
+        records = Path(f"/proc/{pid}/fdinfo/{descriptor}").read_text(encoding="ascii")
+    except OSError as error:
+        raise CoordinatorError(
+            "root cannot inspect observed pipe descriptor"
+        ) from error
+    if metadata.st_dev != device or metadata.st_ino != inode:
+        raise CoordinatorError("root observed pipe identity changed")
+    flags = next(
+        (line[6:] for line in records.splitlines() if line.startswith("flags:")), None
+    )
+    if flags is None:
+        raise CoordinatorError("root observed pipe flags are unavailable")
+    try:
+        access = int(flags.strip(), 8) & os.O_ACCMODE
+    except ValueError as error:
+        raise CoordinatorError("root observed pipe flags are invalid") from error
+    if (writable and access == os.O_RDONLY) or (not writable and access != os.O_RDONLY):
+        raise CoordinatorError("root observed pipe direction is invalid")
+
+
+def _process_cgroup_inode(pid: int) -> int:
+    """Return the exact unified-cgroup inode for one root-observed process."""
+    try:
+        lines = Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii").splitlines()
+    except OSError as error:
+        raise CoordinatorError("root cannot read observed process cgroup") from error
+    paths = [line[3:] for line in lines if line.startswith("0::/")]
+    if len(paths) != 1 or not paths[0].startswith("/"):
+        raise CoordinatorError("root observed process cgroup is invalid")
+    try:
+        return (Path("/sys/fs/cgroup") / paths[0].lstrip("/")).stat().st_ino
+    except OSError as error:
+        raise CoordinatorError("root cannot stat observed process cgroup") from error
+
+
+def _broker_pipe_writer(*, broker_pid: int, device: int, inode: int) -> int:
+    """Find the Broker's writable endpoint without duplicating or proxying it."""
+    try:
+        with os.scandir(f"/proc/{broker_pid}/fd") as entries:
+            descriptors = tuple(
+                int(entry.name)
+                for entry in entries
+                if entry.name.isascii() and entry.name.isdecimal()
+            )
+    except OSError as error:
+        raise CoordinatorError("root cannot inspect Broker descriptors") from error
+    for descriptor in descriptors:
+        try:
+            _checked_pipe_fd(
+                pid=broker_pid,
+                descriptor=descriptor,
+                device=device,
+                inode=inode,
+                writable=True,
+            )
+        except CoordinatorError:
+            continue
+        return descriptor
+    raise CoordinatorError("Broker has no observed writable output pipe")
+
+
+def _process_has_pipe(*, pid: int, device: int, inode: int) -> bool:
+    """Check procfs only; this never opens, duplicates, or relays a pipe descriptor."""
+    try:
+        with os.scandir(f"/proc/{pid}/fd") as entries:
+            return any(
+                (details := Path(entry.path).stat()).st_dev == device
+                and details.st_ino == inode
+                for entry in entries
+                if entry.name.isascii() and entry.name.isdecimal()
+            )
+    except OSError as error:
+        raise CoordinatorError(
+            "root cannot inspect process pipe descriptors"
+        ) from error
+
+
+def _process_has_socket(*, pid: int, inode: int) -> bool:
+    """Require the root-pinned leaf still owns the reported notification socket inode."""
+    try:
+        with os.scandir(f"/proc/{pid}/fd") as entries:
+            return any(
+                stat.S_ISSOCK((details := Path(entry.path).stat()).st_mode)
+                and details.st_ino == inode
+                for entry in entries
+                if entry.name.isascii() and entry.name.isdecimal()
+            )
+    except OSError as error:
+        raise CoordinatorError(
+            "root cannot inspect original leaf socket descriptors"
+        ) from error
+
+
+def _resume_pinned_polkit(
+    observer: _QueuedProofObserver,
+    polkit: _ObservedProcess,
+    primary: BaseException | None,
+) -> BaseException | None:
+    """Always resume the exact pidfd target before any fallible validation or close."""
+    errors: list[BaseException] = []
+    try:
+        signal.pidfd_send_signal(polkit.pidfd, signal.SIGCONT)
+    except BaseException as error:
+        errors.append(error)
+    try:
+        observer.require_process_unchanged(polkit)
+    except BaseException as error:
+        errors.append(error)
+    try:
+        observer.close_process_identity(polkit)
+    except BaseException as error:
+        errors.append(error)
+    if primary is not None:
+        for error in errors:
+            primary.add_note(f"pinned polkit cleanup failed: {error}")
+        return primary
+    if errors:
+        return errors[0]
+    return None
+
+
+def _start_capture_thread(
+    thread: _ThreadStarter, observer: _QueuedProofObserver, polkit: _ObservedProcess
+) -> None:
+    """Start a capture worker or synchronously resume and close its stopped subject."""
+    try:
+        thread.start()
+    except BaseException as error:
+        cleanup = _resume_pinned_polkit(observer, polkit, error)
+        if cleanup is None:
+            raise CoordinatorError("pinned polkit capture start failed") from error
+        raise cleanup from None
+
+
+def _leaf_invocation(case: ProofCase) -> object:
+    """Measure the installed executable and build the only original-leaf invocation."""
+    from privilege_invocation import decode_executable_inspection
+    from privilege_protocol import Invocation
+
+    command = b"/usr/bin/true" if case == "true" else b"/usr/bin/ls"
+    try:
+        inspected = subprocess.run(
+            (os.fspath(_INVOCATION_INSPECTOR), command.decode("ascii")),
+            capture_output=True,
+            check=False,
+            env={"PATH": "/usr/bin:/bin"},
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CoordinatorError(
+            "installed invocation inspector is unavailable"
+        ) from error
+    if inspected.returncode != 0 or inspected.stderr:
+        raise CoordinatorError("installed invocation inspector refused the command")
+    identity = decode_executable_inspection(inspected.stdout, expected_path=command)
+    return Invocation(
+        argv=(command,)
+        if case == "true"
+        else (
+            command,
+            b"--",
+            b"/root/omarchy-privilege-output-proof/present",
+            b"/root/omarchy-privilege-output-proof/absent",
+        ),
+        executable_path=command,
+        executable_identity=identity,
+        working_directory=b"/",
+        environment_policy=hashlib.sha256(
+            b"omarchy-stock-pkexec-environment-v1"
+        ).digest(),
+        output_machine=b"main",
+        output_uid=_FRONTEND_UID,
+    )
+
+
+def _read_public_configuration(path: Path) -> PublicRouteConfiguration:
+    """Read a bounded regular root-authored public configuration as UID 1000."""
+    try:
+        metadata = path.stat()
+        contents = path.read_bytes()
+    except OSError as error:
+        raise CoordinatorError(
+            "frontend public configuration is unavailable"
+        ) from error
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != 0
+        or stat.S_IMODE(metadata.st_mode) != 0o644
+        or len(contents) > 8_192
+    ):
+        raise CoordinatorError("frontend public configuration is unsafe")
+    return _decode_public_configuration(contents)
+
+
+@dataclass(slots=True)
+class _ScopeStdio:
+    """F-owned anonymous console pipes with the exact native scope directions."""
+
+    stdin_read: int
+    stdin_write: int
+    stdout_read: int
+    stdout_write: int
+    stderr_read: int
+    stderr_write: int
+
+    @classmethod
+    def create(cls) -> _ScopeStdio:
+        """Create three distinct anonymous pipe pairs for one PIPES scope."""
+        stdin_read, stdin_write = os.pipe2(os.O_CLOEXEC)
+        stdout_read, stdout_write = os.pipe2(os.O_CLOEXEC)
+        stderr_read, stderr_write = os.pipe2(os.O_CLOEXEC)
+        return cls(
+            stdin_read=stdin_read,
+            stdin_write=stdin_write,
+            stdout_read=stdout_read,
+            stdout_write=stdout_write,
+            stderr_read=stderr_read,
+            stderr_write=stderr_write,
+        )
+
+    @property
+    def scope_descriptors(self) -> tuple[int, int, int]:
+        """Return stdin read, stdout write, and stderr write in native-required order."""
+        return self.stdin_read, self.stdout_write, self.stderr_write
+
+    def close_scope_ends(self) -> None:
+        """Close F's duplicates after the native broker duplicated them into S2."""
+        for name in ("stdin_read", "stdout_write", "stderr_write"):
+            descriptor = getattr(self, name)
+            if descriptor >= 0:
+                os.close(descriptor)
+                setattr(self, name, -1)
+
+    def close_stdin(self) -> None:
+        """Give the scoped leaf a closed stdin without allocating an input reader."""
+        if self.stdin_write >= 0:
+            os.close(self.stdin_write)
+            self.stdin_write = -1
+
+    def close(self) -> None:
+        """Close only frontend-owned console endpoints; never target output pipes."""
+        for descriptor in (
+            self.stdin_read,
+            self.stdin_write,
+            self.stdout_read,
+            self.stdout_write,
+            self.stderr_read,
+            self.stderr_write,
+        ):
+            if descriptor >= 0:
+                os.close(descriptor)
+        self.stdin_read = self.stdin_write = -1
+        self.stdout_read = self.stdout_write = -1
+        self.stderr_read = self.stderr_write = -1
+
+
+def _poll_terminal_target(
+    *, target: TargetExchangeClient, request_id: bytes
+) -> SignedTargetExecutionResult:
+    """Require a later native PTXR exited/signaled result, never an unknown replacement."""
+    from privilege_target_exchange import TargetOutcomeKind
+
+    deadline = time.monotonic() + 180.0
+    while True:
+        result = target.active_result(request_id)
+        kind = result.state.outcome.kind
+        if kind in (TargetOutcomeKind.EXITED, TargetOutcomeKind.SIGNALED):
+            return result
+        if kind is TargetOutcomeKind.UNKNOWN:
+            raise CoordinatorError("native target result became unknown after commit")
+        if kind not in (TargetOutcomeKind.NOT_STARTED, TargetOutcomeKind.COMMITTED):
+            raise CoordinatorError(
+                "native target result has an invalid post-commit state"
+            )
+        if time.monotonic() >= deadline:
+            raise CoordinatorError("native target result did not become terminal")
+        time.sleep(0.1)
+
+
+def _frontend_main(arguments: _FrontendArguments) -> int:
+    """Run the UID-1000 outside-S2 controller around the original parked leaf."""
+    from privilege_scope_client import InteractiveScopeClient
+    from privilege_scope_launch import InteractiveLaunchRequest, InteractiveTopology
+    from privilege_seat_approval_session import SeatApprovalSession
+
+    if os.getuid() != _FRONTEND_UID or os.geteuid() != _FRONTEND_UID:
+        return _HOST_REFUSAL
+    configuration = _read_public_configuration(arguments.config)
+    proof = _load_direct_proof(arguments.proof_runtime)
+    listener_directory = Path(tempfile.mkdtemp(prefix="leaf-", dir="/run/user/1000"))
+    listener_directory.chmod(0o700)
+    nonce = os.urandom(32)
+    listener = proof.LeafNotificationListener.create(
+        directory=listener_directory, nonce=nonce
+    )
+    stdio = _ScopeStdio.create()
+    client = _FrontendSeatClient(
+        path=arguments.seat_socket, configuration=configuration
+    )
+    scope = None
+    try:
+        bootstrap = (
+            "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));"
+            "runpy.run_path(sys.argv.pop(1),run_name='__main__')"
+        ).encode("ascii")
+        request = InteractiveLaunchRequest(
+            route_id=configuration.route_id,
+            topology=InteractiveTopology.PIPES,
+            argv=(
+                b"/usr/bin/python3",
+                b"-B",
+                b"-I",
+                b"-c",
+                bootstrap,
+                os.fspath(arguments.runtime_lib).encode("ascii"),
+                os.fspath(arguments.proof_runtime).encode("ascii"),
+                b"leaf",
+                b"--case",
+                arguments.case.encode("ascii"),
+                b"--notification",
+                os.fspath(listener.path).encode("ascii"),
+                b"--nonce",
+                nonce.hex().encode("ascii"),
+                b"--route",
+                configuration.route_id.hex().encode("ascii"),
+            ),
+            cwd=b"/",
+            environment=(b"PATH=/home/ntw/.local/bin:/usr/bin:/bin",),
+        )
+        stdio.close_stdin()
+        scope = InteractiveScopeClient().prepare(
+            request, stdio_fds=stdio.scope_descriptors
+        )
+        scope.release()
+        stdio.close_scope_ends()
+        peer = listener.accept_original_leaf()
+
+        receipt = listener.receive_receipt_unbound()
+        client.observe_pira(
+            receipt=receipt,
+            leaf_pid=peer.pid,
+            leaf_client_socket_inode=peer.client_socket_inode,
+            frontend_listener_socket_inode=peer.accepted_socket_inode,
+            scope=scope,
+        )
+        receipt_request_id = receipt.request_id
+        receipt_route_id = receipt.route_id
+        ticket_digest = receipt.ticket_digest
+
+        def after_prepare(prepared: PreparedDirectQueuedCommand) -> None:
+            request_id = prepared.request_id
+            route_id = prepared.route_id
+            if (
+                request_id != receipt_request_id
+                or route_id != receipt_route_id
+                or prepared.ticket_digest != ticket_digest
+            ):
+                raise CoordinatorError("PIRD changed the original PIRA receipt binding")
+            client.observe_prepared(request_id=request_id, route_id=route_id)
+            listener.send_prepared(
+                request_id=request_id,
+                route_id=route_id,
+                challenge_digest=prepared.challenge_digest,
+            )
+            listener.receive_turn_attached(
+                expected_request_id=request_id, expected_route_id=route_id
+            )
+
+        target, controller = production_direct_clients(configuration)
+        session = SeatApprovalSession(
+            signer=client,
+            controller=_SoftwareSeatController(
+                target=target, configuration=configuration, client=client
+            ),
+        )
+        result = run_prepared_frontend_approval(
+            proof_boundary=proof,
+            controller=controller,
+            session=session,
+            target=target,
+            after_prepare=after_prepare,
+        )
+        output = listener.receive_output(
+            expected_request_id=result.state.outcome.request_id,
+            expected_route_id=configuration.route_id,
+            expected_ticket_digest=ticket_digest,
+        )
+        terminal = _poll_terminal_target(
+            target=target, request_id=result.state.outcome.request_id
+        )
+        native_outcome = terminal.state.outcome
+        if (
+            native_outcome.request_id != result.state.outcome.request_id
+            or native_outcome.route_id != configuration.route_id
+            or int(native_outcome.kind) != output.terminal_status
+            or native_outcome.code != output.terminal_code
+        ):
+            raise CoordinatorError(
+                "native terminal result disagrees with original leaf PIRX"
+            )
+        status = (
+            f"leaf_peer_pid={peer.pid}\n"
+            f"frontend_listener_socket_inode={peer.accepted_socket_inode}\n"
+            f"request_id={result.state.outcome.request_id.hex()}\n"
+            f"terminal_code={output.terminal_code}\n"
+            f"terminal_status={output.terminal_status}\n"
+            f"native_terminal_status={int(native_outcome.kind)}\n"
+            f"stdout_pipe_inode={output.stdout_pipe_inode}\n"
+            f"stderr_pipe_inode={output.stderr_pipe_inode}\n"
+            f"stdout_sha256={output.stdout_sha256.hex()}\n"
+            f"stderr_sha256={output.stderr_sha256.hex()}\n"
+            f"stdout_base64={base64.b64encode(output.stdout).decode('ascii')}\n"
+            f"stderr_base64={base64.b64encode(output.stderr).decode('ascii')}\n"
+            f"stdout_eof={int(output.stdout_eof)}\n"
+            f"stderr_eof={int(output.stderr_eof)}\n"
+            f"target_record_base64={base64.b64encode(terminal.record).decode('ascii')}\n"
+            f"target_signature_base64={base64.b64encode(terminal.signature).decode('ascii')}\n"
+            f"target_signer_base64={base64.b64encode(terminal.signer.value).decode('ascii')}\n"
+        )
+        arguments.status.write_text(status, encoding="ascii")
+        return 0
+    finally:
+        if scope is not None:
+            scope.close()
+        stdio.close()
+        client.close()
+        listener.close()
+        listener_directory.rmdir()
+
+
+def _leaf_main(arguments: _LeafArguments) -> int:
+    """Execute only the original requester leaf inside native S2 as UID 1000."""
+    if os.getuid() != _FRONTEND_UID or os.geteuid() != _FRONTEND_UID:
+        return _HOST_REFUSAL
+    proof = _load_direct_proof(arguments.proof_runtime)
+    proof.run_original_leaf(
+        notification_path=arguments.notification,
+        nonce=bytes.fromhex(arguments.nonce),
+        route_id=bytes.fromhex(arguments.route),
+        invocation=_leaf_invocation(arguments.case),
+    )
+    return 0
+
+
+def _case(value: object) -> ProofCase:
+    """Narrow one command-line proof case to the closed supported set."""
+    if value == "true":
+        return "true"
+    if value == "output":
+        return "output"
+    if value == "frontend-precommit-loss":
+        return "frontend-precommit-loss"
+    if value == "owner-precommit-loss":
+        return "owner-precommit-loss"
+    if value == "frontend-postcommit-loss":
+        return "frontend-postcommit-loss"
+    raise CoordinatorError("direct queued proof case is invalid")
+
+
+def _text_argument(namespace: argparse.Namespace, name: str) -> str:
+    """Read one parser field without allowing argparse's dynamic values to spread."""
+    value: object = getattr(namespace, name, None)
+    if not isinstance(value, str) or not value:
+        raise CoordinatorError(f"direct queued {name} argument is invalid")
+    return value
+
+
+def _path_argument(namespace: argparse.Namespace, name: str) -> Path:
+    """Read one parser path field without allowing argparse's dynamic values to spread."""
+    value: object = getattr(namespace, name, None)
+    if not isinstance(value, Path):
+        raise CoordinatorError(f"direct queued {name} argument is invalid")
+    return value
+
+
+def _arguments(
+    argv: tuple[str, ...],
+) -> _CoordinatorArguments | _FrontendArguments | _LeafArguments:
+    parser = argparse.ArgumentParser(prog="direct-queued-coordinator")
+    subcommands = parser.add_subparsers(dest="role", required=True)
+    coordinator = subcommands.add_parser("coordinator")
+    coordinator.add_argument(
+        "--case",
+        choices=(
+            "true",
+            "output",
+            "frontend-precommit-loss",
+            "owner-precommit-loss",
+            "frontend-postcommit-loss",
+        ),
+        required=True,
+    )
+    coordinator.add_argument("--assets", type=Path, required=True)
+    coordinator.add_argument("--report", type=Path, required=True)
+    frontend = subcommands.add_parser("frontend")
+    frontend.add_argument("--case", required=True)
+    frontend.add_argument("--config", type=Path, required=True)
+    frontend.add_argument("--proof-runtime", type=Path, required=True)
+    frontend.add_argument("--runtime-lib", type=Path, required=True)
+    frontend.add_argument("--seat-socket", type=Path, required=True)
+    frontend.add_argument("--status", type=Path, required=True)
+    leaf = subcommands.add_parser("leaf")
+    leaf.add_argument("--case", required=True)
+    leaf.add_argument("--notification", type=Path, required=True)
+    leaf.add_argument("--nonce", required=True)
+    leaf.add_argument("--proof-runtime", type=Path, required=True)
+    leaf.add_argument("--route", required=True)
+    namespace = parser.parse_args(argv)
+    role = _text_argument(namespace, "role")
+    if role == "coordinator":
+        return _CoordinatorArguments(
+            case=_case(_text_argument(namespace, "case")),
+            assets=_path_argument(namespace, "assets"),
+            report=_path_argument(namespace, "report"),
+        )
+    if role == "frontend":
+        return _FrontendArguments(
+            case=_case(_text_argument(namespace, "case")),
+            config=_path_argument(namespace, "config"),
+            proof_runtime=_path_argument(namespace, "proof_runtime"),
+            runtime_lib=_path_argument(namespace, "runtime_lib"),
+            seat_socket=_path_argument(namespace, "seat_socket"),
+            status=_path_argument(namespace, "status"),
+        )
+    if role == "leaf":
+        return _LeafArguments(
+            case=_case(_text_argument(namespace, "case")),
+            notification=_path_argument(namespace, "notification"),
+            nonce=_text_argument(namespace, "nonce"),
+            proof_runtime=_path_argument(namespace, "proof_runtime"),
+            route=_text_argument(namespace, "route"),
+        )
+    raise CoordinatorError("direct queued role is invalid")
+
+
+def _hex_field(contents: bytes, name: str) -> str:
+    """Read one canonical SHA-256 JSON field without accepting a loose document."""
+    match = re.search(rb'"' + name.encode("ascii") + rb'":"([0-9a-f]{64})"', contents)
+    if match is None:
+        raise CoordinatorError(f"root proof binding {name} is absent")
+    return match.group(1).decode("ascii")
+
+
+def _decimal_field(contents: bytes, name: str) -> int:
+    """Read one positive canonical decimal JSON field."""
+    match = re.search(rb'"' + name.encode("ascii") + rb'":([1-9][0-9]*)', contents)
+    if match is None:
+        raise CoordinatorError(f"root proof binding {name} is absent")
+    return int(match.group(1))
+
+
+def _frozen_assets(
+    *,
+    proof: _DirectProofRuntime,
+    assets_path: Path,
+    configuration: PublicRouteConfiguration,
+    expected_seat_broker_pin: str,
+) -> _FrozenAssets:
+    """Validate the root-only bundle against installed enrollment and policy bindings."""
+    plan_path = Path("/var/lib/omarchy-privilege/enrollment-plan.json")
+    policy_path = Path("/etc/omarchy-privilege/root-policy-v1.json")
+    public_path = Path("/etc/omarchy-privilege/public-enrollment-v2.json")
+    try:
+        plan = plan_path.read_bytes()
+        policy = policy_path.read_bytes()
+        public = public_path.read_bytes()
+    except OSError as error:
+        raise CoordinatorError(
+            "installed enrollment proof bindings are unavailable"
+        ) from error
+    try:
+        plan_hash = assets_path.name
+        if (
+            re.fullmatch(r"[0-9a-f]{64}", plan_hash) is None
+            or hashlib.sha256(plan).hexdigest() != plan_hash
+        ):
+            raise ValueError
+        owner = {
+            "0406": _hex_field(plan, "0406"),
+            "0407": _hex_field(plan, "0407"),
+        }
+        return proof.validate_frozen_proof_assets(
+            proof_root=assets_path,
+            plan_sha256=plan_hash,
+            expected_public_enrollment_sha256=hashlib.sha256(public).hexdigest(),
+            expected_route_id=configuration.route_id.hex(),
+            expected_target_broker_pin=base64.b64encode(
+                configuration.target_broker_pin.value
+            ).decode("ascii"),
+            expected_seat_broker_pin=expected_seat_broker_pin,
+            expected_profile_source_sha256=_hex_field(plan, "profile_source_sha256"),
+            expected_profile_review_sha256=_hex_field(plan, "profile_review_sha256"),
+            expected_profile_boot_sha256=_hex_field(policy, "boot_identity"),
+            expected_profile_generation=_decimal_field(policy, "policy_generation"),
+            expected_owner_handles_sha256=owner,
+            expected_uid=0,
+            expected_gid=0,
+        )
+    except (ValueError, UnicodeDecodeError) as error:
+        raise CoordinatorError(
+            "installed enrollment proof bindings are invalid"
+        ) from error
+
+
+def _frontend_evidence_bytes(path: Path) -> bytes:
+    """Consume one stable, regular, single-link UID-1000 status file through its FD."""
+    try:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+        )
+    except OSError as error:
+        raise CoordinatorError("frontend evidence is unavailable") from error
+    try:
+        before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid != _FRONTEND_UID
+            or before.st_gid != _FRONTEND_GID
+            or stat.S_IMODE(before.st_mode) != 0o600
+            or before.st_nlink != 1
+            or before.st_size < 1
+            or before.st_size > _MAX_FRONTEND_EVIDENCE_BYTES
+        ):
+            raise CoordinatorError("frontend evidence file is unsafe")
+        chunks: list[bytes] = []
+        remaining = _MAX_FRONTEND_EVIDENCE_BYTES + 1
+        while remaining:
+            chunk = os.read(descriptor, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        contents = b"".join(chunks)
+        after = os.fstat(descriptor)
+    except OSError as error:
+        raise CoordinatorError("frontend evidence cannot be read safely") from error
+    finally:
+        os.close(descriptor)
+    if (
+        len(contents) != before.st_size
+        or len(contents) > _MAX_FRONTEND_EVIDENCE_BYTES
+        or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+        != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+    ):
+        raise CoordinatorError("frontend evidence changed while root consumed it")
+    return contents
+
+
+def _frontend_evidence(path: Path, *, case: ProofCase) -> _FrontendEvidence:
+    """Validate F's stable bounded leaf evidence before root renders its own JSON report."""
+    try:
+        lines = _frontend_evidence_bytes(path).decode("ascii").splitlines()
+    except UnicodeDecodeError as error:
+        raise CoordinatorError("frontend evidence is not ASCII") from error
+    values: dict[str, str] = {}
+    for line in lines:
+        name, separator, value = line.partition("=")
+        if not separator or not name or name in values:
+            raise CoordinatorError("frontend evidence is malformed")
+        values[name] = value
+    required = {
+        "leaf_peer_pid",
+        "frontend_listener_socket_inode",
+        "request_id",
+        "terminal_code",
+        "terminal_status",
+        "native_terminal_status",
+        "stdout_pipe_inode",
+        "stderr_pipe_inode",
+        "stdout_sha256",
+        "stderr_sha256",
+        "stdout_base64",
+        "stderr_base64",
+        "stdout_eof",
+        "stderr_eof",
+        "target_record_base64",
+        "target_signature_base64",
+        "target_signer_base64",
+    }
+    if set(values) != required:
+        raise CoordinatorError("frontend evidence fields changed")
+    try:
+        stdout = base64.b64decode(values["stdout_base64"], validate=True)
+        stderr = base64.b64decode(values["stderr_base64"], validate=True)
+        target_record = base64.b64decode(values["target_record_base64"], validate=True)
+        target_signature = base64.b64decode(
+            values["target_signature_base64"], validate=True
+        )
+        target_signer = base64.b64decode(values["target_signer_base64"], validate=True)
+        integer_fields = {
+            name: int(values[name])
+            for name in required
+            if name
+            not in {
+                "request_id",
+                "stdout_sha256",
+                "stderr_sha256",
+                "stdout_base64",
+                "stderr_base64",
+                "target_record_base64",
+                "target_signature_base64",
+                "target_signer_base64",
+            }
+        }
+    except ValueError as error:
+        raise CoordinatorError("frontend evidence values are malformed") from error
+    if (
+        len(stdout) > 8_192
+        or len(stderr) > 8_192
+        or not 11 <= len(target_record) <= 4_096
+        or not target_signature
+        or len(target_signature) > 16_384
+        or not target_signer
+        or len(target_signer) > 512
+        or hashlib.sha256(stdout).hexdigest() != values["stdout_sha256"]
+        or hashlib.sha256(stderr).hexdigest() != values["stderr_sha256"]
+        or integer_fields["stdout_eof"] != 1
+        or integer_fields["stderr_eof"] != 1
+        or integer_fields["terminal_status"] not in {3, 4}
+        or integer_fields["native_terminal_status"] != integer_fields["terminal_status"]
+        or len(values["request_id"]) != 32
+        or re.fullmatch(r"[0-9a-f]{64}", values["stdout_sha256"]) is None
+        or re.fullmatch(r"[0-9a-f]{64}", values["stderr_sha256"]) is None
+    ):
+        raise CoordinatorError(
+            "frontend evidence does not prove a clean terminal result"
+        )
+    expected_stdout, expected_stderr, expected_code = _expected_leaf_output(case)
+    if (
+        integer_fields["terminal_code"] != expected_code
+        or stdout != expected_stdout
+        or stderr != expected_stderr
+    ):
+        raise CoordinatorError("frontend output does not match the proof case")
+    try:
+        request_id = bytes.fromhex(values["request_id"])
+    except ValueError as error:
+        raise CoordinatorError("frontend request ID is invalid") from error
+    return _FrontendEvidence(
+        leaf_peer_pid=integer_fields["leaf_peer_pid"],
+        frontend_listener_socket_inode=integer_fields[
+            "frontend_listener_socket_inode"
+        ],
+        request_id=request_id,
+        terminal_code=integer_fields["terminal_code"],
+        terminal_status=integer_fields["terminal_status"],
+        native_terminal_status=integer_fields["native_terminal_status"],
+        stdout_pipe_inode=integer_fields["stdout_pipe_inode"],
+        stderr_pipe_inode=integer_fields["stderr_pipe_inode"],
+        stdout=stdout,
+        stderr=stderr,
+        stdout_sha256=values["stdout_sha256"],
+        stderr_sha256=values["stderr_sha256"],
+        stdout_eof=bool(integer_fields["stdout_eof"]),
+        stderr_eof=bool(integer_fields["stderr_eof"]),
+        target_record=target_record,
+        target_signature=target_signature,
+        target_signer=target_signer,
+    )
+
+
+def _expected_leaf_output(case: ProofCase) -> tuple[bytes, bytes, int]:
+    """Return the fixed visible streams and terminal code for each positive command."""
+    if case == "true":
+        return b"", b"", 0
+    if case == "output":
+        absent = b"/root/omarchy-privilege-output-proof/absent"
+        return (
+            b"/root/omarchy-privilege-output-proof/present\n",
+            b"/usr/bin/ls: cannot access '"
+            + absent
+            + b"': No such file or directory\n",
+            2,
+        )
+    raise CoordinatorError("negative proof case has no positive output contract")
+
+
+def _verify_frontend_terminal_result(
+    *,
+    evidence: _FrontendEvidence,
+    configuration: PublicRouteConfiguration,
+    challenge: _TargetChallengeBinding,
+) -> None:
+    """Verify F's retained signed PTXR against root's original challenge facts."""
+    from privilege_protocol import PublicKey
+    from privilege_target_exchange import (
+        SignedTargetExecutionResult,
+        TargetOutcomeKind,
+        decode_target_execution_result_record,
+    )
+
+    try:
+        state = decode_target_execution_result_record(evidence.target_record)
+    except ValueError as error:
+        raise CoordinatorError("frontend target result record is invalid") from error
+    result = SignedTargetExecutionResult(
+        state=state,
+        record=evidence.target_record,
+        signature=evidence.target_signature,
+        signer=PublicKey(evidence.target_signer),
+    )
+    if not NativeTargetExchangeSignatureVerifier().verify_result(
+        result,
+        broker_pin=configuration.target_broker_pin,
+        route_id=challenge.route_id,
+        request_id=challenge.request_id,
+    ):
+        raise CoordinatorError("frontend target result is not native-verified")
+    outcome = state.outcome
+    if (
+        evidence.request_id != challenge.request_id
+        or outcome.target_preflight_nonce != challenge.target_preflight_nonce
+        or outcome.challenge_digest != challenge.challenge_digest
+        or outcome.kind is not TargetOutcomeKind.EXITED
+        or evidence.terminal_status != int(TargetOutcomeKind.EXITED)
+        or evidence.native_terminal_status != int(TargetOutcomeKind.EXITED)
+        or outcome.code != evidence.terminal_code
+    ):
+        raise CoordinatorError("frontend target result changed the root challenge binding")
+
+
+def _current_boot_evidence() -> tuple[bytes, bytes]:
+    """Read the guest's current UUID and the native SHA-256 boot identity once."""
+    try:
+        raw_boot = Path("/proc/sys/kernel/random/boot_id").read_bytes()
+        boot_uuid = bytes.fromhex(raw_boot.decode("ascii").strip().replace("-", ""))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise CoordinatorError("root cannot read the current boot identity") from error
+    if len(boot_uuid) != 16 or not any(boot_uuid):
+        raise CoordinatorError("root current boot UUID is invalid")
+    return boot_uuid, hashlib.sha256(raw_boot).digest()
+
+
+def _current_profile_epoch() -> int:
+    """Read the root-owned epoch that the native authentication record must repeat."""
+    try:
+        contents = Path("/var/lib/omarchy-privilege/profile-epoch").read_text(
+            encoding="ascii"
+        )
+    except OSError as error:
+        raise CoordinatorError("root cannot read the current profile epoch") from error
+    if re.fullmatch(r"[1-9][0-9]*\n", contents) is None:
+        raise CoordinatorError("root current profile epoch is invalid")
+    return int(contents[:-1])
+
+
+def _raw_native_record(record: _RawNativeRecord) -> dict[str, int | str]:
+    """Render exact root-read ledger bytes and their independent capture metadata."""
+    return {
+        "raw_base64": base64.b64encode(record.raw_bytes).decode("ascii"),
+        "raw_sha256": record.raw_sha256,
+        "captured_monotonic_ns": record.captured_monotonic_ns,
+    }
+
+
+def _frontend_report(evidence: _FrontendEvidence) -> dict[str, int | str | bool]:
+    """Render F's retained evidence without replacing any byte-bearing binding."""
+    return {
+        "leaf_peer_pid": evidence.leaf_peer_pid,
+        "frontend_listener_socket_inode": evidence.frontend_listener_socket_inode,
+        "request_id": evidence.request_id.hex(),
+        "terminal_code": evidence.terminal_code,
+        "terminal_status": evidence.terminal_status,
+        "native_terminal_status": evidence.native_terminal_status,
+        "stdout_pipe_inode": evidence.stdout_pipe_inode,
+        "stderr_pipe_inode": evidence.stderr_pipe_inode,
+        "stdout_base64": base64.b64encode(evidence.stdout).decode("ascii"),
+        "stderr_base64": base64.b64encode(evidence.stderr).decode("ascii"),
+        "stdout_sha256": evidence.stdout_sha256,
+        "stderr_sha256": evidence.stderr_sha256,
+        "stdout_eof": evidence.stdout_eof,
+        "stderr_eof": evidence.stderr_eof,
+        "target_record_base64": base64.b64encode(evidence.target_record).decode(
+            "ascii"
+        ),
+        "target_signature_base64": base64.b64encode(evidence.target_signature).decode(
+            "ascii"
+        ),
+        "target_signer_base64": base64.b64encode(evidence.target_signer).decode(
+            "ascii"
+        ),
+    }
+
+
+def _stop_owned_frontend(frontend: subprocess.Popen[bytes]) -> None:
+    """Bound the only process root started without touching any native scoped process."""
+    if frontend.poll() is not None:
+        return
+    frontend.terminate()
+    try:
+        frontend.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        frontend.kill()
+        try:
+            frontend.wait(timeout=10)
+        except subprocess.TimeoutExpired as error:
+            raise CoordinatorError("root frontend could not be reaped") from error
+
+
+def _root_main(arguments: _CoordinatorArguments) -> int:
+    """Run one guarded root/F/leaf composition and retain only structured evidence."""
+    from privilege_enrollment import load_production_enrollment
+
+    _require_isolated_guest()
+    proof_runtime = Path(__file__).with_name("direct-queued-proof.py")
+    runtime_lib = Path(__file__).with_name("lib")
+    proof = _load_direct_proof(proof_runtime)
+    queued_observer = _load_observer(
+        Path(__file__).with_name("queued-proof-observe.py"), queued=True
+    )
+    direct_observer = _load_observer(
+        Path(__file__).with_name("direct-queued-observe.py"), queued=False
+    )
+    native_evidence = _load_native_evidence(
+        Path(__file__).with_name("direct-queued-evidence.py")
+    )
+    if not isinstance(queued_observer, _QueuedProofObserver) or not isinstance(
+        direct_observer, _DirectQueuedObserver
+    ):
+        raise CoordinatorError("root observer has an unexpected surface")
+    enrollment = load_production_enrollment()
+    configuration = public_route_configuration(enrollment)
+    selected = enrollment.select_by_key_label(
+        requester="main", target="main", seat="laptop", key_label="0407"
+    )
+    assets = _frozen_assets(
+        proof=proof,
+        assets_path=arguments.assets,
+        configuration=configuration,
+        expected_seat_broker_pin=base64.b64encode(
+            selected.seat.broker_public_key.value
+        ).decode("ascii"),
+    )
+    if _RUNTIME.exists():
+        raise CoordinatorError("direct queued runtime path already exists")
+    config = _write_public_configuration(
+        directory=_RUNTIME, configuration=configuration
+    )
+    status = _RUNTIME / "frontend-status"
+    status.touch(mode=0o600)
+    os.chown(status, _FRONTEND_UID, _FRONTEND_GID)
+    broker_evidence = _observe_installed_broker(queued_observer)
+    service = _RootSeatService(
+        assets=assets,
+        configuration=configuration,
+        runtime=_RUNTIME,
+        broker_observer=queued_observer,
+        broker_evidence=broker_evidence,
+        direct_observer=direct_observer,
+    )
+    service.start()
+    server: threading.Thread | None = None
+    frontend: subprocess.Popen[bytes] | None = None
+    try:
+        wheel_gid = grp.getgrnam("wheel").gr_gid
+        bootstrap = (
+            "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));"
+            "runpy.run_path(sys.argv.pop(1),run_name='__main__')"
+        )
+        command = (
+            "/usr/bin/python3",
+            "-B",
+            "-I",
+            "-c",
+            bootstrap,
+            os.fspath(runtime_lib),
+            os.fspath(proof_runtime),
+            "frontend",
+            "--case",
+            arguments.case,
+            "--config",
+            os.fspath(config),
+            "--proof-runtime",
+            os.fspath(proof_runtime),
+            "--runtime-lib",
+            os.fspath(runtime_lib),
+            "--seat-socket",
+            os.fspath(service.path),
+            "--status",
+            os.fspath(status),
+        )
+        frontend = subprocess.Popen(
+            command,
+            user=_FRONTEND_UID,
+            group=_FRONTEND_GID,
+            extra_groups=(wheel_gid,),
+            close_fds=True,
+            env={"PATH": "/usr/bin:/bin"},
+        )
+        service.pin_frontend(frontend.pid)
+        server = threading.Thread(target=service.serve_once, name="root-seat-service")
+        server.start()
+        if frontend.wait(timeout=180) != 0:
+            raise CoordinatorError("UID-1000 frontend did not complete the proof")
+        service.require_service_healthy()
+        evidence = _frontend_evidence(status, case=arguments.case)
+        request_id = evidence.request_id
+        native_outcome = direct_observer.observe_outcome(request_id)
+        native_authentication = direct_observer.observe_authentication(request_id)
+        service.verify_frontend_binding(evidence)
+        _verify_frontend_terminal_result(
+            evidence=evidence,
+            configuration=configuration,
+            challenge=service.target_challenge_binding(),
+        )
+        service.verify_native_terminal_evidence(
+            verifier=native_evidence,
+            outcome=native_outcome,
+            settled_authentication=native_authentication,
+            expected_exit_code=evidence.terminal_code,
+        )
+        service.recapture_broker_owner()
+        service.require_service_healthy()
+        report = (
+            json.dumps(
+                {
+                    "case": arguments.case,
+                    "frontend": _frontend_report(evidence),
+                    "native": {
+                        "authentication": _raw_native_record(native_authentication),
+                        "outcome": _raw_native_record(native_outcome),
+                        "root": service.native_evidence(),
+                    },
+                    "version": 1,
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("ascii")
+            + b"\n"
+        )
+        arguments.report.write_bytes(report)
+        return 0
+    except subprocess.TimeoutExpired as error:
+        raise CoordinatorError("UID-1000 frontend exceeded proof deadline") from error
+    finally:
+        try:
+            if frontend is not None:
+                _stop_owned_frontend(frontend)
+            service.close()
+        finally:
+            queued_observer.close_broker_owner_evidence(broker_evidence)
+        if server is not None:
+            server.join(timeout=1.0)
+            if server.is_alive():
+                raise CoordinatorError("root seat service did not stop")
+        for path in (status, config):
+            path.unlink(missing_ok=True)
+        _RUNTIME.rmdir()
+
+
+def main(argv: tuple[str, ...]) -> int:
+    """Dispatch a root coordinator, its frontend, or the original S2 leaf role."""
+    arguments = _arguments(argv)
+    if isinstance(arguments, _CoordinatorArguments):
+        if os.geteuid() != 0:
+            return _HOST_REFUSAL
+        return _root_main(arguments)
+    if isinstance(arguments, _FrontendArguments):
+        return _frontend_main(arguments)
+    return _leaf_main(arguments)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(tuple(sys.argv[1:])))
+    stdout: bytes
+    stderr: bytes

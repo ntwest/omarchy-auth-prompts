@@ -176,6 +176,23 @@ bootstrap_from_seed() {
         trap - ERR
         return 1
     fi
+    if test -f "$seed_mount/omarchy-privilege-lab-direct-queued"; then
+        local direct_markers direct_case direct_driver=/run/omarchy-privilege-lab-direct-driver.sh
+        direct_markers=$(find "$seed_mount" -maxdepth 1 -type f -name 'omarchy-privilege-lab-*' -printf '%f\n')
+        test "$direct_markers" = omarchy-privilege-lab-direct-queued
+        test ! -L "$seed_mount/omarchy-privilege-lab-direct-queued"
+        (cd "$seed_mount" && sha256sum --check --status direct-queued-seed.sha256)
+        direct_case=$(cat "$seed_mount/direct-queued-case")
+        case $direct_case in
+            true | output | frontend-precommit-loss | owner-precommit-loss | frontend-postcommit-loss) ;;
+            *) return 64 ;;
+        esac
+        install --mode 0700 "$seed_mount/direct-queued-guest.sh" "$direct_driver"
+        cmp -- "$seed_mount/direct-queued-guest.sh" "$direct_driver"
+        emit "direct_queued_trusted_case=$direct_case"
+        umount "$seed_mount"
+        exec /usr/bin/bash "$direct_driver" "$direct_case"
+    fi
     local activation_suite="" activation_case activation_count=0
     for activation_case in success root public authority send-failure launcher; do
         if test -f "$seed_mount/omarchy-privilege-lab-activation-handoff-$activation_case"; then

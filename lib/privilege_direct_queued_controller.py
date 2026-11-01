@@ -91,6 +91,7 @@ class PreparedDirectQueuedCommand:
 
     request_id: bytes
     route_id: bytes
+    ticket_digest: bytes
     target_preflight_nonce: bytes
     challenge_digest: bytes
     challenge: SignedTargetChallenge
@@ -148,6 +149,7 @@ class DirectQueuedControllerClient:
         return PreparedDirectQueuedCommand(
             request_id=dispatch.request_id,
             route_id=dispatch.route_id,
+            ticket_digest=hashlib.sha256(dispatch.ticket).digest(),
             target_preflight_nonce=challenge.challenge.target_preflight_nonce,
             challenge_digest=binding.challenge_digest,
             challenge=challenge,

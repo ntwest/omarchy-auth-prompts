@@ -302,6 +302,8 @@ def test_prepare_next_binds_the_exact_queued_owner_sequence() -> None:
 
     assert prepared.request_id == fixture.dispatch.request_id
     assert prepared.route_id == fixture.route.route_id
+    assert prepared.ticket_digest == hashlib.sha256(fixture.dispatch.ticket).digest()
+    assert prepared.ticket_digest != fixture.dispatch.ticket
     assert prepared.target_preflight_nonce == fixture.notice.target_nonce
     assert prepared.challenge_digest == expected_digest
     assert prepared.challenge == fixture.challenge

@@ -111,12 +111,17 @@ direct_stage_runtime() {
 		install --owner root --group root --mode 0644 "$path" "$runtime/lib/"
 	done
 	install --owner root --group root --mode 0755 "$mount/direct-queued-proof.py" "$runtime/direct-queued-proof.py"
+	install --owner root --group root --mode 0755 "$mount/direct-queued-coordinator.py" "$runtime/direct-queued-coordinator.py"
 	install --owner root --group root --mode 0644 "$mount/queued-proof-observe.py" "$runtime/queued-proof-observe.py"
+	install --owner root --group root --mode 0644 "$mount/direct-queued-observe.py" "$runtime/direct-queued-observe.py"
+	install --owner root --group root --mode 0644 "$mount/direct-queued-evidence.py" "$runtime/direct-queued-evidence.py"
 	# Keys stay in the root-only proof bundle. Only the reviewed software provider is staged here.
-	install --directory --owner root --group root --mode 0700 "$runtime/crypto"
-	for path in proof-signer ssh-sk-helper sk-dummy.so; do
+	install --directory --owner root --group root --mode 0700 \
+		"$runtime/crypto" "$runtime/crypto/regress" "$runtime/crypto/regress/misc" "$runtime/crypto/regress/misc/sk-dummy"
+	for path in proof-signer ssh-sk-helper; do
 		install --owner root --group root --mode 0755 "$mount/$path" "$runtime/crypto/$path"
 	done
+	install --owner root --group root --mode 0755 "$mount/sk-dummy.so" "$runtime/crypto/regress/misc/sk-dummy/sk-dummy.so"
 }
 
 direct_failed() {
@@ -130,7 +135,7 @@ direct_failed() {
 
 direct_main() {
 	local proof_case=${1:-true} mount=/run/omarchy-privilege-lab-direct-seed device
-	local runtime=/usr/local/libexec/omarchy-privilege-lab-direct plan_sha report
+	local runtime=/usr/local/libexec/omarchy-privilege-lab-direct plan_sha report line
 	[[ $# -le 1 ]] || return 64
 	case $proof_case in
 	true | output | frontend-precommit-loss | owner-precommit-loss | frontend-postcommit-loss) ;;
@@ -168,9 +173,10 @@ direct_main() {
 		--assets "/var/lib/omarchy-privilege-staging/proof-assets/$plan_sha" --report "$report"
 	# A missing coordinator, an empty report, or a failed invocation cannot attest acceptance.
 	test -s "$report" && test ! -L "$report"
-	printf 'OMARCHY_PRIVILEGE_LAB direct_queued_report_base64='
-	base64 --wrap=0 "$report"
-	printf '\n'
+	/usr/bin/python3 -B -I "$mount/activation-handoff-log.py" encode "$report" "$report.frames"
+	while IFS= read -r line; do
+		printf 'OMARCHY_PRIVILEGE_LAB %s\n' "$line"
+	done <"$report.frames"
 	sync
 	systemctl poweroff
 }

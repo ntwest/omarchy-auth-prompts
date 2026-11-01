@@ -7,6 +7,8 @@ not represent a Broker, a seat, an OutcomeStore, or guest-proof authority.
 from __future__ import annotations
 
 import hashlib
+import os
+import socket
 from dataclasses import dataclass, field, replace
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -382,6 +384,32 @@ def _load_driver() -> ModuleType:
     return module
 
 
+def test_leaf_hello_reports_its_client_socket_not_frontend_accepted_socket(
+    tmp_path: Path,
+) -> None:
+    """Connected Unix endpoints have distinct inodes and both roles retain the right one."""
+    driver = _load_driver()
+    tmp_path.chmod(0o700)
+    nonce = bytes(range(32))
+    listener = driver.LeafNotificationListener.create(directory=tmp_path, nonce=nonce)
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+    try:
+        client.connect(str(listener.path))
+        client_inode = os.fstat(client.fileno()).st_ino
+        hello = driver.encode_leaf_hello(
+            nonce=nonce, client_socket_inode=client_inode
+        )
+        assert client.send(hello) == len(hello)
+
+        peer = listener.accept_original_leaf()
+
+        assert peer.client_socket_inode == client_inode
+        assert peer.accepted_socket_inode != peer.client_socket_inode
+    finally:
+        client.close()
+        listener.close()
+
+
 def _open_verified_seat_approval(
     controller: DirectQueuedControllerClient,
     session: SeatApprovalSession,
@@ -510,6 +538,7 @@ def test_driver_runs_turn_barrier_after_pipb_before_opening_the_seat() -> None:
         PreparedDirectQueuedCommand(
             request_id=fixture.dispatch.request_id,
             route_id=fixture.route.route_id,
+            ticket_digest=hashlib.sha256(fixture.dispatch.ticket).digest(),
             target_preflight_nonce=fixture.notice.target_nonce,
             challenge_digest=approval_record_v2_for_challenge(
                 fixture.challenge.challenge

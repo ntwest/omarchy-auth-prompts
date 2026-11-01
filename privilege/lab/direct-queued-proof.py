@@ -12,19 +12,20 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import runpy
 import select
 import socket
 import stat
 import struct
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, final
 
 from privilege_origin_v2 import OriginProofSidecar
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
-    from pathlib import Path
 
     from privilege_direct_queued_controller import (
         DirectQueuedControllerClient,
@@ -53,11 +54,20 @@ _OUTPUT_DEADLINE_SECONDS = 180.0
 _SHA256_HEX_BYTES = 64
 _MAX_ROOT_ASSET_BYTES = 65_536
 _MAX_ROOT_HASH_BYTES = 256
+_PIPE_METADATA_BYTES = 20
+_LEAF_RECEIPT_FRAME_BYTES = (
+    len(_LEAF_FRAME_MAGIC)
+    + 1
+    + 2 * _IDENTIFIER_BYTES
+    + _DIGEST_BYTES
+    + 2 * _PIPE_METADATA_BYTES
+)
 _LEAF_OUTPUT_FRAME_BYTES = (
     len(_LEAF_FRAME_MAGIC)
     + 1
     + 2 * _IDENTIFIER_BYTES
     + _DIGEST_BYTES
+    + 16
     + 2 * (2 + _MAX_OBSERVED_STREAM_BYTES + 8 + _DIGEST_BYTES + 1)
     + 2
 )
@@ -71,6 +81,7 @@ class FrozenProofAssets:
     route_id: str
     target_broker_pin: str
     seat_broker_pin: str
+    profile_boot_sha256: str
     profile_generation: int
     seat_private_key: bytes
 
@@ -90,7 +101,9 @@ def _open_root_asset_directory(proof_root: Path, *, uid: int, gid: int) -> int:
             os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW,
         )
     except OSError as error:
-        raise DirectQueuedProofRuntimeError("proof asset root is unavailable") from error
+        raise DirectQueuedProofRuntimeError(
+            "proof asset root is unavailable"
+        ) from error
     if (
         not stat.S_ISDIR(before.st_mode)
         or before.st_uid != uid
@@ -104,7 +117,9 @@ def _open_root_asset_directory(proof_root: Path, *, uid: int, gid: int) -> int:
         after = proof_root.lstat()
     except OSError as error:
         os.close(directory_fd)
-        raise DirectQueuedProofRuntimeError("proof asset root is unavailable") from error
+        raise DirectQueuedProofRuntimeError(
+            "proof asset root is unavailable"
+        ) from error
     if not _same_inode(before, opened) or not _same_inode(opened, after):
         os.close(directory_fd)
         raise DirectQueuedProofRuntimeError("proof asset root changed identity")
@@ -210,7 +225,9 @@ def validate_frozen_proof_assets(
         try:
             document: dict[str, object] = json.loads(manifest)
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise DirectQueuedProofRuntimeError("proof asset manifest is invalid") from error
+            raise DirectQueuedProofRuntimeError(
+                "proof asset manifest is invalid"
+            ) from error
         canonical = (
             json.dumps(document, separators=(",", ":"), sort_keys=True).encode("ascii")
             + b"\n"
@@ -218,20 +235,32 @@ def validate_frozen_proof_assets(
         if manifest != canonical:
             raise DirectQueuedProofRuntimeError("proof asset manifest is not canonical")
         required = {
-            "version", "enrollment_plan_sha256", "public_enrollment_sha256", "route_id",
-            "target_broker_pin", "seat_broker_pin", "profile_source_sha256",
-            "profile_review_sha256", "profile_boot_sha256", "profile_generation",
-            "owner_handles_sha256", "seat_private_key_sha256",
+            "version",
+            "enrollment_plan_sha256",
+            "public_enrollment_sha256",
+            "route_id",
+            "target_broker_pin",
+            "seat_broker_pin",
+            "profile_source_sha256",
+            "profile_review_sha256",
+            "profile_boot_sha256",
+            "profile_generation",
+            "owner_handles_sha256",
+            "seat_private_key_sha256",
         }
         if set(document) != required or document.get("version") != 1:
-            raise DirectQueuedProofRuntimeError("proof asset manifest fields are invalid")
+            raise DirectQueuedProofRuntimeError(
+                "proof asset manifest fields are invalid"
+            )
         if (
             document.get("enrollment_plan_sha256") != plan_sha256
             or document.get("public_enrollment_sha256")
             != expected_public_enrollment_sha256
             or document.get("route_id") != expected_route_id
         ):
-            raise DirectQueuedProofRuntimeError("proof asset manifest changed frozen bindings")
+            raise DirectQueuedProofRuntimeError(
+                "proof asset manifest changed frozen bindings"
+            )
         expected_fields: dict[str, object] = {
             "target_broker_pin": expected_target_broker_pin,
             "seat_broker_pin": expected_seat_broker_pin,
@@ -241,8 +270,12 @@ def validate_frozen_proof_assets(
             "profile_generation": expected_profile_generation,
             "owner_handles_sha256": expected_owner_handles_sha256,
         }
-        if any(document.get(name) != expected for name, expected in expected_fields.items()):
-            raise DirectQueuedProofRuntimeError("proof asset manifest changed public facts")
+        if any(
+            document.get(name) != expected for name, expected in expected_fields.items()
+        ):
+            raise DirectQueuedProofRuntimeError(
+                "proof asset manifest changed public facts"
+            )
         key = _regular_root_asset(
             directory_fd,
             "seat-broker-ed25519",
@@ -254,27 +287,34 @@ def validate_frozen_proof_assets(
         key_hash = document.get("seat_private_key_sha256")
         if not isinstance(key_hash, str) or hashlib.sha256(key).hexdigest() != key_hash:
             raise DirectQueuedProofRuntimeError("proof asset seat key hash is invalid")
-        target_pin, seat_pin, generation = (
+        target_pin, seat_pin, profile_boot, generation = (
             document.get("target_broker_pin"),
             document.get("seat_broker_pin"),
+            document.get("profile_boot_sha256"),
             document.get("profile_generation"),
         )
         if (
             not isinstance(target_pin, str)
             or not isinstance(seat_pin, str)
+            or not isinstance(profile_boot, str)
             or not isinstance(generation, int)
         ):
-            raise DirectQueuedProofRuntimeError("proof asset manifest values are invalid")
+            raise DirectQueuedProofRuntimeError(
+                "proof asset manifest values are invalid"
+            )
         return FrozenProofAssets(
             proof_root=proof_root,
             route_id=expected_route_id,
             target_broker_pin=target_pin,
             seat_broker_pin=seat_pin,
+            profile_boot_sha256=profile_boot,
             profile_generation=generation,
             seat_private_key=key,
         )
     finally:
         os.close(directory_fd)
+
+
 _LEAF_UID = 1000
 _CREDENTIAL_BYTES = struct.calcsize("3i")
 _DEFAULT_LEAF_HELLO_TIMEOUT_SECONDS = 1.0
@@ -285,7 +325,9 @@ class DirectQueuedProofRuntimeError(RuntimeError):
     """The uninstalled guest runtime cannot establish one required local fact."""
 
 
-def _fixed_bytes(value: object, *, size: int, label: str, nonempty: bool = True) -> bytes:
+def _fixed_bytes(
+    value: object, *, size: int, label: str, nonempty: bool = True
+) -> bytes:
     if (
         not isinstance(value, bytes)
         or len(value) != size
@@ -317,23 +359,33 @@ def _decode_leaf_frame(frame: object, *, tag: int, size: int) -> bytes:
     return frame[len(_LEAF_FRAME_MAGIC) + 1 :]
 
 
-def encode_leaf_hello(nonce: bytes) -> bytes:
-    """Encode the leaf's one-shot nonce proof for one listener attempt."""
+def encode_leaf_hello(*, nonce: bytes, client_socket_inode: int) -> bytes:
+    """Encode the leaf nonce and its own connected socket inode for one attempt."""
+    if isinstance(client_socket_inode, bool) or not 0 < client_socket_inode < 1 << 64:
+        raise DirectQueuedProofRuntimeError("leaf client socket inode is invalid")
     return _leaf_frame(
         _LEAF_HELLO,
-        (_fixed_bytes(nonce, size=_NONCE_BYTES, label="nonce"),),
+        (
+            _fixed_bytes(nonce, size=_NONCE_BYTES, label="nonce"),
+            client_socket_inode.to_bytes(8, "big"),
+        ),
     )
 
 
-def decode_leaf_hello(frame: object, *, expected_nonce: bytes) -> None:
-    """Require a hello frame to bind to exactly one root-generated attempt nonce."""
-    nonce = _decode_leaf_frame(
+def decode_leaf_hello(frame: object, *, expected_nonce: bytes) -> int:
+    """Return the leaf-owned socket inode only when its hello binds the attempt nonce."""
+    payload = _decode_leaf_frame(
         frame,
         tag=_LEAF_HELLO,
-        size=len(_LEAF_FRAME_MAGIC) + 1 + _NONCE_BYTES,
+        size=len(_LEAF_FRAME_MAGIC) + 1 + _NONCE_BYTES + 8,
     )
+    nonce = payload[:_NONCE_BYTES]
     if nonce != _fixed_bytes(expected_nonce, size=_NONCE_BYTES, label="nonce"):
         raise DirectQueuedProofRuntimeError("leaf hello nonce does not match attempt")
+    client_socket_inode = int.from_bytes(payload[_NONCE_BYTES:], "big")
+    if client_socket_inode <= 0:
+        raise DirectQueuedProofRuntimeError("leaf client socket inode is invalid")
+    return client_socket_inode
 
 
 def encode_leaf_prepared(
@@ -384,7 +436,9 @@ def decode_leaf_prepared(
             nonempty=False,
         )
     ):
-        raise DirectQueuedProofRuntimeError("leaf prepared notification changed binding")
+        raise DirectQueuedProofRuntimeError(
+            "leaf prepared notification changed binding"
+        )
 
 
 def _leaf_prepared_values(frame: object) -> tuple[bytes, bytes, bytes]:
@@ -394,7 +448,9 @@ def _leaf_prepared_values(frame: object) -> tuple[bytes, bytes, bytes]:
         size=len(_LEAF_FRAME_MAGIC) + 1 + 2 * _IDENTIFIER_BYTES + _DIGEST_BYTES,
     )
     return (
-        _fixed_bytes(payload[:_IDENTIFIER_BYTES], size=_IDENTIFIER_BYTES, label="request ID"),
+        _fixed_bytes(
+            payload[:_IDENTIFIER_BYTES], size=_IDENTIFIER_BYTES, label="request ID"
+        ),
         _fixed_bytes(
             payload[_IDENTIFIER_BYTES : 2 * _IDENTIFIER_BYTES],
             size=_IDENTIFIER_BYTES,
@@ -431,23 +487,86 @@ def decode_leaf_turn_attached(
     )
     request_id = payload[:_IDENTIFIER_BYTES]
     route_id = payload[_IDENTIFIER_BYTES:]
-    if (
-        request_id
-        != _fixed_bytes(expected_request_id, size=_IDENTIFIER_BYTES, label="request ID")
-        or route_id
-        != _fixed_bytes(expected_route_id, size=_IDENTIFIER_BYTES, label="route ID")
+    if request_id != _fixed_bytes(
+        expected_request_id, size=_IDENTIFIER_BYTES, label="request ID"
+    ) or route_id != _fixed_bytes(
+        expected_route_id, size=_IDENTIFIER_BYTES, label="route ID"
     ):
         raise DirectQueuedProofRuntimeError("leaf turn acknowledgement changed binding")
 
 
-def encode_leaf_receipt(*, request_id: bytes, route_id: bytes, ticket_digest: bytes) -> bytes:
-    """Encode only the accepted receipt's public digest, never its ticket."""
+@dataclass(frozen=True, slots=True)
+class LeafReceiptObservation:
+    """PIRA's receipt binding and the leaf's original pipe-reader identities."""
+
+    request_id: bytes
+    route_id: bytes
+    ticket_digest: bytes
+    stdout_read_fd: int
+    stdout_pipe_device: int
+    stdout_pipe_inode: int
+    stderr_read_fd: int
+    stderr_pipe_device: int
+    stderr_pipe_inode: int
+
+
+def _pipe_metadata(
+    *, read_fd: object, device: object, inode: object, label: str
+) -> tuple[int, int, int]:
+    if (
+        isinstance(read_fd, bool)
+        or not isinstance(read_fd, int)
+        or read_fd < 0
+        or isinstance(device, bool)
+        or not isinstance(device, int)
+        or not 0 < device < 1 << 64
+        or isinstance(inode, bool)
+        or not isinstance(inode, int)
+        or not 0 < inode < 1 << 64
+    ):
+        raise DirectQueuedProofRuntimeError(f"leaf {label} pipe metadata is invalid")
+    return read_fd, device, inode
+
+
+def encode_leaf_receipt(
+    *,
+    request_id: bytes,
+    route_id: bytes,
+    ticket_digest: bytes,
+    stdout_read_fd: int,
+    stdout_pipe_device: int,
+    stdout_pipe_inode: int,
+    stderr_read_fd: int,
+    stderr_pipe_device: int,
+    stderr_pipe_inode: int,
+) -> bytes:
+    """Encode PIRA with early reader metadata, never the receipt ticket."""
+    stdout = _pipe_metadata(
+        read_fd=stdout_read_fd,
+        device=stdout_pipe_device,
+        inode=stdout_pipe_inode,
+        label="stdout",
+    )
+    stderr = _pipe_metadata(
+        read_fd=stderr_read_fd,
+        device=stderr_pipe_device,
+        inode=stderr_pipe_inode,
+        label="stderr",
+    )
+    if stdout[1:] == stderr[1:]:
+        raise DirectQueuedProofRuntimeError("leaf pipe metadata aliases both streams")
     return _leaf_frame(
         _LEAF_RECEIPT,
         (
             _fixed_bytes(request_id, size=_IDENTIFIER_BYTES, label="request ID"),
             _fixed_bytes(route_id, size=_IDENTIFIER_BYTES, label="route ID"),
             _fixed_bytes(ticket_digest, size=_DIGEST_BYTES, label="ticket digest"),
+            stdout[0].to_bytes(4, "big"),
+            stdout[1].to_bytes(8, "big"),
+            stdout[2].to_bytes(8, "big"),
+            stderr[0].to_bytes(4, "big"),
+            stderr[1].to_bytes(8, "big"),
+            stderr[2].to_bytes(8, "big"),
         ),
     )
 
@@ -458,22 +577,56 @@ def decode_leaf_receipt(
     expected_request_id: bytes,
     expected_route_id: bytes,
     expected_ticket_digest: bytes,
-) -> None:
-    """Require the leaf PIRA observation to remain bound to its receipt."""
+) -> LeafReceiptObservation:
+    """Require the PIRA binding and retain early leaf reader metadata."""
     payload = _decode_leaf_frame(
         frame,
         tag=_LEAF_RECEIPT,
-        size=len(_LEAF_FRAME_MAGIC) + 1 + 2 * _IDENTIFIER_BYTES + _DIGEST_BYTES,
+        size=_LEAF_RECEIPT_FRAME_BYTES,
     )
+    ticket_offset = 2 * _IDENTIFIER_BYTES
+    metadata_offset = ticket_offset + _DIGEST_BYTES
     if (
         payload[:_IDENTIFIER_BYTES]
         != _fixed_bytes(expected_request_id, size=_IDENTIFIER_BYTES, label="request ID")
         or payload[_IDENTIFIER_BYTES : 2 * _IDENTIFIER_BYTES]
         != _fixed_bytes(expected_route_id, size=_IDENTIFIER_BYTES, label="route ID")
-        or payload[2 * _IDENTIFIER_BYTES :]
-        != _fixed_bytes(expected_ticket_digest, size=_DIGEST_BYTES, label="ticket digest")
+        or payload[ticket_offset:metadata_offset]
+        != _fixed_bytes(
+            expected_ticket_digest, size=_DIGEST_BYTES, label="ticket digest"
+        )
     ):
         raise DirectQueuedProofRuntimeError("leaf receipt observation changed binding")
+    stdout = _pipe_metadata(
+        read_fd=int.from_bytes(payload[metadata_offset : metadata_offset + 4], "big"),
+        device=int.from_bytes(
+            payload[metadata_offset + 4 : metadata_offset + 12], "big"
+        ),
+        inode=int.from_bytes(
+            payload[metadata_offset + 12 : metadata_offset + 20], "big"
+        ),
+        label="stdout",
+    )
+    stderr_offset = metadata_offset + _PIPE_METADATA_BYTES
+    stderr = _pipe_metadata(
+        read_fd=int.from_bytes(payload[stderr_offset : stderr_offset + 4], "big"),
+        device=int.from_bytes(payload[stderr_offset + 4 : stderr_offset + 12], "big"),
+        inode=int.from_bytes(payload[stderr_offset + 12 : stderr_offset + 20], "big"),
+        label="stderr",
+    )
+    if stdout[1:] == stderr[1:]:
+        raise DirectQueuedProofRuntimeError("leaf pipe metadata aliases both streams")
+    return LeafReceiptObservation(
+        request_id=payload[:_IDENTIFIER_BYTES],
+        route_id=payload[_IDENTIFIER_BYTES : 2 * _IDENTIFIER_BYTES],
+        ticket_digest=payload[ticket_offset:metadata_offset],
+        stdout_read_fd=stdout[0],
+        stdout_pipe_device=stdout[1],
+        stdout_pipe_inode=stdout[2],
+        stderr_read_fd=stderr[0],
+        stderr_pipe_device=stderr[1],
+        stderr_pipe_inode=stderr[2],
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,6 +639,8 @@ class LeafOutputObservation:
     stderr_sha256: bytes
     stdout_eof: bool
     stderr_eof: bool
+    stdout_pipe_inode: int
+    stderr_pipe_inode: int
     terminal_status: int
     terminal_code: int | None
 
@@ -504,7 +659,9 @@ def _terminal_fields(status: object, code: object) -> tuple[int, int]:
             raise DirectQueuedProofRuntimeError("leaf terminal code is invalid")
         return status, code
     if code is not None:
-        raise DirectQueuedProofRuntimeError("leaf nonterminal observation carries a code")
+        raise DirectQueuedProofRuntimeError(
+            "leaf nonterminal observation carries a code"
+        )
     return status, 255
 
 
@@ -513,6 +670,8 @@ def encode_leaf_output(
     request_id: bytes,
     route_id: bytes,
     ticket_digest: bytes,
+    stdout_pipe_inode: int,
+    stderr_pipe_inode: int,
     stdout: bytes,
     stderr: bytes,
     terminal_status: int,
@@ -522,12 +681,22 @@ def encode_leaf_output(
     checked_stdout = _output_stream(stdout, label="stdout")
     checked_stderr = _output_stream(stderr, label="stderr")
     status, code = _terminal_fields(terminal_status, terminal_code)
+    if (
+        isinstance(stdout_pipe_inode, bool)
+        or isinstance(stderr_pipe_inode, bool)
+        or not 0 < stdout_pipe_inode < 1 << 64
+        or not 0 < stderr_pipe_inode < 1 << 64
+        or stdout_pipe_inode == stderr_pipe_inode
+    ):
+        raise DirectQueuedProofRuntimeError("leaf pipe metadata is invalid")
     return _leaf_frame(
         _LEAF_OUTPUT,
         (
             _fixed_bytes(request_id, size=_IDENTIFIER_BYTES, label="request ID"),
             _fixed_bytes(route_id, size=_IDENTIFIER_BYTES, label="route ID"),
             _fixed_bytes(ticket_digest, size=_DIGEST_BYTES, label="ticket digest"),
+            stdout_pipe_inode.to_bytes(8, "big"),
+            stderr_pipe_inode.to_bytes(8, "big"),
             len(checked_stdout).to_bytes(2, "big"),
             checked_stdout,
             len(checked_stdout).to_bytes(8, "big"),
@@ -554,7 +723,7 @@ def decode_leaf_output(
     if not isinstance(frame, bytes) or not 0 < len(frame) <= _LEAF_OUTPUT_FRAME_BYTES:
         raise DirectQueuedProofRuntimeError("leaf output frame length is invalid")
     payload = _decode_leaf_frame(frame, tag=_LEAF_OUTPUT, size=len(frame))
-    fixed = 2 * _IDENTIFIER_BYTES + _DIGEST_BYTES
+    fixed = 2 * _IDENTIFIER_BYTES + _DIGEST_BYTES + 16
     if len(payload) < fixed + 88:
         raise DirectQueuedProofRuntimeError("leaf output frame is truncated")
     if (
@@ -562,14 +731,26 @@ def decode_leaf_output(
         != _fixed_bytes(expected_request_id, size=_IDENTIFIER_BYTES, label="request ID")
         or payload[_IDENTIFIER_BYTES : 2 * _IDENTIFIER_BYTES]
         != _fixed_bytes(expected_route_id, size=_IDENTIFIER_BYTES, label="route ID")
-        or payload[2 * _IDENTIFIER_BYTES : fixed]
-        != _fixed_bytes(expected_ticket_digest, size=_DIGEST_BYTES, label="ticket digest")
+        or payload[2 * _IDENTIFIER_BYTES : 2 * _IDENTIFIER_BYTES + _DIGEST_BYTES]
+        != _fixed_bytes(
+            expected_ticket_digest, size=_DIGEST_BYTES, label="ticket digest"
+        )
     ):
         raise DirectQueuedProofRuntimeError("leaf output observation changed binding")
+    stdout_pipe_inode = int.from_bytes(payload[64:72], "big")
+    stderr_pipe_inode = int.from_bytes(payload[72:80], "big")
+    if (
+        not 0 < stdout_pipe_inode < 1 << 64
+        or not 0 < stderr_pipe_inode < 1 << 64
+        or stdout_pipe_inode == stderr_pipe_inode
+    ):
+        raise DirectQueuedProofRuntimeError("leaf pipe metadata is invalid")
     offset = fixed
     stdout_size = int.from_bytes(payload[offset : offset + 2], "big")
     offset += 2
-    if stdout_size > _MAX_OBSERVED_STREAM_BYTES or offset + stdout_size + 47 > len(payload):
+    if stdout_size > _MAX_OBSERVED_STREAM_BYTES or offset + stdout_size + 47 > len(
+        payload
+    ):
         raise DirectQueuedProofRuntimeError("leaf stdout observation is invalid")
     stdout = payload[offset : offset + stdout_size]
     offset += stdout_size
@@ -581,7 +762,9 @@ def decode_leaf_output(
     offset += 1
     stderr_size = int.from_bytes(payload[offset : offset + 2], "big")
     offset += 2
-    if stderr_size > _MAX_OBSERVED_STREAM_BYTES or offset + stderr_size + 43 != len(payload):
+    if stderr_size > _MAX_OBSERVED_STREAM_BYTES or offset + stderr_size + 43 != len(
+        payload
+    ):
         raise DirectQueuedProofRuntimeError("leaf stderr observation is invalid")
     stderr = payload[offset : offset + stderr_size]
     offset += stderr_size
@@ -595,11 +778,7 @@ def decode_leaf_output(
     code_byte = payload[offset + 1]
     status, code = _terminal_fields(
         status_byte,
-        code_byte
-        if status_byte in {3, 4}
-        else None
-        if code_byte == 255
-        else code_byte,
+        code_byte if status_byte in {3, 4} else None if code_byte == 255 else code_byte,
     )
     if (
         not stdout_eof
@@ -617,6 +796,8 @@ def decode_leaf_output(
         stderr_sha256=stderr_sha256,
         stdout_eof=stdout_eof,
         stderr_eof=stderr_eof,
+        stdout_pipe_inode=stdout_pipe_inode,
+        stderr_pipe_inode=stderr_pipe_inode,
         terminal_status=status,
         terminal_code=code if status in {3, 4} else None,
     )
@@ -647,7 +828,8 @@ class LeafPeer:
     pid: int
     uid: int
     gid: int
-    socket_inode: int
+    accepted_socket_inode: int
+    client_socket_inode: int
 
 
 @final
@@ -688,7 +870,9 @@ class LeafNotificationListener:
         try:
             details = directory.lstat()
         except OSError as error:
-            raise DirectQueuedProofRuntimeError("leaf runtime directory is unavailable") from error
+            raise DirectQueuedProofRuntimeError(
+                "leaf runtime directory is unavailable"
+            ) from error
         if (
             not directory.is_absolute()
             or not stat.S_ISDIR(details.st_mode)
@@ -717,7 +901,9 @@ class LeafNotificationListener:
         )
 
     @staticmethod
-    def _close_failed_leaf(connected: socket.socket | None, error: BaseException) -> None:
+    def _close_failed_leaf(
+        connected: socket.socket | None, error: BaseException
+    ) -> None:
         if connected is None:
             return
         try:
@@ -735,7 +921,9 @@ class LeafNotificationListener:
     def accept_original_leaf(self) -> LeafPeer:
         """Accept one clean hello only from UID 1000 and retain no output descriptors."""
         if self._accepted:
-            raise DirectQueuedProofRuntimeError("leaf listener already accepted a connection")
+            raise DirectQueuedProofRuntimeError(
+                "leaf listener already accepted a connection"
+            )
         self._accepted = True
         connected: socket.socket | None = None
         deadline = time.monotonic() + self._hello_timeout_seconds
@@ -751,20 +939,23 @@ class LeafNotificationListener:
             )
             if ancillary or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
                 raise DirectQueuedProofRuntimeError("leaf hello transport is unsafe")
-            decode_leaf_hello(packet, expected_nonce=self._nonce)
+            client_socket_inode = decode_leaf_hello(packet, expected_nonce=self._nonce)
             self._leaf = connected
             return LeafPeer(
                 pid=pid,
                 uid=uid,
                 gid=gid,
-                socket_inode=os.fstat(connected.fileno()).st_ino,
+                accepted_socket_inode=os.fstat(connected.fileno()).st_ino,
+                client_socket_inode=client_socket_inode,
             )
         except TimeoutError as error:
             self._close_failed_leaf(connected, error)
             raise DirectQueuedProofRuntimeError("leaf hello timed out") from error
         except OSError as error:
             self._close_failed_leaf(connected, error)
-            raise DirectQueuedProofRuntimeError("leaf listener accept failed") from error
+            raise DirectQueuedProofRuntimeError(
+                "leaf listener accept failed"
+            ) from error
         except BaseException as error:
             self._close_failed_leaf(connected, error)
             raise
@@ -784,7 +975,101 @@ class LeafNotificationListener:
         except OSError as error:
             close_error = error
         if close_error is not None:
-            raise DirectQueuedProofRuntimeError("leaf listener cleanup failed") from close_error
+            raise DirectQueuedProofRuntimeError(
+                "leaf listener cleanup failed"
+            ) from close_error
+
+    def receive_receipt(
+        self, *, expected_request_id: bytes, expected_route_id: bytes
+    ) -> LeafReceiptObservation:
+        """Return the verified PIRA binding and original reader identities."""
+        connected = self._connected()
+        frame = _receive_leaf_frame(connected)
+        payload = _decode_leaf_frame(
+            frame,
+            tag=_LEAF_RECEIPT,
+            size=_LEAF_RECEIPT_FRAME_BYTES,
+        )
+        return decode_leaf_receipt(
+            frame,
+            expected_request_id=expected_request_id,
+            expected_route_id=expected_route_id,
+            expected_ticket_digest=payload[
+                2 * _IDENTIFIER_BYTES : 2 * _IDENTIFIER_BYTES + _DIGEST_BYTES
+            ],
+        )
+
+    def receive_receipt_unbound(self) -> LeafReceiptObservation:
+        """Receive PIRA before PIPB with its bounded reader identities."""
+        frame = _receive_leaf_frame(self._connected())
+        payload = _decode_leaf_frame(
+            frame,
+            tag=_LEAF_RECEIPT,
+            size=_LEAF_RECEIPT_FRAME_BYTES,
+        )
+        request_id = _fixed_bytes(
+            payload[:_IDENTIFIER_BYTES], size=_IDENTIFIER_BYTES, label="request ID"
+        )
+        route_id = _fixed_bytes(
+            payload[_IDENTIFIER_BYTES : 2 * _IDENTIFIER_BYTES],
+            size=_IDENTIFIER_BYTES,
+            label="route ID",
+        )
+        ticket_digest = _fixed_bytes(
+            payload[2 * _IDENTIFIER_BYTES : 2 * _IDENTIFIER_BYTES + _DIGEST_BYTES],
+            size=_DIGEST_BYTES,
+            label="ticket digest",
+        )
+        return decode_leaf_receipt(
+            frame,
+            expected_request_id=request_id,
+            expected_route_id=route_id,
+            expected_ticket_digest=ticket_digest,
+        )
+
+    def send_prepared(
+        self, *, request_id: bytes, route_id: bytes, challenge_digest: bytes
+    ) -> None:
+        """Notify the original leaf of exactly the verified PIPB binding."""
+        _send_leaf_frame(
+            self._connected(),
+            encode_leaf_prepared(
+                request_id=request_id,
+                route_id=route_id,
+                challenge_digest=challenge_digest,
+            ),
+        )
+
+    def receive_turn_attached(
+        self, *, expected_request_id: bytes, expected_route_id: bytes
+    ) -> None:
+        """Require the original leaf's native TATQ acknowledgement before seat open."""
+        decode_leaf_turn_attached(
+            _receive_leaf_frame(self._connected()),
+            expected_request_id=expected_request_id,
+            expected_route_id=expected_route_id,
+        )
+
+    def receive_output(
+        self,
+        *,
+        expected_request_id: bytes,
+        expected_route_id: bytes,
+        expected_ticket_digest: bytes,
+    ) -> LeafOutputObservation:
+        """Receive bounded structured leaf evidence after its PIRX terminal poll."""
+        return decode_leaf_output(
+            _receive_leaf_frame(self._connected()),
+            expected_request_id=expected_request_id,
+            expected_route_id=expected_route_id,
+            expected_ticket_digest=expected_ticket_digest,
+        )
+
+    def _connected(self) -> socket.socket:
+        connected = self._leaf
+        if connected is None:
+            raise DirectQueuedProofRuntimeError("leaf notification is not connected")
+        return connected
 
 
 def _connect_leaf_notification(path: Path, *, nonce: bytes) -> socket.socket:
@@ -799,7 +1084,9 @@ def _connect_leaf_notification(path: Path, *, nonce: bytes) -> socket.socket:
         _pid, uid, _gid = _leaf_peer_credentials(connected)
         if uid != _LEAF_UID:
             raise DirectQueuedProofRuntimeError("leaf observer peer is not UID 1000")
-        hello = encode_leaf_hello(nonce)
+        hello = encode_leaf_hello(
+            nonce=nonce, client_socket_inode=os.fstat(connected.fileno()).st_ino
+        )
         if connected.send(hello) != len(hello):
             raise DirectQueuedProofRuntimeError("leaf hello was not sent completely")
         connected.settimeout(None)
@@ -807,7 +1094,9 @@ def _connect_leaf_notification(path: Path, *, nonce: bytes) -> socket.socket:
     except OSError as error:
         if connected is not None:
             connected.close()
-        raise DirectQueuedProofRuntimeError("leaf notification connection failed") from error
+        raise DirectQueuedProofRuntimeError(
+            "leaf notification connection failed"
+        ) from error
     except BaseException:
         if connected is not None:
             connected.close()
@@ -828,7 +1117,9 @@ def _receive_leaf_frame(connected: socket.socket) -> bytes:
             _LEAF_OUTPUT_FRAME_BYTES, 0
         )
     except (OSError, TimeoutError) as error:
-        raise DirectQueuedProofRuntimeError("leaf notification receive failed") from error
+        raise DirectQueuedProofRuntimeError(
+            "leaf notification receive failed"
+        ) from error
     if not frame or ancillary or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
         raise DirectQueuedProofRuntimeError("leaf notification receive is unsafe")
     return frame
@@ -857,7 +1148,9 @@ def _read_leaf_output(stdout_fd: int, stderr_fd: int) -> tuple[bytes, bytes]:
                     continue
                 stream = contents[descriptor]
                 if len(stream) + len(chunk) > _MAX_OBSERVED_STREAM_BYTES:
-                    raise DirectQueuedProofRuntimeError("leaf output exceeds proof bound")
+                    raise DirectQueuedProofRuntimeError(
+                        "leaf output exceeds proof bound"
+                    )
                 stream.extend(chunk)
     except BaseException as error:
         for descriptor in active:
@@ -905,9 +1198,15 @@ def run_original_leaf(
     try:
         stdout_read, stdout_write = os.pipe2(os.O_CLOEXEC)
         stderr_read, stderr_write = os.pipe2(os.O_CLOEXEC)
+        stdout_pipe = os.fstat(stdout_read)
+        stderr_pipe = os.fstat(stderr_read)
+        stdout_pipe_inode = stdout_pipe.st_ino
+        stderr_pipe_inode = stderr_pipe.st_ino
         prepared_deadline = time.monotonic() + _OUTPUT_DEADLINE_SECONDS
         requester = QueuedRequesterClient(checked_route_id)
-        receipt = requester.submit(invocation, stdout_fd=stdout_write, stderr_fd=stderr_write)
+        receipt = requester.submit(
+            invocation, stdout_fd=stdout_write, stderr_fd=stderr_write
+        )
         os.close(stdout_write)
         os.close(stderr_write)
         stdout_write = -1
@@ -919,23 +1218,37 @@ def run_original_leaf(
                 request_id=receipt.request_id,
                 route_id=receipt.route_id,
                 ticket_digest=ticket_digest,
+                stdout_read_fd=stdout_read,
+                stdout_pipe_device=stdout_pipe.st_dev,
+                stdout_pipe_inode=stdout_pipe_inode,
+                stderr_read_fd=stderr_read,
+                stderr_pipe_device=stderr_pipe.st_dev,
+                stderr_pipe_inode=stderr_pipe_inode,
             ),
         )
         connected.settimeout(_remaining_attempt_deadline(prepared_deadline))
-        request_id, prepared_route, _challenge_digest = _leaf_prepared_values(_receive_leaf_frame(connected))
+        request_id, prepared_route, _challenge_digest = _leaf_prepared_values(
+            _receive_leaf_frame(connected)
+        )
         if request_id != receipt.request_id or prepared_route != receipt.route_id:
-            raise DirectQueuedProofRuntimeError("leaf prepared request changed receipt binding")
+            raise DirectQueuedProofRuntimeError(
+                "leaf prepared request changed receipt binding"
+            )
         lock = acquire_authentication_turn_lock()
         try:
             attach_authentication_turn(
                 request_id,
                 prepared_route,
                 lock,
-                connect=lambda: open_verified_broker_socket(BrokerSocketEndpoint.production()),
+                connect=lambda: open_verified_broker_socket(
+                    BrokerSocketEndpoint.production()
+                ),
             )
             _send_leaf_frame(
                 connected,
-                encode_leaf_turn_attached(request_id=request_id, route_id=prepared_route),
+                encode_leaf_turn_attached(
+                    request_id=request_id, route_id=prepared_route
+                ),
             )
             try:
                 stdout, stderr = _read_leaf_output(stdout_read, stderr_read)
@@ -945,8 +1258,13 @@ def run_original_leaf(
             deadline = time.monotonic() + _OUTPUT_DEADLINE_SECONDS
             while True:
                 terminal = requester.query()
-                if terminal.request_id != request_id or terminal.route_id != prepared_route:
-                    raise DirectQueuedProofRuntimeError("leaf PIRX changed receipt binding")
+                if (
+                    terminal.request_id != request_id
+                    or terminal.route_id != prepared_route
+                ):
+                    raise DirectQueuedProofRuntimeError(
+                        "leaf PIRX changed receipt binding"
+                    )
                 if terminal.status in {
                     QueuedCommandStatus.exited,
                     QueuedCommandStatus.signaled,
@@ -961,7 +1279,9 @@ def run_original_leaf(
                 }:
                     raise DirectQueuedProofRuntimeError("leaf PIRX status is invalid")
                 if time.monotonic() >= deadline:
-                    raise DirectQueuedProofRuntimeError("leaf PIRX did not become terminal")
+                    raise DirectQueuedProofRuntimeError(
+                        "leaf PIRX did not become terminal"
+                    )
                 time.sleep(0.1)
         finally:
             lock.close()
@@ -971,6 +1291,8 @@ def run_original_leaf(
                 request_id=request_id,
                 route_id=prepared_route,
                 ticket_digest=ticket_digest,
+                stdout_pipe_inode=stdout_pipe_inode,
+                stderr_pipe_inode=stderr_pipe_inode,
                 stdout=stdout,
                 stderr=stderr,
                 terminal_status=int(terminal.status),
@@ -1014,3 +1336,10 @@ def open_verified_seat_approval(
         signature=challenge.origin_signature,
     )
     return session.open(challenge=challenge, origin=origin, target=target)
+
+
+if __name__ == "__main__":
+    coordinator = Path(__file__).with_name("direct-queued-coordinator.py")
+    if not coordinator.is_file():
+        raise SystemExit(69)
+    runpy.run_path(os.fspath(coordinator), run_name="__main__")

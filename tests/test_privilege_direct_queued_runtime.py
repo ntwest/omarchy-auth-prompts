@@ -73,7 +73,9 @@ class _LeafRequester:
     """One receipt-owning requester boundary; it never stands in for a Broker."""
 
     receipt: QueueCommandReceipt
-    terminal_replies: list[QueuedCommandTerminal] = dataclass_field(default_factory=list)
+    terminal_replies: list[QueuedCommandTerminal] = dataclass_field(
+        default_factory=list
+    )
     submit_action: Callable[[int, int], None] | None = None
     submissions: list[tuple[int, int]] = dataclass_field(default_factory=list)
     queries: int = 0
@@ -143,8 +145,12 @@ def _install_leaf_runtime(
 
     monkeypatch.setattr(driver, "_connect_leaf_notification", connect)
     monkeypatch.setattr(driver, "_receive_leaf_frame", receive)
-    monkeypatch.setattr(privilege_queued_requester_client, "QueuedRequesterClient", requester_client)
-    monkeypatch.setattr(privilege_scoped_relay, "acquire_authentication_turn_lock", lambda: lock)
+    monkeypatch.setattr(
+        privilege_queued_requester_client, "QueuedRequesterClient", requester_client
+    )
+    monkeypatch.setattr(
+        privilege_scoped_relay, "acquire_authentication_turn_lock", lambda: lock
+    )
     monkeypatch.setattr(privilege_scoped_relay, "attach_authentication_turn", attach)
     return lock
 
@@ -158,8 +164,8 @@ def _load_driver() -> ModuleType:
 def test_leaf_notification_frames_bind_the_exact_attempt_and_prepared_command() -> None:
     """A leaf cannot acknowledge a different nonce, request, route, or digest."""
     driver = _load_driver()
-    hello = driver.encode_leaf_hello(_NONCE)
-    assert driver.decode_leaf_hello(hello, expected_nonce=_NONCE) is None
+    hello = driver.encode_leaf_hello(nonce=_NONCE, client_socket_inode=4)
+    assert driver.decode_leaf_hello(hello, expected_nonce=_NONCE) == 4
     with pytest.raises(driver.DirectQueuedProofRuntimeError, match="nonce"):
         driver.decode_leaf_hello(hello, expected_nonce=b"x" * 32)
 
@@ -168,39 +174,63 @@ def test_leaf_notification_frames_bind_the_exact_attempt_and_prepared_command() 
         route_id=_ROUTE_ID,
         challenge_digest=_DIGEST,
     )
-    assert driver.decode_leaf_prepared(
-        prepared,
-        expected_request_id=_REQUEST_ID,
-        expected_route_id=_ROUTE_ID,
-        expected_challenge_digest=_DIGEST,
-    ) is None
+    assert (
+        driver.decode_leaf_prepared(
+            prepared,
+            expected_request_id=_REQUEST_ID,
+            expected_route_id=_ROUTE_ID,
+            expected_challenge_digest=_DIGEST,
+        )
+        is None
+    )
     attached = driver.encode_leaf_turn_attached(
         request_id=_REQUEST_ID,
         route_id=_ROUTE_ID,
     )
-    assert driver.decode_leaf_turn_attached(
-        attached,
-        expected_request_id=_REQUEST_ID,
-        expected_route_id=_ROUTE_ID,
-    ) is None
+    assert (
+        driver.decode_leaf_turn_attached(
+            attached,
+            expected_request_id=_REQUEST_ID,
+            expected_route_id=_ROUTE_ID,
+        )
+        is None
+    )
 
     ticket_digest = bytes(reversed(range(32)))
     receipt = driver.encode_leaf_receipt(
         request_id=_REQUEST_ID,
         route_id=_ROUTE_ID,
         ticket_digest=ticket_digest,
+        stdout_read_fd=41,
+        stdout_pipe_device=73,
+        stdout_pipe_inode=101,
+        stderr_read_fd=42,
+        stderr_pipe_device=73,
+        stderr_pipe_inode=102,
     )
-    assert driver.decode_leaf_receipt(
+    observed_receipt = driver.decode_leaf_receipt(
         receipt,
         expected_request_id=_REQUEST_ID,
         expected_route_id=_ROUTE_ID,
         expected_ticket_digest=ticket_digest,
-    ) is None
+    )
+    assert (
+        observed_receipt.stdout_read_fd,
+        observed_receipt.stdout_pipe_device,
+        observed_receipt.stdout_pipe_inode,
+    ) == (41, 73, 101)
+    assert (
+        observed_receipt.stderr_read_fd,
+        observed_receipt.stderr_pipe_device,
+        observed_receipt.stderr_pipe_inode,
+    ) == (42, 73, 102)
 
     output = driver.encode_leaf_output(
         request_id=_REQUEST_ID,
         route_id=_ROUTE_ID,
         ticket_digest=ticket_digest,
+        stdout_pipe_inode=101,
+        stderr_pipe_inode=102,
         stdout=b"present\n",
         stderr=b"absent\n",
         terminal_status=3,
@@ -216,6 +246,7 @@ def test_leaf_notification_frames_bind_the_exact_attempt_and_prepared_command() 
     assert observed.stderr == b"absent\n"
     assert observed.terminal_status == 3
     assert observed.terminal_code == 2
+    assert (observed.stdout_pipe_inode, observed.stderr_pipe_inode) == (101, 102)
 
 
 def test_leaf_output_maximum_streams_round_trip_through_a_kernel_packet() -> None:
@@ -226,6 +257,8 @@ def test_leaf_output_maximum_streams_round_trip_through_a_kernel_packet() -> Non
         request_id=_REQUEST_ID,
         route_id=_ROUTE_ID,
         ticket_digest=ticket_digest,
+        stdout_pipe_inode=201,
+        stderr_pipe_inode=202,
         stdout=b"o" * 8_192,
         stderr=b"e" * 8_192,
         terminal_status=int(QueuedCommandStatus.exited),
@@ -246,7 +279,7 @@ def test_leaf_output_maximum_streams_round_trip_through_a_kernel_packet() -> Non
         receiver.close()
         sender.close()
 
-    assert len(frame) == 16_542
+    assert len(frame) == 16_558
     assert observed.stdout == b"o" * 8_192
     assert observed.stderr == b"e" * 8_192
     assert observed.terminal_code == 255
@@ -274,11 +307,16 @@ def test_root_asset_validator_uses_opened_descriptors_for_the_consumed_assets(
         "owner_handles_sha256": {"0406": "1" * 64, "0407": "2" * 64},
         "seat_private_key_sha256": hashlib.sha256(key).hexdigest(),
     }
-    manifest = json.dumps(document, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+    manifest = (
+        json.dumps(document, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+    )
     for name, contents in (
         ("seat-broker-ed25519", key),
         ("proof-assets.json", manifest),
-        ("proof-assets.sha256", hashlib.sha256(manifest).hexdigest().encode() + b"  proof-assets.json\n"),
+        (
+            "proof-assets.sha256",
+            hashlib.sha256(manifest).hexdigest().encode() + b"  proof-assets.json\n",
+        ),
     ):
         path = root / name
         path.write_bytes(contents)
@@ -323,12 +361,20 @@ def test_listener_accepts_only_one_uid_1000_leaf_with_the_exact_nonce(
     client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
     try:
         client.connect(str(listener.path))
-        client.sendall(driver.encode_leaf_hello(_NONCE))
+        client.sendall(
+            driver.encode_leaf_hello(
+                nonce=_NONCE, client_socket_inode=os.fstat(client.fileno()).st_ino
+            )
+        )
         peer = listener.accept_original_leaf()
         assert peer.uid == 1000
         assert peer.pid > 1
-        assert peer.socket_inode > 0
-        with pytest.raises(driver.DirectQueuedProofRuntimeError, match="already accepted"):
+        assert peer.accepted_socket_inode > 0
+        assert peer.client_socket_inode == os.fstat(client.fileno()).st_ino
+        assert peer.accepted_socket_inode != peer.client_socket_inode
+        with pytest.raises(
+            driver.DirectQueuedProofRuntimeError, match="already accepted"
+        ):
             listener.accept_original_leaf()
     finally:
         client.close()
@@ -347,12 +393,19 @@ def test_listener_rejects_a_leaf_hello_for_another_attempt(tmp_path: Path) -> No
     client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
     try:
         client.connect(str(listener.path))
-        client.sendall(driver.encode_leaf_hello(b"x" * 32))
+        client.sendall(
+            driver.encode_leaf_hello(
+                nonce=b"x" * 32,
+                client_socket_inode=os.fstat(client.fileno()).st_ino,
+            )
+        )
         with pytest.raises(driver.DirectQueuedProofRuntimeError, match="nonce"):
             listener.accept_original_leaf()
         client.settimeout(0.2)
         assert client.recv(1) == b""
-        with pytest.raises(driver.DirectQueuedProofRuntimeError, match="already accepted"):
+        with pytest.raises(
+            driver.DirectQueuedProofRuntimeError, match="already accepted"
+        ):
             listener.accept_original_leaf()
     finally:
         client.close()
@@ -617,6 +670,7 @@ def test_run_original_leaf_polls_the_receipt_until_a_terminal_pirw_status(
         connection=connection,
         requester=requester,
     )
+
     def no_sleep(_seconds: float) -> None:
         return None
 
@@ -718,6 +772,7 @@ def test_run_original_leaf_refuses_uncorrelated_or_nonterminal_pirw_before_outpu
         connection=connection,
         requester=requester,
     )
+
     def empty_output(_stdout: int, _stderr: int) -> tuple[bytes, bytes]:
         return b"", b""
 
@@ -737,7 +792,7 @@ def test_run_original_leaf_refuses_uncorrelated_or_nonterminal_pirw_before_outpu
 
 
 def test_leaf_closes_first_pipe_when_second_pipe_allocation_fails(
-    monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Partial S2 pipe allocation cannot leak the original leaf's first two FDs."""
     driver = _load_driver()
@@ -776,7 +831,9 @@ def test_leaf_closes_first_pipe_when_second_pipe_allocation_fails(
             os.fstat(descriptor)
 
 
-def test_root_asset_validator_rejects_a_tampered_frozen_route_binding(tmp_path: Path) -> None:
+def test_root_asset_validator_rejects_a_tampered_frozen_route_binding(
+    tmp_path: Path,
+) -> None:
     """Root-only proof inputs must agree with the selected public enrollment facts."""
     driver = _load_driver()
     root = tmp_path / "proof-assets"
@@ -796,11 +853,16 @@ def test_root_asset_validator_rejects_a_tampered_frozen_route_binding(tmp_path: 
         "owner_handles_sha256": {"0406": "1" * 64, "0407": "2" * 64},
         "seat_private_key_sha256": hashlib.sha256(key).hexdigest(),
     }
-    manifest = json.dumps(document, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+    manifest = (
+        json.dumps(document, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+    )
     for name, contents in (
         ("seat-broker-ed25519", key),
         ("proof-assets.json", manifest),
-        ("proof-assets.sha256", hashlib.sha256(manifest).hexdigest().encode() + b"  proof-assets.json\n"),
+        (
+            "proof-assets.sha256",
+            hashlib.sha256(manifest).hexdigest().encode() + b"  proof-assets.json\n",
+        ),
     ):
         path = root / name
         path.write_bytes(contents)
