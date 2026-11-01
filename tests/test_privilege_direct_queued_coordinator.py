@@ -14,6 +14,7 @@ import os
 import socket
 import struct
 import subprocess
+import sys
 from dataclasses import dataclass, field, replace
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -242,7 +243,75 @@ def test_production_clients_use_the_fixed_local_channel_and_native_verifier() ->
     assert type(controller._channel).__name__ == "_LocalPacketExchange"
 
 
-def test_local_target_channel_runs_the_root_barrier_only_for_canonical_prepare() -> None:
+def test_dynamic_lab_loaders_register_actual_modules_before_dataclasses_execute() -> (
+    None
+):
+    """The lab modules load from their real paths without a guest or observer I/O call."""
+    coordinator = _load_coordinator()
+
+    proof = coordinator._load_direct_proof(
+        _REPOSITORY / "privilege/lab/direct-queued-proof.py"
+    )
+    direct_observer = coordinator._load_observer(
+        _REPOSITORY / "privilege/lab/direct-queued-observe.py", queued=False
+    )
+    queued_observer = coordinator._load_observer(
+        _REPOSITORY / "privilege/lab/queued-proof-observe.py", queued=True
+    )
+    native_evidence = coordinator._load_native_evidence(
+        _REPOSITORY / "privilege/lab/direct-queued-evidence.py"
+    )
+
+    assert proof.__name__ in sys.modules
+    assert direct_observer.__name__ in sys.modules
+    assert queued_observer.__name__ in sys.modules
+    assert native_evidence.__name__ in sys.modules
+    assert callable(proof.run_original_leaf)
+    assert callable(direct_observer.observe_outcome)
+    assert callable(queued_observer.observe_installed_broker)
+    assert callable(native_evidence.verify_native_evidence)
+
+
+def test_dynamic_loader_preserves_an_existing_module_name_collision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A generated-name collision refuses before it can replace the existing module."""
+    coordinator = _load_coordinator()
+    label = "collision"
+    serial = 71
+    module_name = f"_omarchy_privilege_lab_{label}_{serial + 1}"
+    sentinel = ModuleType(module_name)
+    monkeypatch.setattr(coordinator, "_dynamic_module_serial", serial)
+    monkeypatch.setitem(sys.modules, module_name, sentinel)
+
+    with pytest.raises(coordinator.CoordinatorError, match="already occupied"):
+        coordinator._load_dynamic_module(_COORDINATOR_PATH, label=label)
+
+    assert sys.modules.get(module_name) is sentinel
+
+
+def test_dynamic_loader_removes_a_half_loaded_module_after_exec_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A module that raises while importing cannot remain registered for a later call."""
+    coordinator = _load_coordinator()
+    label = "broken"
+    serial = 83
+    module_name = f"_omarchy_privilege_lab_{label}_{serial + 1}"
+    source = tmp_path / "broken.py"
+    source.write_text("raise RuntimeError('loader failure')\n", encoding="ascii")
+    monkeypatch.setattr(coordinator, "_dynamic_module_serial", serial)
+
+    with pytest.raises(RuntimeError, match="loader failure"):
+        coordinator._load_dynamic_module(source, label=label)
+
+    assert module_name not in sys.modules
+
+
+def test_local_target_channel_runs_the_root_barrier_only_for_canonical_prepare() -> (
+    None
+):
     """The lab barrier derives its binding from a decoded PTX PREPARE, never a byte prefix."""
     coordinator = _load_coordinator()
     prepare = _canonical_prepare_request()
@@ -252,9 +321,7 @@ def test_local_target_channel_runs_the_root_barrier_only_for_canonical_prepare()
     class _Channel:
         callbacks: list[bool] = field(default_factory=list)
 
-        def exchange(
-            self, request: bytes, *, before_receive: object = None
-        ) -> bytes:
+        def exchange(self, request: bytes, *, before_receive: object = None) -> bytes:
             del request
             self.callbacks.append(before_receive is not None)
             if callable(before_receive):
@@ -272,9 +339,14 @@ def test_local_target_channel_runs_the_root_barrier_only_for_canonical_prepare()
     )
 
     assert adapter.exchange(encode_target_exchange_request(prepare)) == b"reply"
-    assert adapter.exchange(
-        encode_target_exchange_request(TargetCancelRequest(prepare.attestation.request_id))
-    ) == b"reply"
+    assert (
+        adapter.exchange(
+            encode_target_exchange_request(
+                TargetCancelRequest(prepare.attestation.request_id)
+            )
+        )
+        == b"reply"
+    )
 
     assert barriers == [(prepare.attestation.request_id, prepare.attestation.route_id)]
     assert channel.callbacks == [True, False]
@@ -410,6 +482,7 @@ def test_root_prepared_barrier_waits_for_both_durable_native_records(
     )
     service._prepared_outcome = None
     service._direct_observer = observer
+
     def recapture_broker_owner(_self: object) -> None:
         return None
 
@@ -488,7 +561,9 @@ def test_frontend_status_reader_rejects_a_mutation_after_its_fd_is_opened(
 
     monkeypatch.setattr(coordinator.os, "read", read)
 
-    with pytest.raises(coordinator.CoordinatorError, match="changed while root consumed"):
+    with pytest.raises(
+        coordinator.CoordinatorError, match="changed while root consumed"
+    ):
         coordinator._frontend_evidence_bytes(status)
 
 
@@ -567,7 +642,9 @@ def test_root_signer_passes_the_installed_0407_private_handle_path(
     coordinator = _load_coordinator()
     observed: list[tuple[str, ...]] = []
 
-    def run(arguments: tuple[str, ...], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+    def run(
+        arguments: tuple[str, ...], **_kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
         observed.append(arguments)
         return subprocess.CompletedProcess(arguments, 0, b"signature", b"")
 
@@ -649,7 +726,9 @@ def test_root_rechecks_the_signed_terminal_result_against_its_challenge(
         target_preflight_nonce=bytes(reversed(nonce)),
         challenge_digest=digest,
     )
-    with pytest.raises(coordinator.CoordinatorError, match="changed the root challenge"):
+    with pytest.raises(
+        coordinator.CoordinatorError, match="changed the root challenge"
+    ):
         coordinator._verify_frontend_terminal_result(
             evidence=evidence, configuration=configuration, challenge=changed_nonce
         )

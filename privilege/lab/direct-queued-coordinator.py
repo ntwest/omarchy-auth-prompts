@@ -98,6 +98,8 @@ _FRONTEND_GID: Final = 1_000
 _HOST_REFUSAL = 69
 _ROOT_PHASE_MAGIC: Final = b"DQOB\x01"
 _ROOT_PHASE_PIRA: Final = b"pira"
+_DYNAMIC_MODULE_LOCK = threading.Lock()
+_dynamic_module_serial = 0
 
 
 class CoordinatorError(RuntimeError):
@@ -252,7 +254,9 @@ class _DirectQueuedObserver(Protocol):
         """Read a descriptor-bound OAPR record only."""
         ...
 
-    def observe_authentication(self, request_id: bytes) -> _ObservedNativeAuthentication:
+    def observe_authentication(
+        self, request_id: bytes
+    ) -> _ObservedNativeAuthentication:
         """Read a descriptor-bound authentication record only."""
         ...
 
@@ -308,7 +312,9 @@ def _is_direct_queued_observer(module: ModuleType) -> TypeGuard[_DirectQueuedObs
     return isinstance(module, _DirectQueuedObserver)
 
 
-def _is_native_evidence_runtime(module: ModuleType) -> TypeGuard[_NativeEvidenceRuntime]:
+def _is_native_evidence_runtime(
+    module: ModuleType,
+) -> TypeGuard[_NativeEvidenceRuntime]:
     """Check the two callable dynamic exports without accepting arbitrary module state."""
     return callable(getattr(module, "ExpectedNativeEvidence", None)) and callable(
         getattr(module, "verify_native_evidence", None)
@@ -1363,12 +1369,16 @@ class _RootSeatService:
                 expected,
             )
         except ValueError as error:
-            raise CoordinatorError("native terminal records do not prove this result") from error
+            raise CoordinatorError(
+                "native terminal records do not prove this result"
+            ) from error
 
     def verify_frontend_binding(self, evidence: _FrontendEvidence) -> None:
         """Rebind F's final leaf and stream claims to root-pinned PIRA observations."""
         if self._pira is None or self._leaf_identity is None:
-            raise CoordinatorError("root final frontend binding has no PIRA observation")
+            raise CoordinatorError(
+                "root final frontend binding has no PIRA observation"
+            )
         if (
             evidence.leaf_peer_pid <= 1
             or evidence.frontend_listener_socket_inode <= 0
@@ -1381,7 +1391,9 @@ class _RootSeatService:
             or evidence.stdout_pipe_inode != self._pira.stdout_pipe_inode
             or evidence.stderr_pipe_inode != self._pira.stderr_pipe_inode
         ):
-            raise CoordinatorError("frontend final evidence changed root-pinned leaf bindings")
+            raise CoordinatorError(
+                "frontend final evidence changed root-pinned leaf bindings"
+            )
 
     def _arm_authentication_capture(self, request_id: bytes) -> None:
         """Pause the real polkit daemon before approval and capture its ledger transition."""
@@ -1440,7 +1452,9 @@ class _RootSeatService:
         while True:
             try:
                 outcome = self._direct_observer.observe_outcome(request_id)
-                authentication = self._direct_observer.observe_authentication(request_id)
+                authentication = self._direct_observer.observe_authentication(
+                    request_id
+                )
             except FileNotFoundError:
                 if time.monotonic() >= deadline:
                     raise CoordinatorError(
@@ -1448,8 +1462,13 @@ class _RootSeatService:
                     ) from None
                 time.sleep(0.02)
                 continue
-            if outcome.state.name != "PREPARED" or authentication.state.name != "PREPARED":
-                raise CoordinatorError("root did not observe both native PREPARED records")
+            if (
+                outcome.state.name != "PREPARED"
+                or authentication.state.name != "PREPARED"
+            ):
+                raise CoordinatorError(
+                    "root did not observe both native PREPARED records"
+                )
             break
         self.recapture_broker_owner()
         self._prepared_outcome = outcome
@@ -1608,7 +1627,9 @@ class _RootSeatService:
                 request_id=challenge.request_id,
                 route_id=challenge.route_id,
                 target_preflight_nonce=challenge.target_preflight_nonce,
-                challenge_digest=approval_record_v2_for_challenge(challenge).challenge_digest,
+                challenge_digest=approval_record_v2_for_challenge(
+                    challenge
+                ).challenge_digest,
             )
             if self._target_challenge is None:
                 self._target_challenge = binding
@@ -1926,15 +1947,35 @@ class _SoftwareSeatController:
         )
 
 
-def _load_direct_proof(path: Path) -> _DirectProofRuntime:
-    """Load the adjacent reviewed leaf implementation without changing sys.path globally."""
-    specification = importlib.util.spec_from_file_location(
-        "direct_queued_proof_runtime", path
-    )
+def _load_dynamic_module(path: Path, *, label: str) -> ModuleType:
+    """Register one unique module during execution and remove it if execution fails."""
+    global _dynamic_module_serial
+    with _DYNAMIC_MODULE_LOCK:
+        _dynamic_module_serial += 1
+        module_name = f"_omarchy_privilege_lab_{label}_{_dynamic_module_serial}"
+        if module_name in sys.modules:
+            raise CoordinatorError("root dynamic module name is already occupied")
+    specification = importlib.util.spec_from_file_location(module_name, path)
     if specification is None or specification.loader is None:
-        raise CoordinatorError("direct queued proof runtime cannot be loaded")
+        raise CoordinatorError("root dynamic module cannot be loaded")
     module = importlib.util.module_from_spec(specification)
-    specification.loader.exec_module(module)
+    sys.modules[module_name] = module
+    try:
+        specification.loader.exec_module(module)
+    except BaseException:
+        if sys.modules.get(module_name) is module:
+            del sys.modules[module_name]
+        raise
+    if sys.modules.get(module_name) is not module:
+        raise CoordinatorError(
+            "root dynamic module registration changed during execution"
+        )
+    return module
+
+
+def _load_direct_proof(path: Path) -> _DirectProofRuntime:
+    """Load the adjacent reviewed leaf implementation with its module registered."""
+    module = _load_dynamic_module(path, label="direct_queued_proof")
     if not isinstance(module, _DirectProofRuntime):
         raise CoordinatorError("direct queued proof runtime has an unexpected surface")
     return module
@@ -1943,14 +1984,8 @@ def _load_direct_proof(path: Path) -> _DirectProofRuntime:
 def _load_observer(
     path: Path, *, queued: bool
 ) -> _QueuedProofObserver | _DirectQueuedObserver:
-    """Load one adjacent read-only observer with no import-path mutation."""
-    specification = importlib.util.spec_from_file_location(
-        path.stem.replace("-", "_"), path
-    )
-    if specification is None or specification.loader is None:
-        raise CoordinatorError("root observer cannot be loaded")
-    module = importlib.util.module_from_spec(specification)
-    specification.loader.exec_module(module)
+    """Load one adjacent read-only observer with its module registered."""
+    module = _load_dynamic_module(path, label=path.stem.replace("-", "_"))
     if queued and _is_queued_proof_observer(module):
         return module
     if not queued and _is_direct_queued_observer(module):
@@ -1959,16 +1994,12 @@ def _load_observer(
 
 
 def _load_native_evidence(path: Path) -> _NativeEvidenceRuntime:
-    """Load the pure sibling verifier without changing this process's import path."""
-    specification = importlib.util.spec_from_file_location(
-        path.stem.replace("-", "_"), path
-    )
-    if specification is None or specification.loader is None:
-        raise CoordinatorError("root native evidence verifier cannot be loaded")
-    module = importlib.util.module_from_spec(specification)
-    specification.loader.exec_module(module)
+    """Load the pure sibling verifier with its module registered."""
+    module = _load_dynamic_module(path, label=path.stem.replace("-", "_"))
     if not _is_native_evidence_runtime(module):
-        raise CoordinatorError("root native evidence verifier has an unexpected surface")
+        raise CoordinatorError(
+            "root native evidence verifier has an unexpected surface"
+        )
     return module
 
 
@@ -2715,8 +2746,20 @@ def _frontend_evidence_bytes(path: Path) -> bytes:
     if (
         len(contents) != before.st_size
         or len(contents) > _MAX_FRONTEND_EVIDENCE_BYTES
-        or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
-        != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+        or (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+        )
+        != (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+        )
     ):
         raise CoordinatorError("frontend evidence changed while root consumed it")
     return contents
@@ -2814,9 +2857,7 @@ def _frontend_evidence(path: Path, *, case: ProofCase) -> _FrontendEvidence:
         raise CoordinatorError("frontend request ID is invalid") from error
     return _FrontendEvidence(
         leaf_peer_pid=integer_fields["leaf_peer_pid"],
-        frontend_listener_socket_inode=integer_fields[
-            "frontend_listener_socket_inode"
-        ],
+        frontend_listener_socket_inode=integer_fields["frontend_listener_socket_inode"],
         request_id=request_id,
         terminal_code=integer_fields["terminal_code"],
         terminal_status=integer_fields["terminal_status"],
@@ -2892,7 +2933,9 @@ def _verify_frontend_terminal_result(
         or evidence.native_terminal_status != int(TargetOutcomeKind.EXITED)
         or outcome.code != evidence.terminal_code
     ):
-        raise CoordinatorError("frontend target result changed the root challenge binding")
+        raise CoordinatorError(
+            "frontend target result changed the root challenge binding"
+        )
 
 
 def _current_boot_evidence() -> tuple[bytes, bytes]:
