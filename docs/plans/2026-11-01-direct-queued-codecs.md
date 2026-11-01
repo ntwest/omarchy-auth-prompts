@@ -56,6 +56,10 @@ Scope and files
    origin-proof decoder.
 5. Add privilege_direct_queued_wire to the user-lib install manifest in
    lib/privilege_install.py's installed-artifacts mapping. No CLI catalogue entry is allowed.
+6. Update only the deterministic source-digest literal in
+   tests/test_privilege_scoped_relay_bundle.py after verifying repeated identical builds and
+   the unchanged explicit source inventory. The bundle includes privilege_target_exchange,
+   whose reviewed public exports change its bytes. Do not refresh any other release pin.
 
 No other files belong in this slice. In particular, do not edit privilege_scope_client.py,
 privilege_local_channel.py, privilege_run_session.py, privilege_run_driver.py, privilege_cli.py,
@@ -108,7 +112,7 @@ PIRO\x01 followed by, in order:
 - request ID: 16 nonzero bytes;
 - queue ticket: 32 nonzero bytes;
 - target nonce: 32 nonzero bytes;
-- target boot identity: u32 length followed by exactly 32 nonzero bytes;
+- target boot identity: u32 length followed by exactly 32 bytes, including an all-zero value;
 - target policy generation: nonzero big-endian u64;
 - invocation digest: 32 nonzero bytes.
 
@@ -181,6 +185,8 @@ Focused test plan for this slice
    generation zero, boot identity not exactly 32 bytes, and over-limit record/pin fields.
 6. PIRO-specific: reject outer/notice request or route mismatch and a zero or wrong-length notice
    digest. There is no separate outer digest.
+   Accept an all-zero 32-byte boot identity, matching the native structural codec; reject every
+   other boot-identity length. Authority checks belong to the later verified caller.
 7. PIOS-specific: reject noncanonical POR, empty signature, empty or over-limit pin, and an outer
    pin different from the POR requester broker. Preserve no partially decoded result.
 8. PIPB-specific: reject a malformed/truncated six-field tuple, a noncanonical ChallengeV2/POR
@@ -204,9 +210,10 @@ Do not run VM, root, live broker, SSH, hardware, install, or a command during th
 
 ## Task 1: Match native proof and binding bytes
 
-- [ ] Read the native codecs and test vectors cited above; confirm the Python types and shared tuple grammar.
-- [ ] Add focused tests for the literal native vectors, canonical round trips and malformed/binding cases. Run them and retain the expected missing-code failures.
-- [ ] Implement only the five owned paths, including the single install-manifest entry.
-- [ ] Run the focused codec, target-exchange and installer tests. Run the resolved project lint/type gate and fix new failures without suppressions.
-- [ ] Freeze exact changed paths and gate evidence for independent Python review. Address accepted findings and rerun affected checks.
-- [ ] Commit this boundary after parent verification. Do not claim transport composition or successful command execution.
+- [x] Read the native codecs and test vectors cited above; confirm the Python types and shared tuple grammar.
+- [x] Add focused tests for the literal native vectors, canonical round trips and malformed/binding cases. Run them and retain the expected missing-code failures.
+- [x] Implement only the six owned paths, including the single install-manifest entry and the
+      verified scoped-relay digest refresh.
+- [x] Run the focused codec, target-exchange and installer tests. Run the resolved project lint/type gate and fix new failures without suppressions.
+- [x] Freeze exact changed paths and gate evidence for independent Python review. Address accepted findings and rerun affected checks.
+- [x] Commit this boundary after parent verification. Do not claim transport composition or successful command execution.

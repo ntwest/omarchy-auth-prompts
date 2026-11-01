@@ -55,12 +55,15 @@ from privilege_target_exchange import (
     TargetSeatBootProofSuccess,
     TargetSeatObservationRequest,
     TargetSeatObservationSuccess,
+    decode_origin_proof_record,
     decode_target_exchange_request,
     decode_target_exchange_response,
     decode_target_execution_result_record,
+    decode_target_prepare_success_tuple,
     encode_target_exchange_request,
     encode_target_exchange_response,
     encode_target_execution_result_record,
+    encode_target_prepare_success_tuple,
     is_target_exchange_request,
     is_target_exchange_response,
 )
@@ -661,3 +664,29 @@ def test_result_decoder_rejects_inner_operation_replay() -> None:
             TargetExchangePacketMetadata(),
             TargetExchangeOperation.APPROVE,
         )
+
+
+def test_public_prepare_tuple_matches_the_ptxa_prepare_body() -> None:
+    """The public tuple helpers retain the exact native PREPARE success grammar."""
+    _, _, challenge = _fixture()
+    tuple_body = encode_target_prepare_success_tuple(challenge)
+
+    assert (
+        tuple_body
+        == encode_target_exchange_response(TargetPrepareSuccess(challenge=challenge))[
+            7:
+        ]
+    )
+    assert decode_target_prepare_success_tuple(tuple_body) == challenge
+    with pytest.raises(TargetExchangeProtocolError):
+        decode_target_prepare_success_tuple(tuple_body + b"trailing")
+
+
+def test_public_origin_proof_decoder_preserves_only_canonical_por_bytes() -> None:
+    """The reusable POR decoder retains its existing tight length and framing checks."""
+    prepare, _, _ = _fixture()
+
+    assert decode_origin_proof_record(prepare.origin_record) == prepare.attestation
+    for record in (prepare.origin_record + b"trailing", b"POR\x01", b"x" * 2_049):
+        with pytest.raises(TargetExchangeProtocolError):
+            decode_origin_proof_record(record)

@@ -353,6 +353,12 @@ def _bounded_bytes(value: object, *, label: str, maximum: int) -> bytes:
     return value
 
 
+def _wire_bytes(value: object, *, label: str) -> bytes:
+    if not isinstance(value, bytes):
+        raise TargetExchangeProtocolError(f"{label} is not a byte string")
+    return value
+
+
 def _identifier(value: object, *, label: str, size: int) -> bytes:
     identifier = _bounded_bytes(value, label=label, maximum=size)
     if len(identifier) != size or not any(identifier):
@@ -601,6 +607,11 @@ def _decode_origin_record(record: bytes) -> OriginProof:
     if _encode_origin_record(proof) != record:
         raise TargetExchangeProtocolError("POR record is noncanonical")
     return proof
+
+
+def decode_origin_proof_record(record: bytes) -> OriginProof:
+    """Decode one complete canonical POR record for another wire-family wrapper."""
+    return _decode_origin_record(_wire_bytes(record, label="POR record"))
 
 
 def _encode_origin_record(proof: OriginProof) -> bytes:
@@ -1101,6 +1112,16 @@ def _signed_challenge_blobs(value: SignedTargetChallenge) -> bytes:
     )
 
 
+def encode_target_prepare_success_tuple(value: SignedTargetChallenge) -> bytes:
+    """Encode the exact six-field signed-PREPARE success tuple."""
+    contents = _signed_challenge_blobs(value)
+    if len(contents) > MAX_FRAME_BYTES:
+        raise TargetExchangeProtocolError(
+            "signed PREPARE tuple exceeds the frame bound"
+        )
+    return contents
+
+
 def _signed_result_blobs(value: SignedTargetExecutionResult) -> bytes:
     _canonical_signed_result(value)
     return b"".join(
@@ -1207,6 +1228,18 @@ def _read_signed_challenge(reader: _Reader) -> SignedTargetChallenge:
         origin_signer=origin_signer,
     )
     _canonical_signed_challenge(value)
+    return value
+
+
+def decode_target_prepare_success_tuple(frame: bytes) -> SignedTargetChallenge:
+    """Decode one complete canonical six-field signed-PREPARE success tuple."""
+    contents = _wire_bytes(frame, label="signed PREPARE tuple")
+    if not contents or len(contents) > MAX_FRAME_BYTES:
+        raise TargetExchangeProtocolError("signed PREPARE tuple has an invalid length")
+    reader = _Reader(contents)
+    value = _read_signed_challenge(reader)
+    if not reader.done():
+        raise TargetExchangeProtocolError("signed PREPARE tuple has trailing bytes")
     return value
 
 
