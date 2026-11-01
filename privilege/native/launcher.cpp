@@ -126,6 +126,7 @@ struct JobRecord final {
     std::unique_ptr<PolkitAgent> agent;
     std::atomic<bool> stop_authentication;
     std::atomic<bool> command_started;
+    bool authentication_started{};
     bool authentication_settled{};
     bool committed{};
 };
@@ -1009,6 +1010,37 @@ enum class StatusChannelState { pending, complete, lost };
     return {};
 }
 
+[[nodiscard]] auto cancel_uncommitted_record(OutcomeStore &outcomes, JobRecord &record)
+    -> Result<void> {
+    if (record.committed) {
+        return std::unexpected{Error::denied};
+    }
+    const auto cancelled = outcomes.cancel(record.request_id);
+    if (!cancelled.has_value()) {
+        return std::unexpected{cancelled.error()};
+    }
+    if (!std::holds_alternative<NotStarted>(cancelled->outcome)) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    // A native pre-commit refusal is definitive even if no polkit receipt was possible.
+    // Preserve the job when either durable write fails so cancellation can retry.
+    if (record.authentication_started) {
+        return settle_authenticated_record(record);
+    }
+    return {};
+}
+
+[[nodiscard]] auto held_approval_frame(const JobRecord &record) -> Result<Bytes> {
+    if (record.challenge_v2.has_value()) {
+        const auto value = approval_record_v2_for_challenge(*record.challenge_v2);
+        return value.has_value() ? encode_approval_record_v2(*value)
+                                 : Result<Bytes>{std::unexpected{value.error()}};
+    }
+    const auto value = approval_record_for_challenge(record.challenge);
+    return value.has_value() ? encode_approval_record(*value)
+                             : Result<Bytes>{std::unexpected{value.error()}};
+}
+
 enum class AuthenticationPollObservation {
     receipt,
     identity_refusal,
@@ -1877,27 +1909,29 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
             return outcome;
         }
         record = found->second;
-        const auto held_approval_frame = [&record] -> Result<Bytes> {
-            if (record->challenge_v2.has_value()) {
-                const auto record_v2 = approval_record_v2_for_challenge(*record->challenge_v2);
-                return record_v2.has_value() ? encode_approval_record_v2(*record_v2)
-                                             : Result<Bytes>{std::unexpected{record_v2.error()}};
+        const auto refuse = [&](const Error reason) -> Result<ExecutionResult> {
+            const auto cancelled = cancel_uncommitted_record(impl_->outcomes, *record);
+            if (!cancelled.has_value()) {
+                return std::unexpected{cancelled.error()};
             }
-            const auto record_v1 = approval_record_for_challenge(record->challenge);
-            return record_v1.has_value() ? encode_approval_record(*record_v1)
-                                         : Result<Bytes>{std::unexpected{record_v1.error()}};
-        }();
+            impl_->jobs.erase(found);
+            return std::unexpected{reason};
+        };
+        const auto approval_frame = held_approval_frame(*record);
         const Nonce &expected_nonce = record->challenge_v2.has_value()
                                           ? record->challenge_v2->target_nonce
                                           : record->challenge.nonce;
-        if (record->committed || job.route_id.value != impl_->route.id.value ||
+        if (record->committed) {
+            return std::unexpected{Error::denied};
+        }
+        if (job.route_id.value != impl_->route.id.value ||
             job.scope.request_id.value != record->scope.request_id.value ||
             receipt.request_id_.value != job.request_id.value ||
             receipt.nonce_.value != expected_nonce.value ||
             receipt.route_id_.value != impl_->route.id.value ||
             receipt.profile_.value != impl_->instance.profile.value ||
-            receipt.key_.value != impl_->route.selected_key.value ||
-            !held_approval_frame.has_value() || receipt.approval_record_ != *held_approval_frame ||
+            receipt.key_.value != impl_->route.selected_key.value || !approval_frame.has_value() ||
+            receipt.approval_record_ != *approval_frame ||
             !same_invocation(receipt.invocation_, record->invocation) ||
             receipt.deadline_ != record->deadline ||
             std::chrono::steady_clock::now() >= receipt.deadline_ ||
@@ -1906,14 +1940,10 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
             !verify_scope(record->scope).has_value() ||
             !verify_instance(impl_->instance).has_value()) {
             report_launcher_commit_stage("precommit_guard", Error::denied);
-            const auto refused = refuse_precommit(impl_->outcomes, job.request_id, Error::denied);
-            impl_->jobs.erase(found);
-            return refused;
+            return refuse(Error::denied);
         }
         if (!executable_and_held_pair_ready(*record)) {
-            const auto refused = refuse_precommit(impl_->outcomes, job.request_id, Error::denied);
-            impl_->jobs.erase(found);
-            return refused;
+            return refuse(Error::denied);
         }
         const HeldProcessPair pair{
             .parent = record->parent,
@@ -1924,11 +1954,8 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
         if (handoff != nullptr && !handoff->send(job.request_id, pair)) {
             kill_pidfd(record->child_pidfd.get());
             kill_pidfd(record->parent_pidfd.get());
-            const auto refused =
-                refuse_precommit(impl_->outcomes, job.request_id, Error::unavailable);
             report_launcher_commit_stage("handoff", Error::unavailable);
-            impl_->jobs.erase(found);
-            return refused;
+            return refuse(Error::unavailable);
         }
         const AgentBinding binding{
             .authority_bus_owner = text_of(impl_->instance.system_bus_owner),
@@ -1948,18 +1975,20 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
             .stop_authentication = &record->stop_authentication,
         };
         auto agent = durable_before_continuation(
-            [&job] {
-                return AuthenticationSettlementLedger::transition(
+            [&job, &record] {
+                const auto started = AuthenticationSettlementLedger::transition(
                     job.request_id, AuthenticationSettlementState::authenticating);
+                if (started.has_value()) {
+                    record->authentication_started = true;
+                }
+                return started;
             },
             [this, &binding] { return PolkitAgent::register_parent(impl_->instance, binding); });
         if (!agent.has_value()) {
             kill_pidfd(record->child_pidfd.get());
             kill_pidfd(record->parent_pidfd.get());
-            const auto refused = refuse_precommit(impl_->outcomes, job.request_id, agent.error());
             report_launcher_commit_stage("authentication_ledger_or_polkit", agent.error());
-            impl_->jobs.erase(found);
-            return refused;
+            return refuse(agent.error());
         }
         record->agent = std::move(*agent);
         if (std::chrono::steady_clock::now() >= record->deadline ||
@@ -1970,16 +1999,15 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
             report_launcher_commit_stage("post_agent_liveness", Error::denied);
             kill_pidfd(record->child_pidfd.get());
             kill_pidfd(record->parent_pidfd.get());
-            const auto refused = refuse_precommit(impl_->outcomes, job.request_id, Error::denied);
-            impl_->jobs.erase(found);
-            return refused;
+            return refuse(Error::denied);
         }
         auto committed = impl_->outcomes.commit(job.request_id, record->child);
         if (!committed.has_value()) {
             report_launcher_commit_stage("outcome_commit", committed.error());
             kill_pidfd(record->child_pidfd.get());
             kill_pidfd(record->parent_pidfd.get());
-            impl_->jobs.erase(found);
+            // The durable write may have reached disk before reporting failure.
+            // Retain the owner and decide from its actual outcome on retry.
             return std::unexpected{committed.error()};
         }
         record->committed = true;
@@ -2074,6 +2102,10 @@ auto Launcher::cancel_job(const RequestId &request_id) -> Result<ExecutionResult
         if (found->second->committed) {
             found->second->stop_authentication.store(true);
         } else {
+            const auto settled = cancel_uncommitted_record(impl_->outcomes, *found->second);
+            if (!settled.has_value()) {
+                return std::unexpected{settled.error()};
+            }
             kill_pidfd(found->second->child_pidfd.get());
             kill_pidfd(found->second->parent_pidfd.get());
             found->second->start_barrier.reset();
