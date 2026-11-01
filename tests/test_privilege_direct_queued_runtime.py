@@ -12,6 +12,7 @@ import json
 import os
 import socket
 import threading
+import time
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from importlib.machinery import SourceFileLoader
@@ -442,6 +443,83 @@ def test_listener_times_out_and_closes_an_accepted_silent_leaf(tmp_path: Path) -
         client.connect(str(listener.path))
         with pytest.raises(driver.DirectQueuedProofRuntimeError, match="timed out"):
             listener.accept_original_leaf()
+        client.settimeout(0.2)
+        assert client.recv(1) == b""
+    finally:
+        client.close()
+        listener.close()
+
+
+def test_listener_replaces_the_short_hello_timeout_for_a_later_leaf_frame(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A valid hello may be followed by a frame after the short admission window."""
+    if os.getuid() != 1000:
+        pytest.skip("the runtime contract is specifically for UID 1000")
+    driver = _load_driver()
+    monkeypatch.setattr(driver, "_LEAF_ATTEMPT_TIMEOUT_SECONDS", 0.1)
+    listener = driver.LeafNotificationListener.create(
+        directory=tmp_path,
+        nonce=_NONCE,
+        timeout_seconds=0.01,
+    )
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+    try:
+        client.connect(str(listener.path))
+        client.sendall(
+            driver.encode_leaf_hello(
+                nonce=_NONCE, client_socket_inode=os.fstat(client.fileno()).st_ino
+            )
+        )
+        listener.accept_original_leaf()
+        time.sleep(0.02)
+        client.sendall(
+            driver.encode_leaf_turn_attached(
+                request_id=_REQUEST_ID,
+                route_id=_ROUTE_ID,
+            )
+        )
+        listener.receive_turn_attached(
+            expected_request_id=_REQUEST_ID,
+            expected_route_id=_ROUTE_ID,
+        )
+    finally:
+        client.close()
+        listener.close()
+
+
+def test_listener_closes_the_leaf_when_its_post_hello_attempt_deadline_expires(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later leaf frame cannot extend a shared attempt deadline or retain its socket."""
+    if os.getuid() != 1000:
+        pytest.skip("the runtime contract is specifically for UID 1000")
+    driver = _load_driver()
+    monkeypatch.setattr(driver, "_LEAF_ATTEMPT_TIMEOUT_SECONDS", 0.01)
+    listener = driver.LeafNotificationListener.create(
+        directory=tmp_path,
+        nonce=_NONCE,
+        timeout_seconds=0.01,
+    )
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+    try:
+        client.connect(str(listener.path))
+        client.sendall(
+            driver.encode_leaf_hello(
+                nonce=_NONCE, client_socket_inode=os.fstat(client.fileno()).st_ino
+            )
+        )
+        listener.accept_original_leaf()
+        time.sleep(0.02)
+        with pytest.raises(
+            driver.DirectQueuedProofRuntimeError, match="attempt timed out"
+        ):
+            listener.receive_turn_attached(
+                expected_request_id=_REQUEST_ID,
+                expected_route_id=_ROUTE_ID,
+            )
         client.settimeout(0.2)
         assert client.recv(1) == b""
     finally:

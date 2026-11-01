@@ -252,6 +252,52 @@ def test_production_clients_use_the_fixed_local_channel_and_native_verifier() ->
     assert type(controller._channel).__name__ == "_LocalPacketExchange"
 
 
+def test_frontend_polls_the_native_terminal_before_receiving_leaf_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native terminal publication progresses before F asks the leaf for its drained bytes."""
+    coordinator = _load_coordinator()
+    events: list[str] = []
+    terminal = object()
+    output = object()
+
+    @dataclass
+    class _Listener:
+        def receive_output(
+            self,
+            *,
+            expected_request_id: bytes,
+            expected_route_id: bytes,
+            expected_ticket_digest: bytes,
+        ) -> object:
+            assert expected_request_id == b"request"
+            assert expected_route_id == b"route"
+            assert expected_ticket_digest == b"ticket"
+            events.append("output")
+            return output
+
+    def poll(*, target: object, request_id: bytes) -> object:
+        assert target is target_client
+        assert request_id == b"request"
+        events.append("terminal")
+        return terminal
+
+    target_client = object()
+    monkeypatch.setattr(coordinator, "_poll_terminal_target", poll)
+
+    actual_terminal, actual_output = coordinator._terminal_before_leaf_output(
+        listener=_Listener(),
+        target=target_client,
+        request_id=b"request",
+        route_id=b"route",
+        ticket_digest=b"ticket",
+    )
+
+    assert events == ["terminal", "output"]
+    assert actual_terminal is terminal
+    assert actual_output is output
+
+
 def test_frontend_opens_the_exact_finite_route_lease_before_pils() -> None:
     """The native scope receives only a route lease bound to 0407 and the selected route."""
     coordinator = _load_coordinator()

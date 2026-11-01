@@ -2625,6 +2625,24 @@ def _poll_terminal_target(
         time.sleep(0.1)
 
 
+def _terminal_before_leaf_output(
+    *,
+    listener: _LeafNotification,
+    target: TargetExchangeClient,
+    request_id: bytes,
+    route_id: bytes,
+    ticket_digest: bytes,
+) -> tuple[SignedTargetExecutionResult, _LeafOutput]:
+    """Wait for native terminal publication before receiving leaf-owned drained bytes."""
+    terminal = _poll_terminal_target(target=target, request_id=request_id)
+    output = listener.receive_output(
+        expected_request_id=request_id,
+        expected_route_id=route_id,
+        expected_ticket_digest=ticket_digest,
+    )
+    return terminal, output
+
+
 def _frontend_launch_request(
     *,
     arguments: _FrontendArguments,
@@ -2760,13 +2778,12 @@ def _frontend_main(arguments: _FrontendArguments) -> int:
             target=target,
             after_prepare=after_prepare,
         )
-        output = listener.receive_output(
-            expected_request_id=result.state.outcome.request_id,
-            expected_route_id=configuration.route_id,
-            expected_ticket_digest=ticket_digest,
-        )
-        terminal = _poll_terminal_target(
-            target=target, request_id=result.state.outcome.request_id
+        terminal, output = _terminal_before_leaf_output(
+            listener=listener,
+            target=target,
+            request_id=result.state.outcome.request_id,
+            route_id=configuration.route_id,
+            ticket_digest=ticket_digest,
         )
         native_outcome = terminal.state.outcome
         if (

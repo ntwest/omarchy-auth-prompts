@@ -51,6 +51,7 @@ _DIGEST_BYTES = 32
 _MAX_LEAF_FRAME_BYTES = 128
 _MAX_OBSERVED_STREAM_BYTES = 8_192
 _OUTPUT_DEADLINE_SECONDS = 180.0
+_LEAF_ATTEMPT_TIMEOUT_SECONDS = 180.0
 _SHA256_HEX_BYTES = 64
 _MAX_ROOT_ASSET_BYTES = 65_536
 _MAX_ROOT_HASH_BYTES = 256
@@ -849,6 +850,7 @@ class LeafNotificationListener:
         self._listener = listener
         self._hello_timeout_seconds = hello_timeout_seconds
         self._leaf: socket.socket | None = None
+        self._attempt_deadline: float | None = None
         self._accepted = False
 
     @property
@@ -941,6 +943,7 @@ class LeafNotificationListener:
                 raise DirectQueuedProofRuntimeError("leaf hello transport is unsafe")
             client_socket_inode = decode_leaf_hello(packet, expected_nonce=self._nonce)
             self._leaf = connected
+            self._attempt_deadline = time.monotonic() + _LEAF_ATTEMPT_TIMEOUT_SECONDS
             return LeafPeer(
                 pid=pid,
                 uid=uid,
@@ -958,6 +961,42 @@ class LeafNotificationListener:
             ) from error
         except BaseException as error:
             self._close_failed_leaf(connected, error)
+            raise
+
+    def _remaining_attempt_deadline(self) -> float:
+        """Return the one bounded post-hello allowance shared by all leaf frames."""
+        deadline = self._attempt_deadline
+        if deadline is None:
+            raise DirectQueuedProofRuntimeError("leaf attempt deadline is unavailable")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise DirectQueuedProofRuntimeError("leaf attempt timed out")
+        return remaining
+
+    def _abandon_attempt(self, error: BaseException) -> None:
+        """Close the one accepted leaf socket after an attempt transport failure."""
+        connected = self._leaf
+        self._leaf = None
+        self._close_failed_leaf(connected, error)
+
+    def _send_attempt_frame(self, frame: bytes) -> None:
+        """Send one post-hello frame within the shared bounded attempt deadline."""
+        connected = self._connected()
+        try:
+            connected.settimeout(self._remaining_attempt_deadline())
+            _send_leaf_frame(connected, frame)
+        except BaseException as error:
+            self._abandon_attempt(error)
+            raise
+
+    def _receive_attempt_frame(self) -> bytes:
+        """Receive one post-hello frame within the shared bounded attempt deadline."""
+        connected = self._connected()
+        try:
+            connected.settimeout(self._remaining_attempt_deadline())
+            return _receive_leaf_frame(connected)
+        except BaseException as error:
+            self._abandon_attempt(error)
             raise
 
     def close(self) -> None:
@@ -983,8 +1022,7 @@ class LeafNotificationListener:
         self, *, expected_request_id: bytes, expected_route_id: bytes
     ) -> LeafReceiptObservation:
         """Return the verified PIRA binding and original reader identities."""
-        connected = self._connected()
-        frame = _receive_leaf_frame(connected)
+        frame = self._receive_attempt_frame()
         payload = _decode_leaf_frame(
             frame,
             tag=_LEAF_RECEIPT,
@@ -1001,7 +1039,7 @@ class LeafNotificationListener:
 
     def receive_receipt_unbound(self) -> LeafReceiptObservation:
         """Receive PIRA before PIPB with its bounded reader identities."""
-        frame = _receive_leaf_frame(self._connected())
+        frame = self._receive_attempt_frame()
         payload = _decode_leaf_frame(
             frame,
             tag=_LEAF_RECEIPT,
@@ -1031,8 +1069,7 @@ class LeafNotificationListener:
         self, *, request_id: bytes, route_id: bytes, challenge_digest: bytes
     ) -> None:
         """Notify the original leaf of exactly the verified PIPB binding."""
-        _send_leaf_frame(
-            self._connected(),
+        self._send_attempt_frame(
             encode_leaf_prepared(
                 request_id=request_id,
                 route_id=route_id,
@@ -1045,7 +1082,7 @@ class LeafNotificationListener:
     ) -> None:
         """Require the original leaf's native TATQ acknowledgement before seat open."""
         decode_leaf_turn_attached(
-            _receive_leaf_frame(self._connected()),
+            self._receive_attempt_frame(),
             expected_request_id=expected_request_id,
             expected_route_id=expected_route_id,
         )
@@ -1059,7 +1096,7 @@ class LeafNotificationListener:
     ) -> LeafOutputObservation:
         """Receive bounded structured leaf evidence after its PIRX terminal poll."""
         return decode_leaf_output(
-            _receive_leaf_frame(self._connected()),
+            self._receive_attempt_frame(),
             expected_request_id=expected_request_id,
             expected_route_id=expected_route_id,
             expected_ticket_digest=expected_ticket_digest,
