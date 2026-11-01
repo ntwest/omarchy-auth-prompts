@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass, field, replace
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -40,6 +41,7 @@ from privilege_route_client import (
     OpenRoute,
     RouteLease,
 )
+from privilege_scope_launch import InteractiveExitKind, InteractiveExitRecord
 from privilege_target_exchange import (
     SignedTargetExecutionResult,
     TargetCancelRequest,
@@ -598,6 +600,123 @@ def test_scope_stdio_uses_the_native_pipes_direction_contract() -> None:
         assert os.O_ACCMODE & fcntl.fcntl(stdout_fd, fcntl.F_GETFL) == os.O_WRONLY
         assert os.O_ACCMODE & fcntl.fcntl(stderr_fd, fcntl.F_GETFL) == os.O_WRONLY
         assert len({stdin_fd, stdout_fd, stderr_fd}) == 3
+    finally:
+        stdio.close()
+
+
+def test_scope_console_diagnostics_bound_a_real_nonblocking_pipe_sample(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A leaf console sample retains only its cap and never waits for a live writer."""
+    coordinator = _load_coordinator()
+    monkeypatch.setattr(coordinator, "_MAX_SCOPE_CONSOLE_DIAGNOSTIC_BYTES", 4)
+    stdio = coordinator._ScopeStdio.create()
+    try:
+        assert os.write(stdio.stdout_write, b"stdout") == len(b"stdout")
+        started = time.monotonic()
+        stdout, stderr = stdio.sample_failure_console()
+        assert time.monotonic() - started < 0.1
+        assert stdout.contents == b"stdo"
+        assert stdout.truncated
+        assert not stdout.eof
+        assert stderr.contents == b""
+        assert not stderr.truncated
+        assert not stderr.eof
+    finally:
+        stdio.close()
+
+
+def test_scope_console_diagnostics_distinguish_eof_from_a_live_empty_pipe() -> None:
+    """An EOF console writer is reported distinctly from a live leaf that wrote nothing."""
+    coordinator = _load_coordinator()
+    stdio = coordinator._ScopeStdio.create()
+    try:
+        assert os.write(stdio.stderr_write, b"leaf error\n") == len(b"leaf error\n")
+        os.close(stdio.stderr_write)
+        stdio.stderr_write = -1
+        stdout, stderr = stdio.sample_failure_console()
+        assert stdout.contents == b""
+        assert not stdout.eof
+        assert stderr.contents == b"leaf error\n"
+        assert stderr.eof
+    finally:
+        stdio.close()
+
+
+def test_frontend_failure_diagnostics_query_before_owned_cleanup(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The exception path journals a pending native exit before it closes the scope."""
+    coordinator = _load_coordinator()
+    stdio = coordinator._ScopeStdio.create()
+    events: list[str] = []
+
+    @dataclass
+    class _Scope:
+        def release(self) -> None:
+            raise AssertionError("the diagnostic must not release another scope")
+
+        def query_exit(self) -> InteractiveExitRecord:
+            events.append("query")
+            return InteractiveExitRecord(
+                route_id=bytes(range(1, 17)),
+                scope_id=bytes(range(17, 33)),
+                launcher_pid=1234,
+                launcher_start_identity=5678,
+                kind=InteractiveExitKind.RUNNING,
+                code=None,
+            )
+
+        def close(self) -> None:
+            events.append("scope-close")
+
+    scope = _Scope()
+
+    def fail_frontend_before_cleanup() -> None:
+        try:
+            raise RuntimeError("original frontend failure")
+        except RuntimeError:
+            coordinator._diagnose_frontend_failure(scope=scope, stdio=stdio)
+            coordinator._run_frontend_cleanup((scope.close, stdio.close))
+            raise
+
+    with pytest.raises(RuntimeError, match="original frontend failure"):
+        fail_frontend_before_cleanup()
+
+    assert events == ["query", "scope-close"]
+    diagnostic = capsys.readouterr().err
+    assert "OMARCHY_PRIVILEGE_DIRECT_QUEUED_FRONTEND_DIAGNOSTIC" in diagnostic
+    assert "scope_exit=pending" in diagnostic
+    assert "scope_exit_pid=1234" in diagnostic
+
+
+def test_frontend_failure_diagnostics_preserve_primary_when_exit_query_fails() -> None:
+    """A failed diagnostic query is attached to the original frontend error, never raised."""
+    coordinator = _load_coordinator()
+    stdio = coordinator._ScopeStdio.create()
+
+    @dataclass
+    class _Scope:
+        def release(self) -> None:
+            raise AssertionError("the diagnostic must not release another scope")
+
+        def query_exit(self) -> InteractiveExitRecord:
+            raise RuntimeError("native exit query unavailable")
+
+        def close(self) -> None:
+            return None
+
+    def fail_frontend() -> None:
+        try:
+            raise RuntimeError("original frontend failure")
+        except RuntimeError:
+            coordinator._diagnose_frontend_failure(scope=_Scope(), stdio=stdio)
+            raise
+
+    try:
+        with pytest.raises(RuntimeError, match="original frontend failure") as raised:
+            fail_frontend()
+        assert any("exit diagnostics failed" in note for note in raised.value.__notes__)
     finally:
         stdio.close()
 

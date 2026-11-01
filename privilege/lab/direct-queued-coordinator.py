@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from privilege_enrollment import PrivilegeEnrollment
     from privilege_protocol import PublicKey
     from privilege_route_client import OpenRoute, RouteLease
+    from privilege_scope_launch import InteractiveExitRecord
     from privilege_seat_v2 import ApprovalV2
     from privilege_seat_wire import SignedSeatBootProof, SignedSeatObservation
     from privilege_target_client import TargetApproval
@@ -95,6 +96,7 @@ _MAX_RPC_BYTES: Final = 65_536
 _MAX_FRONTEND_EVIDENCE_BYTES: Final = 65_536
 _PREPARED_OBSERVATION_SECONDS: Final = 5.0
 _ROUTE_LEASE_LIFETIME_NS: Final = 300_000_000_000
+_MAX_SCOPE_CONSOLE_DIAGNOSTIC_BYTES: Final = 8_192
 _FRONTEND_UID: Final = 1_000
 _FRONTEND_GID: Final = 1_000
 _HOST_REFUSAL = 69
@@ -391,6 +393,22 @@ class _FrontendRouteOperations(Protocol):
 
     def close(self, route_id: bytes) -> RouteLease:
         """Close only the route lease F opened for this scope."""
+        ...
+
+
+class _FrontendScope(Protocol):
+    """The released native scope F may diagnose before closing it on failure."""
+
+    def release(self) -> None:
+        """Release the held native leaf once."""
+        ...
+
+    def query_exit(self) -> InteractiveExitRecord:
+        """Query the current native scope state once without retrying it."""
+        ...
+
+    def close(self) -> None:
+        """Close F's native-scope client endpoints."""
         ...
 
 
@@ -2398,6 +2416,15 @@ def _run_frontend_cleanup(actions: tuple[Callable[[], None], ...]) -> None:
     raise failure
 
 
+@dataclass(frozen=True, slots=True)
+class _ScopeConsoleSample:
+    """One bounded, nonblocking failure sample from an existing scope console pipe."""
+
+    contents: bytes
+    eof: bool
+    truncated: bool
+
+
 @dataclass(slots=True)
 class _ScopeStdio:
     """F-owned anonymous console pipes with the exact native scope directions."""
@@ -2443,6 +2470,65 @@ class _ScopeStdio:
             os.close(self.stdin_write)
             self.stdin_write = -1
 
+    @staticmethod
+    def _sample_console_descriptor(descriptor: int) -> _ScopeConsoleSample:
+        """Read at most one bounded diagnostic sample without waiting for the leaf."""
+        if descriptor < 0:
+            raise CoordinatorError("scope console descriptor is unavailable")
+        try:
+            was_blocking = os.get_blocking(descriptor)
+            os.set_blocking(descriptor, False)
+        except OSError as error:
+            raise CoordinatorError(
+                "scope console descriptor cannot become nonblocking"
+            ) from error
+        contents = bytearray()
+        try:
+            while len(contents) <= _MAX_SCOPE_CONSOLE_DIAGNOSTIC_BYTES:
+                try:
+                    chunk = os.read(
+                        descriptor,
+                        _MAX_SCOPE_CONSOLE_DIAGNOSTIC_BYTES + 1 - len(contents),
+                    )
+                except BlockingIOError:
+                    return _ScopeConsoleSample(
+                        bytes(contents), eof=False, truncated=False
+                    )
+                if not chunk:
+                    return _ScopeConsoleSample(
+                        bytes(contents), eof=True, truncated=False
+                    )
+                contents.extend(chunk)
+            return _ScopeConsoleSample(
+                bytes(contents[:_MAX_SCOPE_CONSOLE_DIAGNOSTIC_BYTES]),
+                eof=False,
+                truncated=True,
+            )
+        except OSError as error:
+            raise CoordinatorError("scope console diagnostic read failed") from error
+        finally:
+            try:
+                os.set_blocking(descriptor, was_blocking)
+            except OSError as error:
+                raise CoordinatorError(
+                    "scope console descriptor cannot restore blocking mode"
+                ) from error
+
+    def sample_failure_console(self) -> tuple[_ScopeConsoleSample, _ScopeConsoleSample]:
+        """Return bounded stdout/stderr samples from F-owned scope console readers."""
+        return (
+            self.sample_stdout_console(),
+            self.sample_stderr_console(),
+        )
+
+    def sample_stdout_console(self) -> _ScopeConsoleSample:
+        """Read a bounded failure sample from the existing scope stdout reader."""
+        return self._sample_console_descriptor(self.stdout_read)
+
+    def sample_stderr_console(self) -> _ScopeConsoleSample:
+        """Read a bounded failure sample from the existing scope stderr reader."""
+        return self._sample_console_descriptor(self.stderr_read)
+
     def close(self) -> None:
         """Close only frontend-owned console endpoints; never target output pipes."""
         for descriptor in (
@@ -2458,6 +2544,62 @@ class _ScopeStdio:
         self.stdin_read = self.stdin_write = -1
         self.stdout_read = self.stdout_write = -1
         self.stderr_read = self.stderr_write = -1
+
+
+def _diagnose_frontend_failure(
+    *, scope: _FrontendScope | None, stdio: _ScopeStdio
+) -> None:
+    """Emit bounded scope-console and native-exit facts without replacing failure state."""
+    primary = sys.exception()
+    if primary is None:
+        return
+    fields = ["OMARCHY_PRIVILEGE_DIRECT_QUEUED_FRONTEND_DIAGNOSTIC"]
+    for label, sample_console in (
+        ("stdout", stdio.sample_stdout_console),
+        ("stderr", stdio.sample_stderr_console),
+    ):
+        try:
+            sample = sample_console()
+        except BaseException as error:
+            primary.add_note(f"frontend scope {label} diagnostics failed: {error}")
+            fields.append(f"scope_{label}=unavailable")
+        else:
+            fields.extend(
+                (
+                    f"scope_{label}_base64={base64.b64encode(sample.contents).decode('ascii')}",
+                    f"scope_{label}_eof={int(sample.eof)}",
+                    f"scope_{label}_truncated={int(sample.truncated)}",
+                )
+            )
+    if scope is None:
+        fields.append("scope_exit=unavailable")
+    else:
+        try:
+            exit_record = scope.query_exit()
+        except BaseException as error:
+            primary.add_note(f"frontend native scope exit diagnostics failed: {error}")
+            fields.append("scope_exit=unavailable")
+        else:
+            state = (
+                "pending"
+                if exit_record.kind.value == "running"
+                else exit_record.kind.value
+            )
+            fields.extend(
+                (
+                    f"scope_exit={state}",
+                    f"scope_exit_code={exit_record.code}",
+                    f"scope_exit_route={exit_record.route_id.hex()}",
+                    f"scope_exit_scope={exit_record.scope_id.hex()}",
+                    f"scope_exit_pid={exit_record.launcher_pid}",
+                    f"scope_exit_start={exit_record.launcher_start_identity}",
+                )
+            )
+    try:
+        sys.stderr.write(" ".join(fields) + "\n")
+        sys.stderr.flush()
+    except BaseException as error:
+        primary.add_note(f"frontend failure diagnostic journal write failed: {error}")
 
 
 def _poll_terminal_target(
@@ -2504,7 +2646,7 @@ def _frontend_main(arguments: _FrontendArguments) -> int:
     client = _FrontendSeatClient(
         path=arguments.seat_socket, configuration=configuration
     )
-    scope = None
+    scope: _FrontendScope | None = None
     routes: _FrontendRouteOperations | None = None
     route_lease: RouteLease | None = None
     try:
@@ -2638,6 +2780,9 @@ def _frontend_main(arguments: _FrontendArguments) -> int:
         )
         arguments.status.write_text(status, encoding="ascii")
         return 0
+    except BaseException:
+        _diagnose_frontend_failure(scope=scope, stdio=stdio)
+        raise
     finally:
         actions: list[Callable[[], None]] = []
         if scope is not None:
