@@ -134,7 +134,7 @@ The owner resumed source integration on October 31. The [active handoff](../hand
 
 ## Task F: Integrate, validate and release
 
-**Component plans:** [Prepared output](2026-10-29-privilege-prepared-output.md); [native integration](2026-10-29-privilege-native-integration.md), phase one only. The [native lifecycle plan](2026-10-29-privilege-native-lifecycle.md) is a draft awaiting contract review.
+**Component plans:** [Prepared output](2026-10-29-privilege-prepared-output.md); [native integration](2026-10-29-privilege-native-integration.md), phase one only; [direct queued codecs](2026-11-01-direct-queued-codecs.md). The [native lifecycle plan](2026-10-29-privilege-native-lifecycle.md) is a draft awaiting contract review.
 
 **Owner:** Integrator. Fixture preparation can run as worker slots free; physical execution is serial.
 
