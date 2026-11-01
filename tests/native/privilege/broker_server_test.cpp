@@ -116,6 +116,14 @@ class BrokerStatusServerTestAccess final {
         -> Result<BrokerMaintenanceStatus> {
         return server.quiesce_after_admission_handoff_failure_for_test();
     }
+
+    [[nodiscard]] static auto released_interactive_controller_socket(
+        KernelPeer &peer, const RouteId &route_id,
+        const std::span<const ReleasedInteractiveControllerLookupTestCandidate> candidates)
+        -> Result<int> {
+        return BrokerStatusServer::released_interactive_controller_socket_for_test(peer, route_id,
+                                                                                   candidates);
+    }
 };
 
 } // namespace omarchy::privilege
@@ -1432,6 +1440,160 @@ class EnabledStatusRuntimeFixture final {
            check(!privilege::BrokerStatusServerTestAccess::held_pila_expired(
                      prepared, prepared + std::chrono::milliseconds{999}),
                  "held PILA remains valid before one second");
+}
+
+[[nodiscard]] auto released_controller_lookup_requires_one_live_exact_f() -> bool {
+    std::array<int, 2> message{-1, -1};
+    std::array<int, 2> current{-1, -1};
+    std::array<int, 2> parked{-1, -1};
+    std::array<int, 2> disconnected{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, message.data()) != 0 ||
+        ::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, current.data()) != 0 ||
+        ::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, parked.data()) != 0 ||
+        ::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, disconnected.data()) != 0) {
+        for (const int descriptor : {
+                 message[0],
+                 message[1],
+                 current[0],
+                 current[1],
+                 parked[0],
+                 parked[1],
+                 disconnected[0],
+                 disconnected[1],
+             }) {
+            if (descriptor >= 0) {
+                static_cast<void>(::close(descriptor));
+            }
+        }
+        return false;
+    }
+    const Descriptor message_sender{message[0]};
+    const Descriptor message_receiver{message[1]};
+    const Descriptor current_peer{current[0]};
+    const Descriptor current_socket{current[1]};
+    const Descriptor parked_peer{parked[0]};
+    const Descriptor parked_socket{parked[1]};
+    const Descriptor disconnected_socket{disconnected[0]};
+    Descriptor disconnected_peer{disconnected[1]};
+    if (!privilege::KernelPeer::enable_capture(message_receiver.get()).has_value()) {
+        return false;
+    }
+    const std::byte packet{std::byte{0x5a}};
+    if (::send(message_sender.get(), &packet, sizeof(packet), MSG_NOSIGNAL) !=
+        static_cast<ssize_t>(sizeof(packet))) {
+        return false;
+    }
+    std::array<std::byte, 1> received_bytes{};
+    auto received = privilege::KernelPeer::receive(message_receiver.get(), received_bytes);
+    if (!received.has_value()) {
+        return false;
+    }
+    auto [peer, length] = std::move(*received);
+    if (length != 1U) {
+        return false;
+    }
+    privilege::RouteId route{};
+    route.value.front() = std::byte{0x42};
+    privilege::RouteId wrong_route = route;
+    wrong_route.value.front() ^= std::byte{0x01};
+    const privilege::ReleasedInteractiveControllerLookupTestCandidate current_candidate{
+        .peer = peer.process(),
+        .route_id = route,
+        .peer_pidfd = peer.pidfd(),
+        .parked_socket = current_socket.get(),
+        .released = true,
+    };
+    const privilege::ReleasedInteractiveControllerLookupTestCandidate parked_candidate{
+        .peer = peer.process(),
+        .route_id = route,
+        .peer_pidfd = peer.pidfd(),
+        .parked_socket = parked_socket.get(),
+        .released = true,
+    };
+    auto unrelated_current_candidate = current_candidate;
+    unrelated_current_candidate.route_id = wrong_route;
+    const std::array parked_lookup_candidates{unrelated_current_candidate, parked_candidate};
+    if (::send(current_peer.get(), &packet, sizeof(packet), MSG_NOSIGNAL) !=
+        static_cast<ssize_t>(sizeof(packet))) {
+        return false;
+    }
+    const auto current_found =
+        privilege::BrokerStatusServerTestAccess::released_interactive_controller_socket(
+            peer, route, std::span{&current_candidate, 1U});
+    const auto parked_found =
+        privilege::BrokerStatusServerTestAccess::released_interactive_controller_socket(
+            peer, route, parked_lookup_candidates);
+
+    auto wrong_uid = current_candidate;
+    ++wrong_uid.peer.uid;
+    auto wrong_pid = current_candidate;
+    ++wrong_pid.peer.pid;
+    auto wrong_start = current_candidate;
+    ++wrong_start.peer.start_identity;
+    auto held = current_candidate;
+    held.released = false;
+    auto wrong_route_candidate = current_candidate;
+    wrong_route_candidate.route_id = wrong_route;
+    auto dead_pidfd = current_candidate;
+    const int closed_pidfd = ::fcntl(peer.pidfd(), F_DUPFD_CLOEXEC, 3);
+    if (closed_pidfd < 0) {
+        return false;
+    }
+    static_cast<void>(::close(closed_pidfd));
+    dead_pidfd.peer_pidfd = closed_pidfd;
+    auto disconnected_candidate = current_candidate;
+    disconnected_candidate.parked_socket = disconnected_socket.get();
+    disconnected_peer.reset();
+    const std::array ambiguous{current_candidate, parked_candidate};
+    const auto denied =
+        [&peer,
+         &route](const privilege::ReleasedInteractiveControllerLookupTestCandidate &candidate) {
+            return privilege::BrokerStatusServerTestAccess::released_interactive_controller_socket(
+                peer, route, std::span{&candidate, 1U});
+        };
+    const auto uid_denied = denied(wrong_uid);
+    const auto pid_denied = denied(wrong_pid);
+    const auto start_denied = denied(wrong_start);
+    const auto held_denied = denied(held);
+    const auto route_denied = denied(wrong_route_candidate);
+    const auto dead_denied = denied(dead_pidfd);
+    const auto disconnected_denied = denied(disconnected_candidate);
+    const auto ambiguous_denied =
+        privilege::BrokerStatusServerTestAccess::released_interactive_controller_socket(peer, route,
+                                                                                        ambiguous);
+    if (::send(parked_peer.get(), &packet, sizeof(packet), MSG_NOSIGNAL) !=
+            static_cast<ssize_t>(sizeof(packet)) ||
+        ::shutdown(parked_peer.get(), SHUT_WR) != 0) {
+        return false;
+    }
+    const auto half_closed_denied =
+        privilege::BrokerStatusServerTestAccess::released_interactive_controller_socket(
+            peer, route, std::span{&parked_candidate, 1U});
+    std::byte half_closed_pending{};
+    const bool half_closed_byte_still_parked =
+        ::recv(parked_socket.get(), &half_closed_pending, sizeof(half_closed_pending),
+               MSG_PEEK | MSG_DONTWAIT) == static_cast<ssize_t>(sizeof(half_closed_pending)) &&
+        half_closed_pending == packet;
+    std::byte pending{};
+    const bool current_still_parked =
+        ::recv(current_socket.get(), &pending, sizeof(pending), MSG_PEEK | MSG_DONTWAIT) ==
+            static_cast<ssize_t>(sizeof(pending)) &&
+        pending == packet;
+    return check(current_found.has_value() && *current_found == current_socket.get(),
+                 "released current F selects its live parked socket") &&
+           check(parked_found.has_value() && *parked_found == parked_socket.get(),
+                 "released parked F selects its live parked socket") &&
+           check(!uid_denied.has_value() && !pid_denied.has_value() && !start_denied.has_value(),
+                 "different F uid pid or start identity is refused") &&
+           check(!held_denied.has_value() && !route_denied.has_value() &&
+                     !dead_denied.has_value() && !disconnected_denied.has_value() &&
+                     !ambiguous_denied.has_value(),
+                 "held stale disconnected and ambiguous controller records are refused") &&
+           check(!half_closed_denied.has_value() && half_closed_byte_still_parked,
+                 "half-closed parked socket is refused without consuming queued data") &&
+           check(current_still_parked && ::fcntl(current_socket.get(), F_GETFD) >= 0 &&
+                     ::fcntl(parked_socket.get(), F_GETFD) >= 0,
+                 "lookup neither consumes nor moves unrelated parked sockets");
 }
 
 [[nodiscard]] auto detached_status_wire_refuses_without_root_runtime() -> bool {
@@ -3212,6 +3374,7 @@ auto main() -> int {
         server_accepts_two_status_messages() && fair_server_services_two_parked_clients() &&
         fair_server_evicts_idle_unregistered_clients() &&
         held_pila_requires_only_an_acknowledgement() && held_pila_expires_after_one_second() &&
+        released_controller_lookup_requires_one_live_exact_f() &&
         detached_status_wire_refuses_without_root_runtime() &&
         enabled_status_runtime_signs_and_binds_the_captured_peer() &&
         unsupported_operation_is_closed() && transferred_descriptor_is_closed() &&

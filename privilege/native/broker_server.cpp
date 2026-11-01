@@ -458,6 +458,64 @@ class BoundSocketPath final {
     return state == TargetControllerState::unknown && std::holds_alternative<Unknown>(outcome);
 }
 
+struct ReleasedInteractiveControllerCandidate final {
+    ProcessIdentity peer;
+    RouteId route_id;
+    int peer_pidfd{-1};
+    int parked_socket{-1};
+    bool released{};
+};
+
+[[nodiscard]] auto pidfd_is_live(const int pidfd) noexcept -> bool {
+    if (pidfd < 0) {
+        return false;
+    }
+    pollfd pending{.fd = pidfd, .events = POLLIN, .revents = 0};
+    return ::poll(&pending, 1U, 0) == 0;
+}
+
+[[nodiscard]] auto parked_socket_is_live(const int socket) noexcept -> bool {
+    int type{};
+    socklen_t type_size{sizeof(type)};
+    if (socket < 0 || ::getsockopt(socket, SOL_SOCKET, SO_TYPE, &type, &type_size) != 0 ||
+        type_size != sizeof(type) || type != SOCK_SEQPACKET) {
+        return false;
+    }
+    pollfd pending{.fd = socket, .events = POLLRDHUP, .revents = 0};
+    const int ready = ::poll(&pending, 1U, 0);
+    const unsigned int closed_events =
+        static_cast<unsigned int>(POLLERR) | static_cast<unsigned int>(POLLHUP) |
+        static_cast<unsigned int>(POLLNVAL) | static_cast<unsigned int>(POLLRDHUP);
+    if (ready < 0 || (static_cast<unsigned int>(pending.revents) & closed_events) != 0U) {
+        return false;
+    }
+    std::byte byte{};
+    const ssize_t peeked = ::recv(socket, &byte, sizeof(byte), MSG_PEEK | MSG_DONTWAIT);
+    return peeked > 0 || (peeked < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+}
+
+[[nodiscard]] auto select_unique_released_interactive_controller(
+    const std::span<const ReleasedInteractiveControllerCandidate> candidates,
+    const KernelPeer &peer, const RouteId &route_id) -> Result<std::size_t> {
+    std::optional<std::size_t> selected;
+    for (std::size_t index{}; index < candidates.size(); ++index) {
+        const ReleasedInteractiveControllerCandidate &candidate = candidates[index];
+        if (!candidate.released || candidate.route_id.value != route_id.value ||
+            candidate.peer.uid != peer.process().uid || candidate.peer.pid != peer.process().pid ||
+            candidate.peer.start_identity != peer.process().start_identity ||
+            !pidfd_is_live(candidate.peer_pidfd) ||
+            !parked_socket_is_live(candidate.parked_socket)) {
+            continue;
+        }
+        if (selected.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        selected = index;
+    }
+    return selected.has_value() ? Result<std::size_t>{*selected}
+                                : Result<std::size_t>{std::unexpected{Error::denied}};
+}
+
 } // namespace
 
 struct BrokerStatusServer::Impl final {
@@ -751,6 +809,49 @@ struct BrokerStatusServer::Impl final {
         std::optional<InteractiveController> interactive_controller;
         std::chrono::steady_clock::time_point accepted;
     };
+
+    struct ReleasedInteractiveController final {
+        const InteractiveController *controller{};
+        int parked_socket{-1};
+    };
+
+    [[nodiscard]] auto released_interactive_controller_for(KernelPeer &peer,
+                                                           const RouteId &route_id) const
+        -> Result<ReleasedInteractiveController> {
+        std::array<ReleasedInteractiveControllerCandidate, maximum_fair_clients + 1U> candidates{};
+        std::array<const InteractiveController *, maximum_fair_clients + 1U> controller_records{};
+        std::size_t count{};
+        const auto append = [&candidates, &controller_records, &count](
+                                const InteractiveController &controller, const int socket) -> void {
+            candidates[count] = {
+                .peer = controller.peer,
+                .route_id = controller.route_id,
+                .peer_pidfd = controller.peer_pidfd.get(),
+                .parked_socket = socket,
+                .released = controller.released,
+            };
+            controller_records[count] = &controller;
+            ++count;
+        };
+        if (interactive_controller.has_value()) {
+            append(*interactive_controller, client.get());
+        }
+        for (const ClientSlot &slot : fair_clients) {
+            if (slot.interactive_controller.has_value()) {
+                append(*slot.interactive_controller, slot.socket.get());
+            }
+        }
+        const auto selected = select_unique_released_interactive_controller(
+            std::span<const ReleasedInteractiveControllerCandidate>{candidates.data(), count}, peer,
+            route_id);
+        if (!selected.has_value()) {
+            return std::unexpected{selected.error()};
+        }
+        return ReleasedInteractiveController{
+            .controller = controller_records[*selected],
+            .parked_socket = candidates[*selected].parked_socket,
+        };
+    }
 
     [[nodiscard]] auto
     retain_controller(std::unique_ptr<LauncherTargetControllerOperations> operations,
@@ -2101,9 +2202,8 @@ struct BrokerStatusServer::Impl final {
             return encode_read_queued_interactive_command_reply(ReadQueuedInteractiveCommandReply{
                 InteractiveCommandWireRefusal{.error = Error::unsupported_operation}});
         }
-        if (!interactive_controller.has_value() || !interactive_controller->released ||
-            !interactive_peer_matches(peer) ||
-            request->route_id.value != interactive_controller->route_id.value) {
+        const auto controller = released_interactive_controller_for(peer, request->route_id);
+        if (!controller.has_value()) {
             return encode_read_queued_interactive_command_reply(ReadQueuedInteractiveCommandReply{
                 InteractiveCommandWireRefusal{.error = Error::denied}});
         }
@@ -2134,9 +2234,8 @@ struct BrokerStatusServer::Impl final {
                 CancelQueuedInteractiveCommandResult{
                     InteractiveCommandWireRefusal{.error = Error::unsupported_operation}});
         }
-        if (!interactive_controller.has_value() || !interactive_controller->released ||
-            !interactive_peer_matches(peer) ||
-            request->route_id.value != interactive_controller->route_id.value) {
+        const auto controller = released_interactive_controller_for(peer, request->route_id);
+        if (!controller.has_value()) {
             return encode_cancel_queued_interactive_command_reply(
                 CancelQueuedInteractiveCommandResult{
                     InteractiveCommandWireRefusal{.error = Error::denied}});
@@ -2190,10 +2289,9 @@ struct BrokerStatusServer::Impl final {
             return encode_queued_origin_proof_reply(
                 QueuedOriginProofReply{InteractiveCommandWireRefusal{.error = request.error()}});
         }
+        const auto controller = released_interactive_controller_for(peer, request->route_id);
         if (admission_closed || broker == nullptr || requester_origin_proof == nullptr ||
-            !interactive_controller.has_value() || !interactive_controller->released ||
-            !interactive_peer_matches(peer) ||
-            request->route_id.value != interactive_controller->route_id.value) {
+            !controller.has_value()) {
             return encode_queued_origin_proof_reply(
                 QueuedOriginProofReply{InteractiveCommandWireRefusal{.error = Error::denied}});
         }
@@ -2222,7 +2320,8 @@ struct BrokerStatusServer::Impl final {
     }
 
     [[nodiscard]] auto serve_direct_queued_prepare_bind(BrokerStatusServer &server,
-                                                        KernelPeer &peer, const ByteView input)
+                                                        KernelPeer &peer,
+                                                        const ByteView input) const
         -> Result<Bytes> {
         const BrokerPacketMetadata metadata{
             .received_file_descriptors = peer.transferred_descriptor_count(),
@@ -2234,9 +2333,8 @@ struct BrokerStatusServer::Impl final {
             return encode_direct_queued_prepare_bind_reply(DirectQueuedPrepareBindReply{
                 InteractiveCommandWireRefusal{.error = request.error()}});
         }
-        if (admission_closed || broker == nullptr || !interactive_controller.has_value() ||
-            !interactive_controller->released || !interactive_peer_matches(peer) ||
-            request->route_id.value != interactive_controller->route_id.value) {
+        const auto controller = released_interactive_controller_for(peer, request->route_id);
+        if (admission_closed || broker == nullptr || !controller.has_value()) {
             return encode_direct_queued_prepare_bind_reply(DirectQueuedPrepareBindReply{
                 InteractiveCommandWireRefusal{.error = Error::denied}});
         }
@@ -2933,6 +3031,27 @@ auto BrokerStatusServer::held_pila_expired_for_test(
     const std::chrono::steady_clock::time_point prepared,
     const std::chrono::steady_clock::time_point now) -> bool {
     return held_pila_expired(prepared, now);
+}
+
+auto BrokerStatusServer::released_interactive_controller_socket_for_test(
+    KernelPeer &peer, const RouteId &route_id,
+    const std::span<const ReleasedInteractiveControllerLookupTestCandidate> candidates)
+    -> Result<int> {
+    std::vector<ReleasedInteractiveControllerCandidate> production_candidates;
+    production_candidates.reserve(candidates.size());
+    for (const ReleasedInteractiveControllerLookupTestCandidate &candidate : candidates) {
+        production_candidates.push_back({
+            .peer = candidate.peer,
+            .route_id = candidate.route_id,
+            .peer_pidfd = candidate.peer_pidfd,
+            .parked_socket = candidate.parked_socket,
+            .released = candidate.released,
+        });
+    }
+    const auto selected =
+        select_unique_released_interactive_controller(production_candidates, peer, route_id);
+    return selected.has_value() ? Result<int>{production_candidates[*selected].parked_socket}
+                                : Result<int>{std::unexpected{selected.error()}};
 }
 
 auto BrokerStatusServer::closed_runtime_binding_matches_for_test(

@@ -13,12 +13,23 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sys/types.h>
 
 namespace omarchy::privilege {
 
 #ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
 class BrokerStatusServerTestAccess;
+
+// Harness input for the production released-controller selector. The test harness supplies
+// kernel-captured message peers and real pidfds/sockets; production never accepts this aggregate.
+struct ReleasedInteractiveControllerLookupTestCandidate final {
+    ProcessIdentity peer;
+    RouteId route_id;
+    int peer_pidfd{-1};
+    int parked_socket{-1};
+    bool released{};
+};
 
 // Fixture-only binding values. Production obtains every field from the opaque prepared authority
 // and root-owned policy; this cannot be compiled into the installed server.
@@ -171,6 +182,10 @@ class BrokerStatusServer final {
         -> void;
     [[nodiscard]] auto quiesce_after_admission_handoff_failure_for_test()
         -> Result<BrokerMaintenanceStatus>;
+    [[nodiscard]] static auto released_interactive_controller_socket_for_test(
+        KernelPeer &peer, const RouteId &route_id,
+        std::span<const ReleasedInteractiveControllerLookupTestCandidate> candidates)
+        -> Result<int>;
 
     friend class BrokerStatusServerTestAccess;
 #endif
