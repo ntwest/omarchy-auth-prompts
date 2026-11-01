@@ -604,6 +604,49 @@ def test_scope_stdio_uses_the_native_pipes_direction_contract() -> None:
         stdio.close()
 
 
+def test_frontend_launch_request_passes_the_required_runtime_to_the_real_leaf_parser() -> (
+    None
+):
+    """Dropping --proof-runtime after bootstrap makes the real leaf parser refuse startup."""
+    coordinator = _load_coordinator()
+    arguments = coordinator._FrontendArguments(
+        case="true",
+        config=Path("/run/omarchy/config"),
+        proof_runtime=Path("/run/omarchy/direct-queued-proof.py"),
+        runtime_lib=Path("/run/omarchy/lib"),
+        seat_socket=Path("/run/omarchy/seat.sock"),
+        status=Path("/run/omarchy/status"),
+    )
+    configuration = coordinator.PublicRouteConfiguration(
+        route_id=bytes(range(1, 17)),
+        requester_identity=b"main",
+        target_identity=b"main",
+        requester_broker_pin=PublicKey(b"requester-broker-pin"),
+        target_broker_pin=PublicKey(b"target-broker-pin"),
+        selected_key_fingerprint="SHA256:" + "A" * 43,
+    )
+    nonce = bytes(range(32))
+
+    request = coordinator._frontend_launch_request(
+        arguments=arguments,
+        configuration=configuration,
+        listener_path=Path("/run/user/1000/leaf/notification.sock"),
+        nonce=nonce,
+    )
+    post_bootstrap_leaf_argv = tuple(
+        value.decode("ascii") for value in request.argv[7:]
+    )
+
+    parsed = coordinator._arguments(post_bootstrap_leaf_argv)
+
+    assert isinstance(parsed, coordinator._LeafArguments)
+    assert parsed.case == "true"
+    assert parsed.notification == Path("/run/user/1000/leaf/notification.sock")
+    assert parsed.nonce == nonce.hex()
+    assert parsed.proof_runtime == Path("/run/omarchy/direct-queued-proof.py")
+    assert parsed.route == "0102030405060708090a0b0c0d0e0f10"
+
+
 def test_scope_console_diagnostics_bound_a_real_nonblocking_pipe_sample(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

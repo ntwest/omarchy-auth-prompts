@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from privilege_enrollment import PrivilegeEnrollment
     from privilege_protocol import PublicKey
     from privilege_route_client import OpenRoute, RouteLease
-    from privilege_scope_launch import InteractiveExitRecord
+    from privilege_scope_launch import InteractiveExitRecord, InteractiveLaunchRequest
     from privilege_seat_v2 import ApprovalV2
     from privilege_seat_wire import SignedSeatBootProof, SignedSeatObservation
     from privilege_target_client import TargetApproval
@@ -2625,11 +2625,52 @@ def _poll_terminal_target(
         time.sleep(0.1)
 
 
+def _frontend_launch_request(
+    *,
+    arguments: _FrontendArguments,
+    configuration: PublicRouteConfiguration,
+    listener_path: Path,
+    nonce: bytes,
+) -> InteractiveLaunchRequest:
+    """Build the one PIPES launch whose leaf argv the real parser must accept."""
+    from privilege_scope_launch import InteractiveLaunchRequest, InteractiveTopology
+
+    bootstrap = (
+        "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));"
+        "runpy.run_path(sys.argv.pop(1),run_name='__main__')"
+    ).encode("ascii")
+    return InteractiveLaunchRequest(
+        route_id=configuration.route_id,
+        topology=InteractiveTopology.PIPES,
+        argv=(
+            b"/usr/bin/python3",
+            b"-B",
+            b"-I",
+            b"-c",
+            bootstrap,
+            os.fspath(arguments.runtime_lib).encode("ascii"),
+            os.fspath(arguments.proof_runtime).encode("ascii"),
+            b"leaf",
+            b"--case",
+            arguments.case.encode("ascii"),
+            b"--notification",
+            os.fspath(listener_path).encode("ascii"),
+            b"--nonce",
+            nonce.hex().encode("ascii"),
+            b"--proof-runtime",
+            os.fspath(arguments.proof_runtime).encode("ascii"),
+            b"--route",
+            configuration.route_id.hex().encode("ascii"),
+        ),
+        cwd=b"/",
+        environment=(b"PATH=/home/ntw/.local/bin:/usr/bin:/bin",),
+    )
+
+
 def _frontend_main(arguments: _FrontendArguments) -> int:
     """Run the UID-1000 outside-S2 controller around the original parked leaf."""
     from privilege_route_client import RouteClient
     from privilege_scope_client import InteractiveScopeClient
-    from privilege_scope_launch import InteractiveLaunchRequest, InteractiveTopology
     from privilege_seat_approval_session import SeatApprovalSession
 
     if os.getuid() != _FRONTEND_UID or os.geteuid() != _FRONTEND_UID:
@@ -2650,33 +2691,11 @@ def _frontend_main(arguments: _FrontendArguments) -> int:
     routes: _FrontendRouteOperations | None = None
     route_lease: RouteLease | None = None
     try:
-        bootstrap = (
-            "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));"
-            "runpy.run_path(sys.argv.pop(1),run_name='__main__')"
-        ).encode("ascii")
-        request = InteractiveLaunchRequest(
-            route_id=configuration.route_id,
-            topology=InteractiveTopology.PIPES,
-            argv=(
-                b"/usr/bin/python3",
-                b"-B",
-                b"-I",
-                b"-c",
-                bootstrap,
-                os.fspath(arguments.runtime_lib).encode("ascii"),
-                os.fspath(arguments.proof_runtime).encode("ascii"),
-                b"leaf",
-                b"--case",
-                arguments.case.encode("ascii"),
-                b"--notification",
-                os.fspath(listener.path).encode("ascii"),
-                b"--nonce",
-                nonce.hex().encode("ascii"),
-                b"--route",
-                configuration.route_id.hex().encode("ascii"),
-            ),
-            cwd=b"/",
-            environment=(b"PATH=/home/ntw/.local/bin:/usr/bin:/bin",),
+        request = _frontend_launch_request(
+            arguments=arguments,
+            configuration=configuration,
+            listener_path=listener.path,
+            nonce=nonce,
         )
         routes = RouteClient(transport=LocalBrokerChannel())
         route_lease = _open_frontend_route_lease(
