@@ -245,7 +245,8 @@ def invocation_digest(invocation: object) -> bytes:
     return hashlib.sha256(encode_invocation_record(invocation)).digest()
 
 
-def _decode_invocation_record(record: bytes) -> Invocation:
+def decode_invocation_record(record: bytes) -> Invocation:
+    """Decode one complete canonical PIV record with the closed stdin policy."""
     if not 5 <= len(record) <= MAX_FRAME_BYTES:
         raise RequesterProofProtocolError("PIV record has an invalid length")
     reader = _Reader(record)
@@ -387,7 +388,7 @@ def decode_requester_proof_request(frame: bytes) -> RequesterProofRequest:
     policy_generation, reader = reader.u64()
     digest, reader = reader.take(_DIGEST_BYTES)
     invocation_record, reader = reader.blob(maximum=MAX_FRAME_BYTES)
-    invocation = _decode_invocation_record(invocation_record)
+    invocation = decode_invocation_record(invocation_record)
     notice = OriginRelayPreflightSuccess(
         request_id=_identifier(request_id, label="request ID", size=_IDENTIFIER_BYTES),
         route_id=_identifier(route_id, label="route ID", size=_IDENTIFIER_BYTES),

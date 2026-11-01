@@ -11,6 +11,7 @@ from privilege_protocol import Invocation
 from privilege_requester_proof_wire import (
     RequesterProofProtocolError,
     RequesterProofRequest,
+    decode_invocation_record,
     decode_requester_proof_request,
     decode_requester_proof_response,
     encode_invocation_record,
@@ -92,6 +93,20 @@ def test_prpq_accepts_a_binary_environment_policy_and_rejects_nul_text_fields() 
 
     with pytest.raises(RequesterProofProtocolError):
         encode_invocation_record(broken)
+
+
+def test_public_piv_decoder_requires_canonical_bytes_and_closed_stdin() -> None:
+    """The public PIV parser keeps the same exact record rules as PRPQ."""
+    invocation = _invocation()
+    record = encode_invocation_record(invocation)
+
+    assert decode_invocation_record(record) == invocation
+
+    stdin_offset = record.index(b"\0", len(b"PIV\x01") + 4)
+    with pytest.raises(RequesterProofProtocolError):
+        decode_invocation_record(record[:stdin_offset] + b"\x01" + record[stdin_offset + 1 :])
+    with pytest.raises(RequesterProofProtocolError):
+        decode_invocation_record(record + b"trailing")
 
 
 @pytest.mark.parametrize(

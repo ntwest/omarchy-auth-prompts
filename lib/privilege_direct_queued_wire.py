@@ -8,11 +8,16 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
+from enum import IntEnum
 from typing import TYPE_CHECKING, final
 
 from privilege_origin_relay_client import OriginRelayPreflightSuccess
 from privilege_origin_v2 import OriginProof, OriginProofSidecar
 from privilege_protocol import PublicKey
+from privilege_requester_proof_wire import (
+    RequesterProofProtocolError,
+    decode_invocation_record,
+)
 from privilege_route_client import BrokerErrorCode
 from privilege_target_exchange import (
     TargetExchangeProtocolError,
@@ -22,12 +27,15 @@ from privilege_target_exchange import (
 )
 
 if TYPE_CHECKING:
+    from privilege_protocol import Invocation
     from privilege_target_exchange import SignedTargetChallenge
 
 _PIRO_MAGIC = b"PIRO\x01"
 _PIOS_MAGIC = b"PIOS\x01"
 _PIPB_MAGIC = b"PIPB\x01"
 _PIPV_MAGIC = b"PIPV\x01"
+_PIRN_MAGIC = b"PIRN\x01"
+_PIRD_MAGIC = b"PIRD\x01"
 _MAX_FRAME_BYTES = 65_536
 _MAX_ORIGIN_RECORD_BYTES = 2_048
 _MAX_BROKER_PIN_BYTES = 512
@@ -36,6 +44,7 @@ _REQUEST_ID_BYTES = 16
 _TICKET_BYTES = 32
 _NONCE_BYTES = 32
 _DIGEST_BYTES = 32
+_MAX_SIGNED_I64 = (1 << 63) - 1
 
 
 class DirectQueuedProtocolError(ValueError):
@@ -79,6 +88,36 @@ class PreparedCommandBinding:
     route_id: bytes
     target_preflight_nonce: bytes
     challenge_digest: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class ReadQueuedDispatchRequest:
+    """A controller's route-bound request for its released queued command."""
+
+    route_id: bytes
+
+
+class QueuedCommandMode(IntEnum):
+    """Whether a queued command terminates locally or needs onward mediation."""
+
+    direct = 0
+    onward = 1
+
+
+@dataclass(frozen=True, slots=True)
+class QueuedCommandDispatch:
+    """A canonical queued command delivered to its registered controller."""
+
+    request_id: bytes
+    ticket: bytes
+    route_id: bytes
+    invocation: Invocation
+    canonical_invocation: bytes
+    invocation_digest: bytes
+    target_broker_pin: bytes
+    requester_broker_pin: bytes
+    mode: QueuedCommandMode
+    remaining_lifetime_ns: int
 
 
 @final
@@ -146,6 +185,24 @@ def _generation(value: object) -> int:
         or not 0 < value <= 0xFFFF_FFFF_FFFF_FFFF
     ):
         raise DirectQueuedProtocolError("target policy generation is outside uint64")
+    return value
+
+
+def _remaining_lifetime(value: object) -> int:
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or not 0 < value <= _MAX_SIGNED_I64
+    ):
+        raise DirectQueuedProtocolError(
+            "queued command remaining lifetime is outside signed int64"
+        )
+    return value
+
+
+def _queued_mode(value: object) -> QueuedCommandMode:
+    if not isinstance(value, QueuedCommandMode):
+        raise DirectQueuedProtocolError("queued command mode is invalid")
     return value
 
 
@@ -458,4 +515,130 @@ def decode_direct_queued_prepare_bind_reply(frame: object) -> PreparedCommandBin
         route_id=route_id,
         target_preflight_nonce=nonce,
         challenge_digest=digest,
+    )
+
+
+def encode_read_queued_dispatch_request(value: ReadQueuedDispatchRequest) -> bytes:
+    """Encode PIRN without opening a controller or Broker connection."""
+    route_id = _identifier(value.route_id, label="PIRN route ID", size=_ROUTE_ID_BYTES)
+    return _PIRN_MAGIC + route_id
+
+
+def decode_read_queued_dispatch_request(frame: object) -> ReadQueuedDispatchRequest:
+    """Decode one complete route-bound PIRN request."""
+    reader = _frame(frame, _PIRN_MAGIC)
+    route_id = _identifier(
+        reader.take(_ROUTE_ID_BYTES), label="PIRN route ID", size=_ROUTE_ID_BYTES
+    )
+    if not reader.done():
+        raise DirectQueuedProtocolError("PIRN request has trailing bytes")
+    return ReadQueuedDispatchRequest(route_id=route_id)
+
+
+def encode_read_queued_dispatch_reply(
+    value: QueuedCommandDispatch | BrokerErrorCode,
+) -> bytes:
+    """Encode PIRD structurally without deciding whether its digest is trustworthy."""
+    if isinstance(value, BrokerErrorCode):
+        return _PIRD_MAGIC + b"\x01" + _error_byte(value)
+    request_id = _identifier(
+        value.request_id, label="PIRD request ID", size=_REQUEST_ID_BYTES
+    )
+    ticket = _identifier(value.ticket, label="PIRD ticket", size=_TICKET_BYTES)
+    route_id = _identifier(value.route_id, label="PIRD route ID", size=_ROUTE_ID_BYTES)
+    canonical_invocation = _field(
+        value.canonical_invocation,
+        label="PIRD canonical invocation",
+        maximum=_MAX_FRAME_BYTES,
+    )
+    try:
+        invocation = decode_invocation_record(canonical_invocation)
+    except RequesterProofProtocolError as error:
+        raise DirectQueuedProtocolError("PIRD invocation is invalid") from error
+    if invocation != value.invocation:
+        raise DirectQueuedProtocolError("PIRD invocation does not match its canonical record")
+    digest = _identifier(
+        value.invocation_digest, label="PIRD invocation digest", size=_DIGEST_BYTES
+    )
+    target_pin = _field(
+        value.target_broker_pin,
+        label="PIRD target broker pin",
+        maximum=_MAX_BROKER_PIN_BYTES,
+    )
+    requester_pin = _field(
+        value.requester_broker_pin,
+        label="PIRD requester broker pin",
+        maximum=_MAX_BROKER_PIN_BYTES,
+    )
+    mode = _queued_mode(value.mode)
+    remaining_lifetime = _remaining_lifetime(value.remaining_lifetime_ns)
+    return _complete(
+        b"".join(
+            (
+                _PIRD_MAGIC,
+                b"\0",
+                request_id,
+                ticket,
+                route_id,
+                len(canonical_invocation).to_bytes(4, "big"),
+                canonical_invocation,
+                digest,
+                len(target_pin).to_bytes(4, "big"),
+                target_pin,
+                len(requester_pin).to_bytes(4, "big"),
+                requester_pin,
+                bytes((mode,)),
+                remaining_lifetime.to_bytes(8, "big"),
+            )
+        ),
+        label="PIRD reply",
+    )
+
+
+def decode_read_queued_dispatch_reply(frame: object) -> QueuedCommandDispatch:
+    """Decode PIRD or raise its typed native refusal without binding the digest."""
+    reader = _frame(frame, _PIRD_MAGIC)
+    tag = reader.byte()
+    if tag == 1:
+        code = _decode_error(reader)
+        if not reader.done():
+            raise DirectQueuedProtocolError("PIRD refusal has trailing bytes")
+        raise DirectQueuedRefusal(code)
+    if tag != 0:
+        raise DirectQueuedProtocolError("PIRD reply tag is invalid")
+    request_id = _identifier(
+        reader.take(_REQUEST_ID_BYTES), label="PIRD request ID", size=_REQUEST_ID_BYTES
+    )
+    ticket = _identifier(reader.take(_TICKET_BYTES), label="PIRD ticket", size=_TICKET_BYTES)
+    route_id = _identifier(
+        reader.take(_ROUTE_ID_BYTES), label="PIRD route ID", size=_ROUTE_ID_BYTES
+    )
+    canonical_invocation = reader.field(maximum=_MAX_FRAME_BYTES)
+    try:
+        invocation = decode_invocation_record(canonical_invocation)
+    except RequesterProofProtocolError as error:
+        raise DirectQueuedProtocolError("PIRD invocation is invalid") from error
+    digest = _identifier(
+        reader.take(_DIGEST_BYTES), label="PIRD invocation digest", size=_DIGEST_BYTES
+    )
+    target_pin = reader.field(maximum=_MAX_BROKER_PIN_BYTES)
+    requester_pin = reader.field(maximum=_MAX_BROKER_PIN_BYTES)
+    try:
+        mode = QueuedCommandMode(reader.byte())
+    except ValueError as error:
+        raise DirectQueuedProtocolError("PIRD command mode is invalid") from error
+    remaining_lifetime = _remaining_lifetime(reader.u64())
+    if not reader.done():
+        raise DirectQueuedProtocolError("PIRD reply has trailing bytes")
+    return QueuedCommandDispatch(
+        request_id=request_id,
+        ticket=ticket,
+        route_id=route_id,
+        invocation=invocation,
+        canonical_invocation=canonical_invocation,
+        invocation_digest=digest,
+        target_broker_pin=target_pin,
+        requester_broker_pin=requester_pin,
+        mode=mode,
+        remaining_lifetime_ns=remaining_lifetime,
     )

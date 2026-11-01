@@ -11,16 +11,23 @@ from privilege_direct_queued_wire import (
     DirectQueuedProtocolError,
     DirectQueuedRefusal,
     PreparedCommandBinding,
+    QueuedCommandDispatch,
+    QueuedCommandMode,
     QueuedOriginProofRequest,
     QueuedOriginProofSuccess,
+    ReadQueuedDispatchRequest,
     decode_direct_queued_prepare_bind_reply,
     decode_direct_queued_prepare_bind_request,
     decode_queued_origin_proof_reply,
     decode_queued_origin_proof_request,
+    decode_read_queued_dispatch_reply,
+    decode_read_queued_dispatch_request,
     encode_direct_queued_prepare_bind_reply,
     encode_direct_queued_prepare_bind_request,
     encode_queued_origin_proof_reply,
     encode_queued_origin_proof_request,
+    encode_read_queued_dispatch_reply,
+    encode_read_queued_dispatch_request,
 )
 from privilege_origin_relay_client import OriginRelayPreflightSuccess
 from privilege_origin_v2 import OriginProof, OriginProofSidecar
@@ -96,6 +103,16 @@ def _invocation_record(invocation: Invocation) -> bytes:
             invocation.output_machine,
             invocation.output_uid.to_bytes(4, "big"),
         )
+    )
+
+
+def _pird_literal() -> bytes:
+    return bytes.fromhex(
+        "504952440100101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+        "303132333435363738393a3b3c3d3e3f000102030405060708090a0b0c0d0e0f0000002d504956"
+        "0100000001000000022f61000000022f610000000169000000012f00000001650000000001720000"
+        "03e8606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f00000002aabb"
+        "00000002ccdd000000000000000001"
     )
 
 
@@ -526,6 +543,8 @@ def test_every_direct_decoder_refuses_wrong_headers_and_oversized_packets() -> N
         decode_queued_origin_proof_reply,
         decode_direct_queued_prepare_bind_request,
         decode_direct_queued_prepare_bind_reply,
+        decode_read_queued_dispatch_request,
+        decode_read_queued_dispatch_reply,
     ):
         for frame in (b"wrong", b"x" * 65_537):
             with pytest.raises(DirectQueuedProtocolError):
@@ -540,6 +559,116 @@ def test_every_direct_decoder_refuses_nonbytes_frames(frame: object) -> None:
         decode_queued_origin_proof_reply,
         decode_direct_queued_prepare_bind_request,
         decode_direct_queued_prepare_bind_reply,
+        decode_read_queued_dispatch_request,
+        decode_read_queued_dispatch_reply,
     ):
         with pytest.raises(DirectQueuedProtocolError):
             decoder(frame)
+
+
+def test_pirn_matches_the_native_literal_vector_and_refuses_extra_data() -> None:
+    """PIRN carries exactly one nonzero route identifier."""
+    literal = bytes.fromhex("5049524e010102030405060708090a0b0c0d0e0f10")
+    request = ReadQueuedDispatchRequest(route_id=bytes(range(1, 17)))
+
+    assert encode_read_queued_dispatch_request(request) == literal
+    assert decode_read_queued_dispatch_request(literal) == request
+
+    for frame in (literal[:-1], literal + b"trailing", b"PIRN\x01" + b"\0" * 16):
+        with pytest.raises(DirectQueuedProtocolError):
+            decode_read_queued_dispatch_request(frame)
+
+
+def test_pird_round_trips_native_structural_literal_without_digest_validation() -> None:
+    """PIRD preserves the native vector's intentionally nonmatching digest."""
+    literal = _pird_literal()
+
+    dispatch = decode_read_queued_dispatch_reply(literal)
+
+    assert encode_read_queued_dispatch_reply(dispatch) == literal
+    assert dispatch.canonical_invocation == literal[74:119]
+    assert dispatch.invocation_digest == bytes(range(0x60, 0x80))
+    assert hashlib.sha256(dispatch.canonical_invocation).digest() != dispatch.invocation_digest
+    assert dispatch.mode is QueuedCommandMode.direct
+    assert dispatch.remaining_lifetime_ns == 1
+
+
+def test_pird_round_trip_preserves_a_canonical_invocation_and_refusal() -> None:
+    """PIRD carries a canonical PIV but leaves digest binding to its controller."""
+    invocation = _invocation()
+    dispatch = QueuedCommandDispatch(
+        request_id=b"q" * 16,
+        ticket=b"t" * 32,
+        route_id=b"r" * 16,
+        invocation=invocation,
+        canonical_invocation=_invocation_record(invocation),
+        invocation_digest=b"d" * 32,
+        target_broker_pin=b"target-pin",
+        requester_broker_pin=b"requester-pin",
+        mode=QueuedCommandMode.onward,
+        remaining_lifetime_ns=99,
+    )
+
+    assert decode_read_queued_dispatch_reply(
+        encode_read_queued_dispatch_reply(dispatch)
+    ) == dispatch
+    with pytest.raises(DirectQueuedRefusal) as refusal:
+        decode_read_queued_dispatch_reply(b"PIRD\x01\x01\x02")
+    assert refusal.value.code is BrokerErrorCode.denied
+
+
+def test_pird_rejects_invalid_boundaries_without_recomputing_the_digest() -> None:
+    """PIRD rejects malformed framing, PIV, identifiers, pins, modes, and lifetimes."""
+    literal = _pird_literal()
+    invalid_frames = (
+        literal[:-1],
+        literal + b"trailing",
+        b"PIRD\x01\x01",
+        b"PIRD\x01\x01\x7f",
+        b"PIRD\x01\x02",
+        literal[:6] + b"\0" * 16 + literal[22:],
+        literal[:22] + b"\0" * 32 + literal[54:],
+        literal[:54] + b"\0" * 16 + literal[70:],
+        literal[:70] + (1).to_bytes(4, "big") + b"x" + literal[119:],
+        literal[:119] + b"\0" * 32 + literal[151:],
+        literal[:151] + (0).to_bytes(4, "big") + literal[155:],
+        literal[:151] + (513).to_bytes(4, "big") + b"x" * 513,
+        literal[:163] + b"\x02" + literal[164:],
+        literal[:164] + b"\0" * 8,
+        literal[:164] + (1 << 63).to_bytes(8, "big"),
+    )
+    for frame in invalid_frames:
+        with pytest.raises(DirectQueuedProtocolError):
+            decode_read_queued_dispatch_reply(frame)
+
+
+def test_pird_encoder_rejects_invalid_dispatch_values() -> None:
+    """PIRD cannot emit a partial dispatch that native decoding would refuse."""
+    invocation = _invocation()
+    dispatch = QueuedCommandDispatch(
+        request_id=b"q" * 16,
+        ticket=b"t" * 32,
+        route_id=b"r" * 16,
+        invocation=invocation,
+        canonical_invocation=_invocation_record(invocation),
+        invocation_digest=b"d" * 32,
+        target_broker_pin=b"target-pin",
+        requester_broker_pin=b"requester-pin",
+        mode=QueuedCommandMode.direct,
+        remaining_lifetime_ns=1,
+    )
+    invalid_dispatches = (
+        replace(dispatch, request_id=b"\0" * 16),
+        replace(dispatch, ticket=b"\0" * 32),
+        replace(dispatch, route_id=b"\0" * 16),
+        replace(dispatch, canonical_invocation=b"PIV\x01"),
+        replace(dispatch, invocation_digest=b"\0" * 32),
+        replace(dispatch, target_broker_pin=b""),
+        replace(dispatch, requester_broker_pin=b"x" * 513),
+        replace(dispatch, mode=0),
+        replace(dispatch, remaining_lifetime_ns=0),
+        replace(dispatch, remaining_lifetime_ns=1 << 63),
+    )
+    for invalid_dispatch in invalid_dispatches:
+        with pytest.raises(DirectQueuedProtocolError):
+            encode_read_queued_dispatch_reply(invalid_dispatch)
