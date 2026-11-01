@@ -25,6 +25,7 @@ class BrokerStatusServerTestAccess;
 // kernel-captured message peers and real pidfds/sockets; production never accepts this aggregate.
 struct ReleasedInteractiveControllerLookupTestCandidate final {
     ProcessIdentity peer;
+    CgroupIdentity peer_cgroup{};
     RouteId route_id;
     int peer_pidfd{-1};
     int parked_socket{-1};

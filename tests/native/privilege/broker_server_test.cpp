@@ -1498,6 +1498,7 @@ class EnabledStatusRuntimeFixture final {
     wrong_route.value.front() ^= std::byte{0x01};
     const privilege::ReleasedInteractiveControllerLookupTestCandidate current_candidate{
         .peer = peer.process(),
+        .peer_cgroup = peer.cgroup_identity(),
         .route_id = route,
         .peer_pidfd = peer.pidfd(),
         .parked_socket = current_socket.get(),
@@ -1505,6 +1506,7 @@ class EnabledStatusRuntimeFixture final {
     };
     const privilege::ReleasedInteractiveControllerLookupTestCandidate parked_candidate{
         .peer = peer.process(),
+        .peer_cgroup = peer.cgroup_identity(),
         .route_id = route,
         .peer_pidfd = peer.pidfd(),
         .parked_socket = parked_socket.get(),
@@ -1530,6 +1532,8 @@ class EnabledStatusRuntimeFixture final {
     ++wrong_pid.peer.pid;
     auto wrong_start = current_candidate;
     ++wrong_start.peer.start_identity;
+    auto wrong_cgroup = current_candidate;
+    ++wrong_cgroup.peer_cgroup;
     auto held = current_candidate;
     held.released = false;
     auto wrong_route_candidate = current_candidate;
@@ -1554,6 +1558,7 @@ class EnabledStatusRuntimeFixture final {
     const auto uid_denied = denied(wrong_uid);
     const auto pid_denied = denied(wrong_pid);
     const auto start_denied = denied(wrong_start);
+    const auto cgroup_denied = denied(wrong_cgroup);
     const auto held_denied = denied(held);
     const auto route_denied = denied(wrong_route_candidate);
     const auto dead_denied = denied(dead_pidfd);
@@ -1583,8 +1588,9 @@ class EnabledStatusRuntimeFixture final {
                  "released current F selects its live parked socket") &&
            check(parked_found.has_value() && *parked_found == parked_socket.get(),
                  "released parked F selects its live parked socket") &&
-           check(!uid_denied.has_value() && !pid_denied.has_value() && !start_denied.has_value(),
-                 "different F uid pid or start identity is refused") &&
+           check(!uid_denied.has_value() && !pid_denied.has_value() && !start_denied.has_value() &&
+                     !cgroup_denied.has_value(),
+                 "different F uid pid start identity or cgroup is refused") &&
            check(!held_denied.has_value() && !route_denied.has_value() &&
                      !dead_denied.has_value() && !disconnected_denied.has_value() &&
                      !ambiguous_denied.has_value(),

@@ -14,6 +14,7 @@
 namespace omarchy::privilege {
 
 class Broker;
+class BrokerStatusServer;
 class BrokerTestAccess;
 class Launcher;
 class RequesterOriginProofService;
@@ -61,6 +62,129 @@ struct QueuedInteractiveCommandTerminal final {
     std::optional<std::uint8_t> code;
 };
 
+// A role witness is minted once for one released interactive-controller registration. Revocation
+// is permanent, so a same-PID replacement role cannot revive a capability that retained an older
+// witness.
+class DirectQueuedRoleWitness final {
+  private:
+    class ConstructionToken final {
+      private:
+        ConstructionToken() = default;
+
+        friend class DirectQueuedRoleWitness;
+        friend class BrokerStatusServer;
+        friend class BrokerTestAccess;
+    };
+
+  public:
+    DirectQueuedRoleWitness(const DirectQueuedRoleWitness &) = delete;
+    auto operator=(const DirectQueuedRoleWitness &) -> DirectQueuedRoleWitness & = delete;
+    DirectQueuedRoleWitness(DirectQueuedRoleWitness &&) = delete;
+    auto operator=(DirectQueuedRoleWitness &&) -> DirectQueuedRoleWitness & = delete;
+    ~DirectQueuedRoleWitness() = default;
+
+    DirectQueuedRoleWitness(ConstructionToken, std::uint64_t generation) noexcept;
+
+  private:
+    [[nodiscard]] static auto create() -> Result<std::shared_ptr<DirectQueuedRoleWitness>>;
+    [[nodiscard]] auto is_live() const noexcept -> bool;
+    auto revoke() noexcept -> void;
+
+    mutable std::mutex mutex_;
+    std::uint64_t generation_{};
+    bool revoked_{};
+
+    friend class BrokerStatusServer;
+    friend class BrokerTestAccess;
+    friend class RootSelectedDirectQueuedRole;
+    friend class RootValidatedDirectQueuedControllerCapability;
+    friend class DirectQueuedRoleBinding;
+};
+
+// This seals the actual released F role. It owns only root-created duplicates of that role's
+// pidfd and parked socket; it cannot be constructed from a short request connection.
+class RootSelectedDirectQueuedRole final {
+  private:
+    class ConstructionToken final {
+      private:
+        ConstructionToken() = default;
+
+        friend class BrokerStatusServer;
+        friend class BrokerTestAccess;
+    };
+
+  public:
+    RootSelectedDirectQueuedRole(const RootSelectedDirectQueuedRole &) = delete;
+    auto operator=(const RootSelectedDirectQueuedRole &) -> RootSelectedDirectQueuedRole & = delete;
+    RootSelectedDirectQueuedRole(RootSelectedDirectQueuedRole &&) noexcept = default;
+    auto operator=(RootSelectedDirectQueuedRole &&) noexcept
+        -> RootSelectedDirectQueuedRole & = default;
+    ~RootSelectedDirectQueuedRole() = default;
+
+    RootSelectedDirectQueuedRole(ConstructionToken, RouteId route_id, RequestId scope_id,
+                                 ProcessIdentity frontend, CgroupIdentity frontend_cgroup,
+                                 ReceivedFd frontend_pidfd, ReceivedFd parked_socket,
+                                 std::shared_ptr<DirectQueuedRoleWitness> witness) noexcept;
+
+  private:
+    [[nodiscard]] auto verify_live() const -> Result<void>;
+    [[nodiscard]] auto verify_current_frontend(const KernelPeer &peer) const -> Result<void>;
+
+    RouteId route_id_;
+    RequestId scope_id_;
+    ProcessIdentity frontend_;
+    CgroupIdentity frontend_cgroup_{};
+    ReceivedFd frontend_pidfd_;
+    ReceivedFd parked_socket_;
+    std::shared_ptr<DirectQueuedRoleWitness> witness_;
+
+    friend class BrokerStatusServer;
+    friend class BrokerTestAccess;
+    friend class Broker;
+    friend class RootValidatedDirectQueuedControllerCapability;
+    friend class DirectQueuedRoleBinding;
+};
+
+// Immutable evidence that PIRD was delivered by one released interactive-controller generation.
+// It cannot be rebound to a replacement controller or decoded from a request packet.
+class DirectQueuedRoleBinding final {
+  private:
+    class ConstructionToken final {
+      private:
+        ConstructionToken() = default;
+
+        friend class Broker;
+        friend class BrokerStatusServer;
+        friend class BrokerTestAccess;
+    };
+
+  public:
+    DirectQueuedRoleBinding(const DirectQueuedRoleBinding &) = default;
+    auto operator=(const DirectQueuedRoleBinding &) -> DirectQueuedRoleBinding & = default;
+    DirectQueuedRoleBinding(DirectQueuedRoleBinding &&) noexcept = default;
+    auto operator=(DirectQueuedRoleBinding &&) noexcept -> DirectQueuedRoleBinding & = default;
+    ~DirectQueuedRoleBinding() = default;
+
+    DirectQueuedRoleBinding(ConstructionToken, RouteId route_id, RequestId scope_id,
+                            ProcessIdentity frontend, CgroupIdentity frontend_cgroup,
+                            std::shared_ptr<DirectQueuedRoleWitness> witness) noexcept;
+
+  private:
+    [[nodiscard]] auto is_live() const -> Result<void>;
+    [[nodiscard]] auto matches_peer(const KernelPeer &peer) const -> Result<void>;
+    [[nodiscard]] auto matches_role(const RootSelectedDirectQueuedRole &role) const -> Result<void>;
+
+    RouteId route_id_;
+    RequestId scope_id_;
+    ProcessIdentity frontend_;
+    CgroupIdentity frontend_cgroup_{};
+    std::shared_ptr<DirectQueuedRoleWitness> witness_;
+
+    friend class Broker;
+    friend class BrokerStatusServer;
+    friend class BrokerTestAccess;
+};
+
 // This is the broker-owned liveness and binding guard for a claimed queued command. It keeps
 // durable duplicated pidfds and the exact immutable queue context, so a delegate can never
 // outlive a cancelled, expired, replaced, or otherwise revoked queue record.
@@ -92,6 +216,9 @@ class QueuedOriginalOwnerGuard final {
   private:
     [[nodiscard]] auto capture_notice(const OriginPreflightNotice &notice) -> Result<void>;
     [[nodiscard]] auto is_current(const OriginPreflightNotice &notice) const -> Result<void>;
+    [[nodiscard]] auto verify_original_owner_sender(const KernelPeer &peer,
+                                                    const OriginPreflightNotice &notice) const
+        -> Result<void>;
     [[nodiscard]] auto finalize(const OriginPreflightNotice &notice) -> Result<void>;
     auto revoke() noexcept -> void;
 
@@ -127,6 +254,7 @@ class QueuedOriginalOwnerGuard final {
     friend class Broker;
     friend class BrokerTestAccess;
     friend class RequesterOriginProofService;
+    friend class RootValidatedDirectQueuedControllerCapability;
 };
 
 // A move-only root-internal capability. Only Broker may mint it from a retained PIRQ record; the

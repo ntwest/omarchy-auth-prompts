@@ -460,6 +460,7 @@ class BoundSocketPath final {
 
 struct ReleasedInteractiveControllerCandidate final {
     ProcessIdentity peer;
+    CgroupIdentity peer_cgroup{};
     RouteId route_id;
     int peer_pidfd{-1};
     int parked_socket{-1};
@@ -503,6 +504,7 @@ struct ReleasedInteractiveControllerCandidate final {
         if (!candidate.released || candidate.route_id.value != route_id.value ||
             candidate.peer.uid != peer.process().uid || candidate.peer.pid != peer.process().pid ||
             candidate.peer.start_identity != peer.process().start_identity ||
+            candidate.peer_cgroup != peer.cgroup_identity() ||
             !pidfd_is_live(candidate.peer_pidfd) ||
             !parked_socket_is_live(candidate.parked_socket)) {
             continue;
@@ -587,7 +589,12 @@ struct BrokerStatusServer::Impl final {
 
     auto erase_fair_client(const std::size_t index) -> void {
         if (index < fair_clients.size()) {
-            fair_clients[index].interactive_controller.reset();
+            std::optional<InteractiveController> &controller =
+                fair_clients[index].interactive_controller;
+            if (controller.has_value() && controller->role_witness != nullptr) {
+                controller->role_witness->revoke();
+            }
+            controller.reset();
             fair_clients[index].socket.reset();
             fair_clients[index].accepted = {};
         }
@@ -798,8 +805,10 @@ struct BrokerStatusServer::Impl final {
         RequestId scope_id;
         Nonce acknowledgement_nonce;
         ProcessIdentity peer;
+        CgroupIdentity peer_cgroup{};
         ReceivedFd peer_pidfd;
         PendingInteractiveScopeLaunch pending;
+        std::shared_ptr<DirectQueuedRoleWitness> role_witness;
         bool released{};
         std::chrono::steady_clock::time_point prepared;
     };
@@ -825,6 +834,7 @@ struct BrokerStatusServer::Impl final {
                                 const InteractiveController &controller, const int socket) -> void {
             candidates[count] = {
                 .peer = controller.peer,
+                .peer_cgroup = controller.peer_cgroup,
                 .route_id = controller.route_id,
                 .peer_pidfd = controller.peer_pidfd.get(),
                 .parked_socket = socket,
@@ -851,6 +861,21 @@ struct BrokerStatusServer::Impl final {
             .controller = controller_records[*selected],
             .parked_socket = candidates[*selected].parked_socket,
         };
+    }
+
+    [[nodiscard]] auto direct_queued_role_binding_for(const ReleasedInteractiveController &released,
+                                                      const KernelPeer &peer) const
+        -> Result<DirectQueuedRoleBinding> {
+        if (released.controller == nullptr || released.controller->role_witness == nullptr ||
+            released.controller->peer_cgroup != peer.cgroup_identity()) {
+            return std::unexpected{Error::denied};
+        }
+        return DirectQueuedRoleBinding{DirectQueuedRoleBinding::ConstructionToken{},
+                                       released.controller->route_id,
+                                       released.controller->scope_id,
+                                       released.controller->peer,
+                                       released.controller->peer_cgroup,
+                                       released.controller->role_witness};
     }
 
     [[nodiscard]] auto
@@ -956,6 +981,7 @@ struct BrokerStatusServer::Impl final {
     }
 
     [[nodiscard]] auto close_all_controllers() -> Result<void> {
+        revoke_all_interactive_role_witnesses();
         for (auto found = controllers.begin(); found != controllers.end();) {
             TargetController &controller = *found->second.controller;
             const RouteId route_id = controller.job().route_id;
@@ -1183,6 +1209,9 @@ struct BrokerStatusServer::Impl final {
             return {};
         }
         InteractiveController &controller = *interactive_controller;
+        if (controller.role_witness != nullptr) {
+            controller.role_witness->revoke();
+        }
         if (controller.released) {
             Result<void> revoked{};
             if (broker != nullptr) {
@@ -1205,6 +1234,33 @@ struct BrokerStatusServer::Impl final {
             return std::unexpected{revoked.error()};
         }
         return {};
+    }
+
+    [[nodiscard]] auto close_client_after_interactive_cancellation(const Error failure)
+        -> Result<void> {
+        const auto cancelled = cancel_interactive_controller();
+        client.reset();
+        if (!cancelled.has_value()) {
+            return std::unexpected{cancelled.error()};
+        }
+        return std::unexpected{failure};
+    }
+
+    [[nodiscard]] auto recover_after_response_failure(const bool opened_handoff,
+                                                      const Result<Bytes> &response)
+        -> Result<void> {
+        const auto recovered =
+            opened_handoff ? recover_after_admission_handoff_failure() : Result<void>{};
+        const auto cancelled = cancel_interactive_controller();
+        client.reset();
+        if (!recovered.has_value()) {
+            return std::unexpected{recovered.error()};
+        }
+        if (!cancelled.has_value()) {
+            return std::unexpected{cancelled.error()};
+        }
+        return response.has_value() ? Result<void>{std::unexpected{Error::unavailable}}
+                                    : Result<void>{std::unexpected{response.error()}};
     }
 
     [[nodiscard]] auto refuse_held_interactive_controller(const Error reason) -> Result<void> {
@@ -1333,8 +1389,10 @@ struct BrokerStatusServer::Impl final {
             .scope_id = pending->scope().request_id,
             .acknowledgement_nonce = *nonce,
             .peer = peer.process(),
+            .peer_cgroup = peer.cgroup_identity(),
             .peer_pidfd = ReceivedFd{peer_pidfd},
             .pending = std::move(*pending),
+            .role_witness = nullptr,
             .prepared = std::chrono::steady_clock::now(),
         });
         return {};
@@ -1379,6 +1437,10 @@ struct BrokerStatusServer::Impl final {
             return std::unexpected{cancelled.has_value() ? instance.error() : cancelled.error()};
         }
         acknowledgement.broker_instance_ = *instance;
+        auto role_witness = DirectQueuedRoleWitness::create();
+        if (!role_witness.has_value()) {
+            return refuse_held_interactive_controller(role_witness.error());
+        }
         const auto released = controller.pending.release(std::move(acknowledgement));
         if (!released.has_value()) {
             const auto revoked =
@@ -1392,6 +1454,7 @@ struct BrokerStatusServer::Impl final {
             }
             return revoked;
         }
+        controller.role_witness = std::move(*role_witness);
         const InteractiveReleaseReply reply{InteractiveReleaseConfirmed{
             .route_id = controller.route_id,
             .scope_id = controller.scope_id,
@@ -1401,8 +1464,9 @@ struct BrokerStatusServer::Impl final {
         controller.released = true;
         const auto delivered = send_interactive_release_reply(reply);
         if (!delivered.has_value()) {
+            const auto cancelled = cancel_interactive_controller();
             client.reset();
-            return std::unexpected{delivered.error()};
+            return std::unexpected{cancelled.has_value() ? delivered.error() : cancelled.error()};
         }
         return {};
     }
@@ -1423,8 +1487,8 @@ struct BrokerStatusServer::Impl final {
             if (delivered.has_value()) {
                 return {};
             }
-            client.reset();
             const auto cancelled = cancel_interactive_controller();
+            client.reset();
             return std::unexpected{!cancelled.has_value() ? cancelled.error() : delivered.error()};
         }
         const auto result =
@@ -1438,8 +1502,8 @@ struct BrokerStatusServer::Impl final {
         if (delivered.has_value()) {
             return {};
         }
-        client.reset();
         const auto cancelled = cancel_interactive_controller();
+        client.reset();
         return std::unexpected{!cancelled.has_value() ? cancelled.error() : delivered.error()};
     }
 
@@ -2207,8 +2271,12 @@ struct BrokerStatusServer::Impl final {
             return encode_read_queued_interactive_command_reply(ReadQueuedInteractiveCommandReply{
                 InteractiveCommandWireRefusal{.error = Error::denied}});
         }
+        auto binding = direct_queued_role_binding_for(*controller, peer);
         const auto dispatch =
-            broker->read_queued_interactive_command_internal(peer, request->route_id);
+            binding.has_value()
+                ? broker->read_direct_queued_interactive_command_internal(peer, request->route_id,
+                                                                          std::move(*binding))
+                : Result<QueuedInteractiveCommandDispatch>{std::unexpected{binding.error()}};
         return encode_read_queued_interactive_command_reply(
             dispatch.has_value() ? ReadQueuedInteractiveCommandReply{*dispatch}
                                  : ReadQueuedInteractiveCommandReply{
@@ -2494,6 +2562,7 @@ struct BrokerStatusServer::Impl final {
     }
 
     auto clear_active_dependencies() noexcept -> void {
+        revoke_all_interactive_role_witnesses();
         interactive_controller.reset();
         controllers.clear();
         requester_status_proof.reset();
@@ -2510,6 +2579,18 @@ struct BrokerStatusServer::Impl final {
         authority.reset();
         broker.reset();
         target_challenge_signing_key.clear();
+    }
+
+    auto revoke_all_interactive_role_witnesses() noexcept -> void {
+        if (interactive_controller.has_value() && interactive_controller->role_witness != nullptr) {
+            interactive_controller->role_witness->revoke();
+        }
+        for (ClientSlot &slot : fair_clients) {
+            if (slot.interactive_controller.has_value() &&
+                slot.interactive_controller->role_witness != nullptr) {
+                slot.interactive_controller->role_witness->revoke();
+            }
+        }
     }
 
     [[nodiscard]] auto
@@ -3042,6 +3123,7 @@ auto BrokerStatusServer::released_interactive_controller_socket_for_test(
     for (const ReleasedInteractiveControllerLookupTestCandidate &candidate : candidates) {
         production_candidates.push_back({
             .peer = candidate.peer,
+            .peer_cgroup = candidate.peer_cgroup,
             .route_id = candidate.route_id,
             .peer_pidfd = candidate.peer_pidfd,
             .parked_socket = candidate.parked_socket,
@@ -3150,8 +3232,8 @@ auto BrokerStatusServer::discard_clean_disconnect() -> Result<std::optional<bool
     if (received != 0 || (static_cast<unsigned int>(message.msg_flags) & disallowed_flags) != 0U) {
         return std::optional<bool>{false};
     }
-    impl_->client.reset();
     const auto cancelled = impl_->cancel_interactive_controller();
+    impl_->client.reset();
     return cancelled.has_value() ? Result<std::optional<bool>>{std::optional<bool>{true}}
                                  : Result<std::optional<bool>>{std::unexpected{cancelled.error()}};
 }
@@ -3161,16 +3243,12 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
         return std::unexpected{Error::denied};
     }
     if (!wait_for_packet(impl_->client.get())) {
-        impl_->client.reset();
-        const auto cancelled = impl_->cancel_interactive_controller();
-        return std::unexpected{cancelled.has_value() ? Error::unavailable : cancelled.error()};
+        return impl_->close_client_after_interactive_cancellation(Error::unavailable);
     }
     std::array<std::byte, Limits::maximum_frame_bytes> frame{};
     auto received = KernelPeer::receive(impl_->client.get(), frame);
     if (!received.has_value()) {
-        impl_->client.reset();
-        const auto cancelled = impl_->cancel_interactive_controller();
-        return std::unexpected{cancelled.has_value() ? received.error() : cancelled.error()};
+        return impl_->close_client_after_interactive_cancellation(received.error());
     }
     auto [peer, length] = std::move(*received);
     const std::scoped_lock dispatch_lock{impl_->admission_handoff_mutex};
@@ -3194,17 +3272,14 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
     if (!response.has_value() ||
         ::send(impl_->client.get(), response->data(), response->size(),
                MSG_NOSIGNAL | MSG_DONTWAIT) != static_cast<ssize_t>(response->size())) {
-        const auto recovered =
-            opened_handoff ? impl_->recover_after_admission_handoff_failure() : Result<void>{};
-        impl_->client.reset();
-        const auto cancelled = impl_->cancel_interactive_controller();
-        return std::unexpected{!recovered.has_value()   ? recovered.error()
-                               : !cancelled.has_value() ? cancelled.error()
-                               : response.has_value()   ? Error::unavailable
-                                                        : response.error()};
+        return impl_->recover_after_response_failure(opened_handoff, response);
     }
     if (close_after_response) {
+        const auto cancelled = impl_->cancel_interactive_controller();
         impl_->client.reset();
+        if (!cancelled.has_value()) {
+            return std::unexpected{cancelled.error()};
+        }
     }
     return {};
 }

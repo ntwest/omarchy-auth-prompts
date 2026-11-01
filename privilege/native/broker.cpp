@@ -45,6 +45,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 #include <variant>
@@ -52,6 +53,11 @@
 
 namespace omarchy::privilege {
 namespace {
+static_assert(std::is_nothrow_move_constructible_v<VerifiedDirectQueuedPrepare>);
+static_assert(std::is_nothrow_move_constructible_v<RootSelectedDirectQueuedRole>);
+static_assert(std::is_nothrow_move_constructible_v<ChallengeDigest>);
+static_assert(std::is_nothrow_move_constructible_v<RootValidatedDirectQueuedControllerCapability>);
+
 constexpr UserId version_one_requester_uid{1000U};
 constexpr char interactive_account_name[]{"ntw"};
 constexpr std::string_view interactive_path{"/home/ntw/.local/bin:/usr/bin:/bin"};
@@ -2827,6 +2833,7 @@ auto Broker::enqueue_interactive_command_internal(KernelPeer &peer, const RouteI
             .deadline = std::min(found->second.deadline,
                                  std::chrono::steady_clock::time_point{scope->deadline}),
             .delivered_to = {.uid = 0U, .pid = 0, .start_identity = 0U},
+            .delivered_role = std::nullopt,
             .origin_proof_guard = nullptr,
             .origin_notice = std::nullopt,
             .state = QueuedInteractiveCommand::State::queued,
@@ -2847,6 +2854,19 @@ auto Broker::enqueue_interactive_command_internal(KernelPeer &peer, const RouteI
 
 auto Broker::read_queued_interactive_command_internal(KernelPeer &peer, const RouteId &route_id)
     -> Result<QueuedInteractiveCommandDispatch> {
+    return read_queued_interactive_command_with_role_internal(peer, route_id, std::nullopt);
+}
+
+auto Broker::read_direct_queued_interactive_command_internal(KernelPeer &peer,
+                                                             const RouteId &route_id,
+                                                             DirectQueuedRoleBinding binding)
+    -> Result<QueuedInteractiveCommandDispatch> {
+    return read_queued_interactive_command_with_role_internal(peer, route_id, std::move(binding));
+}
+
+auto Broker::read_queued_interactive_command_with_role_internal(
+    KernelPeer &peer, const RouteId &route_id, std::optional<DirectQueuedRoleBinding> binding)
+    -> Result<QueuedInteractiveCommandDispatch> {
     if (::geteuid() != 0 || peer.pidfd() < 0 || !pidfd_is_live(peer.pidfd()) ||
         peer.transferred_descriptor_count() != 0U) {
         return std::unexpected{Error::denied};
@@ -2865,13 +2885,16 @@ auto Broker::read_queued_interactive_command_internal(KernelPeer &peer, const Ro
     }
     const Scope &scope = *leased_scope;
     const auto controller = interactive_controllers_.find(scope.request_id.value);
+    const auto binding_matches = binding.has_value() ? binding->matches_peer(peer) : Result<void>{};
     if (scope.state != ScopeState::active ||
         std::chrono::steady_clock::time_point{scope.deadline} <= current ||
         scope.route_id.value != route_id.value || controller == interactive_controllers_.end() ||
         controller->second.route_id.value != route_id.value ||
         controller->second.scope_id.value != scope.request_id.value ||
         !same_process_identity(controller->second.peer, peer.process()) ||
-        !pidfd_is_live(controller->second.peer_pidfd.get())) {
+        !pidfd_is_live(controller->second.peer_pidfd.get()) || !binding_matches.has_value() ||
+        (binding.has_value() && (binding->route_id_.value != route_id.value ||
+                                 binding->scope_id_.value != scope.request_id.value))) {
         return std::unexpected{Error::denied};
     }
     const auto queued =
@@ -2890,6 +2913,9 @@ auto Broker::read_queued_interactive_command_internal(KernelPeer &peer, const Ro
         return std::unexpected{Error::denied};
     }
     queued->second.delivered_to = controller->second.peer;
+    if (binding.has_value()) {
+        queued->second.delivered_role = std::move(binding);
+    }
     queued->second.state = QueuedInteractiveCommand::State::prepared;
     return QueuedInteractiveCommandDispatch{
         .request_id = {.value = queued->first},
@@ -2934,6 +2960,12 @@ auto Broker::claim_queued_original_owner_internal(KernelPeer &peer, const Reques
     }
     const Scope &scope = *active_scope;
     const auto controller = interactive_controllers_.find(scope.request_id.value);
+    const DirectQueuedRoleBinding *const delivered_role =
+        queued == queued_commands_.end()
+            ? nullptr
+            : queued->second.delivered_role
+                  .transform([](const DirectQueuedRoleBinding &value) noexcept { return &value; })
+                  .value_or(nullptr);
     if (scope.state != ScopeState::active ||
         std::chrono::steady_clock::time_point{scope.deadline} <= current ||
         controller == interactive_controllers_.end() ||
@@ -2942,6 +2974,9 @@ auto Broker::claim_queued_original_owner_internal(KernelPeer &peer, const Reques
         queued->second.ticket.value != ticket.value || queued->second.origin_proof_claimed ||
         queued->second.state != QueuedInteractiveCommand::State::prepared ||
         !same_process_identity(queued->second.delivered_to, peer.process()) ||
+        (delivered_role == nullptr || !delivered_role->matches_peer(peer).has_value()) ||
+        delivered_role->route_id_.value != route_id.value ||
+        delivered_role->scope_id_.value != scope.request_id.value ||
         queued->second.scope.request_id.value != scope.request_id.value ||
         queued->second.scope.route_id.value != route_id.value ||
         queued->second.deadline <= current ||
@@ -3020,6 +3055,7 @@ auto Broker::verify_direct_queued_prepare_internal(KernelPeer &peer, const Reque
     }
 
     std::shared_ptr<QueuedOriginalOwnerGuard> origin_guard;
+    std::optional<DirectQueuedRoleBinding> delivered_role;
     OriginPreflightNotice notice{};
     Scope queued_scope{};
     {
@@ -3040,6 +3076,10 @@ auto Broker::verify_direct_queued_prepare_internal(KernelPeer &peer, const Reque
         }
         const auto controller = interactive_controllers_.find(scope->request_id.value);
         const auto &stored = queued->second;
+        const DirectQueuedRoleBinding *const stored_role =
+            stored.delivered_role
+                .transform([](const DirectQueuedRoleBinding &value) noexcept { return &value; })
+                .value_or(nullptr);
         const QueuedTargetNotice *const stored_notice =
             stored.origin_notice
                 .transform([](const QueuedTargetNotice &value) noexcept { return &value; })
@@ -3051,7 +3091,10 @@ auto Broker::verify_direct_queued_prepare_internal(KernelPeer &peer, const Reque
             !pidfd_is_live(controller->second.peer_pidfd.get()) || stored.direct_prepare_claimed ||
             stored.mode != QueuedCommandMode::direct || stored.ticket.value != ticket.value ||
             stored.state != QueuedInteractiveCommand::State::prepared ||
-            !same_process_identity(stored.delivered_to, peer.process()) ||
+            !same_process_identity(stored.delivered_to, peer.process()) || stored_role == nullptr ||
+            !stored_role->matches_peer(peer).has_value() ||
+            stored_role->route_id_.value != route_id.value ||
+            stored_role->scope_id_.value != scope->request_id.value ||
             stored.scope.request_id.value != scope->request_id.value ||
             stored.scope.route_id.value != route_id.value || stored.deadline <= current ||
             stored.origin_proof_guard == nullptr || stored_notice == nullptr ||
@@ -3106,6 +3149,7 @@ auto Broker::verify_direct_queued_prepare_internal(KernelPeer &peer, const Reque
             return std::unexpected{Error::denied};
         }
         origin_guard = stored.origin_proof_guard;
+        delivered_role = *stored_role;
         queued_scope = stored.scope;
     }
 
@@ -3137,8 +3181,168 @@ auto Broker::verify_direct_queued_prepare_internal(KernelPeer &peer, const Reque
         const auto cancelled = launcher.cancel_job(job->request_id);
         return std::unexpected{cancelled.has_value() ? Error::denied : cancelled.error()};
     }
-    return VerifiedDirectQueuedPrepare{request_id, ticket, route_id, std::move(origin_guard),
-                                       challenge,  *job};
+    if (!delivered_role.has_value()) {
+        const auto cancelled = launcher.cancel_job(job->request_id);
+        return std::unexpected{cancelled.has_value() ? Error::denied : cancelled.error()};
+    }
+    return VerifiedDirectQueuedPrepare{request_id,
+                                       ticket,
+                                       route_id,
+                                       std::move(origin_guard),
+                                       challenge,
+                                       *job,
+                                       std::move(*delivered_role)};
+}
+
+DirectQueuedHistoricalAssociation::DirectQueuedHistoricalAssociation(
+    const ConstructionToken, const RequestId request_id, QueueTicket ticket, const RouteId route_id,
+    SignedChallengeV2 challenge, ChallengeDigest invocation_digest, const Scope original_s2_scope,
+    const OwnedJob job) noexcept
+    : request_id_{request_id}, ticket_{ticket}, route_id_{route_id},
+      challenge_{std::move(challenge)}, invocation_digest_{std::move(invocation_digest)},
+      original_s2_scope_{original_s2_scope}, job_{job} {}
+
+DirectQueuedOutcomePublisher::DirectQueuedOutcomePublisher(
+    const ConstructionToken, DirectQueuedHistoricalAssociation association,
+    OutcomeStore &outcomes) noexcept
+    : association_{std::move(association)}, outcomes_{outcomes} {}
+
+RootValidatedDirectQueuedControllerCapability::RootValidatedDirectQueuedControllerCapability(
+    const ConstructionToken, VerifiedDirectQueuedPrepare prepared,
+    RootSelectedDirectQueuedRole role, Nonce target_nonce, BootIdentity target_boot_identity,
+    const PolicyGeneration target_policy_generation, ChallengeDigest invocation_digest) noexcept
+    : role_{std::move(role)}, request_id_{prepared.request_id_}, ticket_{prepared.ticket_},
+      route_id_{prepared.route_id_}, guard_{std::move(prepared.guard_)},
+      challenge_{std::move(prepared.challenge_)}, target_nonce_{target_nonce},
+      target_boot_identity_{std::move(target_boot_identity)},
+      target_policy_generation_{target_policy_generation},
+      invocation_digest_{std::move(invocation_digest)}, job_{prepared.job_} {}
+
+auto RootValidatedDirectQueuedControllerCapability::verify_precommit() const -> Result<void> {
+    const OriginPreflightNotice notice{
+        .request_id = request_id_,
+        .route_id = route_id_,
+        .target_nonce = target_nonce_,
+        .target_boot_identity = target_boot_identity_,
+        .target_policy_generation = target_policy_generation_,
+        .invocation_digest = invocation_digest_,
+    };
+    const auto role_live = role_.verify_live();
+    const auto guard_current = guard_ == nullptr ? Result<void>{std::unexpected{Error::denied}}
+                                                 : guard_->is_current(notice);
+    if (!role_live.has_value() || !guard_current.has_value() ||
+        challenge_.challenge.request_id.value != request_id_.value ||
+        challenge_.challenge.route_id.value != route_id_.value ||
+        challenge_.challenge.target_nonce.value != target_nonce_.value ||
+        challenge_.challenge.broker_boot_identity.value != target_boot_identity_.value ||
+        challenge_.challenge.policy_generation != target_policy_generation_ ||
+        job_.request_id.value != request_id_.value || job_.route_id.value != route_id_.value) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current_digest = invocation_digest(challenge_.challenge.invocation);
+    if (!current_digest.has_value() || current_digest->value != invocation_digest_.value) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
+auto RootValidatedDirectQueuedControllerCapability::verify_precommit_sender(
+    const KernelPeer &peer) const -> Result<void> {
+    const auto precommit = verify_precommit();
+    const auto frontend = role_.verify_current_frontend(peer);
+    if (!precommit.has_value() || !frontend.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
+auto RootValidatedDirectQueuedControllerCapability::verify_original_owner_turn(
+    const KernelPeer &peer) const -> Result<void> {
+    const auto precommit = verify_precommit();
+    const OriginPreflightNotice notice{
+        .request_id = request_id_,
+        .route_id = route_id_,
+        .target_nonce = target_nonce_,
+        .target_boot_identity = target_boot_identity_,
+        .target_policy_generation = target_policy_generation_,
+        .invocation_digest = invocation_digest_,
+    };
+    const auto owner = guard_ == nullptr ? Result<void>{std::unexpected{Error::denied}}
+                                         : guard_->verify_original_owner_sender(peer, notice);
+    if (!precommit.has_value() || !owner.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
+auto RootValidatedDirectQueuedControllerCapability::verify_result_recipient(
+    const KernelPeer &peer) const -> Result<void> {
+    const auto frontend = role_.verify_current_frontend(peer);
+    if (!frontend.has_value() || challenge_.challenge.request_id.value != request_id_.value ||
+        challenge_.challenge.route_id.value != route_id_.value ||
+        job_.request_id.value != request_id_.value || job_.route_id.value != route_id_.value) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
+auto Broker::mint_direct_queued_historical_association_internal(
+    const VerifiedDirectQueuedPrepare &prepared) -> Result<DirectQueuedHistoricalAssociation> {
+    if (prepared.consumed_ || prepared.guard_ == nullptr ||
+        prepared.challenge_.challenge.request_id.value != prepared.request_id_.value ||
+        prepared.challenge_.challenge.route_id.value != prepared.route_id_.value ||
+        prepared.job_.request_id.value != prepared.request_id_.value ||
+        prepared.job_.route_id.value != prepared.route_id_.value) {
+        return std::unexpected{Error::denied};
+    }
+    auto digest = invocation_digest(prepared.challenge_.challenge.invocation);
+    if (!digest.has_value()) {
+        return std::unexpected{digest.error()};
+    }
+    return DirectQueuedHistoricalAssociation{DirectQueuedHistoricalAssociation::ConstructionToken{},
+                                             prepared.request_id_,
+                                             prepared.ticket_,
+                                             prepared.route_id_,
+                                             prepared.challenge_,
+                                             *digest,
+                                             prepared.job_.scope,
+                                             prepared.job_};
+}
+
+auto Broker::make_direct_queued_outcome_publisher_internal(
+    DirectQueuedHistoricalAssociation association, OutcomeStore &outcomes)
+    -> Result<std::unique_ptr<DirectQueuedOutcomePublisher>> {
+    return std::make_unique<DirectQueuedOutcomePublisher>(
+        DirectQueuedOutcomePublisher::ConstructionToken{}, std::move(association), outcomes);
+}
+
+auto Broker::mint_direct_queued_controller_capability_internal(
+    VerifiedDirectQueuedPrepare &prepared, RootSelectedDirectQueuedRole role)
+    -> Result<RootValidatedDirectQueuedControllerCapability> {
+    const auto role_live = role.verify_live();
+    const auto role_matches = prepared.delivered_role_.matches_role(role);
+    auto digest = invocation_digest(prepared.challenge_.challenge.invocation);
+    if (prepared.consumed_ || prepared.guard_ == nullptr || !role_live.has_value() ||
+        !role_matches.has_value() || !digest.has_value() ||
+        prepared.challenge_.challenge.request_id.value != prepared.request_id_.value ||
+        prepared.challenge_.challenge.route_id.value != prepared.route_id_.value ||
+        prepared.job_.request_id.value != prepared.request_id_.value ||
+        prepared.job_.route_id.value != prepared.route_id_.value) {
+        return std::unexpected{Error::denied};
+    }
+    const Nonce target_nonce = prepared.challenge_.challenge.target_nonce;
+    BootIdentity target_boot_identity = prepared.challenge_.challenge.broker_boot_identity;
+    const PolicyGeneration target_policy_generation =
+        prepared.challenge_.challenge.policy_generation;
+    prepared.consumed_ = true;
+    return RootValidatedDirectQueuedControllerCapability{
+        RootValidatedDirectQueuedControllerCapability::ConstructionToken{},
+        std::move(prepared),
+        std::move(role),
+        target_nonce,
+        std::move(target_boot_identity),
+        target_policy_generation,
+        std::move(*digest)};
 }
 
 auto Broker::prepare_direct_queued_internal(KernelPeer &frontend, const Invocation &invocation,
@@ -3341,6 +3545,12 @@ auto Broker::cancel_queued_interactive_command_internal(KernelPeer &peer,
     const Scope &scope = *leased_scope;
     const auto controller = interactive_controllers_.find(scope.request_id.value);
     const auto queued = queued_commands_.find(request_id.value);
+    const DirectQueuedRoleBinding *const delivered_role =
+        queued == queued_commands_.end()
+            ? nullptr
+            : queued->second.delivered_role
+                  .transform([](const DirectQueuedRoleBinding &value) noexcept { return &value; })
+                  .value_or(nullptr);
     if (scope.state != ScopeState::active ||
         std::chrono::steady_clock::time_point{scope.deadline} <= current ||
         scope.route_id.value != route_id.value || controller == interactive_controllers_.end() ||
@@ -3353,6 +3563,9 @@ auto Broker::cancel_queued_interactive_command_internal(KernelPeer &peer,
         queued->second.scope.request_id.value != scope.request_id.value ||
         queued->second.deadline <= current ||
         !same_process_identity(queued->second.delivered_to, controller->second.peer) ||
+        delivered_role == nullptr || !delivered_role->matches_peer(peer).has_value() ||
+        delivered_role->route_id_.value != route_id.value ||
+        delivered_role->scope_id_.value != scope.request_id.value ||
         (queued->second.state != QueuedInteractiveCommand::State::queued &&
          queued->second.state != QueuedInteractiveCommand::State::prepared)) {
         return std::unexpected{Error::denied};
@@ -3428,41 +3641,6 @@ auto Broker::query_queued_interactive_terminal_internal(KernelPeer &peer,
         terminal.code = static_cast<std::uint8_t>(signaled->signal);
     }
     return terminal;
-}
-
-auto Broker::record_verified_queued_target_result_internal(const RequestId &request_id,
-                                                           const RouteId &route_id,
-                                                           const ExecutionResult &result)
-    -> Result<void> {
-    if (::geteuid() != 0 || result.request_id.value != request_id.value) {
-        return std::unexpected{Error::denied};
-    }
-    std::scoped_lock const guard{mutex_};
-    const auto queued = queued_commands_.find(request_id.value);
-    if (queued == queued_commands_.end() || queued->second.scope.route_id.value != route_id.value) {
-        return std::unexpected{Error::denied};
-    }
-    const ExecutionOutcome &outcome = result.outcome;
-    const bool result_is_not_started = std::holds_alternative<NotStarted>(outcome);
-    const bool result_is_committed = std::holds_alternative<Committed>(outcome);
-    const bool result_is_terminal = std::holds_alternative<Finished>(outcome);
-    const bool result_is_unknown = std::holds_alternative<Unknown>(outcome);
-    if ((!result_is_not_started && !result_is_committed && !result_is_terminal &&
-         !result_is_unknown) ||
-        queued->second.state == QueuedInteractiveCommand::State::terminal ||
-        queued->second.state == QueuedInteractiveCommand::State::unknown ||
-        (queued->second.state == QueuedInteractiveCommand::State::committed &&
-         result_is_not_started)) {
-        return std::unexpected{Error::denied};
-    }
-    queued->second.state = result_is_committed ? QueuedInteractiveCommand::State::committed
-                           : result_is_unknown ? QueuedInteractiveCommand::State::unknown
-                                               : QueuedInteractiveCommand::State::terminal;
-    queued->second.verified_result = result;
-    if (queued->second.origin_proof_guard != nullptr) {
-        queued->second.origin_proof_guard->revoke();
-    }
-    return {};
 }
 
 auto Broker::retain_interactive_exit_internal(const Scope &scope, const int launcher_pidfd)

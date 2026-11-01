@@ -50,11 +50,75 @@ namespace privilege = omarchy::privilege;
 static_assert(!std::is_default_constructible_v<privilege::VerifiedDirectQueuedPrepare>);
 static_assert(!std::is_copy_constructible_v<privilege::VerifiedDirectQueuedPrepare>);
 static_assert(!std::is_aggregate_v<privilege::VerifiedDirectQueuedPrepare>);
+static_assert(!std::is_default_constructible_v<privilege::DirectQueuedHistoricalAssociation>);
+static_assert(!std::is_default_constructible_v<privilege::DirectQueuedOutcomePublisher>);
+static_assert(!std::is_copy_constructible_v<privilege::DirectQueuedOutcomePublisher>);
+static_assert(
+    !std::is_default_constructible_v<privilege::RootValidatedDirectQueuedControllerCapability>);
+static_assert(
+    !std::is_copy_constructible_v<privilege::RootValidatedDirectQueuedControllerCapability>);
 
 namespace omarchy::privilege {
 
 class BrokerTestAccess final {
   public:
+    [[nodiscard]] static auto new_direct_queued_role_witness()
+        -> Result<std::shared_ptr<DirectQueuedRoleWitness>> {
+        return DirectQueuedRoleWitness::create();
+    }
+
+    [[nodiscard]] static auto
+    make_direct_queued_role_for_test(const KernelPeer &peer, ReceivedFd parked_socket,
+                                     std::shared_ptr<DirectQueuedRoleWitness> witness)
+        -> Result<RootSelectedDirectQueuedRole> {
+        const int duplicated_pidfd = ::fcntl(peer.pidfd(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (duplicated_pidfd < 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        const RouteId route_id{};
+        const RequestId scope_id{};
+        return RootSelectedDirectQueuedRole{RootSelectedDirectQueuedRole::ConstructionToken{},
+                                            route_id,
+                                            scope_id,
+                                            peer.process(),
+                                            peer.cgroup_identity(),
+                                            ReceivedFd{duplicated_pidfd},
+                                            std::move(parked_socket),
+                                            std::move(witness)};
+    }
+
+    [[nodiscard]] static auto
+    verify_direct_queued_role_for_test(const RootSelectedDirectQueuedRole &role,
+                                       const KernelPeer &peer) -> Result<void> {
+        return role.verify_current_frontend(peer);
+    }
+
+    [[nodiscard]] static auto
+    make_direct_queued_role_binding_for_test(const KernelPeer &peer,
+                                             std::shared_ptr<DirectQueuedRoleWitness> witness)
+        -> DirectQueuedRoleBinding {
+        const RouteId route_id{};
+        const RequestId scope_id{};
+        return DirectQueuedRoleBinding{DirectQueuedRoleBinding::ConstructionToken{},
+                                       route_id,
+                                       scope_id,
+                                       peer.process(),
+                                       peer.cgroup_identity(),
+                                       std::move(witness)};
+    }
+
+    [[nodiscard]] static auto
+    direct_queued_role_binding_matches_for_test(const DirectQueuedRoleBinding &binding,
+                                                const RootSelectedDirectQueuedRole &role)
+        -> Result<void> {
+        return binding.matches_role(role);
+    }
+
+    static auto revoke_direct_queued_role_witness_for_test(DirectQueuedRoleWitness &witness)
+        -> void {
+        witness.revoke();
+    }
+
     [[nodiscard]] static auto
     bounded_interactive_deadline(const std::chrono::steady_clock::time_point parent_deadline,
                                  const std::chrono::steady_clock::time_point now) noexcept
@@ -164,6 +228,34 @@ class BrokerTestAccess final {
         }
     }
 
+    [[nodiscard]] static auto
+    set_queued_verified_result_for_test(Broker &broker, const RequestId &request_id,
+                                        const RouteId &route_id, const ExecutionResult &result)
+        -> Result<void> {
+        if (result.request_id.value != request_id.value) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const std::scoped_lock guard{broker.mutex_};
+        const auto queued = broker.queued_commands_.find(request_id.value);
+        if (queued == broker.queued_commands_.end() ||
+            queued->second.scope.route_id.value != route_id.value) {
+            return std::unexpected{Error::denied};
+        }
+        const ExecutionOutcome &outcome = result.outcome;
+        if (std::holds_alternative<Committed>(outcome)) {
+            queued->second.state = Broker::QueuedInteractiveCommand::State::committed;
+        } else if (std::holds_alternative<Unknown>(outcome)) {
+            queued->second.state = Broker::QueuedInteractiveCommand::State::unknown;
+        } else if (std::holds_alternative<Finished>(outcome) ||
+                   std::holds_alternative<NotStarted>(outcome)) {
+            queued->second.state = Broker::QueuedInteractiveCommand::State::terminal;
+        } else {
+            return std::unexpected{Error::invalid_input};
+        }
+        queued->second.verified_result = result;
+        return {};
+    }
+
     static auto expire_queued_command(Broker &broker, const RequestId &request_id) -> void {
         const std::scoped_lock guard{broker.mutex_};
         const auto queued = broker.queued_commands_.find(request_id.value);
@@ -242,6 +334,16 @@ class BrokerTestAccess final {
             return std::unexpected{retained_owner_peer.error()};
         }
         const Scope scope = *lease.scope;
+        auto witness = DirectQueuedRoleWitness::create();
+        if (!witness.has_value()) {
+            return std::unexpected{witness.error()};
+        }
+        DirectQueuedRoleBinding delivered_role{DirectQueuedRoleBinding::ConstructionToken{},
+                                               scope.route_id,
+                                               scope.request_id,
+                                               controller.process(),
+                                               controller.cgroup_identity(),
+                                               std::move(*witness)};
         const std::scoped_lock guard{broker.mutex_};
         auto controller_entry = broker.interactive_controllers_.find(scope.request_id.value);
         bool controller_inserted{};
@@ -283,6 +385,7 @@ class BrokerTestAccess final {
                                       .writers = OutputWriterPair{ReceivedFd{}, ReceivedFd{}},
                                       .deadline = lease.deadline,
                                       .delivered_to = {.uid = 0U, .pid = 0, .start_identity = 0U},
+                                      .delivered_role = std::move(delivered_role),
                                       .origin_proof_guard = nullptr,
                                       .origin_notice = std::nullopt,
                                       .state = Broker::QueuedInteractiveCommand::State::queued,
@@ -607,9 +710,11 @@ extern "C" long wrapped_syscall(long number, ...) {
            check(differs_from_baseline(std::move(changed_caller)),
                  "policy caller UIDs remain part of the authority binding") &&
            check(differs_from_baseline(std::move(changed_administrator)),
-                 "policy administrator UIDs remain part of the authority binding") &&
+                 "policy administrator UIDs remain part of the authority "
+                 "binding") &&
            check(differs_from_baseline(std::move(changed_displayed)),
-                 "displayed key enrollment remains part of the authority binding") &&
+                 "displayed key enrollment remains part of the authority "
+                 "binding") &&
            check(differs_from_baseline(std::move(changed_allowed_key)),
                  "allowed keys remain part of the authority binding") &&
            check(differs_from_baseline(std::move(changed_pin)),
@@ -644,7 +749,8 @@ extern "C" long wrapped_syscall(long number, ...) {
     };
     return check(privilege::BrokerTestAccess::queued_guard_classifications_are_current(
                      remote_owner, local_controller, enrolled_route),
-                 "queued POR accepts the local PIRO controller and remote original owner") &&
+                 "queued POR accepts the local PIRO controller and remote "
+                 "original owner") &&
            check(!privilege::BrokerTestAccess::queued_guard_classifications_are_current(
                      remote_owner, remote_controller, enrolled_route),
                  "queued POR refuses a controller moved into the remote scope") &&
@@ -1736,6 +1842,81 @@ auto wait_for_child(const int child) -> void {
     return ChildKernelPeer{std::move(received->first), privilege::ReceivedFd{release[1]}, child};
 }
 
+[[nodiscard]] auto direct_role_witness_revocation_seals_old_same_pid_role() -> bool {
+    auto frontend = local_kernel_peer();
+    auto foreign = child_kernel_peer(1000U);
+    std::array<int, 2> old_parked{-1, -1};
+    std::array<int, 2> new_parked{-1, -1};
+    const bool sockets_created =
+        ::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, old_parked.data()) == 0 &&
+        ::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, new_parked.data()) == 0;
+    if (!frontend.has_value() || !foreign.has_value() || !sockets_created) {
+        close_descriptors(old_parked);
+        close_descriptors(new_parked);
+        return check(false, "direct-role witness fixture creates");
+    }
+
+    auto old_witness = privilege::BrokerTestAccess::new_direct_queued_role_witness();
+    auto new_witness = privilege::BrokerTestAccess::new_direct_queued_role_witness();
+    if (!old_witness.has_value() || !new_witness.has_value()) {
+        close_descriptors(old_parked);
+        close_descriptors(new_parked);
+        return check(false, "direct-role witness fixture mints");
+    }
+    auto old_role = privilege::BrokerTestAccess::make_direct_queued_role_for_test(
+        *frontend, privilege::ReceivedFd{old_parked[0]}, *old_witness);
+    old_parked[0] = -1;
+    auto new_role = privilege::BrokerTestAccess::make_direct_queued_role_for_test(
+        *frontend, privilege::ReceivedFd{new_parked[0]}, *new_witness);
+    new_parked[0] = -1;
+    const auto old_before_revoke =
+        old_role.has_value()
+            ? privilege::BrokerTestAccess::verify_direct_queued_role_for_test(*old_role, *frontend)
+            : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const auto delivered_binding =
+        privilege::BrokerTestAccess::make_direct_queued_role_binding_for_test(*frontend,
+                                                                              *old_witness);
+    const auto original_witness_pair =
+        old_role.has_value()
+            ? privilege::BrokerTestAccess::direct_queued_role_binding_matches_for_test(
+                  delivered_binding, *old_role)
+            : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const auto fresh_witness_pair =
+        new_role.has_value()
+            ? privilege::BrokerTestAccess::direct_queued_role_binding_matches_for_test(
+                  delivered_binding, *new_role)
+            : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const auto foreign_current =
+        old_role.has_value() ? privilege::BrokerTestAccess::verify_direct_queued_role_for_test(
+                                   *old_role, foreign->peer())
+                             : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    privilege::BrokerTestAccess::revoke_direct_queued_role_witness_for_test(**old_witness);
+    const auto stale_old_role =
+        old_role.has_value()
+            ? privilege::BrokerTestAccess::verify_direct_queued_role_for_test(*old_role, *frontend)
+            : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const auto same_pid_new_role =
+        new_role.has_value()
+            ? privilege::BrokerTestAccess::verify_direct_queued_role_for_test(*new_role, *frontend)
+            : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    close_descriptors(old_parked);
+    close_descriptors(new_parked);
+    return check(old_before_revoke.has_value(), "fresh role accepts its current frontend") &&
+           check(original_witness_pair.has_value(),
+                 "queued binding accepts only its original role witness") &&
+           check(!fresh_witness_pair.has_value() &&
+                     fresh_witness_pair.error() == privilege::Error::denied,
+                 "same-PID fresh witness cannot replace a delivered role") &&
+           check(!foreign_current.has_value() &&
+                     foreign_current.error() == privilege::Error::denied,
+                 "foreign current peer is refused while retained frontend "
+                 "remains live") &&
+           check(!stale_old_role.has_value() && stale_old_role.error() == privilege::Error::denied,
+                 "revoked witness seals the old role before descriptor closure") &&
+           check(same_pid_new_role.has_value(),
+                 "same-PID role with a fresh witness remains independently valid");
+}
+
 [[nodiscard]] auto contains_one_route_lease(const privilege::Result<privilege::Response> &response)
     -> bool {
     const auto *const routes =
@@ -2267,7 +2448,8 @@ struct QueuedCommandDeliveryEvidence final {
                      evidence.dead_terminal_reaped->status ==
                          privilege::QueuedCommandStatus::pending &&
                      !evidence.capacity_after_dead_terminal_reap,
-                 "dead terminal records release later queued-command admission capacity") &&
+                 "dead terminal records release later queued-command admission "
+                 "capacity") &&
            check(evidence.read.has_value() &&
                      evidence.read->request_id.value == evidence.queued_request.value &&
                      evidence.read->ticket.value == evidence.ticket.value &&
@@ -2288,7 +2470,8 @@ struct QueuedCommandDeliveryEvidence final {
                  "same controller reads each queued command only once") &&
            check(evidence.queued_claim.has_value() && !evidence.replayed_claim.has_value() &&
                      !evidence.sibling_claim.has_value(),
-                 "only the delivered controller claims one queued original-owner delegate") &&
+                 "only the delivered controller claims one queued original-owner "
+                 "delegate") &&
            check(evidence.origin_service && !evidence.issued_origin.has_value() &&
                      evidence.origin_sign_calls == 0U && evidence.stored_origin.has_value() &&
                      !evidence.stored_origin->has_value(),
@@ -2298,7 +2481,8 @@ struct QueuedCommandDeliveryEvidence final {
                      !evidence.invalidated_replay.has_value() &&
                      evidence.scope_expiring_sign_calls == 0U &&
                      !evidence.reservation_after_failure.has_value(),
-                 "queued POR rejects an expired fixture before reserving a proof") &&
+                 "queued POR rejects an expired fixture before reserving a "
+                 "proof") &&
            check(!evidence.sibling_read.has_value() &&
                      evidence.sibling_read.error() == privilege::Error::denied,
                  "same-UID sibling cannot read a queued command") &&
@@ -2326,7 +2510,8 @@ struct QueuedCommandRevocationEvidence final {
 queued_command_revocation_assertions(const QueuedCommandRevocationEvidence &evidence) -> bool {
     return check(evidence.maintenance_root, "maintenance fixture runs as namespace root") &&
            check(evidence.maintenance_guard_attached,
-                 "maintenance fixture attaches a prepared queued original-owner guard") &&
+                 "maintenance fixture attaches a prepared queued original-owner "
+                 "guard") &&
            check(evidence.maintenance_removed_command,
                  "maintenance removes the prepared queued command record") &&
            check(evidence.maintenance_revoked_guard,
@@ -2340,7 +2525,8 @@ queued_command_revocation_assertions(const QueuedCommandRevocationEvidence &evid
                  "queued POR submission fixture cleanup succeeds") &&
            check(!evidence.expired_scope_current.has_value() &&
                      evidence.expired_scope_current.error() == privilege::Error::denied,
-                 "expired active child scope refuses acknowledgement currentness") &&
+                 "expired active child scope refuses acknowledgement "
+                 "currentness") &&
            check(!evidence.child_expired_read.has_value() &&
                      evidence.child_expired_read.error() == privilege::Error::denied,
                  "expired active child scope refuses queued dispatch");
@@ -2871,18 +3057,18 @@ queued_command_revocation_assertions(const QueuedCommandRevocationEvidence &evid
     missing_request_id.value.front() = std::byte{0x76};
     const auto missing_query = (*broker)->query_queued_interactive_terminal_internal(
         owner->peer(), missing_request_id, ticket, route);
-    const auto committed = (*broker)->record_verified_queued_target_result_internal(
-        request_id, route, {.request_id = request_id, .outcome = privilege::Committed{}});
+    const auto committed = privilege::BrokerTestAccess::set_queued_verified_result_for_test(
+        **broker, request_id, route, {.request_id = request_id, .outcome = privilege::Committed{}});
     const auto committed_query = (*broker)->query_queued_interactive_terminal_internal(
         owner->peer(), request_id, ticket, route);
-    const auto exited = (*broker)->record_verified_queued_target_result_internal(
-        request_id, route,
+    const auto exited = privilege::BrokerTestAccess::set_queued_verified_result_for_test(
+        **broker, request_id, route,
         {
             .request_id = request_id,
             .outcome = privilege::Finished{privilege::Exited{.status = 42}},
         });
-    const auto signaled = (*broker)->record_verified_queued_target_result_internal(
-        signaled_request_id, route,
+    const auto signaled = privilege::BrokerTestAccess::set_queued_verified_result_for_test(
+        **broker, signaled_request_id, route,
         {
             .request_id = signaled_request_id,
             .outcome = privilege::Finished{privilege::Signaled{.signal = 15}},
@@ -3577,6 +3763,7 @@ auto main() -> int {
     return policy_accepts_enrolled_routes() &&
                    root_policy_semantics_reject_same_generation_changes() &&
                    queued_original_owner_guard_classification_pairs() &&
+                   direct_role_witness_revocation_seals_old_same_pid_role() &&
                    policy_refuses_invalid_enrollment() &&
                    binary_policy_ids_require_canonical_hex() && request_operation_is_closed() &&
                    policy_parser_and_secure_file_admission() &&

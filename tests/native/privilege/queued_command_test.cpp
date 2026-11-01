@@ -6,10 +6,16 @@
 #include <stdlib.h> // NOLINT(modernize-deprecated-headers): POSIX PTY declarations have no C++ header.
 #include <string_view>
 #include <sys/socket.h>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 
 namespace privilege = omarchy::privilege;
+
+static_assert(!std::is_default_constructible_v<privilege::RootSelectedDirectQueuedRole>);
+static_assert(!std::is_copy_constructible_v<privilege::RootSelectedDirectQueuedRole>);
+static_assert(!std::is_default_constructible_v<privilege::DirectQueuedRoleWitness>);
+static_assert(!std::is_copy_constructible_v<privilege::DirectQueuedRoleWitness>);
 
 namespace {
 [[nodiscard]] auto check(const bool condition, const std::string_view label) -> bool {

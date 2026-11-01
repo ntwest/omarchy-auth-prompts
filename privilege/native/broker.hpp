@@ -20,6 +20,7 @@
 namespace omarchy::privilege {
 
 class Launcher;
+class OutcomeStore;
 class BrokerStatusServer;
 class BrokerTestAccess;
 class InteractiveExitStore;
@@ -37,6 +38,9 @@ struct OnwardPrepareAndSignRequest;
 struct PreparedOnwardChallenge;
 struct SignedChallengeV2;
 class VerifiedDirectQueuedPrepare;
+class RootValidatedDirectQueuedControllerCapability;
+class DirectQueuedOutcomePublisher;
+class DirectQueuedHistoricalAssociation;
 struct InteractiveExitRecord;
 struct InteractiveLaunchRequest;
 
@@ -314,6 +318,10 @@ class Broker final {
     [[nodiscard]] auto read_queued_interactive_command_internal(KernelPeer &peer,
                                                                 const RouteId &route_id)
         -> Result<QueuedInteractiveCommandDispatch>;
+    [[nodiscard]] auto
+    read_direct_queued_interactive_command_internal(KernelPeer &peer, const RouteId &route_id,
+                                                    DirectQueuedRoleBinding binding)
+        -> Result<QueuedInteractiveCommandDispatch>;
     // Root-internal only: the exact controller that received PIRD may discard one uncommitted
     // command. It never changes the borrowed interactive parent's lifecycle.
     [[nodiscard]] auto
@@ -349,13 +357,6 @@ class Broker final {
     [[nodiscard]] auto
     bind_direct_queued_output_after_prepare(VerifiedDirectQueuedPrepare &prepared,
                                             Launcher &launcher) -> Result<void>;
-    // This has no wire opcode. The later direct binding may call it only after its native
-    // target/outcome association has verified the request and route; Python or a proxy cannot
-    // supply an outcome. Until that binding exists, queries remain pending or unknown.
-    [[nodiscard]] auto record_verified_queued_target_result_internal(const RequestId &request_id,
-                                                                     const RouteId &route_id,
-                                                                     const ExecutionResult &result)
-        -> Result<void>;
     [[nodiscard]] auto retain_interactive_exit_internal(const Scope &scope, int launcher_pidfd)
         -> Result<void>;
     // The server checks this immediately before releasing a held interactive child. It binds the
@@ -421,6 +422,7 @@ class Broker final {
         OutputWriterPair writers;
         std::chrono::steady_clock::time_point deadline;
         ProcessIdentity delivered_to;
+        std::optional<DirectQueuedRoleBinding> delivered_role;
         bool origin_proof_claimed{};
         bool direct_prepare_claimed{};
         std::shared_ptr<QueuedOriginalOwnerGuard> origin_proof_guard;
@@ -457,6 +459,9 @@ class Broker final {
                                             std::span<const BrokerLauncherBinding> launchers)
         -> Result<void>;
     [[nodiscard]] auto close_origin_route_if_active(const RouteId &route_id) -> Result<void>;
+    [[nodiscard]] auto read_queued_interactive_command_with_role_internal(
+        KernelPeer &peer, const RouteId &route_id, std::optional<DirectQueuedRoleBinding> binding)
+        -> Result<QueuedInteractiveCommandDispatch>;
     [[nodiscard]] auto open(KernelPeer &peer, const OpenRequest &request) -> Result<Response>;
     [[nodiscard]] auto launch(KernelPeer &peer, const LaunchRequest &request) -> Result<Response>;
     [[nodiscard]] auto close(KernelPeer &peer, const CloseRequest &request) -> Result<Response>;
@@ -465,6 +470,17 @@ class Broker final {
     // Exposing it to another root-internal caller would permit a dropped proof to strand a relay.
     [[nodiscard]] auto claim_relay_capability_internal(const KernelPeer &peer)
         -> Result<RootValidatedRelayCapability>;
+    [[nodiscard]] auto
+    mint_direct_queued_controller_capability_internal(VerifiedDirectQueuedPrepare &prepared,
+                                                      RootSelectedDirectQueuedRole role)
+        -> Result<RootValidatedDirectQueuedControllerCapability>;
+    [[nodiscard]] auto
+    mint_direct_queued_historical_association_internal(const VerifiedDirectQueuedPrepare &prepared)
+        -> Result<DirectQueuedHistoricalAssociation>;
+    [[nodiscard]] auto
+    make_direct_queued_outcome_publisher_internal(DirectQueuedHistoricalAssociation association,
+                                                  OutcomeStore &outcomes)
+        -> Result<std::unique_ptr<DirectQueuedOutcomePublisher>>;
 
     friend class BrokerStatusServer;
     friend class BrokerTestAccess;
@@ -542,9 +558,10 @@ class VerifiedDirectQueuedPrepare final {
   private:
     VerifiedDirectQueuedPrepare(RequestId request_id, QueueTicket ticket, RouteId route_id,
                                 std::shared_ptr<QueuedOriginalOwnerGuard> guard,
-                                SignedChallengeV2 challenge, OwnedJob job) noexcept
+                                SignedChallengeV2 challenge, OwnedJob job,
+                                DirectQueuedRoleBinding delivered_role) noexcept
         : request_id_{request_id}, ticket_{ticket}, route_id_{route_id}, guard_{std::move(guard)},
-          challenge_{std::move(challenge)}, job_{job} {}
+          challenge_{std::move(challenge)}, job_{job}, delivered_role_{std::move(delivered_role)} {}
 
     RequestId request_id_;
     QueueTicket ticket_;
@@ -552,9 +569,130 @@ class VerifiedDirectQueuedPrepare final {
     std::shared_ptr<QueuedOriginalOwnerGuard> guard_;
     SignedChallengeV2 challenge_;
     OwnedJob job_;
+    DirectQueuedRoleBinding delivered_role_;
     bool consumed_{};
 
     friend class Broker;
+    friend class RootValidatedDirectQueuedControllerCapability;
+};
+
+// The historical association is immutable root-minted evidence. It outlives an F role and the
+// precommit guard so native cancellation and result publication do not depend on a live client.
+class DirectQueuedHistoricalAssociation final {
+  private:
+    class ConstructionToken final {
+      private:
+        ConstructionToken() = default;
+
+        friend class Broker;
+    };
+
+  public:
+    DirectQueuedHistoricalAssociation(const DirectQueuedHistoricalAssociation &) = default;
+    auto operator=(const DirectQueuedHistoricalAssociation &)
+        -> DirectQueuedHistoricalAssociation & = default;
+    DirectQueuedHistoricalAssociation(DirectQueuedHistoricalAssociation &&) noexcept = default;
+    auto operator=(DirectQueuedHistoricalAssociation &&) noexcept
+        -> DirectQueuedHistoricalAssociation & = default;
+    ~DirectQueuedHistoricalAssociation() = default;
+
+    DirectQueuedHistoricalAssociation(ConstructionToken, RequestId request_id, QueueTicket ticket,
+                                      RouteId route_id, SignedChallengeV2 challenge,
+                                      ChallengeDigest invocation_digest, Scope original_s2_scope,
+                                      OwnedJob job) noexcept;
+
+  private:
+    RequestId request_id_;
+    QueueTicket ticket_;
+    RouteId route_id_;
+    SignedChallengeV2 challenge_;
+    ChallengeDigest invocation_digest_;
+    Scope original_s2_scope_;
+    OwnedJob job_;
+
+    friend class Broker;
+    friend class DirectQueuedOutcomePublisher;
+};
+
+// Only Broker can construct this publisher from an immutable association and the installed
+// OutcomeStore. Its later publication path is deliberately independent of the live role.
+class DirectQueuedOutcomePublisher final {
+  private:
+    class ConstructionToken final {
+      private:
+        ConstructionToken() = default;
+
+        friend class Broker;
+    };
+
+  public:
+    DirectQueuedOutcomePublisher(const DirectQueuedOutcomePublisher &) = delete;
+    auto operator=(const DirectQueuedOutcomePublisher &) -> DirectQueuedOutcomePublisher & = delete;
+    DirectQueuedOutcomePublisher(DirectQueuedOutcomePublisher &&) = delete;
+    auto operator=(DirectQueuedOutcomePublisher &&) -> DirectQueuedOutcomePublisher & = delete;
+    ~DirectQueuedOutcomePublisher() = default;
+
+    DirectQueuedOutcomePublisher(ConstructionToken, DirectQueuedHistoricalAssociation association,
+                                 OutcomeStore &outcomes) noexcept;
+
+  private:
+    [[nodiscard]] auto publish_from_store(const OwnedJob &job, const ExecutionResult &result)
+        -> Result<void>;
+
+    DirectQueuedHistoricalAssociation association_;
+    OutcomeStore &outcomes_;
+
+    friend class Broker;
+    friend class TargetController;
+};
+
+// This move-only capability seals the current direct F role together with the verified prepare
+// tuple. It is not serializable and admits no caller-supplied authority or result.
+class RootValidatedDirectQueuedControllerCapability final {
+  private:
+    class ConstructionToken final {
+      private:
+        ConstructionToken() = default;
+
+        friend class Broker;
+    };
+
+  public:
+    RootValidatedDirectQueuedControllerCapability(
+        const RootValidatedDirectQueuedControllerCapability &) = delete;
+    auto operator=(const RootValidatedDirectQueuedControllerCapability &)
+        -> RootValidatedDirectQueuedControllerCapability & = delete;
+    RootValidatedDirectQueuedControllerCapability(
+        RootValidatedDirectQueuedControllerCapability &&) noexcept = default;
+    auto operator=(RootValidatedDirectQueuedControllerCapability &&) noexcept
+        -> RootValidatedDirectQueuedControllerCapability & = default;
+    ~RootValidatedDirectQueuedControllerCapability() = default;
+
+    RootValidatedDirectQueuedControllerCapability(
+        ConstructionToken, VerifiedDirectQueuedPrepare prepared, RootSelectedDirectQueuedRole role,
+        Nonce target_nonce, BootIdentity target_boot_identity,
+        PolicyGeneration target_policy_generation, ChallengeDigest invocation_digest) noexcept;
+
+    [[nodiscard]] auto verify_precommit() const -> Result<void>;
+    [[nodiscard]] auto verify_precommit_sender(const KernelPeer &peer) const -> Result<void>;
+    [[nodiscard]] auto verify_original_owner_turn(const KernelPeer &peer) const -> Result<void>;
+    [[nodiscard]] auto verify_result_recipient(const KernelPeer &peer) const -> Result<void>;
+
+  private:
+    RootSelectedDirectQueuedRole role_;
+    RequestId request_id_;
+    QueueTicket ticket_;
+    RouteId route_id_;
+    std::shared_ptr<QueuedOriginalOwnerGuard> guard_;
+    SignedChallengeV2 challenge_;
+    Nonce target_nonce_;
+    BootIdentity target_boot_identity_;
+    PolicyGeneration target_policy_generation_{};
+    ChallengeDigest invocation_digest_;
+    OwnedJob job_;
+
+    friend class Broker;
+    friend class TargetController;
 };
 
 // All inputs are root-internal values. `scope` originates from the target's existing root-owned
