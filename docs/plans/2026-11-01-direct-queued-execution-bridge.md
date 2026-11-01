@@ -21,9 +21,9 @@ This document defines the current implementation interfaces. It supersedes confl
 ## Agent Index
 
 - Goal: Build the bounded native direct execution bridge described here.
-- State: Design and exact interfaces passed ordinary review. No bridge code is implemented by this plan.
-- Scope: `queued_command`, `target_controller`, `broker`, and `broker_server`, with the listed native tests.
-- Next: Implement Tasks 1–5 with test-first RED/GREEN cycles, then run Task 6.
+- State: Role bindings and capability factories landed in `6a650f9`. Direct-controller and publisher changes await final verification; the Launcher watch remains required.
+- Scope: `queued_command`, `target_controller`, `launcher`, `broker`, and `broker_server`, with the listed native tests and narrow build dependencies.
+- Next: Finish the Task 2 Launcher watch and Task 4 publisher, then complete server composition, routing, cleanup, and Task 6.
 - Boundary: The separate isolated-guest acceptance remains required; this component plan does not prove it.
 
 ## Global Constraints
@@ -34,6 +34,7 @@ This document defines the current implementation interfaces. It supersedes confl
 - Precommit verification requires live F identity, pidfd, parked socket, witness, original S2 owner, immutable tuple, current policy/key/generation/notice, and deadlines. Result-recipient verification requires the current exact F role but not the precommit deadline or guard.
 - Native publication after commit or cancellation uses only a value-owned `DirectQueuedHistoricalAssociation` and actual Launcher/OutcomeStore truth. It must not require a live F, witness, original owner, deadline, or queue-map record.
 - Use the existing root eventfd plus root `SOCK_SEQPACKET` protective socketpair for `PrecommitSources`. Do not pass F's UID-1000 socket to `PrecommitSources::create`, and do not weaken its root `SO_PEERCRED` check.
+- Carry a sealed direct liveness watch into `PrecommitSources::live()`. Launcher must check F and the actual original owner after synchronous Polkit registration, even while the controller event loop cannot run. Keep this watch out of committed-job polling and publication.
 - Reserve one of 16 direct preparation slots before native PREPARE claim. `RootPolicy::create` caps the per-UID pending limit at 16 and only admits requester UID 1000. Respect a lower configured limit.
 - A failed cancellation or outcome query keeps the exact job retry owner or committed controller. Return Unknown/refusal; never invent `NotStarted`, retry a command, or add OutcomeStore, OAPR, or durable ticket-index recovery.
 - Original PILS close keeps its existing owned-S2 close/revoke and shell-lifetime behavior. Direct-command cleanup never owns, closes, revokes, or kills borrowed S2, its shell, parent, or route.
@@ -45,6 +46,7 @@ This document defines the current implementation interfaces. It supersedes confl
 - A copied role FD or same-PID re-registration must not revive an old capability; Task 1 proves generation revocation.
 - Any failure after PREPARE claim must leave an exact job owner for durable cancellation retry; Task 3 proves every composition failure path.
 - F loss after commit must block F result access but must not stop native polling or publication; Tasks 2 and 4 prove the split.
+- F or original-owner loss during synchronous Polkit registration must fail Launcher's post-registration precommit check. A controller check after native commitment cannot repair that gap.
 - Original F cleanup must still close owned S2, while direct cleanup must preserve its borrowed S2 and committed job; Task 5 proves both behaviors.
 - A missing queue record or failed store query must never create a false terminal result or replay; Task 4 proves historical publication and Unknown/refusal.
 
@@ -85,8 +87,8 @@ This document defines the current implementation interfaces. It supersedes confl
 
 **Files:**
 
-- Modify: `privilege/native/target_controller.hpp`, `privilege/native/target_controller.cpp`
-- Test: `tests/native/privilege/target_controller_test.cpp`
+- Modify: `privilege/native/target_controller.hpp`, `privilege/native/target_controller.cpp`, `privilege/native/launcher.hpp`, `privilege/native/launcher.cpp`, `privilege/native/queued_command.hpp`, `privilege/native/queued_command.cpp`
+- Test: `tests/native/privilege/target_controller_test.cpp`, `tests/native/privilege/launcher_test.cpp`, `tests/native/privilege/queued_command_test.cpp`
 
 **Interfaces:**
 
@@ -110,10 +112,22 @@ This document defines the current implementation interfaces. It supersedes confl
 
 - `TargetController` owns `std::unique_ptr<DirectQueuedOutcomePublisher> direct_publisher_`. All fallible validation, descriptor setup and allocation precede capability/publisher adoption. Any returned error leaves both in/out owners intact in the preparation record. The final moves and optional reset must be non-throwing. No separately fallible endpoint factory may consume the sole capability first.
 - The three controller sender methods delegate to the sealed direct endpoint and refuse other endpoint kinds. Internal tick/source/deadline transitions use retained-state verification without a caller parameter. Every incoming direct seat, turn or result request must use the corresponding current-peer method.
+- Produces a move-only `DirectQueuedPrecommitWatch` in `queued_command`. Only the sealed capability may mint it. The watch owns a duplicate of the actual parked F socket and retains the exact witness, the value-owned notice, and the shared original-owner guard. That guard already owns the kernel-captured F and original-owner peers and their pidfds. It has no pointer into a moved capability or preparation record, no wire decoder, and no caller-supplied callback.
+- The watch checks socket half-close, witness revocation, both retained peers' PID/start/cgroup identity, the original remote route, the guard notice, and deadlines. Its `noexcept` liveness boundary catches guard and classification exceptions and returns false. Factory allocation and descriptor preparation precede capability/publisher adoption.
+- `PrecommitSources` retains and duplicates this sealed watch alongside its existing root eventfd/socketpair. Store the notice in immutable shared state prepared before adoption, so later duplication need not allocate or copy notice bytes. Any failure at a `noexcept` duplication boundary becomes a returned error, preserves the original source/controller owner, and never terminates the process. Test guard-check exceptions and duplication failure explicitly.
+- The source `live()` check includes the watch, so Launcher's existing checks before and after Polkit registration observe direct liveness without waiting for a controller tick. Existing scoped-relay sources keep their current behavior. Launcher already links `queued_command`; no Broker-to-Launcher dependency cycle is needed.
+
+Launcher must recheck direct liveness after synchronous Polkit registration. The controller event loop cannot signal its root protection while that call blocks. This extends the earlier controller-only design with a sealed source watch; it preserves the existing root peer check and public protocol.
+
+The coordinator's uninstalled `privilege/lab/direct-queued-proof.py` guest harness must exercise that blocking boundary through the actual installed Broker. In a fresh isolated guest, it pins the real Polkit daemon's PID/start/pidfd. It pauses that daemon before real APPROVE and waits for the raw authenticating ledger record. It then injects F exit or half-close, or loss of the original requester while its S2 launcher remains alive. Before native deadlines expire, it resumes the exact daemon through its pidfd in a `finally` path. A missing barrier or timeout fails the test; it cannot count as a successful refusal.
+
+The harness observes the same Broker's exclusive OutcomeStore ownership and the exact request's durable `NotStarted` result after refusal. Combined with the native prohibition on Committed-to-NotStarted regression, this proves the request never crossed durable commitment. It must preserve any ambiguous or failed attempt. No registration callback, pause command, or result setter is installed into production, and this harness runs only in the separately authorized guest-acceptance phase after component review and input freezing.
 
 - [ ] Write RED tests showing that the direct endpoint watches the sealed F pidfd, parked socket, and witness, while `PrecommitSources` still receives the internal root eventfd/socketpair.
 - [ ] Write RED tests for precommit loss cancellation, committed F loss with continued polling, and no direct call to scoped-relay revocation, `close_scope`, or SIGKILL.
+- [ ] Write RED tests for direct-source loss while registration is blocked: F exit or half-close, witness revocation, and original-owner death or cgroup drift. Prove the post-registration check refuses before durable commitment. Keep genuine root-capability and OutcomeStore cases in the isolated-guest acceptance when ordinary unit fixtures cannot exercise them.
 - [ ] Implement the `scoped_relay`/`direct_queued` endpoint branch. Signal direct loss through the existing eventfd and root protective peer. Surround every direct precommit boundary with `verify_precommit()`.
+- [ ] Mint and retain the sealed watch before adoption. Preserve it through `PrecommitSources` duplication and require it in Launcher's post-registration precommit check. Never use it to stop committed authentication, execution, polling, or publication.
 - [ ] Implement final non-failing capability/publisher adoption and native result polling. Test each factory failure leaves the exact capability and publisher available to the preparation owner. Run `privilege_target_controller_test` to GREEN.
 
 ### Task 3: Retain the exact job before direct composition can fail
@@ -154,7 +168,7 @@ This document defines the current implementation interfaces. It supersedes confl
 - [ ] Write RED tests that SBP, SOB, admission probe, and APPROVE call `verify_direct_precommit_sender(peer)` and require the retained F plus native freshness and offline approval. TATQ must call `verify_direct_original_owner_turn_sender(peer)` and accept only the original S2 owner. ACTIVE_RESULT must call `verify_direct_result_recipient(peer)`. Use a different current kernel peer while the retained F remains live to prove the sender checks.
 - [ ] Implement publication by reading the associated installed OutcomeStore and requiring equality with the Launcher/controller result. Remove the bare ID/result writer. Do not accept decoded replies, Python input, or a proxy result.
 - [ ] Install the publisher before `begin_commit()` and the signed approve reply. Publish Committed first, then native Finished or native Unknown. For ACTIVE_RESULT, use current-F recipient verification; retain polling/publication after F loss.
-- [ ] Test missing queue state and store/query failure: retain the job or committed controller and return Unknown/refusal without replay. Run the three focused tests to GREEN.
+- [ ] Test missing queue state: native historical publication still succeeds, while an original query with lost queue correlation returns Unknown/refusal. For missing or failed OutcomeStore reads, retain the job or publication retry owner and return Unknown/refusal without replay. Run the three focused tests to GREEN.
 
 ### Task 5: Preserve ownership across every cleanup path
 
@@ -178,7 +192,7 @@ This document defines the current implementation interfaces. It supersedes confl
 
 **Files:**
 
-- Modify: none unless a test target is genuinely required; no configuration, warning, preset, or suppression change is authorized.
+- Modify: `privilege/native/CMakeLists.txt` only for the required target-controller-to-Broker library dependency or a genuinely required narrow test-harness dependency. No warning, preset, suppression, or gate-policy change is authorized.
 - Test: `tests/native/privilege/queued_command_test.cpp`, `target_controller_test.cpp`, `broker_test.cpp`, `broker_server_test.cpp`, and `launcher_test.cpp`
 
 **Interfaces:**
