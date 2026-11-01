@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import json
 import os
+import socket
 import struct
 import subprocess
 from dataclasses import dataclass, field, replace
@@ -25,13 +26,21 @@ from privilege_enrollment import (
     PrivilegeEnrollment,
     RouteEnrollment,
 )
-from privilege_protocol import PublicKey
+from privilege_origin_v2 import OriginProof
+from privilege_protocol import Invocation, PublicKey
+from privilege_requester_proof_wire import (
+    encode_invocation_record,
+    encode_origin_record,
+)
 from privilege_target_exchange import (
     SignedTargetExecutionResult,
+    TargetCancelRequest,
     TargetExchangeOperation,
     TargetExecutionOutcome,
     TargetExecutionResult,
     TargetOutcomeKind,
+    TargetPrepareRequest,
+    encode_target_exchange_request,
     encode_target_execution_result_record,
 )
 
@@ -85,6 +94,37 @@ def _security_key(seed: int) -> tuple[str, str]:
         "ascii"
     ).rstrip("=")
     return public_key, fingerprint
+
+
+def _canonical_prepare_request() -> TargetPrepareRequest:
+    """Build one canonical PTX PREPARE request for the adapter's decode boundary."""
+    invocation = Invocation(
+        argv=(b"/usr/bin/true",),
+        executable_path=b"/usr/bin/true",
+        executable_identity=b"true",
+        working_directory=b"/",
+        environment_policy=b"PATH=/usr/bin:/bin",
+        output_machine=b"main",
+        output_uid=0,
+    )
+    route_id = bytes(range(1, 17))
+    request_id = bytes(range(17, 33))
+    proof = OriginProof(
+        route_id=route_id,
+        request_id=request_id,
+        target_preflight_nonce=bytes(range(33, 65)),
+        caller_uid=1_000,
+        caller_pid=4_242,
+        caller_start_identity=99,
+        invocation_digest=hashlib.sha256(encode_invocation_record(invocation)).digest(),
+        requester_broker=PublicKey(b"requester-broker"),
+    )
+    return TargetPrepareRequest(
+        invocation=invocation,
+        attestation=proof,
+        origin_record=encode_origin_record(proof),
+        origin_signature=b"origin-signature",
+    )
 
 
 @dataclass(slots=True)
@@ -202,6 +242,44 @@ def test_production_clients_use_the_fixed_local_channel_and_native_verifier() ->
     assert type(controller._channel).__name__ == "_LocalPacketExchange"
 
 
+def test_local_target_channel_runs_the_root_barrier_only_for_canonical_prepare() -> None:
+    """The lab barrier derives its binding from a decoded PTX PREPARE, never a byte prefix."""
+    coordinator = _load_coordinator()
+    prepare = _canonical_prepare_request()
+    barriers: list[tuple[bytes, bytes]] = []
+
+    @dataclass
+    class _Channel:
+        callbacks: list[bool] = field(default_factory=list)
+
+        def exchange(
+            self, request: bytes, *, before_receive: object = None
+        ) -> bytes:
+            del request
+            self.callbacks.append(before_receive is not None)
+            if callable(before_receive):
+                before_receive()
+            return b"reply"
+
+    channel = _Channel()
+
+    def observe_prepare(request_id: bytes, route_id: bytes) -> None:
+        barriers.append((request_id, route_id))
+
+    adapter = coordinator._LocalTargetExchangeChannel(
+        channel,
+        before_prepare_receive=observe_prepare,
+    )
+
+    assert adapter.exchange(encode_target_exchange_request(prepare)) == b"reply"
+    assert adapter.exchange(
+        encode_target_exchange_request(TargetCancelRequest(prepare.attestation.request_id))
+    ) == b"reply"
+
+    assert barriers == [(prepare.attestation.request_id, prepare.attestation.route_id)]
+    assert channel.callbacks == [True, False]
+
+
 def test_frontend_public_configuration_round_trips_without_private_assets() -> None:
     """The root-to-frontend file carries explicit public enrollment fields only."""
     coordinator = _load_coordinator()
@@ -275,6 +353,83 @@ def test_root_phase_packet_binds_early_pipe_metadata_without_descriptors() -> No
         observed.stderr_pipe_inode,
     ) == (42, 73, 102)
     assert b"SCM_RIGHTS" not in packet
+
+
+def test_root_prepared_barrier_waits_for_both_durable_native_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The root acknowledgment waits for actual PREPARED reads while F is blocked."""
+    coordinator = _load_coordinator()
+    request_id = bytes(range(1, 17))
+    route_id = bytes(range(17, 33))
+
+    @dataclass(frozen=True)
+    class _Record:
+        state: _State
+
+    @dataclass(frozen=True)
+    class _State:
+        name: str
+
+    @dataclass
+    class _Observer:
+        outcome_calls: int = 0
+        authentication_calls: int = 0
+
+        def observe_outcome(self, observed_request_id: bytes) -> _Record:
+            assert observed_request_id == request_id
+            self.outcome_calls += 1
+            if self.outcome_calls == 1:
+                raise FileNotFoundError
+            return _Record(_State("PREPARED"))
+
+        def observe_authentication(self, observed_request_id: bytes) -> _Record:
+            assert observed_request_id == request_id
+            self.authentication_calls += 1
+            return _Record(_State("PREPARED"))
+
+    observer = _Observer()
+    service = object.__new__(coordinator._RootSeatService)
+    service._pira = coordinator._RootPiraObservation(
+        phase="pira",
+        request_id=request_id,
+        route_id=route_id,
+        ticket_digest=bytes(range(32)),
+        leaf_pid=41,
+        leaf_client_socket_inode=42,
+        frontend_listener_socket_inode=43,
+        launcher_pid=44,
+        launcher_start_identity=45,
+        scope_id=bytes(range(33, 49)),
+        stdout_read_fd=46,
+        stdout_pipe_device=47,
+        stdout_pipe_inode=48,
+        stderr_read_fd=49,
+        stderr_pipe_device=47,
+        stderr_pipe_inode=50,
+    )
+    service._prepared_outcome = None
+    service._direct_observer = observer
+    def recapture_broker_owner(_self: object) -> None:
+        return None
+
+    monkeypatch.setattr(
+        coordinator._RootSeatService, "recapture_broker_owner", recapture_broker_owner
+    )
+    root, frontend = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        service._serve_prepared_observation(
+            root, coordinator._rpc_packet(b"DQOP\x01", (request_id, route_id))
+        )
+        assert coordinator._rpc_fields(
+            frontend.recv(128), magic=b"DQOK\x01", count=1
+        ) == (b"prepared",)
+    finally:
+        root.close()
+        frontend.close()
+
+    assert observer.outcome_calls == 2
+    assert observer.authentication_calls == 1
 
 
 def test_output_case_keeps_the_two_path_ls_contract_and_exit_two() -> None:

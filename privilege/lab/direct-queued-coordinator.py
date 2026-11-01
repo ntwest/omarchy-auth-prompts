@@ -92,6 +92,7 @@ _SEAT_SOCKET_NAME: Final = "root-seat.sock"
 _PUBLIC_CONFIGURATION_NAME: Final = "frontend-public.json"
 _MAX_RPC_BYTES: Final = 65_536
 _MAX_FRONTEND_EVIDENCE_BYTES: Final = 65_536
+_PREPARED_OBSERVATION_SECONDS: Final = 5.0
 _FRONTEND_UID: Final = 1_000
 _FRONTEND_GID: Final = 1_000
 _HOST_REFUSAL = 69
@@ -562,10 +563,30 @@ class _LocalTargetExchangeChannel:
     """Adapt the production local broker's parameter label to the PTX protocol."""
 
     channel: LocalBrokerChannel
+    before_prepare_receive: Callable[[bytes, bytes], None] | None = None
 
     def exchange(self, request: bytes) -> bytes:
-        """Exchange one canonical target packet through the fixed local Broker socket."""
-        return self.channel.exchange(request)
+        """Establish a root PREPARED barrier only for a canonical PTX PREPARE request."""
+        from privilege_target_exchange import (
+            TargetExchangePacketMetadata,
+            TargetPrepareRequest,
+            decode_target_exchange_request,
+        )
+
+        decoded = decode_target_exchange_request(
+            request, TargetExchangePacketMetadata()
+        )
+        callback = self.before_prepare_receive
+        before_receive: Callable[[], None] | None = None
+        if isinstance(decoded, TargetPrepareRequest) and callback is not None:
+            request_id = decoded.attestation.request_id
+            route_id = decoded.attestation.route_id
+
+            def observe_prepared() -> None:
+                callback(request_id, route_id)
+
+            before_receive = observe_prepared
+        return self.channel.exchange(request, before_receive=before_receive)
 
 
 class TargetCommitCleanupError(RuntimeError):
@@ -606,6 +627,8 @@ class PublicRouteConfiguration:
 
 def production_direct_clients(
     configuration: PublicRouteConfiguration,
+    *,
+    before_prepare_receive: Callable[[bytes, bytes], None] | None = None,
 ) -> tuple[TargetExchangeClient, DirectQueuedControllerClient]:
     """Construct the fixed production exchange and one-shot controller clients."""
     target = TargetExchangeClient(
@@ -615,7 +638,9 @@ def production_direct_clients(
             requester_identity=configuration.requester_identity,
             target_broker_pin=configuration.target_broker_pin,
         ),
-        channel=_LocalTargetExchangeChannel(LocalBrokerChannel()),
+        channel=_LocalTargetExchangeChannel(
+            LocalBrokerChannel(), before_prepare_receive=before_prepare_receive
+        ),
         verifier=NativeTargetExchangeSignatureVerifier(),
     )
     controller = DirectQueuedControllerClient(
@@ -1405,16 +1430,27 @@ class _RootSeatService:
     def _serve_prepared_observation(
         self, connected: socket.socket, packet: bytes
     ) -> None:
-        """Read both native PREPARED records before F exposes PIPB to the leaf."""
+        """Capture both native PREPARED records before F first reads its challenge."""
         if self._pira is None or self._prepared_outcome is not None:
             raise CoordinatorError("root prepared observation is unavailable")
         request_id, route_id = _rpc_fields(packet, magic=b"DQOP\x01", count=2)
         if request_id != self._pira.request_id or route_id != self._pira.route_id:
             raise CoordinatorError("root prepared observation changed PIRA binding")
-        outcome = self._direct_observer.observe_outcome(request_id)
-        authentication = self._direct_observer.observe_authentication(request_id)
-        if outcome.state.name != "PREPARED" or authentication.state.name != "PREPARED":
-            raise CoordinatorError("root did not observe both native PREPARED records")
+        deadline = time.monotonic() + _PREPARED_OBSERVATION_SECONDS
+        while True:
+            try:
+                outcome = self._direct_observer.observe_outcome(request_id)
+                authentication = self._direct_observer.observe_authentication(request_id)
+            except FileNotFoundError:
+                if time.monotonic() >= deadline:
+                    raise CoordinatorError(
+                        "root did not observe both native PREPARED records"
+                    ) from None
+                time.sleep(0.02)
+                continue
+            if outcome.state.name != "PREPARED" or authentication.state.name != "PREPARED":
+                raise CoordinatorError("root did not observe both native PREPARED records")
+            break
         self.recapture_broker_owner()
         self._prepared_outcome = outcome
         self._prepared_authentication = authentication
@@ -2380,6 +2416,11 @@ def _frontend_main(arguments: _FrontendArguments) -> int:
         receipt_route_id = receipt.route_id
         ticket_digest = receipt.ticket_digest
 
+        def observe_prepared_before_receive(request_id: bytes, route_id: bytes) -> None:
+            if request_id != receipt_request_id or route_id != receipt_route_id:
+                raise CoordinatorError("PTX PREPARE changed the original PIRA binding")
+            client.observe_prepared(request_id=request_id, route_id=route_id)
+
         def after_prepare(prepared: PreparedDirectQueuedCommand) -> None:
             request_id = prepared.request_id
             route_id = prepared.route_id
@@ -2389,7 +2430,6 @@ def _frontend_main(arguments: _FrontendArguments) -> int:
                 or prepared.ticket_digest != ticket_digest
             ):
                 raise CoordinatorError("PIRD changed the original PIRA receipt binding")
-            client.observe_prepared(request_id=request_id, route_id=route_id)
             listener.send_prepared(
                 request_id=request_id,
                 route_id=route_id,
@@ -2399,7 +2439,9 @@ def _frontend_main(arguments: _FrontendArguments) -> int:
                 expected_request_id=request_id, expected_route_id=route_id
             )
 
-        target, controller = production_direct_clients(configuration)
+        target, controller = production_direct_clients(
+            configuration, before_prepare_receive=observe_prepared_before_receive
+        )
         session = SeatApprovalSession(
             signer=client,
             controller=_SoftwareSeatController(

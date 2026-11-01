@@ -104,6 +104,60 @@ def test_exchange_uses_one_fresh_seqpacket_connection_and_exact_reply(
     assert server.received == [request]
 
 
+def test_exchange_runs_the_local_barrier_after_send_and_before_receiving_reply(
+    endpoint: BrokerSocketEndpoint,
+) -> None:
+    """A real seqpacket peer cannot release its reply before the client barrier completes."""
+    received = threading.Event()
+    barrier_complete = threading.Event()
+    events: list[str] = []
+
+    def reply_after_barrier(peer: socket.socket) -> None:
+        received.set()
+        assert barrier_complete.wait(timeout=1)
+        events.append("reply")
+        peer.sendall(b"reply")
+
+    server = _serve_once(endpoint, reply_after_barrier)
+
+    def before_receive() -> None:
+        assert received.wait(timeout=1)
+        events.append("barrier")
+        barrier_complete.set()
+
+    assert LocalBrokerChannel(endpoint=endpoint).exchange(
+        b"request", before_receive=before_receive
+    ) == b"reply"
+
+    server.stop()
+    assert events == ["barrier", "reply"]
+
+
+def test_exchange_closes_its_socket_when_the_local_barrier_raises(
+    endpoint: BrokerSocketEndpoint,
+) -> None:
+    """A barrier failure leaves no reusable client connection or pending response read."""
+    observed_eof = threading.Event()
+
+    def observe_close(peer: socket.socket) -> None:
+        peer.settimeout(1)
+        assert peer.recv(1) == b""
+        observed_eof.set()
+
+    server = _serve_once(endpoint, observe_close)
+
+    def before_receive() -> None:
+        raise RuntimeError("barrier failed")
+
+    with pytest.raises(RuntimeError, match="barrier failed"):
+        LocalBrokerChannel(endpoint=endpoint).exchange(
+            b"request", before_receive=before_receive
+        )
+
+    server.stop()
+    assert observed_eof.is_set()
+
+
 def test_exchange_refuses_a_socket_parent_with_group_write(
     endpoint: BrokerSocketEndpoint,
 ) -> None:

@@ -14,7 +14,10 @@ import stat
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, final
+from typing import TYPE_CHECKING, Final, final
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 MAX_PACKET_BYTES: Final = 65_536
 _PRODUCTION_ANCHOR: Final = Path("/")
@@ -212,14 +215,18 @@ class LocalBrokerChannel:
     def __init__(self, *, endpoint: BrokerSocketEndpoint | None = None) -> None:
         self._endpoint = BrokerSocketEndpoint.production() if endpoint is None else endpoint
 
-    def exchange(self, message: bytes) -> bytes:
-        """Send exactly one packet and return exactly one checked reply without retrying."""
+    def exchange(
+        self, message: bytes, *, before_receive: Callable[[], None] | None = None
+    ) -> bytes:
+        """Send one packet, optionally establish a local barrier, then read one reply."""
         _validate_packet(message, label="outbound")
         try:
             with open_verified_broker_socket(self._endpoint) as client:
                 sent = client.send(message)
                 if sent != len(message):
                     raise LocalBrokerChannelError("broker accepted only part of the request packet")
+                if before_receive is not None:
+                    before_receive()
                 reply, ancillary, flags, _address = client.recvmsg(
                     MAX_PACKET_BYTES,
                     socket.CMSG_SPACE(_CREDENTIAL_BYTES),
