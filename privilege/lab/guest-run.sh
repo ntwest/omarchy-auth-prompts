@@ -177,7 +177,7 @@ bootstrap_from_seed() {
         return 1
     fi
     local activation_suite="" activation_case activation_count=0
-    for activation_case in success root public authority send-failure; do
+    for activation_case in success root public authority send-failure launcher; do
         if test -f "$seed_mount/omarchy-privilege-lab-activation-handoff-$activation_case"; then
             activation_suite="activation-handoff-$activation_case"
             activation_count=$((activation_count + 1))

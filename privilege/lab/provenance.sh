@@ -170,6 +170,25 @@ activation_handoff_stage_pairs=(
     "privilege/lab/activation-handoff-log.py|activation-handoff-log.py"
     "privilege/packaging/lifecycle.py|privilege/packaging/lifecycle.py"
 )
+activation_handoff_launcher_input_paths=(
+	"${activation_handoff_input_paths[@]}"
+	"privilege/lab/authority_suite.cpp"
+	"tests/test_launcher_settlement_lab.py"
+	"tests/test_launcher_signable_keys.py"
+	".privilege-build/native/privilege_authority_suite"
+	"privilege/lab/authority-one-sign"
+	".privilege-build/crypto/review24-proof/privilege-sign"
+	".privilege-build/crypto/review24-proof/source/ssh-sk-helper"
+	".privilege-build/crypto/review24-proof/source/regress/misc/sk-dummy/sk-dummy.so"
+)
+activation_handoff_launcher_stage_pairs=(
+	"${activation_handoff_stage_pairs[@]}"
+	".privilege-build/native/privilege_authority_suite|authority-suite"
+	"privilege/lab/authority-one-sign|authority-one-sign"
+	".privilege-build/crypto/review24-proof/privilege-sign|proof-signer"
+	".privilege-build/crypto/review24-proof/source/ssh-sk-helper|ssh-sk-helper"
+	".privilege-build/crypto/review24-proof/source/regress/misc/sk-dummy/sk-dummy.so|sk-dummy.so"
+)
 activation_handoff_record_seed() (
     set -euo pipefail
     cd -- "$1"
@@ -188,6 +207,24 @@ activation_handoff_verify_seed() (
     trap 'rm -f -- "$actual"' EXIT
     activation_handoff_record_seed "$directory" "$actual"
     cmp --silent -- "$manifest" "$actual"
+)
+activation_handoff_launcher_record_seed() (
+	set -euo pipefail
+	cd -- "$1"
+	activation_handoff_record_seed "$1" "$2"
+	local path
+	for path in authority-suite authority-one-sign proof-signer ssh-sk-helper sk-dummy.so; do
+		test -f "$path" && test ! -L "$path"
+	done
+	sha256sum -- authority-suite authority-one-sign proof-signer ssh-sk-helper sk-dummy.so >>"$2"
+)
+activation_handoff_launcher_verify_seed() (
+	set -euo pipefail
+	local directory=$1 manifest=$2 actual
+	actual=$(mktemp "$directory/.activation-handoff-launcher-seed.XXXXXXXX")
+	trap 'rm -f -- "$actual"' EXIT
+	activation_handoff_launcher_record_seed "$directory" "$actual"
+	cmp --silent -- "$manifest" "$actual"
 )
 
 install_disable_input_paths=(
@@ -810,6 +847,7 @@ lab_record_inputs() (
         install-prepare) paths=("${install_prepare_input_paths[@]}") ;;
         install-image) paths=("${install_image_input_paths[@]}") ;;
         install-enroll) paths=("${install_enroll_input_paths[@]}") ;;
+		activation-handoff-launcher) paths=("${activation_handoff_launcher_input_paths[@]}") ;;
         activation-handoff-*) paths=("${activation_handoff_input_paths[@]}") ;;
         install-activate) paths=("${install_activate_input_paths[@]}") ;;
         install-disable) paths=("${install_disable_input_paths[@]}") ;;
@@ -851,6 +889,7 @@ lab_verify_inputs() (
         install-prepare) paths=("${install_prepare_input_paths[@]}") ;;
         install-image) paths=("${install_image_input_paths[@]}") ;;
         install-enroll) paths=("${install_enroll_input_paths[@]}") ;;
+		activation-handoff-launcher) paths=("${activation_handoff_launcher_input_paths[@]}") ;;
         activation-handoff-*) paths=("${activation_handoff_input_paths[@]}") ;;
         install-activate) paths=("${install_activate_input_paths[@]}") ;;
         install-disable) paths=("${install_disable_input_paths[@]}") ;;
@@ -892,6 +931,7 @@ lab_record_seed() (
         install-prepare) install_prepare_record_seed "$directory" "$output"; exit 0 ;;
         install-image) install_image_record_seed "$directory" "$output"; exit 0 ;;
         install-enroll) install_enroll_record_seed "$directory" "$output"; exit 0 ;;
+		activation-handoff-launcher) activation_handoff_launcher_record_seed "$directory" "$output"; exit 0 ;;
         activation-handoff-*) activation_handoff_record_seed "$directory" "$output"; exit 0 ;;
         install-activate) install_activate_record_seed "$directory" "$output"; exit 0 ;;
         install-disable) install_disable_record_seed "$directory" "$output"; exit 0 ;;
@@ -928,6 +968,7 @@ lab_verify_seed() (
         install-prepare) install_prepare_verify_seed "$directory" "$manifest"; exit 0 ;;
         install-image) install_image_verify_seed "$directory" "$manifest"; exit 0 ;;
         install-enroll) install_enroll_verify_seed "$directory" "$manifest"; exit 0 ;;
+		activation-handoff-launcher) activation_handoff_launcher_verify_seed "$directory" "$manifest"; exit 0 ;;
         activation-handoff-*) activation_handoff_verify_seed "$directory" "$manifest"; exit 0 ;;
         install-activate) install_activate_verify_seed "$directory" "$manifest"; exit 0 ;;
         install-disable) install_disable_verify_seed "$directory" "$manifest"; exit 0 ;;
@@ -964,6 +1005,7 @@ lab_verify_staged() (
         install-prepare) pairs=("${install_prepare_stage_pairs[@]}") ;;
         install-image) pairs=("${install_image_stage_pairs[@]}") ;;
         install-enroll) pairs=("${install_enroll_stage_pairs[@]}") ;;
+		activation-handoff-launcher) pairs=("${activation_handoff_launcher_stage_pairs[@]}") ;;
         activation-handoff-*) pairs=("${activation_handoff_stage_pairs[@]}") ;;
         install-activate) pairs=("${install_activate_stage_pairs[@]}") ;;
         install-disable) pairs=("${install_disable_stage_pairs[@]}") ;;
@@ -1042,6 +1084,213 @@ native_assertion_count() {
 activation_handoff_observer_log() {
     /usr/bin/python3 -I "${BASH_SOURCE[0]%/*}/activation-handoff-log.py" decode "$1"
 }
+
+activation_handoff_launcher_evidence() {
+	activation_handoff_observer_log "$1" >/dev/null || return 1
+	LC_ALL=C awk -v prefix="OMARCHY_PRIVILEGE_LAB handoff_launcher_evidence " '
+        {
+            sub(/\r$/, "", $0)
+            if ($0 !~ /^\[[^]]+\] omarchy-privilege-lab-guest\[[0-9]+\]: /) next
+            line = $0
+            sub(/^\[[^]]+\] omarchy-privilege-lab-guest\[/, "", line)
+            pid = line
+            sub(/\].*$/, "", pid)
+            sub(/^[0-9]+\]: /, "", line)
+            if (line == "OMARCHY_PRIVILEGE_LAB proof_seed begin") {
+                guest_pid = pid
+                beginnings++
+            } else if (pid == guest_pid && line == "OMARCHY_PRIVILEGE_LAB handoff_observer_log_end") {
+                observer_ends++
+                observer_complete = 1
+			} else if (index(line, "OMARCHY_PRIVILEGE_LAB handoff_launcher_evidence") == 1) {
+				if (pid != guest_pid || observer_complete != 1 || index(line, prefix) != 1) {
+                    invalid++
+                } else {
+                    record = substr(line, length(prefix) + 1)
+                    if (length(record) == 0 || length(record) > 1536) invalid++
+                    else { count++; print record }
+                }
+            }
+        }
+        END { if (beginnings != 1 || observer_ends != 1 || count != 14 || invalid != 0) exit 1 }
+	' "$1"
+}
+
+activation_handoff_launcher_fence_evidence() (
+	set -euo pipefail
+	local serial=$1 encoded digest fence_decoded reencoded decoded_size records_output cleanup_status=0
+	local -a records
+	activation_handoff_observer_log "$serial" >/dev/null || return 1
+	records_output=$(LC_ALL=C awk '
+		{
+			sub(/\r$/, "", $0)
+			if ($0 !~ /^\[[^]]+\] omarchy-privilege-lab-guest\[[0-9]+\]: /) next
+			line = $0
+			sub(/^\[[^]]+\] omarchy-privilege-lab-guest\[/, "", line)
+			pid = line
+			sub(/\].*$/, "", pid)
+			sub(/^[0-9]+\]: /, "", line)
+			if (line == "OMARCHY_PRIVILEGE_LAB proof_seed begin") { guest_pid = pid; beginnings++ }
+			else if (pid == guest_pid && line == "OMARCHY_PRIVILEGE_LAB handoff_observer_log_end") { ends++; complete = 1 }
+			else if (index(line, "OMARCHY_PRIVILEGE_LAB handoff_launcher_fence_") == 1) {
+				if (pid != guest_pid || complete != 1) invalid++
+				else if (substr(line, 1, length("OMARCHY_PRIVILEGE_LAB handoff_launcher_fence_b64=")) == "OMARCHY_PRIVILEGE_LAB handoff_launcher_fence_b64=") { b64++; encoded = substr(line, length("OMARCHY_PRIVILEGE_LAB handoff_launcher_fence_b64=") + 1) }
+				else if (substr(line, 1, length("OMARCHY_PRIVILEGE_LAB handoff_launcher_fence_sha256=")) == "OMARCHY_PRIVILEGE_LAB handoff_launcher_fence_sha256=") { hashes++; digest = substr(line, length("OMARCHY_PRIVILEGE_LAB handoff_launcher_fence_sha256=") + 1) }
+				else invalid++
+			}
+		}
+		END { if (beginnings == 1 && ends == 1 && b64 == 1 && hashes == 1 && invalid == 0) { print encoded; print digest } else exit 1 }
+	' "$serial") || return 1
+	mapfile -t records <<<"$records_output"
+	((${#records[@]} == 2)) || return 1
+	encoded=${records[0]}
+	digest=${records[1]}
+	[[ $encoded =~ ^[A-Za-z0-9+/]+={0,2}$ && ${#encoded} -le 10924 && $digest =~ ^[0-9a-f]{64}$ ]] || return 1
+	fence_decoded=$(mktemp) || return 1
+	trap 'cleanup_status=$?; rm -f -- "$fence_decoded" || :; exit "$cleanup_status"' EXIT
+	printf '%s' "$encoded" | base64 --decode >"$fence_decoded" || return 1
+	decoded_size=$(wc -c <"$fence_decoded") || return 1
+	((decoded_size > 0 && decoded_size <= 8192)) || return 1
+	reencoded=$(base64 --wrap=0 "$fence_decoded") || return 1
+	[[ $reencoded == "$encoded" ]] || return 1
+	[[ $(sha256sum -- "$fence_decoded" | awk '{print $1}') == "$digest" ]] || return 1
+	cat -- "$fence_decoded"
+)
+
+activation_handoff_verify_launcher_fence() (
+	set -euo pipefail
+	local evidence=$1 canonical line key value index lock_device_inode cleanup_status=0
+	local -a lines keys=(
+		version pre_stop_phase broker_pid broker_start broker_exe outcomes_lock_dev_inode broker_socket_dev_inode
+		broker_children_empty ofd_lock_record broker_identity_dead broker_unit_inactive ofd_lock_absent_after old_socket_removed
+		quiesce_status outcomes_entries auth_initialized auth_entries scopes_empty cgroup_children_empty cgroup_procs_empty
+		before_mode_sha256 before_profile_epoch_sha256 before_activation_ack_sha256 before_authority_sha256 before_witness_sha256 before_root_policy_sha256 before_public_enrollment_sha256 before_polkit_pid before_polkit_start
+		post_probe_phase
+		after_mode_sha256 after_profile_epoch_sha256 after_activation_ack_sha256 after_authority_sha256 after_witness_sha256 after_root_policy_sha256 after_public_enrollment_sha256 after_polkit_pid after_polkit_start
+		immutable_unchanged
+	)
+	declare -A values=()
+	test -f "$evidence" && test ! -L "$evidence" || return 1
+	mapfile -t lines <"$evidence" || return 1
+	((${#lines[@]} == ${#keys[@]})) || return 1
+	canonical=$(mktemp "${evidence%/*}/.activation-handoff-launcher-fence-canonical.XXXXXXXX") || return 1
+	trap 'cleanup_status=$?; rm -f -- "$canonical" || :; exit "$cleanup_status"' EXIT
+	printf '%s\n' "${lines[@]}" >"$canonical" || return 1
+	cmp --silent -- "$evidence" "$canonical" || return 1
+	for index in "${!keys[@]}"; do
+		line=${lines[index]}
+		key=${keys[index]}
+		[[ $line == "$key="* ]] || return 1
+		value=${line#*=}
+		values[$key]=$value
+	done
+	[[ ${values[version]} == 1 && ${values[pre_stop_phase]} == quiesced && ${values[post_probe_phase]} == verified && ${values[immutable_unchanged]} == true ]] || return 1
+	[[ ${values[broker_pid]} =~ ^[1-9][0-9]*$ && ${values[broker_start]} =~ ^[1-9][0-9]*$ && ${values[broker_exe]} == /usr/libexec/omarchy-privilege/privilege-broker ]] || return 1
+	[[ ${values[outcomes_lock_dev_inode]} =~ ^[0-9]+:[0-9]+$ && ${values[broker_socket_dev_inode]} =~ ^[0-9]+:[0-9]+$ ]] || return 1
+	[[ ${values[broker_children_empty]} == true && ${values[broker_identity_dead]} == true && ${values[broker_unit_inactive]} == true && ${values[ofd_lock_absent_after]} == true && ${values[old_socket_removed]} == true ]] || return 1
+	[[ ${values[ofd_lock_record]} =~ ^OFDLCK\ ADVISORY\ WRITE\ -1\ [0-9a-f]+:[0-9a-f]+:[1-9][0-9]*\ 0\ EOF$ ]] || return 1
+	lock_device_inode=${values[ofd_lock_record]#OFDLCK ADVISORY WRITE -1 }
+	lock_device_inode=${lock_device_inode%% *}
+	[[ ${lock_device_inode##*:} == "${values[outcomes_lock_dev_inode]##*:}" ]] || return 1
+	[[ ${values[quiesce_status]} == '{"active_committed_jobs":0,"admission_closed":true,"scopes_closed":true}' && ${values[outcomes_entries]} == outcomes.lock && ${values[auth_initialized]} == version=1 && ${values[auth_entries]} == .initialized-v1 && ${values[scopes_empty]} == true && ${values[cgroup_children_empty]} == true && ${values[cgroup_procs_empty]} == true ]] || return 1
+	for key in mode_sha256 profile_epoch_sha256 activation_ack_sha256 authority_sha256 witness_sha256 root_policy_sha256 public_enrollment_sha256; do
+		[[ ${values[before_$key]} =~ ^[0-9a-f]{64}$ && ${values[before_$key]} == "${values[after_$key]}" ]] || return 1
+	done
+	[[ ${values[before_polkit_pid]} =~ ^[1-9][0-9]*$ && ${values[before_polkit_pid]} == "${values[after_polkit_pid]}" && ${values[before_polkit_start]} =~ ^[1-9][0-9]*$ && ${values[before_polkit_start]} == "${values[after_polkit_start]}" ]] || return 1
+)
+
+activation_handoff_launcher_snapshot_common() (
+	set -euo pipefail
+	local snapshot=$1 expected_state=$2 directory line key value index canonical
+	local -a lines keys=(version request_id route_id scope_id caller_uid caller_pid caller_start_identity caller_cgroup broker_pid broker_start_identity boot_sha256 profile_epoch policy_generation state)
+	mapfile -t lines <"$snapshot" || return 1
+	((${#lines[@]} == ${#keys[@]})) || return 1
+	for index in "${!keys[@]}"; do
+		line=${lines[index]}
+		key=${keys[index]}
+		[[ $line == "$key="* ]] || return 1
+		value=${line#*=}
+		case $key in
+		version) [[ $value == 1 ]] || return 1 ;;
+		request_id | route_id | scope_id) [[ $value =~ ^[0-9a-f]{32}$ ]] || return 1 ;;
+		caller_uid) [[ $value == 1000 ]] || return 1 ;;
+		caller_pid | broker_pid) [[ $value =~ ^[1-9][0-9]*$ && $value -gt 1 ]] || return 1 ;;
+		caller_start_identity | caller_cgroup | broker_start_identity | profile_epoch | policy_generation) [[ $value =~ ^[1-9][0-9]*$ ]] || return 1 ;;
+		boot_sha256) [[ $value =~ ^[0-9a-f]{64}$ ]] || return 1 ;;
+		state) [[ $value == "$expected_state" ]] || return 1 ;;
+		esac
+	done
+	[[ ${lines[11]#*=} == "${lines[12]#*=}" ]] || return 1
+	directory=${snapshot%/*}
+	canonical=$(mktemp "$directory/.activation-handoff-launcher-canonical.XXXXXXXX") || return 1
+	if ! printf '%s\n' "${lines[@]}" >"$canonical" || ! cmp --silent -- "$snapshot" "$canonical"; then
+		rm -f -- "$canonical"
+		return 1
+	fi
+	rm -f -- "$canonical"
+	printf '%s\n' "${lines[@]:0:${#lines[@]}-1}"
+)
+
+activation_handoff_verify_launcher_evidence() (
+	set -euo pipefail
+	local evidence=$1 directory canonical line check phase encoded expected_hash decoded reencoded decoded_size common cleanup_status=0
+	local -a lines common_files=() checks=(
+		active_ledger_loaded_active_instance
+		active_ledger_runtime_eligibility_captured
+		active_ledger_actual_route_bound
+		active_ledger_prepared_before_challenge
+		active_ledger_authenticating_before_first_poll
+		active_ledger_settled_after_polkit_receipt
+		active_ledger_truthful_finished_zero
+		active_ledger_disposable_guest_compatibility_limited
+	)
+	test -f "$evidence" && test ! -L "$evidence" || return 1
+	directory=${evidence%/*}
+	mapfile -t lines <"$evidence" || return 1
+	((${#lines[@]} == 14)) || return 1
+	canonical=$(mktemp "$directory/.activation-handoff-launcher-evidence.XXXXXXXX") || return 1
+	trap 'cleanup_status=$?; rm -f -- "$canonical" "$decoded" "${common_files[@]}" || :; exit "$cleanup_status"' EXIT
+	printf '%s\n' "${lines[@]}" >"$canonical" || return 1
+	cmp --silent -- "$evidence" "$canonical" || return 1
+	for line in "${lines[@]}"; do
+		matched=false
+		for check in "${checks[@]}"; do
+			if [[ $line == "OMARCHY_PRIVILEGE_LAB $check passed" ]]; then matched=true; fi
+		done
+		for phase in prepared authenticating settled; do
+			if [[ $line == "OMARCHY_PRIVILEGE_LAB active_ledger_${phase}_snapshot_b64="* || $line == "OMARCHY_PRIVILEGE_LAB active_ledger_${phase}_snapshot_sha256="* ]]; then matched=true; fi
+		done
+		[[ $matched == true ]] || return 1
+	done
+	for check in "${checks[@]}"; do
+		[[ $(grep -Fxc -- "OMARCHY_PRIVILEGE_LAB $check passed" "$evidence" || :) == 1 ]] || return 1
+	done
+	for phase in prepared authenticating settled; do
+		encoded=$(awk -v prefix="OMARCHY_PRIVILEGE_LAB active_ledger_${phase}_snapshot_b64=" '
+			substr($0, 1, length(prefix)) == prefix { count++; value = substr($0, length(prefix) + 1) }
+			END { if (count == 1 && value ~ /^[A-Za-z0-9+/]+={0,2}$/) print value; else exit 1 }
+		' "$evidence") || return 1
+		((${#encoded} <= 1368)) || return 1
+		expected_hash=$(awk -v prefix="OMARCHY_PRIVILEGE_LAB active_ledger_${phase}_snapshot_sha256=" '
+			substr($0, 1, length(prefix)) == prefix { count++; value = substr($0, length(prefix) + 1) }
+			END { if (count == 1 && value ~ /^[0-9a-f]{64}$/) print value; else exit 1 }
+		' "$evidence") || return 1
+		decoded=$(mktemp "$directory/.activation-handoff-launcher-snapshot.XXXXXXXX") || return 1
+		if ! printf '%s' "$encoded" | base64 --decode >"$decoded"; then return 1; fi
+		decoded_size=$(wc -c <"$decoded") || return 1
+		((decoded_size > 0 && decoded_size <= 1024)) || return 1
+		reencoded=$(base64 --wrap=0 "$decoded") || return 1
+		[[ $reencoded == "$encoded" ]] || return 1
+		[[ $expected_hash == "$(sha256sum -- "$decoded" | awk '{print $1}')" ]] || return 1
+		common=$(mktemp "$directory/.activation-handoff-launcher-common-${phase}.XXXXXXXX") || return 1
+		if ! activation_handoff_launcher_snapshot_common "$decoded" "$phase" >"$common"; then return 1; fi
+		common_files+=("$common")
+		rm -f -- "$decoded"
+		decoded=
+	done
+	cmp --silent -- "${common_files[0]}" "${common_files[1]}" || return 1
+	cmp --silent -- "${common_files[0]}" "${common_files[2]}" || return 1
+)
 
 guest_hash_value() {
     LC_ALL=C awk -v prefix="OMARCHY_PRIVILEGE_LAB $2=" '

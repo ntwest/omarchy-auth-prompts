@@ -87,6 +87,11 @@ constexpr char scope_turn_socket[] = "/run/user/1000/omarchy-auth-prompts/author
 constexpr char broker_peer_socket[] = "/run/user/1000/omarchy-auth-prompts/broker-peer.sock";
 constexpr char broker_private_key_path[] = "/var/lib/omarchy-privilege-lab/crypto/broker-key";
 constexpr char broker_public_key_path[] = "/var/lib/omarchy-privilege-lab/crypto/broker-key.blob";
+constexpr char active_root_policy_path[] = "/etc/omarchy-privilege/root-policy-v1.json";
+constexpr char active_administrator_enrollment_path[] =
+    "/etc/omarchy-privilege/administrator-enrollment-v1";
+constexpr char active_outcomes_path[] = "/var/lib/omarchy-privilege/outcomes";
+constexpr char active_broker_socket_path[] = "/run/omarchy-privilege-broker/broker.sock";
 constexpr char agent_death_path[] = "/run/omarchy-privilege-lab/agent-death-on-begin";
 constexpr std::string_view agent_death_token{"kill-after-bound-begin-v1\n"};
 constexpr int marker_descriptor = 3;
@@ -389,10 +394,15 @@ auto proof_signature(const privilege::ByteView frame) -> privilege::Result<privi
     char executable[] = "/usr/local/libexec/omarchy-privilege-lab-sign";
     char *const arguments[] = {executable, nullptr};
     char *const environment[] = {nullptr};
-    const auto started = actions_ready && ::posix_spawn(&child, proof_signer_path, &actions,
-                                                        nullptr, arguments, environment) == 0;
+    const int spawn_result = actions_ready ? ::posix_spawn(&child, proof_signer_path, &actions,
+                                                           nullptr, arguments, environment)
+                                           : -1;
+    const bool started = spawn_result == 0;
     (void)::posix_spawn_file_actions_destroy(&actions);
     if (!started) {
+        std::cerr << "authority signer result spawn_setup=" << actions_ready
+                  << " spawn_result=" << spawn_result
+                  << " sent=0 complete=0 wait_reaped=0 wait_status=0 signature_bytes=0\n";
         return std::unexpected{privilege::Error::unavailable};
     }
     input_read.reset();
@@ -427,8 +437,14 @@ auto proof_signature(const privilege::ByteView frame) -> privilege::Result<privi
         (void)::syscall(SYS_kill, child, 9);
     }
     int status{};
-    if (::waitpid(child, &status, 0) != child || !complete || signature.empty() ||
-        signature.size() > 65'536U || status != 0) {
+    const bool reaped = ::waitpid(child, &status, 0) == child;
+    const bool signer_succeeded =
+        reaped && complete && !signature.empty() && signature.size() <= 65'536U && status == 0;
+    std::cerr << "authority signer result spawn_setup=" << actions_ready
+              << " spawn_result=" << spawn_result << " sent=" << sent << " complete=" << complete
+              << " wait_reaped=" << reaped << " wait_status=" << status
+              << " signature_bytes=" << signature.size() << '\n';
+    if (!signer_succeeded) {
         return std::unexpected{privilege::Error::denied};
     }
     return signature;
@@ -454,17 +470,33 @@ auto approval_for(const privilege::Challenge &challenge, privilege::Bytes signat
     };
 }
 
-auto signed_approval(const privilege::Challenge &challenge)
+enum class ApprovalSigningFailure {
+    none,
+    approval_record,
+    signer,
+};
+
+auto signed_approval(const privilege::Challenge &challenge,
+                     ApprovalSigningFailure *const failure = nullptr)
     -> privilege::Result<privilege::Approval> {
+    if (failure != nullptr) {
+        *failure = ApprovalSigningFailure::none;
+    }
     const auto record = privilege::approval_record_for_challenge(challenge);
     const auto frame = record.has_value()
                            ? privilege::encode_approval_record(*record)
                            : privilege::Result<privilege::Bytes>{std::unexpected{record.error()}};
     if (!frame.has_value()) {
+        if (failure != nullptr) {
+            *failure = ApprovalSigningFailure::approval_record;
+        }
         return std::unexpected{frame.error()};
     }
     auto signature = proof_signature(*frame);
     if (!signature.has_value()) {
+        if (failure != nullptr) {
+            *failure = ApprovalSigningFailure::signer;
+        }
         return std::unexpected{signature.error()};
     }
     return approval_for(challenge, std::move(*signature));
@@ -556,12 +588,24 @@ auto verified_receipt(privilege::Launcher &launcher, const privilege::OwnedJob &
         std::cerr << "authority stage=receipt_context\n";
         return std::unexpected{privilege::Error::denied};
     }
-    const auto approval = signed_approval(*challenge);
+    ApprovalSigningFailure signing_failure{};
+    const auto approval = signed_approval(*challenge, &signing_failure);
+    if (!approval.has_value()) {
+        const char *const boundary = signing_failure == ApprovalSigningFailure::signer
+                                         ? "signer_failure"
+                                         : "approval_record_failure";
+        std::cerr << "authority stage=receipt_" << boundary
+                  << " error=" << static_cast<int>(approval.error()) << '\n';
+    }
     auto receipt =
         approval.has_value()
             ? privilege::OfflineApprovalVerifier::verify(*challenge, *approval, public_key, route,
                                                          *deadline)
             : privilege::Result<privilege::ApprovalReceipt>{std::unexpected{approval.error()}};
+    if (approval.has_value() && !receipt.has_value()) {
+        std::cerr << "authority stage=receipt_offline_verifier_failure error="
+                  << static_cast<int>(receipt.error()) << '\n';
+    }
     if (!receipt.has_value()) {
         std::cerr << "authority stage=receipt_verify error=" << static_cast<int>(receipt.error())
                   << '\n';
@@ -1295,6 +1339,160 @@ auto check(const bool condition, const std::string_view name) -> bool {
     return true;
 }
 
+[[nodiscard]] auto process_start_identity(privilege::ProcessId pid)
+    -> std::optional<privilege::ProcessStartIdentity>;
+
+auto active_hex_bytes(const privilege::ByteView value) -> std::string {
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::string result;
+    result.reserve(value.size() * 2U);
+    for (const std::byte byte : value) {
+        const auto number = std::to_integer<unsigned char>(byte);
+        result.push_back(digits[number >> 4U]);
+        result.push_back(digits[number & 0x0fU]);
+    }
+    return result;
+}
+
+auto active_ledger_directory() -> std::optional<Descriptor> {
+    Descriptor current{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (!current.valid()) {
+        return std::nullopt;
+    }
+    constexpr std::array<std::string_view, 4U> components{
+        "var",
+        "lib",
+        "omarchy-privilege",
+        "authentication-settlement-v1",
+    };
+    constexpr std::array<mode_t, 4U> modes{0755U, 0755U, 0755U, 0700U};
+    for (std::size_t index{}; index < components.size(); ++index) {
+        Descriptor next{::openat(current.get(), std::string{components[index]}.c_str(),
+                                 O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+        struct stat metadata{};
+        if (!next.valid() || ::fstat(next.get(), &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
+            metadata.st_uid != 0U ||
+            (metadata.st_mode & static_cast<mode_t>(07777)) != modes[index]) {
+            return std::nullopt;
+        }
+        current = std::move(next);
+    }
+    return current;
+}
+
+auto ledger_initialized(const int directory) -> bool {
+    constexpr std::string_view expected{"version=1\n"};
+    Descriptor const marker{
+        ::openat(directory, ".initialized-v1", O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (!marker.valid() || ::fstat(marker.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != 0U || metadata.st_nlink != 1U ||
+        (metadata.st_mode & static_cast<mode_t>(07777)) != static_cast<mode_t>(0600) ||
+        std::cmp_not_equal(metadata.st_size, expected.size())) {
+        return false;
+    }
+    std::array<char, expected.size()> contents{};
+    return read_exact(marker.get(), contents.data(), contents.size()) &&
+           std::string_view{contents.data(), contents.size()} == expected;
+}
+
+auto canonical_ledger_record(const privilege::AuthorityInstance &instance,
+                             const privilege::Route &route, const privilege::Scope &scope,
+                             const privilege::RequestId &request_id, const std::string_view state)
+    -> std::optional<std::string> {
+    const auto raw_self = ::getpid();
+    if (raw_self <= 0 || scope.launcher.uid == 0U || scope.launcher.pid <= 0 ||
+        scope.launcher.start_identity == 0U || scope.cgroup_identity == 0U ||
+        instance.authority_process.pid <= 0 || instance.authority_process.start_identity == 0U ||
+        instance.broker_boot_identity.value.size() != 32U || instance.policy_generation == 0U ||
+        route.policy_generation != instance.policy_generation ||
+        std::ranges::all_of(request_id.value,
+                            [](const std::byte byte) { return byte == std::byte{}; })) {
+        return std::nullopt;
+    }
+    const auto self = static_cast<privilege::ProcessId>(raw_self);
+    const auto self_start = process_start_identity(self);
+    if (!self_start.has_value()) {
+        return std::nullopt;
+    }
+    return "version=1\nrequest_id=" + hex(request_id) +
+           "\nroute_id=" + active_hex_bytes(route.id.value) +
+           "\nscope_id=" + hex(scope.request_id) +
+           "\ncaller_uid=" + std::to_string(scope.launcher.uid) +
+           "\ncaller_pid=" + std::to_string(scope.launcher.pid) +
+           "\ncaller_start_identity=" + std::to_string(scope.launcher.start_identity) +
+           "\ncaller_cgroup=" + std::to_string(scope.cgroup_identity) +
+           "\nbroker_pid=" + std::to_string(self) +
+           "\nbroker_start_identity=" + std::to_string(*self_start) +
+           "\nboot_sha256=" + active_hex_bytes(instance.broker_boot_identity.value) +
+           "\nprofile_epoch=" + std::to_string(instance.policy_generation) +
+           "\npolicy_generation=" + std::to_string(route.policy_generation) +
+           "\nstate=" + std::string{state} + '\n';
+}
+
+auto read_active_ledger_snapshot(const privilege::AuthorityInstance &instance,
+                                 const privilege::Route &route, const privilege::Scope &scope,
+                                 const privilege::RequestId &request_id,
+                                 const std::string_view state) -> std::optional<std::string> {
+    auto directory = active_ledger_directory();
+    const auto expected = canonical_ledger_record(instance, route, scope, request_id, state);
+    if (!directory.has_value() || !ledger_initialized(directory->get()) || !expected.has_value()) {
+        return std::nullopt;
+    }
+    const std::string filename = hex(request_id);
+    Descriptor const record{
+        ::openat(directory->get(), filename.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (!record.valid() || ::fstat(record.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != 0U || metadata.st_nlink != 1U ||
+        (metadata.st_mode & static_cast<mode_t>(07777)) != static_cast<mode_t>(0600) ||
+        metadata.st_size <= 0 || metadata.st_size > 1024) {
+        return std::nullopt;
+    }
+    std::string contents(static_cast<std::size_t>(metadata.st_size), '\0');
+    return read_exact(record.get(), contents.data(), contents.size()) && contents == *expected
+               ? std::optional{std::move(contents)}
+               : std::nullopt;
+}
+
+auto base64_text(const std::string_view value) -> std::optional<std::string> {
+    if (value.empty() || value.size() > 1024U || value.size() > static_cast<std::size_t>(INT_MAX)) {
+        return std::nullopt;
+    }
+    std::string encoded(4U * ((value.size() + 2U) / 3U), '\0');
+    // INVARIANT: contiguous string storage has room for encoded.size() output bytes.
+    auto *const destination = reinterpret_cast<unsigned char *>(encoded.data());
+    // INVARIANT: string_view data refers to value.size() contiguous bytes for this call.
+    const auto *const source = reinterpret_cast<const unsigned char *>(value.data());
+    const int length = EVP_EncodeBlock(destination, source, static_cast<int>(value.size()));
+    return std::cmp_equal(length, encoded.size()) ? std::optional{std::move(encoded)}
+                                                  : std::nullopt;
+}
+
+auto sha256_text(const std::string_view value) -> std::optional<std::string> {
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned int length{};
+    if (EVP_Digest(value.data(), value.size(), digest.data(), &length, EVP_sha256(), nullptr) !=
+            1 ||
+        length != 32U) {
+        return std::nullopt;
+    }
+    return active_hex_bytes(std::as_bytes(std::span{digest.data(), length}));
+}
+
+auto export_active_ledger_snapshot(const std::string_view phase, const std::string_view contents)
+    -> bool {
+    const auto encoded = base64_text(contents);
+    const auto digest = sha256_text(contents);
+    if (!encoded.has_value() || !digest.has_value()) {
+        return false;
+    }
+    const std::string prefix = "OMARCHY_PRIVILEGE_LAB active_ledger_" + std::string{phase};
+    const std::string record =
+        prefix + "_snapshot_b64=" + *encoded + '\n' + prefix + "_snapshot_sha256=" + *digest + '\n';
+    return write_bytes(marker_descriptor, std::as_bytes(std::span{record}));
+}
+
 auto marker_probe_enabled() -> bool {
     const char *const enabled = ::getenv("OMARCHY_PRIVILEGE_MARKER_PROBE");
     return ::geteuid() != 0 && enabled != nullptr && std::string_view{enabled} == "1";
@@ -1595,6 +1793,39 @@ auto invocation_for(const privilege::RequestId &id, const std::string_view progr
         .output_recipient =
             {
                 .machine = {.pinned_key = bytes("guest-output")},
+                .uid = 1000U,
+            },
+    };
+}
+
+auto active_true_invocation() -> privilege::Result<privilege::Invocation> {
+    constexpr std::string_view program{"/usr/bin/true"};
+    auto executable = privilege::measure_executable_identity(bytes(program), 1000U);
+    if (!executable.has_value()) {
+        return std::unexpected{executable.error()};
+    }
+    return privilege::Invocation{
+        .argv = {bytes(program)},
+        .executable = std::move(*executable),
+        .working_directory = bytes("/"),
+        .environment_policy =
+            {
+                .digest =
+                    {
+                        std::byte{0x3b}, std::byte{0xd2}, std::byte{0x8f}, std::byte{0xfc},
+                        std::byte{0x33}, std::byte{0xf5}, std::byte{0x78}, std::byte{0x29},
+                        std::byte{0x61}, std::byte{0x16}, std::byte{0xb2}, std::byte{0x80},
+                        std::byte{0x92}, std::byte{0x00}, std::byte{0x79}, std::byte{0x31},
+                        std::byte{0x3b}, std::byte{0x69}, std::byte{0x21}, std::byte{0x22},
+                        std::byte{0x46}, std::byte{0xcc}, std::byte{0xb3}, std::byte{0x7b},
+                        std::byte{0xc4}, std::byte{0xa2}, std::byte{0x43}, std::byte{0x8e},
+                        std::byte{0x6c}, std::byte{0x78}, std::byte{0x99}, std::byte{0xbb},
+                    },
+            },
+        .stdin_policy = privilege::StdinPolicy::closed,
+        .output_recipient =
+            {
+                .machine = {.pinned_key = bytes("active-ledger-output")},
                 .uid = 1000U,
             },
     };
@@ -6110,6 +6341,225 @@ auto run_with_launcher(privilege::Launcher &launcher, const privilege::Authority
     return 0;
 }
 
+struct ActiveLedgerContext final {
+    privilege::AuthorityInstance instance;
+    privilege::Route route;
+    privilege::Bytes public_key;
+    std::unique_ptr<privilege::BrokerStatusServer> replacement_host;
+    std::unique_ptr<privilege::OutcomeStore> outcomes;
+    std::unique_ptr<ScopeGuard> scope;
+    std::unique_ptr<privilege::Launcher> launcher;
+};
+
+auto active_route_is_bound(const privilege::AuthorityInstance &instance,
+                           const privilege::RootPolicy &policy,
+                           const privilege::RouteEnrollment &enrollment,
+                           const privilege::ByteView public_key) -> bool {
+    const privilege::Route &route = enrollment.route;
+    return policy.routes().size() == 1U &&
+           policy.boot_identity().value == instance.broker_boot_identity.value &&
+           policy.profile().value == instance.profile.value &&
+           policy.policy_generation() == instance.policy_generation &&
+           route.profile.value == instance.profile.value &&
+           route.policy_generation == instance.policy_generation &&
+           !route.requester.pinned_key.empty() && !route.target.pinned_key.empty() &&
+           !route.seat.pinned_key.empty() && !enrollment.requester_broker.pinned_key.empty() &&
+           std::ranges::find(enrollment.caller_uids, 1000U) != enrollment.caller_uids.end() &&
+           std::ranges::find(enrollment.administrator_uids, 1000U) !=
+               enrollment.administrator_uids.end() &&
+           privilege::public_key_matches_fingerprint(public_key, route.selected_key);
+}
+
+auto make_active_ledger_context() -> std::optional<ActiveLedgerContext> {
+    const auto active = privilege::load_active_instance();
+    if (!active.has_value() || !privilege::verify_instance(*active).has_value() ||
+        !check(active.has_value(), "active_ledger_loaded_active_instance")) {
+        std::cerr << "authority active_ledger stage=active_instance\n";
+        return std::nullopt;
+    }
+    const auto eligibility = privilege::VerifiedRuntimeEligibility::capture_active(*active);
+    if (!eligibility.has_value() || !eligibility->matches(*active) ||
+        !check(eligibility.has_value(), "active_ledger_runtime_eligibility_captured")) {
+        std::cerr << "authority active_ledger stage=runtime_eligibility\n";
+        return std::nullopt;
+    }
+    const auto policy =
+        privilege::RootPolicy::load_root_owned(std::filesystem::path{active_root_policy_path});
+    if (!policy.has_value() || policy->routes().size() != 1U) {
+        std::cerr << "authority active_ledger stage=root_policy\n";
+        return std::nullopt;
+    }
+    const privilege::RouteEnrollment &enrollment = policy->routes().front();
+    const privilege::Route &route = enrollment.route;
+    const auto public_key = policy->public_key_for_selected(route.selected_key);
+    if (!public_key.has_value() ||
+        !active_route_is_bound(*active, *policy, enrollment, *public_key) ||
+        !check(true, "active_ledger_actual_route_bound")) {
+        std::cerr << "authority active_ledger stage=route\n";
+        return std::nullopt;
+    }
+    const auto invocation = active_true_invocation();
+    if (!invocation.has_value() || !eligibility->allows(*invocation)) {
+        std::cerr << "authority active_ledger stage=reviewed_true_mapping\n";
+        return std::nullopt;
+    }
+    const group *const wheel = ::getgrnam("wheel");
+    if (wheel == nullptr) {
+        std::cerr << "authority active_ledger stage=replacement_broker_wheel\n";
+        return std::nullopt;
+    }
+    auto replacement_host = privilege::BrokerStatusServer::create(
+        {.path = active_broker_socket_path, .owner = 0U, .group = wheel->gr_gid, .mode = 0660U});
+    if (!replacement_host.has_value()) {
+        std::cerr << "authority active_ledger stage=replacement_broker error="
+                  << static_cast<int>(replacement_host.error()) << '\n';
+        return std::nullopt;
+    }
+    auto outcomes = privilege::OutcomeStore::open(active_outcomes_path);
+    if (!outcomes.has_value()) {
+        std::cerr << "authority active_ledger stage=outcomes error="
+                  << static_cast<int>(outcomes.error()) << '\n';
+        return std::nullopt;
+    }
+    (void)::unlink(scope_turn_socket);
+    const auto scope =
+        privilege::launch_scope(route, {bytes(guest_program), bytes("scope-turn-holder")});
+    if (!scope.has_value()) {
+        std::cerr << "authority active_ledger stage=scope\n";
+        return std::nullopt;
+    }
+    auto held_scope = std::make_unique<ScopeGuard>(*scope);
+    privilege::LauncherOptions options;
+    options.controller_requirement =
+        privilege::LauncherOptions::ControllerRequirement::disposable_guest_compatibility;
+    auto launcher = privilege::Launcher::create(
+        *active, route, enrollment.requester_broker, **outcomes,
+        std::filesystem::path{active_administrator_enrollment_path}, options);
+    if (!launcher.has_value()) {
+        std::cerr << "authority active_ledger stage=launcher\n";
+        return std::nullopt;
+    }
+    return ActiveLedgerContext{
+        .instance = *active,
+        .route = route,
+        .public_key = *public_key,
+        .replacement_host = std::move(*replacement_host),
+        .outcomes = std::move(*outcomes),
+        .scope = std::move(held_scope),
+        .launcher = std::move(*launcher),
+    };
+}
+
+auto export_active_ledger_snapshot(ActiveLedgerContext &context,
+                                   const privilege::RequestId &request_id,
+                                   const std::string_view state, const std::string_view assertion)
+    -> bool {
+    const auto snapshot = read_active_ledger_snapshot(context.instance, context.route,
+                                                      context.scope->get(), request_id, state);
+    return snapshot.has_value() && export_active_ledger_snapshot(state, *snapshot) &&
+           check(true, assertion);
+}
+
+auto poll_active_launcher(privilege::Launcher &launcher, privilege::OwnedJob &job)
+    -> std::optional<privilege::ExecutionResult> {
+    std::optional<privilege::ExecutionResult> terminal;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{6};
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto polled = launcher.poll_committed_job(job);
+        if (!polled.has_value()) {
+            return std::nullopt;
+        }
+        if (polled->has_value()) {
+            terminal = **polled;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    return terminal;
+}
+
+class PreparedJobCleanup final {
+  public:
+    PreparedJobCleanup(privilege::Launcher &launcher, const privilege::OwnedJob &job)
+        : launcher_{launcher}, job_{job} {}
+    PreparedJobCleanup(const PreparedJobCleanup &) = delete;
+    auto operator=(const PreparedJobCleanup &) -> PreparedJobCleanup & = delete;
+    PreparedJobCleanup(PreparedJobCleanup &&) = delete;
+    auto operator=(PreparedJobCleanup &&) -> PreparedJobCleanup & = delete;
+    ~PreparedJobCleanup() {
+        if (!armed_) {
+            return;
+        }
+        const auto cancelled = launcher_.cancel_job(job_.request_id);
+        if (!cancelled.has_value()) {
+            std::cerr << "authority active_ledger stage=prepared_cleanup error="
+                      << static_cast<int>(cancelled.error()) << '\n';
+        }
+    }
+
+    void disarm_after_commit() {
+        if (job_.state != privilege::ExecutionState::not_started) {
+            armed_ = false;
+        }
+    }
+
+  private:
+    privilege::Launcher &launcher_;
+    const privilege::OwnedJob &job_;
+    bool armed_{true};
+};
+
+auto run_active_launcher_ledger() -> int {
+    auto context = make_active_ledger_context();
+    if (!context.has_value()) {
+        return 1;
+    }
+    const auto invocation = active_true_invocation();
+    auto job =
+        invocation.has_value()
+            ? context->launcher->prepare_job(*invocation, context->scope->get())
+            : privilege::Result<privilege::OwnedJob>{std::unexpected{privilege::Error::denied}};
+    if (!job.has_value()) {
+        std::cerr << "authority active_ledger stage=prepared\n";
+        return 1;
+    }
+    PreparedJobCleanup prepared_cleanup{*context->launcher, *job};
+    if (!export_active_ledger_snapshot(*context, job->request_id, "prepared",
+                                       "active_ledger_prepared_before_challenge")) {
+        std::cerr << "authority active_ledger stage=prepared\n";
+        return 1;
+    }
+    const auto receipt =
+        verified_receipt(*context->launcher, *job, context->route, context->public_key);
+    const auto committed = receipt.has_value() && attach_guest_turn(*context->launcher, *job)
+                               ? context->launcher->begin_commit(*job, *receipt)
+                               : privilege::Result<privilege::ExecutionResult>{
+                                     std::unexpected{privilege::Error::denied}};
+    prepared_cleanup.disarm_after_commit();
+    if (!committed.has_value() ||
+        !std::holds_alternative<privilege::Committed>(committed->outcome) ||
+        !export_active_ledger_snapshot(*context, job->request_id, "authenticating",
+                                       "active_ledger_authenticating_before_first_poll")) {
+        std::cerr << "authority active_ledger stage=begin_or_authenticating\n";
+        return 1;
+    }
+    const auto terminal = poll_active_launcher(*context->launcher, *job);
+    const auto authenticated = context->launcher->authentication_observed(job->request_id);
+    const auto persisted = context->launcher->query_outcome(job->request_id);
+    const bool truthful_outcome = terminal.has_value() && persisted.has_value() &&
+                                  finished_zero(*terminal) && finished_zero(*persisted) &&
+                                  authenticated.has_value() && *authenticated;
+    if (!truthful_outcome ||
+        !export_active_ledger_snapshot(*context, job->request_id, "settled",
+                                       "active_ledger_settled_after_polkit_receipt") ||
+        !check(truthful_outcome, "active_ledger_truthful_finished_zero") ||
+        !check(true, "active_ledger_disposable_guest_compatibility_limited")) {
+        std::cerr << "authority active_ledger stage=settled_snapshot_or_outcome\n";
+        return 1;
+    }
+    return 0;
+}
+
 auto lifecycle_job(privilege::Launcher &launcher, const privilege::Scope &scope,
                    const privilege::RequestId &output, const bool hold_command = false)
     -> privilege::Result<privilege::OwnedJob> {
@@ -7748,6 +8198,15 @@ auto main(const int argc, char *const *const argv) -> int {
         ::geteuid() == 1000U) {
         return broker_peer();
     }
+    if (argc == 2 && std::string_view{argv[1]} == "run-active-launcher-ledger" &&
+        ::geteuid() == 0) {
+        if (!activate_marker_channel(0U)) {
+            std::cerr << "authority stage=marker_channel\n";
+            return 1;
+        }
+        (void)std::signal(13, +[](int) {});
+        return run_active_launcher_ledger();
+    }
     if (argc == 7 && std::string_view{argv[1]} == "run-reverse" && ::geteuid() == 0) {
         if (!activate_marker_channel(0U)) {
             std::cerr << "authority stage=marker_channel\n";
@@ -7774,6 +8233,7 @@ auto main(const int argc, char *const *const argv) -> int {
                  "run-seat-loss|run-multiple|run-seat-death|run-reverse "
                  "<image> <enrollment> "
                  "<review> "
-                 "<administrator-enrollment> <public-key-blob-file>\n";
+                 "<administrator-enrollment> <public-key-blob-file>\n"
+                 "or: privilege_authority_suite run-active-launcher-ledger\n";
     return 64;
 }

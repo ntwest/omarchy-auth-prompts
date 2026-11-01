@@ -16,7 +16,7 @@ if [[ $suite == activation-handoff ]]; then
     done
     exit "$aggregate_status"
 fi
-if [[ $suite != activation-handoff-success && $suite != activation-handoff-root && $suite != activation-handoff-public && $suite != activation-handoff-authority && $suite != activation-handoff-send-failure && $suite != bootstrap && $suite != proof && $suite != policy && $suite != crypto && $suite != install-prepare && $suite != install-image && $suite != install-enroll && $suite != install-activate && $suite != install-disable && $suite != install-activate-diagnostic && $suite != scope && $suite != scope-attacks && $suite != authority && $suite != authority-one && $suite != interactive-scope && $suite != recovery-scope && $suite != authority-callbacks && $suite != authority-admission && $suite != authority-lifecycle && $suite != authority-timing && $suite != authority-seat-loss && $suite != authority-multiple && $suite != authority-seat-death && $suite != authority-reverse ]]; then
+if [[ $suite != activation-handoff-success && $suite != activation-handoff-root && $suite != activation-handoff-public && $suite != activation-handoff-authority && $suite != activation-handoff-send-failure && $suite != activation-handoff-launcher && $suite != bootstrap && $suite != proof && $suite != policy && $suite != crypto && $suite != install-prepare && $suite != install-image && $suite != install-enroll && $suite != install-activate && $suite != install-disable && $suite != install-activate-diagnostic && $suite != scope && $suite != scope-attacks && $suite != authority && $suite != authority-one && $suite != interactive-scope && $suite != recovery-scope && $suite != authority-callbacks && $suite != authority-admission && $suite != authority-lifecycle && $suite != authority-timing && $suite != authority-seat-loss && $suite != authority-multiple && $suite != authority-seat-death && $suite != authority-reverse ]]; then
     printf 'unsupported privilege lab suite: %s\n' "$suite" >&2
     exit 64
 fi
@@ -34,6 +34,14 @@ build="$repo/.privilege-build"
 # shellcheck source=privilege/lab/provenance.sh
 source "$lab/provenance.sh"
 
+launcher_verified_job_scope() {
+    if [[ $1 == true && $2 == true && $3 == true ]]; then
+        printf '%s\n' '{"count":1,"outcome":"finished-zero"}'
+    else
+        printf '%s\n' '{"count":null,"outcome":"unverified"}'
+    fi
+}
+
 make_private_dir() {
     install --directory --mode 0700 "$1"
     : >"$1/.nobackup"
@@ -47,7 +55,8 @@ if [[ $suite == activation-handoff-* ]]; then
     for previous in \
         "$build/serial/$suite.log" "$build/reports/$suite.json" \
         "$build/reports/$suite-inputs.sha256" "$build/reports/$suite-seed.sha256" \
-        "$build/reports/$suite-candidate.json" "$build/reports/$suite-observer.log" "$build/seed/$suite.iso"; do
+        "$build/reports/$suite-candidate.json" "$build/reports/$suite-observer.log" \
+        "$build/reports/$suite-native-markers.log" "$build/reports/$suite-fence.log" "$build/seed/$suite.iso"; do
         if [[ -e $previous || -L $previous ]]; then
             [[ -f $previous && ! -L $previous ]] || exit 70
             mv -- "$previous" "$activation_archive/"
@@ -276,6 +285,13 @@ EOF
         cp -- "$lab/activation-handoff-guest.sh" "$lab/activation-handoff-observe.py" "$lab/activation-handoff-log.py" "$seed_dir/"
         install --directory --mode 0700 "$seed_dir/privilege/packaging"
         cp -- "$repo/privilege/packaging/lifecycle.py" "$seed_dir/privilege/packaging/"
+		if [[ $suite == activation-handoff-launcher ]]; then
+			cp -- "$build/native/privilege_authority_suite" "$seed_dir/authority-suite"
+			cp -- "$lab/authority-one-sign" "$seed_dir/authority-one-sign"
+			cp -- "$build/crypto/review24-proof/privilege-sign" "$seed_dir/proof-signer"
+			cp -- "$build/crypto/review24-proof/source/ssh-sk-helper" "$seed_dir/ssh-sk-helper"
+			cp -- "$build/crypto/review24-proof/source/regress/misc/sk-dummy/sk-dummy.so" "$seed_dir/sk-dummy.so"
+		fi
     fi
     if [[ $suite == install-disable ]]; then
         cp -- "$lab/install-disable-guest.sh" "$seed_dir/"
@@ -444,6 +460,15 @@ if [[ $suite == activation-handoff-* ]]; then
         "activation-handoff-log.py=$seed_dir/activation-handoff-log.py"
         "privilege=$seed_dir/privilege"
     )
+	if [[ $suite == activation-handoff-launcher ]]; then
+		activation_handoff_seed_inputs+=(
+			"authority-suite=$seed_dir/authority-suite"
+			"authority-one-sign=$seed_dir/authority-one-sign"
+			"proof-signer=$seed_dir/proof-signer"
+			"ssh-sk-helper=$seed_dir/ssh-sk-helper"
+			"sk-dummy.so=$seed_dir/sk-dummy.so"
+		)
+	fi
 fi
 touch "$seed_dir/omarchy-privilege-lab-$suite"
 seed="$build/seed/$suite.iso"
@@ -743,6 +768,21 @@ if [[ $suite == activation-handoff-* ]]; then
         activation-handoff-public) handoff_checks+=(drift_public) ;;
         activation-handoff-authority) handoff_checks+=(drift_authority) ;;
         activation-handoff-send-failure) handoff_checks+=(send_failure_native_recovery) ;;
+	activation-handoff-launcher)
+		handoff_checks+=(
+			root_peer_success
+			sequential_duplicate
+			active_ledger_loaded_active_instance
+			active_ledger_runtime_eligibility_captured
+			active_ledger_actual_route_bound
+			active_ledger_prepared_before_challenge
+			active_ledger_authenticating_before_first_poll
+			active_ledger_settled_after_polkit_receipt
+			active_ledger_truthful_finished_zero
+			active_ledger_disposable_guest_compatibility_limited
+			launcher_store_owner_fenced
+		)
+		;;
     esac
     handoff_passed=true
     handoff_json=''
@@ -765,10 +805,52 @@ if [[ $suite == activation-handoff-* ]]; then
     else
         handoff_passed=false
     fi
-    printf '{"version":1,"passed":%s,"checks":{%s},"evidence":{"source_manifest_sha256":"%s","seed_manifest_sha256":"%s","seed_iso_sha256":"%s","candidate_manifest_sha256":"%s","image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","polkit_package_sha256":"%s","polkit_package_signature_status":"verified","polkit_package_signer":"%s","observer_log_sha256":"%s"},"limitations":["sequential duplicate only; concurrent handoff serialization unproved","no observation of internal success-send unlock order","no committed jobs created"]}\n' \
-        "$handoff_passed" "$handoff_json" "$input_hash" "$seed_manifest_hash" "$seed_iso_hash" \
-        "$candidate_manifest_hash" "$image_hash" "$source_hash" "$qemu_hash" "$package_hash" "$package_signer" "$observer_log_hash" \
-        >"$build/reports/$suite.json"
+    handoff_limitations='["sequential duplicate only; concurrent handoff serialization unproved","no observation of internal success-send unlock order","no committed jobs created"]'
+	native_authority_suite_hash=null
+	native_marker_hash=null
+	fence_hash=null
+	native_marker_lines=null
+	handoff_job_scope='{"count":0,"outcome":"not-applicable"}'
+	if [[ $suite == activation-handoff-launcher ]]; then
+		native_authority_suite_hash=$(awk '$2 == ".privilege-build/native/privilege_authority_suite" { count++; hash = $1 } END { if (count == 1) print "\"" hash "\""; else exit 1 }' "$input_manifest") || exit 70
+		handoff_limitations='["disposable_guest_compatibility uses the guest owner/controller compatibility path","root-policy-selected owner handle 0407 is staged and byte-compared before the offline verifier runs","no original-owner or broker-route activation/controller protocol proof","production broker stopped; replacement status-only component host; public production dispatch unavailable"]'
+		handoff_job_scope='{"count":null,"outcome":"unverified"}'
+		launcher_trusted_checks=false
+		launcher_native_evidence=false
+		launcher_fence_evidence=false
+		if [[ $handoff_passed == true ]]; then launcher_trusted_checks=true; fi
+		launcher_evidence_tmp=$(mktemp "$build/reports/.activation-handoff-launcher-native-markers.XXXXXXXX")
+		if activation_handoff_launcher_evidence "$serial" >"$launcher_evidence_tmp" && activation_handoff_verify_launcher_evidence "$launcher_evidence_tmp"; then
+			mv -- "$launcher_evidence_tmp" "$build/reports/$suite-native-markers.log"
+			if native_marker_hash=$(sha256sum -- "$build/reports/$suite-native-markers.log" | awk '{print "\"" $1 "\""}'); then
+				native_marker_lines=14
+				launcher_native_evidence=true
+			else
+				handoff_passed=false
+			fi
+		else
+			rm -f -- "$launcher_evidence_tmp"
+			handoff_passed=false
+		fi
+		launcher_fence_tmp=$(mktemp "$build/reports/.activation-handoff-launcher-fence.XXXXXXXX")
+		if activation_handoff_launcher_fence_evidence "$serial" >"$launcher_fence_tmp" && activation_handoff_verify_launcher_fence "$launcher_fence_tmp"; then
+			mv -- "$launcher_fence_tmp" "$build/reports/$suite-fence.log"
+			if fence_hash=$(sha256sum -- "$build/reports/$suite-fence.log" | awk '{print "\"" $1 "\""}'); then
+				launcher_fence_evidence=true
+			else
+				handoff_passed=false
+			fi
+		else
+			rm -f -- "$launcher_fence_tmp"
+			handoff_passed=false
+		fi
+		handoff_job_scope=$(launcher_verified_job_scope "$launcher_trusted_checks" "$launcher_native_evidence" "$launcher_fence_evidence") || exit 70
+	fi
+	printf '{"version":1,"passed":%s,"checks":{%s},"new_job_scope":%s,"evidence":{"source_manifest_sha256":"%s","seed_manifest_sha256":"%s","seed_iso_sha256":"%s","candidate_manifest_sha256":"%s","image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","polkit_package_sha256":"%s","polkit_package_signature_status":"verified","polkit_package_signer":"%s","observer_log_sha256":"%s","native_authority_suite_sha256":%s,"native_marker_sha256":%s,"native_marker_lines":%s,"fence_sha256":%s},"limitations":%s}\n' \
+		"$handoff_passed" "$handoff_json" "$handoff_job_scope" "$input_hash" "$seed_manifest_hash" "$seed_iso_hash" \
+		"$candidate_manifest_hash" "$image_hash" "$source_hash" "$qemu_hash" "$package_hash" "$package_signer" "$observer_log_hash" \
+		"$native_authority_suite_hash" "$native_marker_hash" "$native_marker_lines" "$fence_hash" "$handoff_limitations" \
+		>"$build/reports/$suite.json"
     [[ $handoff_passed == true ]] || exit 70
     exit 0
 fi

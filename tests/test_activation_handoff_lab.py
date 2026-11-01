@@ -328,7 +328,8 @@ run_handoff_guest
 
 
 @pytest.mark.parametrize(
-    "scenario", ["root", "success", "duplicate", "bad_seed", "none", "foreign"]
+    "scenario",
+    ["root", "success", "launcher", "duplicate", "bad_seed", "none", "foreign"],
 )
 def test_guest_shell_trusted_bootstrap_dispatch(tmp_path: Path, scenario: str) -> None:
     selected = "root" if scenario in {"root", "duplicate", "bad_seed"} else scenario
@@ -384,7 +385,7 @@ bootstrap_from_seed
         check=False,
         timeout=10,
     )
-    if scenario in {"root", "success"}:
+    if scenario in {"root", "success", "launcher"}:
         assert completed.returncode == 0, completed.stderr
         assert (
             f"SEED_CHECK <--check --status activation-handoff-{selected}-seed.sha256>"
