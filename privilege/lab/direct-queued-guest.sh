@@ -115,6 +115,7 @@ direct_stage_runtime() {
 	install --owner root --group root --mode 0644 "$mount/queued-proof-observe.py" "$runtime/queued-proof-observe.py"
 	install --owner root --group root --mode 0644 "$mount/direct-queued-observe.py" "$runtime/direct-queued-observe.py"
 	install --owner root --group root --mode 0644 "$mount/direct-queued-evidence.py" "$runtime/direct-queued-evidence.py"
+	install --owner root --group root --mode 0644 "$mount/direct-queued-output-fixture.py" "$runtime/direct-queued-output-fixture.py"
 	# Keys stay in the root-only proof bundle. Only the reviewed software provider is staged here.
 	install --directory --owner root --group root --mode 0700 \
 		"$runtime/crypto" "$runtime/crypto/regress" "$runtime/crypto/regress/misc" "$runtime/crypto/regress/misc/sk-dummy"
@@ -186,6 +187,7 @@ direct_main() {
 	printf '%s\n' 'direct queued output proof' >/root/omarchy-privilege-output-proof/present
 	chmod 0600 /root/omarchy-privilege-output-proof/present
 	test ! -e /root/omarchy-privilege-output-proof/absent
+	/usr/bin/python3 -B -I "$mount/direct-queued-output-fixture.py"
 	direct_prepare_enrollment
 	plan_sha=$(sha256sum /var/lib/omarchy-privilege/enrollment-plan.json | awk '{print $1}')
 	[[ $plan_sha =~ ^[0-9a-f]{64}$ ]]

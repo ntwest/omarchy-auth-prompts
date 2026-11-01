@@ -372,6 +372,27 @@ class _NativeEvidenceRuntime(Protocol):
         ...
 
 
+@runtime_checkable
+class _OutputFixtureRuntime(Protocol):
+    """The narrow root-only witness surface for the fixed output fixture."""
+
+    def read_snapshot(self) -> object:
+        """Read the root-written pre-profile fixture witness."""
+        ...
+
+    def capture_current(self) -> object:
+        """Observe the fixed fixture through root-owned no-follow descriptors."""
+        ...
+
+    def require_unchanged(self, initial: object, current: object) -> None:
+        """Reject a final fixture state that changed since the pre-profile capture."""
+        ...
+
+    def snapshot_report(self, observation: object) -> dict[str, object]:
+        """Render the exact canonical snapshot bytes and their public facts."""
+        ...
+
+
 def _is_queued_proof_observer(module: ModuleType) -> TypeGuard[_QueuedProofObserver]:
     return isinstance(module, _QueuedProofObserver)
 
@@ -386,6 +407,19 @@ def _is_native_evidence_runtime(
     """Check the two callable dynamic exports without accepting arbitrary module state."""
     return callable(getattr(module, "ExpectedNativeEvidence", None)) and callable(
         getattr(module, "verify_native_evidence", None)
+    )
+
+
+def _is_output_fixture_runtime(module: ModuleType) -> TypeGuard[_OutputFixtureRuntime]:
+    """Accept only the four typed operations of the adjacent fixture witness."""
+    return all(
+        callable(getattr(module, name, None))
+        for name in (
+            "read_snapshot",
+            "capture_current",
+            "require_unchanged",
+            "snapshot_report",
+        )
     )
 
 
@@ -1530,6 +1564,13 @@ class _RootSeatService:
             "authenticating": _raw_native_record(self._authenticating),
         }
 
+    def native_verification_context(self) -> _NativeVerificationContext:
+        """Return the one root-captured profile binding after native verification."""
+        context = self._native_verification_context
+        if context is None:
+            raise CoordinatorError("root native verification context is unavailable")
+        return context
+
     def verify_native_terminal_evidence(
         self,
         *,
@@ -2261,6 +2302,14 @@ def _load_native_evidence(path: Path) -> _NativeEvidenceRuntime:
         raise CoordinatorError(
             "root native evidence verifier has an unexpected surface"
         )
+    return module
+
+
+def _load_output_fixture(path: Path) -> _OutputFixtureRuntime:
+    """Load the adjacent root-only output-fixture witness with a narrow surface."""
+    module = _load_dynamic_module(path, label=path.stem.replace("-", "_"))
+    if not _is_output_fixture_runtime(module):
+        raise CoordinatorError("root output fixture witness has an unexpected surface")
     return module
 
 
@@ -3602,6 +3651,44 @@ def _require_unchanged_broker_owner(
         raise CoordinatorError("root broker ownership changed during proof")
 
 
+def _output_fixture_report(
+    *,
+    fixture: _OutputFixtureRuntime,
+    initial: object,
+    final: object,
+    request_id: bytes,
+    route_id: bytes,
+    plan_sha256: str,
+    profile_boot_sha256: str,
+    profile_epoch: int,
+    policy_generation: int,
+) -> dict[str, object]:
+    """Bind two root fixture snapshots to the accepted request and frozen profile."""
+    if (
+        len(request_id) != 16
+        or not any(request_id)
+        or len(route_id) != 16
+        or not any(route_id)
+        or re.fullmatch(r"[0-9a-f]{64}", plan_sha256) is None
+        or re.fullmatch(r"[0-9a-f]{64}", profile_boot_sha256) is None
+        or profile_epoch <= 0
+        or policy_generation <= 0
+    ):
+        raise CoordinatorError("root output fixture binding is invalid")
+    return {
+        "binding": {
+            "request_id": request_id.hex(),
+            "route_id": route_id.hex(),
+            "plan_sha256": plan_sha256,
+            "profile_boot_sha256": profile_boot_sha256,
+            "profile_epoch": profile_epoch,
+            "policy_generation": policy_generation,
+        },
+        "pre_profile": fixture.snapshot_report(initial),
+        "final_before_terminal": fixture.snapshot_report(final),
+    }
+
+
 def _frontend_report(evidence: _FrontendEvidence) -> dict[str, int | str | bool]:
     """Render F's retained evidence without replacing any byte-bearing binding."""
     return {
@@ -3663,6 +3750,13 @@ def _root_main(arguments: _CoordinatorArguments) -> int:
     native_evidence = _load_native_evidence(
         Path(__file__).with_name("direct-queued-evidence.py")
     )
+    output_fixture = (
+        _load_output_fixture(
+            Path(__file__).with_name("direct-queued-output-fixture.py")
+        )
+        if arguments.case == "output"
+        else None
+    )
     if not isinstance(queued_observer, _QueuedProofObserver) or not isinstance(
         direct_observer, _DirectQueuedObserver
     ):
@@ -3679,6 +3773,9 @@ def _root_main(arguments: _CoordinatorArguments) -> int:
         expected_seat_broker_pin=base64.b64encode(
             selected.seat.broker_public_key.value
         ).decode("ascii"),
+    )
+    initial_output_fixture = (
+        output_fixture.read_snapshot() if output_fixture is not None else None
     )
     if _RUNTIME.exists():
         raise CoordinatorError("direct queued runtime path already exists")
@@ -3742,6 +3839,14 @@ def _root_main(arguments: _CoordinatorArguments) -> int:
         if frontend.wait(timeout=180) != 0:
             raise CoordinatorError("UID-1000 frontend did not complete the proof")
         service.require_service_healthy()
+        final_output_fixture = None
+        if output_fixture is not None:
+            if initial_output_fixture is None:
+                raise CoordinatorError("root output fixture witness is unavailable")
+            final_output_fixture = output_fixture.capture_current()
+            output_fixture.require_unchanged(
+                initial_output_fixture, final_output_fixture
+            )
         evidence = _frontend_evidence(status, case=arguments.case)
         request_id = evidence.request_id
         native_outcome = direct_observer.observe_outcome(request_id)
@@ -3760,6 +3865,22 @@ def _root_main(arguments: _CoordinatorArguments) -> int:
         )
         service.recapture_broker_owner()
         service.require_service_healthy()
+        root_evidence = service.native_evidence()
+        if output_fixture is not None:
+            if initial_output_fixture is None or final_output_fixture is None:
+                raise CoordinatorError("root output fixture witness is incomplete")
+            context = service.native_verification_context()
+            root_evidence["output_fixture"] = _output_fixture_report(
+                fixture=output_fixture,
+                initial=initial_output_fixture,
+                final=final_output_fixture,
+                request_id=evidence.request_id,
+                route_id=configuration.route_id,
+                plan_sha256=assets.proof_root.name,
+                profile_boot_sha256=assets.profile_boot_sha256,
+                profile_epoch=context.profile_epoch,
+                policy_generation=context.policy_generation,
+            )
         report = (
             json.dumps(
                 {
@@ -3768,7 +3889,7 @@ def _root_main(arguments: _CoordinatorArguments) -> int:
                     "native": {
                         "authentication": _raw_native_record(native_authentication),
                         "outcome": _raw_native_record(native_outcome),
-                        "root": service.native_evidence(),
+                        "root": root_evidence,
                     },
                     "version": 1,
                 },

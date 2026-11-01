@@ -164,6 +164,25 @@ def test_direct_enrollment_opts_in_before_inventory_capture(tmp_path: Path) -> N
     )
 
 
+def test_output_fixture_capture_precedes_enrollment() -> None:
+    """Policy capture must follow the retained root filesystem observation."""
+    wrapper = _WRAPPER.read_text()
+    capture = '/usr/bin/python3 -B -I "$mount/direct-queued-output-fixture.py"'
+    assert (
+        wrapper.index("test ! -e /root/omarchy-privilege-output-proof/absent")
+        < wrapper.index(capture)
+        < wrapper.index("\n\tdirect_prepare_enrollment\n")
+    )
+    assert (
+        "install --owner root --group root --mode 0644 "
+        '"$mount/direct-queued-output-fixture.py" '
+        '"$runtime/direct-queued-output-fixture.py"'
+    ) in wrapper
+    collector = (_ROOT / "privilege/lab/direct-queued-run.sh").read_text()
+    scripts = collector.split("local -a seed_scripts=(", 1)[1].split(")", 1)[0]
+    assert scripts.split().count("direct-queued-output-fixture.py") == 1
+
+
 def _emit_report_frames(
     *, tmp_path: Path, frames: str, failure: str = ""
 ) -> tuple[subprocess.CompletedProcess[str], str]:

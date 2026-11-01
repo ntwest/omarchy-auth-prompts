@@ -176,7 +176,7 @@ direct_host_main() {
 	/usr/bin/python3 -I "$repo/privilege/packaging/build-production-candidate.py" "$candidate" >"$direct_attempt/candidate-build.log" 2>&1
 	sha256sum "$candidate/manifest.json" | awk '{print $1 "  candidate/manifest.json"}' >"$seed_root/candidate-manifest.sha256"
 	local -a seed_scripts=(
-		direct-queued-guest.sh direct-queued-proof.py direct-queued-coordinator.py direct-queued-observe.py direct-queued-evidence.py queued-proof-observe.py
+		direct-queued-guest.sh direct-queued-proof.py direct-queued-coordinator.py direct-queued-observe.py direct-queued-evidence.py direct-queued-output-fixture.py queued-proof-observe.py
 		install-enroll-guest.sh install-enroll-fixture.py install-activate-fixture.py install-image-fixture.py
 		activation-handoff-observe.py activation-handoff-log.py
 	)

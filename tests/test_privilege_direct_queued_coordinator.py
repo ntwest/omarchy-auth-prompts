@@ -526,15 +526,57 @@ def test_dynamic_lab_loaders_register_actual_modules_before_dataclasses_execute(
     native_evidence = coordinator._load_native_evidence(
         _REPOSITORY / "privilege/lab/direct-queued-evidence.py"
     )
+    output_fixture = coordinator._load_output_fixture(
+        _REPOSITORY / "privilege/lab/direct-queued-output-fixture.py"
+    )
 
     assert proof.__name__ in sys.modules
     assert direct_observer.__name__ in sys.modules
     assert queued_observer.__name__ in sys.modules
     assert native_evidence.__name__ in sys.modules
+    assert output_fixture.__name__ in sys.modules
     assert callable(proof.run_original_leaf)
     assert callable(direct_observer.observe_outcome)
     assert callable(queued_observer.observe_installed_broker)
     assert callable(native_evidence.verify_native_evidence)
+    assert callable(output_fixture.capture_current)
+
+
+def test_output_fixture_report_binds_root_snapshots_to_the_verified_request_profile() -> (
+    None
+):
+    """Fixture facts are report evidence only after request and policy values are explicit."""
+    coordinator = _load_coordinator()
+
+    @dataclass
+    class _FixtureRuntime:
+        def snapshot_report(self, observation: object) -> dict[str, object]:
+            return {"raw_sha256": f"snapshot-{observation}"}
+
+    report = coordinator._output_fixture_report(
+        fixture=_FixtureRuntime(),
+        initial="initial",
+        final="final",
+        request_id=bytes(range(1, 17)),
+        route_id=bytes(range(17, 33)),
+        plan_sha256="a" * 64,
+        profile_boot_sha256="b" * 64,
+        profile_epoch=7,
+        policy_generation=8,
+    )
+
+    assert report == {
+        "binding": {
+            "plan_sha256": "a" * 64,
+            "policy_generation": 8,
+            "profile_boot_sha256": "b" * 64,
+            "profile_epoch": 7,
+            "request_id": "0102030405060708090a0b0c0d0e0f10",
+            "route_id": "1112131415161718191a1b1c1d1e1f20",
+        },
+        "final_before_terminal": {"raw_sha256": "snapshot-final"},
+        "pre_profile": {"raw_sha256": "snapshot-initial"},
+    }
 
 
 def test_dynamic_loader_preserves_an_existing_module_name_collision(
