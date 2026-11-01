@@ -34,6 +34,12 @@ from privilege_requester_proof_wire import (
     encode_invocation_record,
     encode_origin_record,
 )
+from privilege_route_client import (
+    BrokerErrorCode,
+    BrokerRouteRefusal,
+    OpenRoute,
+    RouteLease,
+)
 from privilege_target_exchange import (
     SignedTargetExecutionResult,
     TargetCancelRequest,
@@ -242,6 +248,216 @@ def test_production_clients_use_the_fixed_local_channel_and_native_verifier() ->
     assert type(target._channel.channel).__name__ == "LocalBrokerChannel"
     assert type(target._verifier).__name__ == "NativeTargetExchangeSignatureVerifier"
     assert type(controller._channel).__name__ == "_LocalPacketExchange"
+
+
+def test_frontend_opens_the_exact_finite_route_lease_before_pils() -> None:
+    """The native scope receives only a route lease bound to 0407 and the selected route."""
+    coordinator = _load_coordinator()
+    configuration = coordinator.PublicRouteConfiguration(
+        route_id=bytes(range(1, 17)),
+        requester_identity=b"main",
+        target_identity=b"main",
+        requester_broker_pin=PublicKey(b"requester-broker-pin"),
+        target_broker_pin=PublicKey(b"target-broker-pin"),
+        selected_key_fingerprint="SHA256:" + "E" * 43,
+    )
+    opened: list[OpenRoute] = []
+    closed: list[bytes] = []
+
+    @dataclass
+    class _Routes:
+        def open(self, request: OpenRoute) -> RouteLease:
+            opened.append(request)
+            return RouteLease(
+                route_id=request.route_id,
+                remaining_lifetime_ns=request.requested_lifetime_ns,
+                selected_key=request.selected_key,
+            )
+
+        def close(self, route_id: bytes) -> RouteLease:
+            closed.append(route_id)
+            return RouteLease(
+                route_id, 0, configuration.selected_key_fingerprint.encode()
+            )
+
+    lease = coordinator._open_frontend_route_lease(
+        configuration=configuration, routes=_Routes()
+    )
+
+    assert lease.route_id == configuration.route_id
+    assert opened == [
+        OpenRoute(
+            route_id=configuration.route_id,
+            requested_lifetime_ns=300_000_000_000,
+            selected_key=configuration.selected_key_fingerprint.encode("ascii"),
+        )
+    ]
+    coordinator._close_frontend_route_lease(routes=_Routes(), lease=lease)
+    assert closed == [configuration.route_id]
+
+
+@pytest.mark.parametrize(
+    ("lease", "should_close"),
+    [
+        (
+            RouteLease(bytes(range(17, 33)), 300_000_000_000, b"SHA256:" + b"E" * 43),
+            False,
+        ),
+        (
+            RouteLease(bytes(range(1, 17)), 300_000_000_001, b"SHA256:" + b"E" * 43),
+            True,
+        ),
+        (RouteLease(bytes(range(1, 17)), 0, b"SHA256:" + b"E" * 43), True),
+        (RouteLease(bytes(range(1, 17)), 300_000_000_000, b"wrong-key"), False),
+    ],
+)
+def test_frontend_refuses_and_closes_an_invalid_returned_route_lease(
+    lease: RouteLease,
+    should_close: bool,
+) -> None:
+    """A mismatched route-open reply is cleaned up with the enrolled route identifier."""
+    coordinator = _load_coordinator()
+    configuration = coordinator.PublicRouteConfiguration(
+        route_id=bytes(range(1, 17)),
+        requester_identity=b"main",
+        target_identity=b"main",
+        requester_broker_pin=PublicKey(b"requester-broker-pin"),
+        target_broker_pin=PublicKey(b"target-broker-pin"),
+        selected_key_fingerprint="SHA256:" + "E" * 43,
+    )
+    closed: list[bytes] = []
+
+    @dataclass
+    class _Routes:
+        def open(self, _request: OpenRoute) -> RouteLease:
+            return lease
+
+        def close(self, route_id: bytes) -> RouteLease:
+            closed.append(route_id)
+            return RouteLease(
+                route_id, 0, configuration.selected_key_fingerprint.encode()
+            )
+
+    with pytest.raises(coordinator.CoordinatorError, match="invalid lease"):
+        coordinator._open_frontend_route_lease(
+            configuration=configuration, routes=_Routes()
+        )
+
+    assert closed == ([configuration.route_id] if should_close else [])
+
+
+@pytest.mark.parametrize(
+    "closed_lease",
+    [
+        RouteLease(bytes(range(17, 33)), 0, b"SHA256:" + b"E" * 43),
+        RouteLease(bytes(range(1, 17)), 1, b"SHA256:" + b"E" * 43),
+        RouteLease(bytes(range(1, 17)), 0, b"wrong-key"),
+    ],
+)
+def test_frontend_rejects_bad_closed_lease_without_stopping_other_cleanup(
+    closed_lease: RouteLease,
+) -> None:
+    """A malformed close reply cannot hide the target failure or stop owned cleanup."""
+    coordinator = _load_coordinator()
+    route_id = bytes(range(1, 17))
+    selected_key = b"SHA256:" + b"E" * 43
+    lease = RouteLease(route_id, 1, selected_key)
+    events: list[str] = []
+
+    @dataclass
+    class _Routes:
+        def open(self, _request: OpenRoute) -> RouteLease:
+            raise AssertionError("only the close boundary is under test")
+
+        def close(self, route_id: bytes) -> RouteLease:
+            events.append(f"lease:{route_id.hex()}")
+            return closed_lease
+
+    def close_lease() -> None:
+        coordinator._close_frontend_route_lease(routes=_Routes(), lease=lease)
+
+    def close_stdio() -> None:
+        events.append("stdio")
+
+    def close_listener() -> None:
+        events.append("listener")
+
+    def fail_after_signed_target_uncertainty() -> None:
+        try:
+            raise RuntimeError("signed target uncertainty")
+        except RuntimeError:
+            coordinator._run_frontend_cleanup(
+                (close_lease, close_stdio, close_listener)
+            )
+            raise
+
+    with pytest.raises(RuntimeError, match="signed target uncertainty") as raised:
+        fail_after_signed_target_uncertainty()
+
+    assert events == [f"lease:{route_id.hex()}", "stdio", "listener"]
+    assert any("invalid closed lease" in note for note in raised.value.__notes__)
+
+
+def test_frontend_route_refusal_does_not_invent_or_close_a_lease() -> None:
+    """A native refusal returns directly; F does not retry or pretend a lease existed."""
+    coordinator = _load_coordinator()
+    configuration = coordinator.PublicRouteConfiguration(
+        route_id=bytes(range(1, 17)),
+        requester_identity=b"main",
+        target_identity=b"main",
+        requester_broker_pin=PublicKey(b"requester-broker-pin"),
+        target_broker_pin=PublicKey(b"target-broker-pin"),
+        selected_key_fingerprint="SHA256:" + "E" * 43,
+    )
+    closed: list[bytes] = []
+
+    @dataclass
+    class _Routes:
+        def open(self, _request: OpenRoute) -> RouteLease:
+            raise BrokerRouteRefusal(BrokerErrorCode.denied)
+
+        def close(self, route_id: bytes) -> RouteLease:
+            closed.append(route_id)
+            raise AssertionError("refused route must not be closed")
+
+    with pytest.raises(BrokerRouteRefusal, match="denied"):
+        coordinator._open_frontend_route_lease(
+            configuration=configuration, routes=_Routes()
+        )
+
+    assert closed == []
+
+
+def test_frontend_cleanup_runs_every_owned_action_without_masking_primary_failure() -> (
+    None
+):
+    """A failed scope or lease close cannot stop later FD and listener cleanup actions."""
+    coordinator = _load_coordinator()
+    events: list[str] = []
+
+    def fail_scope() -> None:
+        events.append("scope")
+        raise RuntimeError("scope close failed")
+
+    def fail_lease() -> None:
+        events.append("lease")
+        raise RuntimeError("lease close failed")
+
+    def close_stdio() -> None:
+        events.append("stdio")
+
+    def fail_after_signed_target_uncertainty() -> None:
+        try:
+            raise RuntimeError("signed target uncertainty")
+        except RuntimeError:
+            coordinator._run_frontend_cleanup((fail_scope, fail_lease, close_stdio))
+            raise
+
+    with pytest.raises(RuntimeError, match="signed target uncertainty") as raised:
+        fail_after_signed_target_uncertainty()
+
+    assert events == ["scope", "lease", "stdio"]
+    assert any("cleanup also failed" in note for note in raised.value.__notes__)
 
 
 def test_dynamic_lab_loaders_register_actual_modules_before_dataclasses_execute() -> (

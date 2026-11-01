@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from privilege_direct_queued_controller import PreparedDirectQueuedCommand
     from privilege_enrollment import PrivilegeEnrollment
     from privilege_protocol import PublicKey
+    from privilege_route_client import OpenRoute, RouteLease
     from privilege_seat_v2 import ApprovalV2
     from privilege_seat_wire import SignedSeatBootProof, SignedSeatObservation
     from privilege_target_client import TargetApproval
@@ -93,6 +94,7 @@ _PUBLIC_CONFIGURATION_NAME: Final = "frontend-public.json"
 _MAX_RPC_BYTES: Final = 65_536
 _MAX_FRONTEND_EVIDENCE_BYTES: Final = 65_536
 _PREPARED_OBSERVATION_SECONDS: Final = 5.0
+_ROUTE_LEASE_LIFETIME_NS: Final = 300_000_000_000
 _FRONTEND_UID: Final = 1_000
 _FRONTEND_GID: Final = 1_000
 _HOST_REFUSAL = 69
@@ -377,6 +379,18 @@ class _ApprovalTarget(Protocol):
 
     def approve(self, approval: TargetApproval) -> SignedTargetExecutionResult:
         """Return the one signed target result without retrying the approval."""
+        ...
+
+
+class _FrontendRouteOperations(Protocol):
+    """The finite route lease F owns around its one native PIPES scope."""
+
+    def open(self, request: OpenRoute) -> RouteLease:
+        """Open one route lease through the production local broker."""
+        ...
+
+    def close(self, route_id: bytes) -> RouteLease:
+        """Close only the route lease F opened for this scope."""
         ...
 
 
@@ -2318,6 +2332,72 @@ def _read_public_configuration(path: Path) -> PublicRouteConfiguration:
     return _decode_public_configuration(contents)
 
 
+def _open_frontend_route_lease(
+    *, configuration: PublicRouteConfiguration, routes: _FrontendRouteOperations
+) -> RouteLease:
+    """Open and validate F's one finite native route lease before PILS."""
+    from privilege_route_client import OpenRoute
+
+    try:
+        selected_key = configuration.selected_key_fingerprint.encode("ascii")
+    except UnicodeEncodeError as error:
+        raise CoordinatorError("frontend selected key is not ASCII") from error
+    lease = routes.open(
+        OpenRoute(
+            route_id=configuration.route_id,
+            requested_lifetime_ns=_ROUTE_LEASE_LIFETIME_NS,
+            selected_key=selected_key,
+        )
+    )
+    if (
+        lease.route_id == configuration.route_id
+        and lease.selected_key == selected_key
+        and 0 < lease.remaining_lifetime_ns <= _ROUTE_LEASE_LIFETIME_NS
+    ):
+        return lease
+    failure = CoordinatorError("frontend route open returned an invalid lease")
+    if lease.route_id == configuration.route_id and lease.selected_key == selected_key:
+        try:
+            _close_frontend_route_lease(routes=routes, lease=lease)
+        except BaseException as error:
+            failure.add_note(f"frontend invalid lease cleanup also failed: {error}")
+    raise failure
+
+
+def _close_frontend_route_lease(
+    *, routes: _FrontendRouteOperations, lease: RouteLease
+) -> None:
+    """Close an owned route and require the broker's exact closed-lease binding."""
+    closed = routes.close(lease.route_id)
+    if (
+        closed.route_id != lease.route_id
+        or closed.remaining_lifetime_ns != 0
+        or closed.selected_key != lease.selected_key
+    ):
+        raise CoordinatorError("frontend route close returned an invalid closed lease")
+
+
+def _run_frontend_cleanup(actions: tuple[Callable[[], None], ...]) -> None:
+    """Run every owned cleanup action without hiding an earlier execution uncertainty."""
+    errors: list[BaseException] = []
+    for action in actions:
+        try:
+            action()
+        except BaseException as error:
+            errors.append(error)
+    if not errors:
+        return
+    primary = sys.exception()
+    if primary is not None:
+        for error in errors:
+            primary.add_note(f"frontend cleanup also failed: {error}")
+        return
+    failure = errors[0]
+    for error in errors[1:]:
+        failure.add_note(f"frontend cleanup also failed: {error}")
+    raise failure
+
+
 @dataclass(slots=True)
 class _ScopeStdio:
     """F-owned anonymous console pipes with the exact native scope directions."""
@@ -2405,6 +2485,7 @@ def _poll_terminal_target(
 
 def _frontend_main(arguments: _FrontendArguments) -> int:
     """Run the UID-1000 outside-S2 controller around the original parked leaf."""
+    from privilege_route_client import RouteClient
     from privilege_scope_client import InteractiveScopeClient
     from privilege_scope_launch import InteractiveLaunchRequest, InteractiveTopology
     from privilege_seat_approval_session import SeatApprovalSession
@@ -2424,6 +2505,8 @@ def _frontend_main(arguments: _FrontendArguments) -> int:
         path=arguments.seat_socket, configuration=configuration
     )
     scope = None
+    routes: _FrontendRouteOperations | None = None
+    route_lease: RouteLease | None = None
     try:
         bootstrap = (
             "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));"
@@ -2452,6 +2535,10 @@ def _frontend_main(arguments: _FrontendArguments) -> int:
             ),
             cwd=b"/",
             environment=(b"PATH=/home/ntw/.local/bin:/usr/bin:/bin",),
+        )
+        routes = RouteClient(transport=LocalBrokerChannel())
+        route_lease = _open_frontend_route_lease(
+            configuration=configuration, routes=routes
         )
         stdio.close_stdin()
         scope = InteractiveScopeClient().prepare(
@@ -2552,12 +2639,21 @@ def _frontend_main(arguments: _FrontendArguments) -> int:
         arguments.status.write_text(status, encoding="ascii")
         return 0
     finally:
+        actions: list[Callable[[], None]] = []
         if scope is not None:
-            scope.close()
-        stdio.close()
-        client.close()
-        listener.close()
-        listener_directory.rmdir()
+            actions.append(scope.close)
+        if route_lease is not None and routes is not None:
+            owned_routes = routes
+            owned_lease = route_lease
+
+            def close_route_lease() -> None:
+                _close_frontend_route_lease(routes=owned_routes, lease=owned_lease)
+
+            actions.append(close_route_lease)
+        actions.extend(
+            (stdio.close, client.close, listener.close, listener_directory.rmdir)
+        )
+        _run_frontend_cleanup(tuple(actions))
 
 
 def _leaf_main(arguments: _LeafArguments) -> int:
