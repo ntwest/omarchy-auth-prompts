@@ -5136,9 +5136,10 @@ def _root_main(arguments: _CoordinatorArguments) -> int:
         server.start()
         frontend_status = frontend.wait(timeout=180)
         if arguments.case == "frontend-postcommit-loss":
+            service.require_service_healthy()
+            request_id = service.postcommit_loss_request_id()
             if frontend_status != -signal.SIGKILL:
                 raise CoordinatorError("root pinned frontend did not exit by SIGKILL")
-            request_id = service.postcommit_loss_request_id()
             terminal_outcome, settled_authentication = (
                 _observe_postcommit_loss_settlement(direct_observer, request_id)
             )
