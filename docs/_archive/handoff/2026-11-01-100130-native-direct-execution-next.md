@@ -1,7 +1,6 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-11-01"
+kind: archive
+status: retired
 created_at: "2026-11-01T10:01:30Z"
 owner: "ntw"
 branch: "ssh-seat-signing-design"
@@ -11,7 +10,12 @@ base_commit: "cbfaad62d371e7a73c8ffff74ddc1306887325d2"
 supersedes: "2026-11-01-031846-launcher-proof-needs-broker-output.md"
 handoff_reason: "material_resume_change"
 host: "codex"
+created: "2026-11-01"
+last_verified: "2026-11-02"
 ---
+
+> **Retired — superseded by `docs/handoff/2026-11-02-011241-direct-queued-proof-accepted.md`.**
+
 
 # Connect the retained requester to native execution
 

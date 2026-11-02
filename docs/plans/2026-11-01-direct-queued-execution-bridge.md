@@ -14,7 +14,7 @@ last_verified: 2026-11-01
 
 **Tech Stack:** C++23, Linux `SOCK_SEQPACKET`, pidfds, eventfds, CMake/CTest, the existing Broker, Launcher, OutcomeStore, and native test harnesses.
 
-**Spec:** [Native integration plan](2026-10-29-privilege-native-integration.md), [parallel delivery plan](2026-10-29-remote-privilege-parallel-delivery.md), [active handoff](../handoff/2026-11-01-100130-native-direct-execution-next.md), `.privilege-build/resume-20261101-goal/native-direct-execution-plan.txt`, `.privilege-build/resume-20261101-goal/direct-execution-interfaces.txt`, and `.privilege-build/resume-20261101-goal/proof-acceptance.txt`.
+**Spec:** [Native integration plan](2026-10-29-privilege-native-integration.md), [parallel delivery plan](2026-10-29-remote-privilege-parallel-delivery.md), [archived handoff](../_archive/handoff/2026-11-01-100130-native-direct-execution-next.md), `.privilege-build/resume-20261101-goal/native-direct-execution-plan.txt`, `.privilege-build/resume-20261101-goal/direct-execution-interfaces.txt`, and `.privilege-build/resume-20261101-goal/proof-acceptance.txt`.
 
 This document defines the current implementation interfaces. It supersedes conflicting signatures in the two scratch design and interface files cited above. Those files remain review history; the task interfaces below govern implementation. The proof acceptance checklist remains required.
 

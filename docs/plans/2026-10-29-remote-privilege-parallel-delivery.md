@@ -1,7 +1,7 @@
 ---
 kind: plan
 status: active
-last_verified: 2026-10-31
+last_verified: 2026-11-01
 ---
 
 # Remote privilege parallel delivery implementation plan
@@ -18,9 +18,11 @@ last_verified: 2026-10-31
 
 This is a coordination plan. It defines ownership, dependencies, contracts and acceptance. Each track needs a reviewed implementation plan with exact new signatures and tests before product code starts. The ordinary-SSH entry proposal also needs a design amendment; the current design explicitly excludes plain SSH scope propagation.
 
-The owner resumed source integration on October 31. The [active handoff](../handoff/2026-11-01-100130-native-direct-execution-next.md) records the accepted source slices, exact evidence and remaining native execution work. Task F remains unfinished. Older unchecked task boxes preserve task detail; they do not establish that accepted component code is missing.
+The owner resumed source integration on October 31. The [archived handoff](../_archive/handoff/2026-11-01-100130-native-direct-execution-next.md) records the accepted source slices, exact evidence and native execution work then remaining. Task F remains unfinished. Older unchecked task boxes preserve task detail; they do not establish that accepted component code is missing.
 
-The [direct queued execution plan](2026-11-01-direct-queued-execution-bridge.md) defines the next native bridge.
+The [bounded software-seat proof](../proof/2026-11-01-direct-queued-software-seat-proof.md) now covers Broker-owned original-requester approval, native execution, retained output and durable settlement in isolated guests. Inbox/PICV, CLI, real SSH, physical approval, onward behavior and crash/reboot recovery remain separate Task F work.
+
+The [direct queued execution plan](2026-11-01-direct-queued-execution-bridge.md) defined the native bridge used by this bounded proof.
 
 ## Global Constraints
 
