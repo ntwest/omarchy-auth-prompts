@@ -2850,3 +2850,70 @@ def test_postcommit_fault_refuses_unfinished_or_reused_committed_child(
         child.wait(timeout=5)
         os.close(frontend_pidfd)
         os.close(child_pidfd)
+
+
+def test_postcommit_child_remains_live_after_frontend_has_exited() -> None:
+    """Root observes the command after the pinned F pidfd has become terminal."""
+    coordinator = _load_coordinator()
+    frontend = subprocess.Popen(("/usr/bin/sleep", "10"))
+    child = subprocess.Popen(("/usr/bin/sleep", "10"))
+    frontend_pidfd = os.pidfd_open(frontend.pid)
+    child_pidfd = os.pidfd_open(child.pid)
+
+    @dataclass(frozen=True)
+    class _Process:
+        pid: int
+        pidfd: int
+        start_time: int
+
+    class _Observer:
+        def require_process_unchanged(self, identity: _Process) -> None:
+            assert identity.pid == child.pid
+            assert child.poll() is None
+
+    service = object.__new__(coordinator._RootSeatService)
+    service._frontend_pidfd = frontend_pidfd
+    service._postcommit_child = _Process(
+        pid=child.pid,
+        pidfd=child_pidfd,
+        start_time=coordinator._RootSeatService._process_start(child.pid),
+    )
+    service._frontend_postcommit_fault = SimpleNamespace(killed_monotonic_ns=1)
+    service._broker_observer = _Observer()
+    try:
+        with pytest.raises(
+            coordinator.CoordinatorError, match="frontend is still live"
+        ):
+            service.observe_postcommit_child_after_frontend_exit(time.monotonic_ns())
+        signal.pidfd_send_signal(frontend_pidfd, signal.SIGKILL)
+        assert frontend.wait(timeout=5) == -signal.SIGKILL
+        service._frontend_postcommit_fault.killed_monotonic_ns = (
+            time.monotonic_ns() + 1_000_000_000
+        )
+        with pytest.raises(coordinator.CoordinatorError, match="predates fault"):
+            service.observe_postcommit_child_after_frontend_exit(time.monotonic_ns())
+        service._frontend_postcommit_fault.killed_monotonic_ns = 1
+        with pytest.raises(
+            coordinator.CoordinatorError, match="predates frontend exit"
+        ):
+            service.observe_postcommit_child_after_frontend_exit(
+                time.monotonic_ns() + 1_000_000_000
+            )
+        observed_at = service.observe_postcommit_child_after_frontend_exit(
+            time.monotonic_ns()
+        )
+        assert observed_at > 0
+        assert child.poll() is None
+        child.terminate()
+        child.wait(timeout=5)
+        with pytest.raises(coordinator.CoordinatorError, match="child is not live"):
+            service.observe_postcommit_child_after_frontend_exit(time.monotonic_ns())
+    finally:
+        if frontend.poll() is None:
+            frontend.terminate()
+            frontend.wait(timeout=5)
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=5)
+        os.close(frontend_pidfd)
+        os.close(child_pidfd)

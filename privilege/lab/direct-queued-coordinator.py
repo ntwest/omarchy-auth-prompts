@@ -1896,6 +1896,29 @@ class _RootSeatService:
             raise CoordinatorError("root post-commit loss request is unavailable")
         return self._pira.request_id
 
+    def observe_postcommit_child_after_frontend_exit(
+        self, frontend_exit_observed_at: int
+    ) -> int:
+        """Confirm the pinned root job remains live after F has actually exited."""
+        child = self._postcommit_child
+        frontend_pidfd = self._frontend_pidfd
+        fault = self._frontend_postcommit_fault
+        if child is None or frontend_pidfd is None or fault is None:
+            raise CoordinatorError("root post-commit fault identity is unavailable")
+        if frontend_exit_observed_at <= fault.killed_monotonic_ns:
+            raise CoordinatorError("frontend exit observation predates fault")
+        if self._pidfd_is_live(frontend_pidfd):
+            raise CoordinatorError("post-commit frontend is still live")
+        if not self._pidfd_is_live(child.pidfd):
+            raise CoordinatorError("post-commit child is not live after frontend exit")
+        self._broker_observer.require_process_unchanged(child)
+        observed_at = time.monotonic_ns()
+        if observed_at <= frontend_exit_observed_at:
+            raise CoordinatorError(
+                "post-commit child observation predates frontend exit"
+            )
+        return observed_at
+
     def verify_native_postcommit_loss_evidence(
         self,
         *,
@@ -5271,9 +5294,19 @@ def _root_main(arguments: _CoordinatorArguments) -> int:
             request_id = service.postcommit_loss_request_id()
             if frontend_status != -signal.SIGKILL:
                 raise CoordinatorError("root pinned frontend did not exit by SIGKILL")
+            frontend_exit_observed_at = time.monotonic_ns()
+            child_live_after_exit_at = (
+                service.observe_postcommit_child_after_frontend_exit(
+                    frontend_exit_observed_at
+                )
+            )
             terminal_outcome, settled_authentication = (
                 _observe_postcommit_loss_settlement(direct_observer, request_id)
             )
+            if terminal_outcome.captured_monotonic_ns <= child_live_after_exit_at:
+                raise CoordinatorError(
+                    "native terminal observation predates live post-exit child"
+                )
             service.verify_native_postcommit_loss_evidence(
                 verifier=native_evidence,
                 terminal_outcome=terminal_outcome,
@@ -5290,6 +5323,13 @@ def _root_main(arguments: _CoordinatorArguments) -> int:
             service.recapture_broker_owner()
             service.require_service_healthy()
             root_evidence = service.native_evidence()
+            root_evidence["frontend_exit_status"] = frontend_status
+            root_evidence["frontend_exit_observed_monotonic_ns"] = (
+                frontend_exit_observed_at
+            )
+            root_evidence["committed_child_live_after_frontend_exit_monotonic_ns"] = (
+                child_live_after_exit_at
+            )
             root_evidence["dead_frontend_route_cleanup"] = {
                 "route_id": route_cleanup.route_id.hex(),
                 "selected_key_base64": base64.b64encode(
