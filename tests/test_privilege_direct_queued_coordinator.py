@@ -2503,6 +2503,7 @@ def test_postcommit_transition_accepts_only_expected_executables(
     child = subprocess.Popen(("/usr/bin/sleep", "10"))
     pidfd = os.pidfd_open(child.pid)
     details = Path("/usr/bin/sleep").stat()
+    sleep_hash = hashlib.sha256(Path("/usr/bin/sleep").read_bytes()).hexdigest()
 
     @dataclass(frozen=True)
     class _Process:
@@ -2521,7 +2522,7 @@ def test_postcommit_transition_accepts_only_expected_executables(
         start_time=coordinator._RootSeatService._process_start(child.pid),
         executable_device=details.st_dev,
         executable_inode=details.st_ino,
-        executable_sha256="a" * 64,
+        executable_sha256=sleep_hash,
         real_uid=1_000,
         effective_uid=1_000,
     )
@@ -2530,6 +2531,10 @@ def test_postcommit_transition_accepts_only_expected_executables(
         monkeypatch.setattr(coordinator, "_INSTALLED_BROKER", Path("/usr/bin/sleep"))
         monkeypatch.setattr(coordinator, "_PKEXEC", Path("/usr/bin/sleep"))
         assert coordinator._is_expected_held_child(identity, broker)
+        assert coordinator._is_expected_held_child(
+            replace(identity, effective_uid=0), broker
+        )
+        assert coordinator._is_expected_held_child(broker, broker)
         assert not coordinator._is_expected_held_child(
             replace(identity, executable_sha256="b" * 64), broker
         )
@@ -2537,13 +2542,16 @@ def test_postcommit_transition_accepts_only_expected_executables(
             replace(identity, executable_inode=details.st_ino + 1), broker
         )
         assert not coordinator._is_expected_held_child(
-            replace(identity, effective_uid=0), broker
+            replace(identity, real_uid=42), broker
         )
         assert coordinator._is_expected_pkexec_transition_child(
             replace(identity, effective_uid=0)
         )
+        assert coordinator._is_expected_pkexec_transition_child(identity)
         assert coordinator._is_expected_pkexec_transition_child(broker)
-        assert not coordinator._is_expected_pkexec_transition_child(identity)
+        assert not coordinator._is_expected_pkexec_transition_child(
+            replace(identity, executable_sha256="b" * 64)
+        )
     finally:
         child.terminate()
         child.wait(timeout=5)

@@ -2238,21 +2238,15 @@ class _RootSeatService:
                         try:
                             child_argv = _require_exact_sleep_child(observed)
                         except CoordinatorError:
-                            if not _is_expected_pkexec_transition_child(observed):
-                                raise
+                            pass
                         else:
                             child_identity = observed
                             continue
-                    elif (
-                        observed.real_uid == _FRONTEND_UID
-                        and observed.effective_uid == 0
-                    ):
-                        if not _is_expected_pkexec_transition_child(observed):
-                            raise CoordinatorError(
-                                "native committed child identity changed"
-                            )
-                    elif not _is_expected_held_child(
-                        observed, self._broker_evidence.identity
+                    if not (
+                        _is_expected_pkexec_transition_child(observed)
+                        or _is_expected_held_child(
+                            observed, self._broker_evidence.identity
+                        )
                     ):
                         raise CoordinatorError(
                             "native committed child identity changed"
@@ -3213,20 +3207,28 @@ def _process_has_socket(*, pid: int, inode: int) -> bool:
         ) from error
 
 
+def _stable_executable_identity(path: Path) -> tuple[int, int, str]:
+    """Hash one installed executable through a no-follow descriptor."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        metadata = os.fstat(descriptor)
+        digest = hashlib.sha256()
+        while chunk := os.read(descriptor, 65_536):
+            digest.update(chunk)
+        return metadata.st_dev, metadata.st_ino, digest.hexdigest()
+    finally:
+        os.close(descriptor)
+
+
 def _require_exact_sleep_child(identity: _ObservedProcess) -> tuple[str, str]:
     """Require the pidfd-pinned committed child to be the intended root sleep."""
     try:
         executable = Path(f"/proc/{identity.pid}/exe")
         target = os.fspath(executable.readlink())
         expected = Path("/usr/bin/sleep")
-        expected_fd = os.open(expected, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-        try:
-            expected_metadata = os.fstat(expected_fd)
-            expected_digest = hashlib.sha256()
-            while chunk := os.read(expected_fd, 65_536):
-                expected_digest.update(chunk)
-        finally:
-            os.close(expected_fd)
+        expected_device, expected_inode, expected_sha256 = _stable_executable_identity(
+            expected
+        )
         observed_metadata = executable.stat()
         arguments = Path(f"/proc/{identity.pid}/cmdline").read_bytes().split(b"\0")
     except OSError as error:
@@ -3235,11 +3237,11 @@ def _require_exact_sleep_child(identity: _ObservedProcess) -> tuple[str, str]:
         ) from error
     if (
         target != os.fspath(expected)
-        or observed_metadata.st_dev != expected_metadata.st_dev
-        or observed_metadata.st_ino != expected_metadata.st_ino
-        or identity.executable_device != expected_metadata.st_dev
-        or identity.executable_inode != expected_metadata.st_ino
-        or identity.executable_sha256 != expected_digest.hexdigest()
+        or observed_metadata.st_dev != expected_device
+        or observed_metadata.st_ino != expected_inode
+        or identity.executable_device != expected_device
+        or identity.executable_inode != expected_inode
+        or identity.executable_sha256 != expected_sha256
         or arguments != [b"/usr/bin/sleep", b"10", b""]
     ):
         raise CoordinatorError("native committed child is not exact root sleep 10")
@@ -3247,42 +3249,34 @@ def _require_exact_sleep_child(identity: _ObservedProcess) -> tuple[str, str]:
 
 
 def _is_expected_pkexec_transition_child(identity: _ObservedProcess) -> bool:
-    """Recognize only the setuid pkexec phase between held child and root sleep."""
-    if identity.real_uid not in (_FRONTEND_UID, 0) or identity.effective_uid != 0:
+    """Recognize a pinned snapshot of the installed pkexec across setuid."""
+    if identity.real_uid not in (_FRONTEND_UID, 0) or identity.effective_uid not in (
+        _FRONTEND_UID,
+        0,
+    ):
         return False
     try:
-        expected = _PKEXEC.stat()
-        executable = Path(f"/proc/{identity.pid}/exe")
-        observed = executable.stat()
-        target = os.fspath(executable.readlink())
+        device, inode, digest = _stable_executable_identity(_PKEXEC)
     except OSError:
         return False
     return (
-        target == os.fspath(_PKEXEC)
-        and observed.st_dev == expected.st_dev
-        and observed.st_ino == expected.st_ino
-        and identity.executable_device == expected.st_dev
-        and identity.executable_inode == expected.st_ino
+        identity.executable_device == device
+        and identity.executable_inode == inode
+        and identity.executable_sha256 == digest
     )
 
 
 def _is_expected_held_child(
     identity: _ObservedProcess, broker: _ObservedProcess
 ) -> bool:
-    """Recognize the UID-1000 fork of the installed Broker before G release."""
-    if identity.real_uid != _FRONTEND_UID or identity.effective_uid != _FRONTEND_UID:
-        return False
-    try:
-        executable = Path(f"/proc/{identity.pid}/exe")
-        target = os.fspath(executable.readlink())
-        observed = executable.stat()
-    except OSError:
+    """Recognize a pinned snapshot of the installed Broker child across exec."""
+    if identity.real_uid not in (_FRONTEND_UID, 0) or identity.effective_uid not in (
+        _FRONTEND_UID,
+        0,
+    ):
         return False
     return (
-        target == os.fspath(_INSTALLED_BROKER)
-        and observed.st_dev == broker.executable_device
-        and observed.st_ino == broker.executable_inode
-        and identity.executable_device == broker.executable_device
+        identity.executable_device == broker.executable_device
         and identity.executable_inode == broker.executable_inode
         and identity.executable_sha256 == broker.executable_sha256
     )
