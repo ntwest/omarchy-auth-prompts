@@ -76,6 +76,8 @@ _FROZEN_CANDIDATE_MANIFEST: Final = Path(
     "/run/omarchy-privilege-lab-direct-seed/candidate/manifest.json"
 )
 _INSTALLED_BROKER: Final = Path("/usr/libexec/omarchy-privilege/privilege-broker")
+_PKEXEC: Final = Path("/usr/bin/pkexec")
+_POSTCOMMIT_TRANSITION_SECONDS: Final = 5.0
 _RUNTIME: Final = Path("/run/omarchy-privilege-lab-direct")
 _PROOF_SIGNER: Final = Path(
     "/usr/local/libexec/omarchy-privilege-lab-direct/crypto/proof-signer"
@@ -2161,20 +2163,96 @@ class _RootSeatService:
             or not self._pidfd_is_live(frontend_pidfd)
         ):
             raise CoordinatorError("root post-commit identities are unavailable")
-        child_identity = self._broker_observer.observe_process_identity(child_pid)
+        initial_identity = self._broker_observer.observe_process_identity(child_pid)
+        child_identity: _ObservedProcess | None = None
         try:
-            if (
-                child_identity.start_time != child_start
-                or child_identity.real_uid != 0
-                or child_identity.effective_uid != 0
+            if initial_identity.start_time != child_start or not self._pidfd_is_live(
+                initial_identity.pidfd
             ):
-                raise CoordinatorError("native committed child identity changed")
-            child_argv = _require_exact_sleep_child(child_identity)
+                raise CoordinatorError(
+                    "native committed child pre-exec identity changed"
+                )
+            initial_is_sleep = False
+            if initial_identity.real_uid == 0 and initial_identity.effective_uid == 0:
+                try:
+                    _require_exact_sleep_child(initial_identity)
+                except CoordinatorError:
+                    pass
+                else:
+                    initial_is_sleep = True
+            if not (
+                initial_is_sleep
+                or _is_expected_pkexec_transition_child(initial_identity)
+                or _is_expected_held_child(
+                    initial_identity, self._broker_evidence.identity
+                )
+            ):
+                raise CoordinatorError(
+                    "native committed child initial executable is unexpected"
+                )
+            deadline = time.monotonic() + _POSTCOMMIT_TRANSITION_SECONDS
+            child_argv: tuple[str, str] | None = None
+            while child_identity is None:
+                try:
+                    observed = self._broker_observer.observe_process_identity(child_pid)
+                except RuntimeError as error:
+                    if not self._pidfd_is_live(initial_identity.pidfd):
+                        raise CoordinatorError(
+                            "native committed child died during transition"
+                        ) from error
+                    if time.monotonic() >= deadline:
+                        raise CoordinatorError(
+                            "native committed child did not become root sleep"
+                        ) from error
+                    time.sleep(0.02)
+                    continue
+                try:
+                    if observed.start_time != child_start:
+                        raise CoordinatorError(
+                            "native committed child start identity changed"
+                        )
+                    if observed.real_uid == 0 and observed.effective_uid == 0:
+                        try:
+                            child_argv = _require_exact_sleep_child(observed)
+                        except CoordinatorError:
+                            if not _is_expected_pkexec_transition_child(observed):
+                                raise
+                        else:
+                            child_identity = observed
+                            continue
+                    elif (
+                        observed.real_uid == _FRONTEND_UID
+                        and observed.effective_uid == 0
+                    ):
+                        if not _is_expected_pkexec_transition_child(observed):
+                            raise CoordinatorError(
+                                "native committed child identity changed"
+                            )
+                    elif not _is_expected_held_child(
+                        observed, self._broker_evidence.identity
+                    ):
+                        raise CoordinatorError(
+                            "native committed child identity changed"
+                        )
+                except BaseException:
+                    self._broker_observer.close_process_identity(observed)
+                    raise
+                self._broker_observer.close_process_identity(observed)
+                if not self._pidfd_is_live(initial_identity.pidfd):
+                    raise CoordinatorError(
+                        "native committed child died during transition"
+                    )
+                if time.monotonic() >= deadline:
+                    raise CoordinatorError(
+                        "native committed child did not become root sleep"
+                    )
+                time.sleep(0.02)
+            if child_argv is None:
+                raise CoordinatorError("native committed child argv is unavailable")
             if not self._pidfd_is_live(child_identity.pidfd):
                 raise CoordinatorError(
                     "native committed child is not live before fault"
                 )
-            self._broker_observer.require_process_unchanged(child_identity)
             before = time.monotonic_ns()
             signal.pidfd_send_signal(frontend_pidfd, signal.SIGKILL)
             killed_at = time.monotonic_ns()
@@ -2183,8 +2261,11 @@ class _RootSeatService:
             self._broker_observer.require_process_unchanged(child_identity)
             after = time.monotonic_ns()
         except BaseException:
-            self._broker_observer.close_process_identity(child_identity)
+            if child_identity is not None:
+                self._broker_observer.close_process_identity(child_identity)
             raise
+        finally:
+            self._broker_observer.close_process_identity(initial_identity)
         self._postcommit_child = child_identity
         return _FrontendPostcommitFault(
             frontend_pid=frontend_pid,
@@ -3115,7 +3196,14 @@ def _require_exact_sleep_child(identity: _ObservedProcess) -> tuple[str, str]:
         executable = Path(f"/proc/{identity.pid}/exe")
         target = os.fspath(executable.readlink())
         expected = Path("/usr/bin/sleep")
-        expected_metadata = expected.stat()
+        expected_fd = os.open(expected, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            expected_metadata = os.fstat(expected_fd)
+            expected_digest = hashlib.sha256()
+            while chunk := os.read(expected_fd, 65_536):
+                expected_digest.update(chunk)
+        finally:
+            os.close(expected_fd)
         observed_metadata = executable.stat()
         arguments = Path(f"/proc/{identity.pid}/cmdline").read_bytes().split(b"\0")
     except OSError as error:
@@ -3128,10 +3216,53 @@ def _require_exact_sleep_child(identity: _ObservedProcess) -> tuple[str, str]:
         or observed_metadata.st_ino != expected_metadata.st_ino
         or identity.executable_device != expected_metadata.st_dev
         or identity.executable_inode != expected_metadata.st_ino
+        or identity.executable_sha256 != expected_digest.hexdigest()
         or arguments != [b"/usr/bin/sleep", b"10", b""]
     ):
         raise CoordinatorError("native committed child is not exact root sleep 10")
     return (arguments[0].decode("ascii"), arguments[1].decode("ascii"))
+
+
+def _is_expected_pkexec_transition_child(identity: _ObservedProcess) -> bool:
+    """Recognize only the setuid pkexec phase between held child and root sleep."""
+    if identity.real_uid not in (_FRONTEND_UID, 0) or identity.effective_uid != 0:
+        return False
+    try:
+        expected = _PKEXEC.stat()
+        executable = Path(f"/proc/{identity.pid}/exe")
+        observed = executable.stat()
+        target = os.fspath(executable.readlink())
+    except OSError:
+        return False
+    return (
+        target == os.fspath(_PKEXEC)
+        and observed.st_dev == expected.st_dev
+        and observed.st_ino == expected.st_ino
+        and identity.executable_device == expected.st_dev
+        and identity.executable_inode == expected.st_ino
+    )
+
+
+def _is_expected_held_child(
+    identity: _ObservedProcess, broker: _ObservedProcess
+) -> bool:
+    """Recognize the UID-1000 fork of the installed Broker before G release."""
+    if identity.real_uid != _FRONTEND_UID or identity.effective_uid != _FRONTEND_UID:
+        return False
+    try:
+        executable = Path(f"/proc/{identity.pid}/exe")
+        target = os.fspath(executable.readlink())
+        observed = executable.stat()
+    except OSError:
+        return False
+    return (
+        target == os.fspath(_INSTALLED_BROKER)
+        and observed.st_dev == broker.executable_device
+        and observed.st_ino == broker.executable_inode
+        and identity.executable_device == broker.executable_device
+        and identity.executable_inode == broker.executable_inode
+        and identity.executable_sha256 == broker.executable_sha256
+    )
 
 
 def _observe_stopped_pinned_process(
