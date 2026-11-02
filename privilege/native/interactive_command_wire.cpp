@@ -63,6 +63,18 @@ constexpr std::array<std::byte, 5> pirw{
 constexpr std::array<std::byte, 5> pirx{
     std::byte{'P'}, std::byte{'I'}, std::byte{'R'}, std::byte{'X'}, std::byte{1},
 };
+constexpr std::array<std::byte, 5> pirt{
+    std::byte{'P'}, std::byte{'I'}, std::byte{'R'}, std::byte{'T'}, std::byte{1},
+};
+constexpr std::array<std::byte, 5> piry{
+    std::byte{'P'}, std::byte{'I'}, std::byte{'R'}, std::byte{'Y'}, std::byte{1},
+};
+constexpr std::array<std::byte, 5> pita{
+    std::byte{'P'}, std::byte{'I'}, std::byte{'T'}, std::byte{'A'}, std::byte{1},
+};
+constexpr std::array<std::byte, 5> pity{
+    std::byte{'P'}, std::byte{'I'}, std::byte{'T'}, std::byte{'Y'}, std::byte{1},
+};
 constexpr std::array<std::byte, 5> piro{
     std::byte{'P'}, std::byte{'I'}, std::byte{'R'}, std::byte{'O'}, std::byte{1},
 };
@@ -321,6 +333,12 @@ auto is_cancel_queued_interactive_command_request(ByteView frame) -> bool {
 }
 auto is_query_queued_interactive_command_request(ByteView frame) -> bool {
     return frame.size() <= Limits::maximum_frame_bytes && starts(frame, pirw);
+}
+auto is_query_queued_interactive_readiness_request(ByteView frame) -> bool {
+    return frame.size() <= Limits::maximum_frame_bytes && starts(frame, pirt);
+}
+auto is_confirm_queued_interactive_turn_request(ByteView frame) -> bool {
+    return frame.size() <= Limits::maximum_frame_bytes && starts(frame, pita);
 }
 auto is_queued_origin_proof_request(ByteView frame) -> bool {
     return frame.size() <= Limits::maximum_frame_bytes && starts(frame, piro);
@@ -998,6 +1016,188 @@ auto decode_query_queued_interactive_command_reply(const ByteView frame,
         .route_id = {.value = *route},
         .status = status,
         .code = code,
+    };
+}
+
+auto encode_query_queued_interactive_readiness_request(
+    const QueryQueuedInteractiveCommandRequest &value) -> Result<Bytes> {
+    if (!nonzero(value.request_id.value) || !nonzero(value.ticket.value) ||
+        !nonzero(value.route_id.value)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Writer writer{pirt};
+    if (!writer.bytes(value.request_id.value) || !writer.bytes(value.ticket.value) ||
+        !writer.bytes(value.route_id.value)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_query_queued_interactive_readiness_request(const ByteView frame,
+                                                       const BrokerPacketMetadata &metadata)
+    -> Result<QueryQueuedInteractiveCommandRequest> {
+    if (!valid_frame(frame, pirt, metadata)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(pirt.size())};
+    const auto request = reader.fixed<16U>();
+    const auto ticket = reader.fixed<32U>();
+    const auto route = reader.fixed<16U>();
+    if (!request || !ticket || !route || !reader.end() || !nonzero(*request) || !nonzero(*ticket) ||
+        !nonzero(*route)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return QueryQueuedInteractiveCommandRequest{
+        .request_id = {.value = *request},
+        .ticket = {.value = *ticket},
+        .route_id = {.value = *route},
+    };
+}
+
+auto encode_query_queued_interactive_readiness_reply(
+    const QueryQueuedInteractiveReadinessReply &reply) -> Result<Bytes> {
+    Writer writer{piry};
+    if (const auto *const refused = std::get_if<InteractiveCommandWireRefusal>(&reply);
+        refused != nullptr) {
+        return refusal(writer, *refused) ? Result<Bytes>{std::move(writer).release()}
+                                         : Result<Bytes>{std::unexpected{Error::invalid_input}};
+    }
+    const auto &value = std::get<QueuedInteractiveCommandReadiness>(reply);
+    if (!nonzero(value.request_id.value) || !nonzero(value.route_id.value) ||
+        value.remaining_lifetime <= std::chrono::nanoseconds::zero() ||
+        value.phase > QueuedInteractiveReadinessPhase::turn_confirmed ||
+        !writer.byte(std::byte{0}) || !writer.bytes(value.request_id.value) ||
+        !writer.bytes(value.route_id.value) || !writer.byte(static_cast<std::byte>(value.phase)) ||
+        !writer.u64(static_cast<std::uint64_t>(value.remaining_lifetime.count()))) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_query_queued_interactive_readiness_reply(const ByteView frame,
+                                                     const BrokerPacketMetadata &metadata)
+    -> Result<QueryQueuedInteractiveReadinessReply> {
+    if (!valid_frame(frame, piry, metadata)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(piry.size())};
+    const auto tag = reader.fixed<1U>();
+    if (!tag) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if ((*tag)[0] == std::byte{1}) {
+        const auto refused = decode_refusal(reader);
+        return refused
+                   ? Result<QueryQueuedInteractiveReadinessReply>{*refused}
+                   : Result<QueryQueuedInteractiveReadinessReply>{std::unexpected{refused.error()}};
+    }
+    if ((*tag)[0] != std::byte{0}) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto request = reader.fixed<16U>();
+    const auto route = reader.fixed<16U>();
+    const auto phase = reader.fixed<1U>();
+    const auto remaining = reader.u64();
+    const auto decoded_phase = phase ? static_cast<QueuedInteractiveReadinessPhase>(
+                                           std::to_integer<std::uint8_t>((*phase)[0]))
+                                     : QueuedInteractiveReadinessPhase::waiting;
+    if (!request || !route || !phase || !remaining || !reader.end() || !nonzero(*request) ||
+        !nonzero(*route) || *remaining == 0U ||
+        decoded_phase > QueuedInteractiveReadinessPhase::turn_confirmed ||
+        *remaining > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return QueuedInteractiveCommandReadiness{
+        .request_id = {.value = *request},
+        .route_id = {.value = *route},
+        .phase = decoded_phase,
+        .remaining_lifetime = std::chrono::nanoseconds{static_cast<std::int64_t>(*remaining)},
+    };
+}
+
+auto encode_confirm_queued_interactive_turn_request(
+    const QueryQueuedInteractiveCommandRequest &value) -> Result<Bytes> {
+    if (!nonzero(value.request_id.value) || !nonzero(value.ticket.value) ||
+        !nonzero(value.route_id.value)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Writer writer{pita};
+    if (!writer.bytes(value.request_id.value) || !writer.bytes(value.ticket.value) ||
+        !writer.bytes(value.route_id.value)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_confirm_queued_interactive_turn_request(const ByteView frame,
+                                                    const BrokerPacketMetadata &metadata)
+    -> Result<QueryQueuedInteractiveCommandRequest> {
+    if (!valid_frame(frame, pita, metadata)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(pita.size())};
+    const auto request = reader.fixed<16U>();
+    const auto ticket = reader.fixed<32U>();
+    const auto route = reader.fixed<16U>();
+    if (!request || !ticket || !route || !reader.end() || !nonzero(*request) || !nonzero(*ticket) ||
+        !nonzero(*route)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return QueryQueuedInteractiveCommandRequest{
+        .request_id = {.value = *request},
+        .ticket = {.value = *ticket},
+        .route_id = {.value = *route},
+    };
+}
+
+auto encode_confirm_queued_interactive_turn_reply(
+    const std::variant<CancelQueuedInteractiveCommandReply, InteractiveCommandWireRefusal> &reply)
+    -> Result<Bytes> {
+    Writer writer{pity};
+    if (const auto *const refused = std::get_if<InteractiveCommandWireRefusal>(&reply);
+        refused != nullptr) {
+        return refusal(writer, *refused) ? Result<Bytes>{std::move(writer).release()}
+                                         : Result<Bytes>{std::unexpected{Error::invalid_input}};
+    }
+    const auto &value = std::get<CancelQueuedInteractiveCommandReply>(reply);
+    if (!nonzero(value.request_id.value) || !nonzero(value.route_id.value) ||
+        !writer.byte(std::byte{0}) || !writer.bytes(value.request_id.value) ||
+        !writer.bytes(value.route_id.value)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_confirm_queued_interactive_turn_reply(const ByteView frame,
+                                                  const BrokerPacketMetadata &metadata)
+    -> Result<std::variant<CancelQueuedInteractiveCommandReply, InteractiveCommandWireRefusal>> {
+    if (!valid_frame(frame, pity, metadata)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(pity.size())};
+    const auto tag = reader.fixed<1U>();
+    if (!tag) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if ((*tag)[0] == std::byte{1}) {
+        const auto refused = decode_refusal(reader);
+        return refused ? Result<std::variant<CancelQueuedInteractiveCommandReply,
+                                             InteractiveCommandWireRefusal>>{*refused}
+                       : Result<std::variant<CancelQueuedInteractiveCommandReply,
+                                             InteractiveCommandWireRefusal>>{
+                             std::unexpected{refused.error()}};
+    }
+    if ((*tag)[0] != std::byte{0}) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto request = reader.fixed<16U>();
+    const auto route = reader.fixed<16U>();
+    if (!request || !route || !reader.end() || !nonzero(*request) || !nonzero(*route)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return CancelQueuedInteractiveCommandReply{
+        .request_id = {.value = *request},
+        .route_id = {.value = *route},
     };
 }
 

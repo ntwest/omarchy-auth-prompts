@@ -6,6 +6,8 @@ constructing this transport. This module never opens SSH or an authentication ag
 
 from __future__ import annotations
 
+import hashlib
+import json
 import struct
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, final
@@ -25,6 +27,27 @@ _REMOTE_SCOPED_RELAY_LAUNCHER = (
     "/usr/libexec/omarchy-privilege/privilege-scoped-relay-launch"
 )
 _MAX_SCOPED_RELAY_LIFETIME_SECONDS = 600
+
+
+def connection_record_key(plan: PrivateRoutePlan) -> str:
+    """Return the stable locator key; the referenced cache grants no authority."""
+    payload = {
+        "route_id": plan.route_id.hex(),
+        "target": plan.target_machine,
+        "fingerprint": plan.selected_key_fingerprint,
+        "host": {
+            "id": plan.host.host_id,
+            "address": plan.host.address,
+            "port": plan.host.port,
+            "public_key": plan.host.public_key,
+            "identity": str(plan.host.identity_file),
+            "identity_public_key": plan.host.identity_public_key,
+            "identity_fingerprint": plan.host.identity_fingerprint,
+        },
+        "broker": plan.target_broker_pin.value.hex(),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class TransportError(ValueError):

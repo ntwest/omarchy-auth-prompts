@@ -4,6 +4,7 @@
 #include "broker_wire.hpp"
 #include "closed_status_wire.hpp"
 #include "current_policy_witness.hpp"
+#include "inbox_freshness_wire.hpp"
 #include "interactive_command_wire.hpp"
 #include "maintenance_wire.hpp"
 #include "policy_image.hpp"
@@ -64,6 +65,9 @@ namespace omarchy::privilege {
 
 class BrokerStatusServerTestAccess final {
   public:
+    [[nodiscard]] static auto cancel_retained_inbox(BrokerStatusServer &server) -> Result<void> {
+        return server.cancel_retained_inbox_for_test();
+    }
     [[nodiscard]] static auto create_with_status_runtime(const BrokerSocketEndpoint &endpoint,
                                                          std::unique_ptr<StatusWireRuntime> runtime)
         -> Result<std::unique_ptr<BrokerStatusServer>> {
@@ -481,6 +485,93 @@ template <std::size_t Size>
             .origin_signature = attestation.signature,
         }});
     return encoded.has_value() ? *encoded : privilege::Bytes{};
+}
+
+[[nodiscard]] auto canonical_inbox_approval_packet() -> privilege::Bytes {
+    const privilege::Invocation invocation{
+        .argv = {bytes("/usr/bin/id"), bytes("--user")},
+        .executable = {.path = bytes("/usr/bin/id"), .file_identity = bytes("dev:ino:mode")},
+        .working_directory = bytes("/"),
+        .environment_policy = {.digest = bytes("environment-policy-v1")},
+        .stdin_policy = privilege::StdinPolicy::closed,
+        .output_recipient = {.machine = {.pinned_key = bytes("requester-broker")}, .uid = 1'000U},
+    };
+    const auto invocation_digest = privilege::invocation_digest(invocation);
+    if (!invocation_digest.has_value()) {
+        return {};
+    }
+    const privilege::OriginAttestation attestation{
+        .route_id = {.value = filled<16U>(0x11U)},
+        .request_id = {.value = filled<16U>(0x91U)},
+        .target_nonce = {.value = filled<32U>(0xA1U)},
+        .requester_caller = {.uid = 1'000U, .pid = 4'242, .start_identity = 99U},
+        .invocation_digest = *invocation_digest,
+        .requester_broker = {.pinned_key = bytes("requester-broker")},
+        .signature = bytes("requester-origin-signature"),
+    };
+    const auto origin_record = privilege::encode_origin_attestation_record(attestation);
+    const auto origin_binding =
+        origin_record.has_value()
+            ? privilege::origin_proof_binding_digest(*origin_record, attestation.signature)
+            : privilege::Result<privilege::OriginProofBindingDigest>{
+                  std::unexpected{privilege::Error::invalid_input}};
+    if (!origin_record.has_value() || !origin_binding.has_value()) {
+        return {};
+    }
+    const privilege::ChallengeV2 challenge{
+        .protocol_version = 2U,
+        .purpose = privilege::SignedPurpose::challenge_v2,
+        .request_id = attestation.request_id,
+        .target_nonce = attestation.target_nonce,
+        .broker_boot_identity = {.value = bytes("target-boot")},
+        .policy_generation = 7U,
+        .route_id = attestation.route_id,
+        .approval_deadline = std::chrono::seconds{120},
+        .requester = attestation.requester_broker,
+        .target = {.pinned_key = bytes("target-route")},
+        .seat = {.pinned_key = bytes("seat-broker")},
+        .attested_original_caller = attestation.requester_caller,
+        .execution_uid = 0U,
+        .selected_key = {.value = bytes("SHA256:0406")},
+        .administrator_policy = {.digest = bytes("administrator-policy-v1")},
+        .origin_proof_binding = *origin_binding,
+        .invocation = invocation,
+    };
+    const auto challenge_frame = privilege::encode_challenge_v2(challenge);
+    const auto approval_record = privilege::approval_record_v2_for_challenge(challenge);
+    if (!challenge_frame.has_value() || !approval_record.has_value()) {
+        return {};
+    }
+    const privilege::SignedChallengeV2 signed_challenge{
+        .challenge = challenge,
+        .frame = *challenge_frame,
+        .signature = bytes("target-challenge-signature"),
+        .signer = {.pinned_key = bytes("target-broker")},
+        .origin_record = *origin_record,
+        .origin_signature = attestation.signature,
+        .origin_signer = attestation.requester_broker,
+    };
+    const auto tuple = privilege::encode_target_prepare_success_tuple(signed_challenge);
+    if (!tuple.has_value()) {
+        return {};
+    }
+    const auto encoded = privilege::encode_inbox_approval_envelope({
+        .binding =
+            {
+                .route_id = challenge.route_id,
+                .scope_id = {.value = filled<16U>(0x31U)},
+                .inbox_nonce = {.value = filled<32U>(0x51U)},
+                .approval_session_nonce = {.value = filled<32U>(0x71U)},
+                .request_id = challenge.request_id,
+                .target_preflight_nonce = challenge.target_nonce,
+                .challenge_digest = approval_record->challenge_digest,
+            },
+        .canonical_signed_target_challenge = *tuple,
+        .origin_sidecar_record = *origin_record,
+        .origin_sidecar_signature = attestation.signature,
+        .requester_broker_pin = challenge.requester.pinned_key,
+    });
+    return encoded.value_or(privilege::Bytes{});
 }
 
 [[nodiscard]] auto target_authentication_turn_packet(const privilege::RequestId &request_id,
@@ -1424,12 +1515,24 @@ class EnabledStatusRuntimeFixture final {
     const privilege::Bytes acknowledgement_magic{
         std::byte{'P'}, std::byte{'I'}, std::byte{'L'}, std::byte{'K'}, std::byte{1},
     };
+    const privilege::Bytes registration_magic{
+        std::byte{'P'}, std::byte{'I'}, std::byte{'C'}, std::byte{'H'}, std::byte{1},
+    };
+    const privilege::Bytes verification_magic{
+        std::byte{'P'}, std::byte{'I'}, std::byte{'C'}, std::byte{'V'}, std::byte{1},
+    };
     return check(privilege::BrokerStatusServerTestAccess::held_pila_requires_acknowledgement(
                      unrelated),
                  "held PILA blocks unrelated status dispatch") &&
            check(!privilege::BrokerStatusServerTestAccess::held_pila_requires_acknowledgement(
                      acknowledgement_magic),
-                 "held PILA permits only the PILK packet family");
+                 "held PILA permits the PILK packet family") &&
+           check(!privilege::BrokerStatusServerTestAccess::held_pila_requires_acknowledgement(
+                     registration_magic),
+                 "held PILA permits one inbox registration request") &&
+           check(!privilege::BrokerStatusServerTestAccess::held_pila_requires_acknowledgement(
+                     verification_magic),
+                 "held PILA permits matching inbox verification polling");
 }
 
 [[nodiscard]] auto held_pila_expires_after_one_second() -> bool {
@@ -2035,6 +2138,53 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
     return check(refusal != nullptr && refusal->error == privilege::Error::unsupported_operation,
                  "unconfigured queue command is a typed unsupported refusal") &&
            check((*server)->has_client(), "queue command refusal preserves the connection");
+}
+
+[[nodiscard]] auto unregistered_pifm_is_denied_on_the_real_broker_socket() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    const privilege::Bytes packet = canonical_inbox_approval_packet();
+    const Descriptor client = connect_client(endpoint.path);
+    if (!directory.valid() || !server.has_value() || packet.empty() || client.get() < 0 ||
+        !(*server)->accept_client().has_value() || !write_packet(client.get(), packet)) {
+        return check(false, "unregistered PIFM fixture creates");
+    }
+    const auto served = (*server)->serve_request();
+    const auto reply = read_response_for(client.get(), std::chrono::milliseconds{20});
+    return check(!served.has_value() && served.error() == privilege::Error::denied,
+                 "unregistered PIFM refuses before mailbox creation") &&
+           check(reply.empty(), "unregistered PIFM sends no synthetic acknowledgement") &&
+           check((*server)->has_client(), "unregistered PIFM preserves the broker transport");
+}
+
+[[nodiscard]] auto parent_cancellation_closes_retained_relay_transport() -> bool {
+    const TemporaryDirectory directory;
+    const auto server = privilege::BrokerStatusServer::create(endpoint_for(directory));
+    if (!server) {
+        return false;
+    }
+    const Descriptor relay = connect_client(endpoint_for(directory).path);
+    if (relay.get() < 0 || !(*server)->accept_client()) {
+        return false;
+    }
+    std::array<int, 2U> foreign{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, foreign.data()) != 0) {
+        return false;
+    }
+    const Descriptor foreign_sender{foreign[0]};
+    const Descriptor foreign_receiver{foreign[1]};
+    if (!privilege::BrokerStatusServerTestAccess::cancel_retained_inbox(**server)) {
+        return false;
+    }
+    pollfd ended{.fd = relay.get(), .events = POLLIN, .revents = 0};
+    std::byte byte{};
+    return check(
+               ::poll(&ended, 1U, 20) == 1 && ::recv(relay.get(), &byte, 1U, MSG_DONTWAIT) == 0,
+               "parent cancellation closes the retained relay so seat readiness cannot survive") &&
+           check(::send(foreign_sender.get(), &byte, 1U, MSG_NOSIGNAL) == 1 &&
+                     ::recv(foreign_receiver.get(), &byte, 1U, MSG_DONTWAIT) == 1,
+                 "cancellation preserves an unrelated socket");
 }
 
 [[nodiscard]] auto queued_command_read_is_typed_refusal_without_route_runtime() -> bool {
@@ -3390,6 +3540,8 @@ auto main() -> int {
         target_authentication_turn_is_typed_refusal_without_a_prepared_job() &&
         scoped_relay_is_typed_refusal_without_route_runtime() &&
         queue_command_is_typed_refusal_without_route_runtime() &&
+        unregistered_pifm_is_denied_on_the_real_broker_socket() &&
+        parent_cancellation_closes_retained_relay_transport() &&
         queued_command_read_is_typed_refusal_without_route_runtime() &&
         queued_command_cancel_is_typed_refusal_without_route_runtime() &&
         queued_command_query_is_typed_refusal_without_route_runtime() &&

@@ -10,6 +10,7 @@
 #include "broker_wire.hpp"
 #include "closed_status_wire.hpp"
 #include "current_policy_witness.hpp"
+#include "inbox_freshness_wire.hpp"
 #include "interactive_command_wire.hpp"
 #include "interactive_launch_wire.hpp"
 #include "launcher.hpp"
@@ -26,6 +27,7 @@
 #include "requester_submissions.hpp"
 #include "scope.hpp"
 #include "seat_boot_proof.hpp"
+#include "seat_inbox_controller.hpp"
 #include "seat_observation.hpp"
 #include "seat_observation_verifier.hpp"
 #include "seat_runtime_sources.hpp"
@@ -85,6 +87,7 @@ constexpr std::string_view root_broker_socket_path{
 };
 constexpr std::string_view root_policy_path{"/etc/omarchy-privilege/root-policy-v1.json"};
 constexpr std::size_t maximum_fair_clients{16U};
+constexpr std::size_t maximum_completed_inbox_sessions{16U};
 
 #ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
 [[nodiscard]] auto closed_runtime_test_evidence() -> std::optional<ClosedRuntimeTestEvidence> & {
@@ -95,8 +98,30 @@ constexpr std::size_t maximum_fair_clients{16U};
 constexpr auto maximum_unregistered_client_idle{std::chrono::seconds{1}};
 using FairPollSet = std::array<pollfd, maximum_fair_clients + 1U>;
 
+struct SocketIdentity final {
+    dev_t device{};
+    ino_t inode{};
+};
+
 [[nodiscard]] auto held_pila_requires_acknowledgement(const ByteView input) -> bool {
-    return !is_interactive_launch_acknowledgement(input);
+    return !is_interactive_launch_acknowledgement(input) && !is_inbox_registration_request(input) &&
+           !is_inbox_registration_verification(input);
+}
+
+[[nodiscard]] auto has_inbox_magic(const ByteView input, const char letter) noexcept -> bool {
+    constexpr std::array<std::byte, 3U> prefix{
+        std::byte{'P'},
+        std::byte{'I'},
+        std::byte{'F'},
+    };
+    return input.size() >= 5U && std::ranges::equal(input.first(prefix.size()), prefix) &&
+           input[3U] == static_cast<std::byte>(letter) && input[4U] == std::byte{1};
+}
+
+[[nodiscard]] auto same_process_identity(const ProcessIdentity &left,
+                                         const ProcessIdentity &right) noexcept -> bool {
+    return left.uid == right.uid && left.pid == right.pid &&
+           left.start_identity == right.start_identity;
 }
 
 [[nodiscard]] auto held_pila_expired(const std::chrono::steady_clock::time_point prepared,
@@ -476,6 +501,15 @@ struct ReleasedInteractiveControllerCandidate final {
     return ::poll(&pending, 1U, 0) == 0;
 }
 
+[[nodiscard]] auto socket_identity(const int socket) -> Result<SocketIdentity> {
+    struct stat status{};
+    if (socket < 0 || ::fstat(socket, &status) != 0 || !S_ISSOCK(status.st_mode) ||
+        status.st_ino == 0) {
+        return std::unexpected{Error::denied};
+    }
+    return SocketIdentity{.device = status.st_dev, .inode = status.st_ino};
+}
+
 [[nodiscard]] auto parked_socket_is_live(const int socket) noexcept -> bool {
     int type{};
     socklen_t type_size{sizeof(type)};
@@ -651,6 +685,7 @@ struct BrokerStatusServer::Impl final {
 
     auto erase_fair_client(const std::size_t index) -> void {
         if (index < fair_clients.size()) {
+            clear_inbox_registration_for_socket(fair_clients[index].socket.get());
             std::optional<InteractiveController> &controller =
                 fair_clients[index].interactive_controller;
             if (controller.has_value() && controller->role_witness != nullptr) {
@@ -802,7 +837,8 @@ struct BrokerStatusServer::Impl final {
             if (!closed.has_value()) {
                 return std::unexpected{closed.error()};
             }
-        } else if (!fair_clients[index].interactive_controller.has_value()) {
+        } else if (!fair_clients[index].interactive_controller.has_value() &&
+                   !inbox_registration_uses_socket(fair_clients[index].socket.get())) {
             // Fair-mode callers use one connection per noninteractive request. Keeping such a
             // slot would let a silent client consume bounded fair-client capacity indefinitely.
             erase_fair_client(index);
@@ -897,6 +933,41 @@ struct BrokerStatusServer::Impl final {
         std::shared_ptr<DirectQueuedRoleWitness> role_witness;
         bool released{};
         std::chrono::steady_clock::time_point prepared;
+    };
+
+    struct PendingInboxRegistration final {
+        struct Relay final {
+            Nonce nonce;
+            ProcessIdentity peer;
+            CgroupIdentity peer_cgroup{};
+            ReceivedFd peer_pidfd;
+            SocketIdentity socket;
+            bool claim_verified{};
+        };
+
+        struct Notification final {
+            ProcessIdentity peer;
+            CgroupIdentity peer_cgroup{};
+            ReceivedFd peer_pidfd;
+            SocketIdentity socket;
+            InboxBinding binding;
+            std::optional<TargetExchangeOperation> outstanding_target_operation;
+            bool boot_requested{};
+            bool admission_requested{};
+            bool cancellation_requested{};
+            bool approval_reply_delivered{};
+            bool approval_result_submitted{};
+            std::array<Nonce, maximum_completed_inbox_sessions> completed_session_nonces{};
+            std::size_t completed_session_count{};
+        };
+
+        InboxRegistrationChallenge challenge;
+        ProcessIdentity frontend;
+        CgroupIdentity frontend_cgroup{};
+        ProcessIdentity launcher;
+        std::optional<Relay> relay;
+        std::optional<Notification> notification;
+        bool frontend_verified{};
     };
 
     struct ClientSlot final {
@@ -1355,6 +1426,7 @@ struct BrokerStatusServer::Impl final {
     [[nodiscard]] auto quiesce_for_maintenance() -> Result<BrokerMaintenanceStatus> {
         admission_closed = true;
         scopes_closed = false;
+        revoke_inbox_registration();
         const auto direct_quiesced = quiesce_direct_preparations();
         if (!direct_quiesced.has_value()) {
             return std::unexpected{direct_quiesced.error()};
@@ -1379,6 +1451,7 @@ struct BrokerStatusServer::Impl final {
         -> Result<BrokerMaintenanceStatus> {
         admission_closed = true;
         scopes_closed = false;
+        revoke_inbox_registration();
         const auto direct_quiesced = quiesce_direct_preparations();
         if (!direct_quiesced.has_value()) {
             return std::unexpected{direct_quiesced.error()};
@@ -1595,6 +1668,7 @@ struct BrokerStatusServer::Impl final {
     }
 
     [[nodiscard]] auto cancel_interactive_controller() -> Result<void> {
+        revoke_inbox_registration();
         if (!interactive_controller.has_value()) {
             return {};
         }
@@ -1712,6 +1786,781 @@ struct BrokerStatusServer::Impl final {
                    : Result<void>{std::unexpected{Error::unavailable}};
     }
 
+    [[nodiscard]] auto send_inbox_registration_reply(const InboxRegistrationReply &reply) const
+        -> Result<void> {
+        auto response = encode_inbox_registration_reply(reply);
+        if (!response.has_value()) {
+            return std::unexpected{response.error()};
+        }
+        return send_scoped_relay_response(client.get(), *response, {})
+                   ? Result<void>{}
+                   : Result<void>{std::unexpected{Error::unavailable}};
+    }
+
+    [[nodiscard]] auto
+    send_inbox_verification_reply(const InboxRegistrationVerificationReply &reply) const
+        -> Result<void> {
+        auto response = encode_inbox_registration_verification_reply(reply);
+        if (!response.has_value()) {
+            return std::unexpected{response.error()};
+        }
+        return send_scoped_relay_response(client.get(), *response, {})
+                   ? Result<void>{}
+                   : Result<void>{std::unexpected{Error::unavailable}};
+    }
+
+    [[nodiscard]] auto serve_inbox_registration(KernelPeer &peer, const ByteView input)
+        -> Result<void> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_inbox_registration_request(input, metadata);
+        if (!request.has_value() || !interactive_peer_matches(peer) || broker == nullptr ||
+            policy == nullptr || !interactive_controller.has_value() ||
+            interactive_controller->released ||
+            request->route_id.value != interactive_controller->route_id.value ||
+            request->scope_id.value != interactive_controller->scope_id.value) {
+            const Error error = request.has_value() ? Error::denied : request.error();
+            return send_inbox_registration_reply(
+                InboxRegistrationReply{InteractiveCommandWireRefusal{.error = error}});
+        }
+        const RouteEnrollment *const enrollment = policy->find_route(request->route_id);
+        const auto current_scope = broker->interactive_scope_is_current_internal(
+            interactive_controller->route_id, interactive_controller->scope_id,
+            interactive_controller->pending.scope().launcher);
+        const auto nonce = interactive_nonce();
+        if (enrollment == nullptr || !current_scope.has_value() || !nonce.has_value()) {
+            const Error error = enrollment == nullptr        ? Error::denied
+                                : !current_scope.has_value() ? current_scope.error()
+                                                             : nonce.error();
+            return send_inbox_registration_reply(
+                InboxRegistrationReply{InteractiveCommandWireRefusal{.error = error}});
+        }
+        if (inbox_registration.has_value()) {
+            return send_inbox_registration_reply(
+                InboxRegistrationReply{InteractiveCommandWireRefusal{.error = Error::denied}});
+        }
+        InboxRegistrationChallenge challenge{
+            .route_id = request->route_id,
+            .scope_id = request->scope_id,
+            .inbox_nonce = *nonce,
+            .selected_key = enrollment->route.selected_key,
+            .common_generation = enrollment->route.policy_generation,
+        };
+        inbox_registration.emplace(PendingInboxRegistration{
+            .challenge = challenge,
+            .frontend = peer.process(),
+            .frontend_cgroup = peer.cgroup_identity(),
+            .launcher = interactive_controller->pending.scope().launcher,
+            .relay = std::nullopt,
+            .notification = std::nullopt,
+            .frontend_verified = false,
+        });
+        const auto delivered = send_inbox_registration_reply(InboxRegistrationReply{challenge});
+        if (!delivered.has_value()) {
+            revoke_inbox_registration();
+        }
+        return delivered;
+    }
+
+    [[nodiscard]] auto serve_inbox_verification(KernelPeer &peer, const ByteView input)
+        -> Result<void> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_inbox_registration_verification(input, metadata);
+        PendingInboxRegistration *const pending =
+            inbox_registration.transform([](PendingInboxRegistration &value) { return &value; })
+                .value_or(nullptr);
+        const bool matches = request.has_value() && pending != nullptr &&
+                             interactive_controller.has_value() && interactive_peer_matches(peer) &&
+                             !interactive_controller->released &&
+                             same_process_identity(pending->frontend, peer.process()) &&
+                             pending->frontend_cgroup == peer.cgroup_identity() &&
+                             request->route_id.value == pending->challenge.route_id.value &&
+                             request->scope_id.value == pending->challenge.scope_id.value &&
+                             request->inbox_nonce.value == pending->challenge.inbox_nonce.value;
+        if (!matches) {
+            const Error error = request.has_value() ? Error::denied : request.error();
+            return send_inbox_verification_reply(
+                InboxRegistrationVerificationReply{InteractiveCommandWireRefusal{.error = error}});
+        }
+        const bool registered = pending->relay.has_value() && pending->relay->claim_verified;
+        if (!registered) {
+            return send_inbox_verification_reply(InboxRegistrationVerificationReply{
+                InteractiveCommandWireRefusal{.error = Error::unavailable}});
+        }
+        pending->frontend_verified = true;
+        return send_inbox_verification_reply(InboxRegistrationVerificationReply{*request});
+    }
+
+    [[nodiscard]] auto held_inbox_frontend_is_current(const PendingInboxRegistration &pending) const
+        -> bool {
+        if (broker == nullptr ||
+            !broker
+                 ->interactive_scope_is_current_internal(
+                     pending.challenge.route_id, pending.challenge.scope_id, pending.launcher)
+                 .has_value()) {
+            return false;
+        }
+        const auto matches = [&pending](const InteractiveController &controller) -> bool {
+            return !controller.released &&
+                   controller.route_id.value == pending.challenge.route_id.value &&
+                   controller.scope_id.value == pending.challenge.scope_id.value &&
+                   same_process_identity(controller.peer, pending.frontend) &&
+                   controller.peer_cgroup == pending.frontend_cgroup &&
+                   same_process_identity(controller.pending.scope().launcher, pending.launcher) &&
+                   pidfd_is_live(controller.peer_pidfd.get());
+        };
+        if (interactive_controller.has_value() && matches(*interactive_controller)) {
+            return true;
+        }
+        return std::ranges::any_of(fair_clients, [&matches](const ClientSlot &slot) {
+            return slot.interactive_controller.has_value() && matches(*slot.interactive_controller);
+        });
+    }
+
+    [[nodiscard]] auto inbox_relay_uses_socket(const int descriptor) const -> bool {
+        const PendingInboxRegistration *const pending =
+            inbox_registration
+                .transform([](const PendingInboxRegistration &value) { return &value; })
+                .value_or(nullptr);
+        const PendingInboxRegistration::Relay *const relay =
+            pending == nullptr ? nullptr
+                               : pending->relay
+                                     .transform([](const PendingInboxRegistration::Relay &value) {
+                                         return &value;
+                                     })
+                                     .value_or(nullptr);
+        const auto identity = socket_identity(descriptor);
+        return relay != nullptr && identity.has_value() &&
+               relay->socket.device == identity->device && relay->socket.inode == identity->inode;
+    }
+
+    [[nodiscard]] auto inbox_notification_uses_socket(const int descriptor) const -> bool {
+        const PendingInboxRegistration *const pending =
+            inbox_registration
+                .transform([](const PendingInboxRegistration &value) { return &value; })
+                .value_or(nullptr);
+        const PendingInboxRegistration::Notification *const notification =
+            pending == nullptr
+                ? nullptr
+                : pending->notification
+                      .transform([](const PendingInboxRegistration::Notification &value) {
+                          return &value;
+                      })
+                      .value_or(nullptr);
+        const auto identity = socket_identity(descriptor);
+        return notification != nullptr && identity.has_value() &&
+               notification->socket.device == identity->device &&
+               notification->socket.inode == identity->inode;
+    }
+
+    [[nodiscard]] auto inbox_registration_uses_socket(const int descriptor) const -> bool {
+        return inbox_relay_uses_socket(descriptor) || inbox_notification_uses_socket(descriptor);
+    }
+
+    [[nodiscard]] auto retained_socket(const SocketIdentity &identity) const -> std::optional<int> {
+        const auto matches = [&identity](const int descriptor) -> bool {
+            const auto candidate = socket_identity(descriptor);
+            return candidate.has_value() && candidate->device == identity.device &&
+                   candidate->inode == identity.inode;
+        };
+        if (client.valid() && matches(client.get())) {
+            return client.get();
+        }
+        for (const ClientSlot &slot : fair_clients) {
+            if (slot.socket.valid() && matches(slot.socket.get())) {
+                return slot.socket.get();
+            }
+        }
+        return std::nullopt;
+    }
+
+    auto shutdown_retained_inbox_socket(const SocketIdentity &identity) const -> void {
+        const auto descriptor = retained_socket(identity);
+        if (descriptor.has_value()) {
+            // The held server descriptor must stop carrying authority before registration is
+            // erased. A socket that is already lost needs no replacement connection or
+            // notification.
+            static_cast<void>(::shutdown(*descriptor, SHUT_RDWR));
+        }
+    }
+
+    auto revoke_inbox_registration() -> void {
+        const PendingInboxRegistration *const pending =
+            inbox_registration
+                .transform([](const PendingInboxRegistration &value) { return &value; })
+                .value_or(nullptr);
+        if (pending == nullptr) {
+            return;
+        }
+        const PendingInboxRegistration::Relay *const relay =
+            pending->relay
+                .transform([](const PendingInboxRegistration::Relay &value) { return &value; })
+                .value_or(nullptr);
+        const PendingInboxRegistration::Notification *const notification =
+            pending->notification
+                .transform(
+                    [](const PendingInboxRegistration::Notification &value) { return &value; })
+                .value_or(nullptr);
+        if (relay != nullptr) {
+            shutdown_retained_inbox_socket(relay->socket);
+        }
+        if (notification != nullptr) {
+            shutdown_retained_inbox_socket(notification->socket);
+        }
+        inbox_registration.reset();
+    }
+
+    auto clear_inbox_registration_for_socket(const int descriptor) -> void {
+        if (inbox_registration_uses_socket(descriptor)) {
+            revoke_inbox_registration();
+        }
+    }
+
+    [[nodiscard]] auto inbox_binding_matches(const InboxBinding &binding,
+                                             const PendingInboxRegistration &pending) const noexcept
+        -> bool {
+        const PendingInboxRegistration::Notification *const notification =
+            pending.notification
+                .transform(
+                    [](const PendingInboxRegistration::Notification &value) { return &value; })
+                .value_or(nullptr);
+        return notification != nullptr &&
+               binding.route_id.value == pending.challenge.route_id.value &&
+               binding.scope_id.value == pending.challenge.scope_id.value &&
+               binding.inbox_nonce.value == pending.challenge.inbox_nonce.value &&
+               binding.route_id.value == notification->binding.route_id.value &&
+               binding.scope_id.value == notification->binding.scope_id.value &&
+               binding.inbox_nonce.value == notification->binding.inbox_nonce.value &&
+               binding.approval_session_nonce.value ==
+                   notification->binding.approval_session_nonce.value &&
+               binding.request_id.value == notification->binding.request_id.value &&
+               binding.target_preflight_nonce.value ==
+                   notification->binding.target_preflight_nonce.value &&
+               binding.challenge_digest.value == notification->binding.challenge_digest.value;
+    }
+
+    [[nodiscard]] static auto
+    inbox_session_nonce_was_completed(const PendingInboxRegistration::Notification &notification,
+                                      const Nonce &nonce) noexcept -> bool {
+        return std::ranges::any_of(
+            std::span{notification.completed_session_nonces}.first(
+                notification.completed_session_count),
+            [&nonce](const Nonce &completed) { return completed.value == nonce.value; });
+    }
+
+    [[nodiscard]] auto inbox_relay_is_current(const PendingInboxRegistration &pending,
+                                              const KernelPeer &peer) const -> bool {
+        const PendingInboxRegistration::Relay *const relay =
+            pending.relay
+                .transform([](const PendingInboxRegistration::Relay &value) { return &value; })
+                .value_or(nullptr);
+        const auto identity = socket_identity(client.get());
+        return relay != nullptr && relay->claim_verified && identity.has_value() &&
+               relay->socket.device == identity->device && relay->socket.inode == identity->inode &&
+               same_process_identity(relay->peer, peer.process()) &&
+               relay->peer_cgroup == peer.cgroup_identity() &&
+               pidfd_is_live(relay->peer_pidfd.get());
+    }
+
+    [[nodiscard]] auto inbox_notification_is_current(const PendingInboxRegistration &pending,
+                                                     const KernelPeer &peer) const -> bool {
+        const PendingInboxRegistration::Notification *const notification =
+            pending.notification
+                .transform(
+                    [](const PendingInboxRegistration::Notification &value) { return &value; })
+                .value_or(nullptr);
+        const auto identity = socket_identity(client.get());
+        return notification != nullptr && identity.has_value() &&
+               notification->socket.device == identity->device &&
+               notification->socket.inode == identity->inode &&
+               same_process_identity(notification->peer, peer.process()) &&
+               notification->peer_cgroup == peer.cgroup_identity() &&
+               pidfd_is_live(notification->peer_pidfd.get());
+    }
+
+    [[nodiscard]] auto forward_inbox_frame(const SocketIdentity &destination, Bytes frame)
+        -> Result<void> {
+        const auto destination_socket = retained_socket(destination);
+        if (!destination_socket.has_value() ||
+            !send_scoped_relay_response(*destination_socket, frame, {})) {
+            revoke_inbox_registration();
+            return std::unexpected{Error::unavailable};
+        }
+        return {};
+    }
+
+    [[nodiscard]] auto
+    direct_prepared_inbox_challenge_is_current(const SignedChallengeV2 &challenge) const -> bool {
+        const auto found = controllers.find(challenge.challenge.request_id.value);
+        if (found == controllers.end() || found->second.kind != ControllerKind::direct_queued ||
+            found->second.controller == nullptr || !found->second.challenge.has_value()) {
+            return false;
+        }
+        const TargetController &controller = *found->second.controller;
+        const OwnedJob &job = controller.job();
+        const SignedChallengeV2 *const retained_challenge =
+            found->second.challenge.transform([](const SignedChallengeV2 &value) { return &value; })
+                .value_or(nullptr);
+        return controller.state() == TargetControllerState::precommit &&
+               job.state == ExecutionState::not_started &&
+               job.request_id.value == challenge.challenge.request_id.value &&
+               job.route_id.value == challenge.challenge.route_id.value &&
+               retained_challenge != nullptr &&
+               same_signed_challenge(*retained_challenge, challenge);
+    }
+
+    [[nodiscard]] auto serve_inbox_envelope(KernelPeer &peer, const ByteView input)
+        -> Result<void> {
+        const auto decoded = decode_inbox_approval_envelope(
+            input, {.received_file_descriptors = peer.transferred_descriptor_count()});
+        const auto inbox_challenge =
+            decoded.has_value()
+                ? decode_target_prepare_success_tuple(decoded->canonical_signed_target_challenge)
+                : Result<SignedChallengeV2>{std::unexpected{decoded.error()}};
+        PendingInboxRegistration *const pending =
+            inbox_registration.transform([](PendingInboxRegistration &value) { return &value; })
+                .value_or(nullptr);
+        PendingInboxRegistration::Notification *const notification =
+            pending == nullptr ? nullptr
+                               : pending->notification
+                                     .transform([](PendingInboxRegistration::Notification &value) {
+                                         return &value;
+                                     })
+                                     .value_or(nullptr);
+        PendingInboxRegistration::Relay const *const relay =
+            pending == nullptr
+                ? nullptr
+                : pending->relay
+                      .transform([](PendingInboxRegistration::Relay &value) { return &value; })
+                      .value_or(nullptr);
+        const auto connection = socket_identity(client.get());
+        const auto released =
+            pending != nullptr
+                ? released_interactive_controller_for(peer, pending->challenge.route_id)
+                : Result<ReleasedInteractiveController>{std::unexpected{Error::denied}};
+        const bool rebinds_notification =
+            notification != nullptr && notification->approval_result_submitted &&
+            inbox_notification_is_current(*pending, peer) && decoded.has_value() &&
+            !inbox_session_nonce_was_completed(*notification,
+                                               decoded->binding.approval_session_nonce);
+        const int duplicated_pidfd = notification == nullptr && peer.pidfd() >= 0
+                                         ? ::fcntl(peer.pidfd(), F_DUPFD_CLOEXEC, 3)
+                                         : -1;
+        const bool permitted =
+            decoded.has_value() && inbox_challenge.has_value() && pending != nullptr &&
+            (notification == nullptr || rebinds_notification) && pending->frontend_verified &&
+            relay != nullptr && relay->claim_verified && connection.has_value() &&
+            same_process_identity(pending->frontend, peer.process()) &&
+            pending->frontend_cgroup == peer.cgroup_identity() && released.has_value() &&
+            released->controller != nullptr &&
+            released->controller->scope_id.value == pending->challenge.scope_id.value &&
+            released->parked_socket >= 0 && has_current_policy_and_authority() &&
+            broker != nullptr &&
+            decoded->binding.route_id.value == pending->challenge.route_id.value &&
+            decoded->binding.scope_id.value == pending->challenge.scope_id.value &&
+            decoded->binding.inbox_nonce.value == pending->challenge.inbox_nonce.value &&
+            direct_prepared_inbox_challenge_is_current(*inbox_challenge) &&
+            (rebinds_notification || duplicated_pidfd >= 0) &&
+            broker
+                ->queued_interactive_turn_confirmed_for_inbox_internal(decoded->binding.request_id,
+                                                                       decoded->binding.route_id)
+                .has_value();
+        if (!permitted) {
+            if (duplicated_pidfd >= 0) {
+                (void)::close(duplicated_pidfd);
+            }
+            revoke_inbox_registration();
+            return std::unexpected{decoded.has_value() ? Error::denied : decoded.error()};
+        }
+        const auto delivery = encode_inbox_approval_delivery(*decoded);
+        const SocketIdentity relay_socket = relay->socket;
+        if (notification == nullptr) {
+            pending->notification.emplace(PendingInboxRegistration::Notification{
+                .peer = peer.process(),
+                .peer_cgroup = peer.cgroup_identity(),
+                .peer_pidfd = ReceivedFd{duplicated_pidfd},
+                .socket = *connection,
+                .binding = decoded->binding,
+                .outstanding_target_operation = std::nullopt,
+                .boot_requested = false,
+                .admission_requested = false,
+                .cancellation_requested = false,
+                .approval_reply_delivered = false,
+                .approval_result_submitted = false,
+                .completed_session_nonces = std::array<Nonce, maximum_completed_inbox_sessions>(),
+                .completed_session_count = 0U,
+            });
+        } else {
+            notification->binding = decoded->binding;
+            notification->outstanding_target_operation.reset();
+            notification->boot_requested = false;
+            notification->admission_requested = false;
+            notification->cancellation_requested = false;
+            notification->approval_reply_delivered = false;
+            notification->approval_result_submitted = false;
+        }
+        if (!delivery.has_value()) {
+            revoke_inbox_registration();
+            return std::unexpected{delivery.error()};
+        }
+        return forward_inbox_frame(relay_socket, *delivery);
+    }
+
+    [[nodiscard]] auto reject_inbox_frame(const Error error) -> Result<void> {
+        revoke_inbox_registration();
+        return std::unexpected{error};
+    }
+
+    [[nodiscard]] static auto notification_for(PendingInboxRegistration &pending)
+        -> PendingInboxRegistration::Notification * {
+        return pending.notification
+            .transform([](PendingInboxRegistration::Notification &value) { return &value; })
+            .value_or(nullptr);
+    }
+
+    [[nodiscard]] auto
+    serve_inbox_relay_target_request(PendingInboxRegistration &pending, const ByteView input,
+                                     const InboxFreshnessPacketMetadata &metadata) -> Result<void> {
+        const auto request = decode_inbox_target_request(input, metadata);
+        PendingInboxRegistration::Notification *const notification = notification_for(pending);
+        if (!request.has_value()) {
+            return reject_inbox_frame(request.error());
+        }
+        if (notification == nullptr || !inbox_binding_matches(request->binding, pending)) {
+            return reject_inbox_frame(Error::denied);
+        }
+        const bool repeated_boot = request->operation == TargetExchangeOperation::seat_boot_proof &&
+                                   notification->boot_requested;
+        const bool repeated_admission =
+            request->operation == TargetExchangeOperation::admission_probe &&
+            notification->admission_requested;
+        if (notification->outstanding_target_operation.has_value() || repeated_boot ||
+            repeated_admission) {
+            return reject_inbox_frame(Error::denied);
+        }
+        notification->outstanding_target_operation = request->operation;
+        notification->boot_requested =
+            notification->boot_requested ||
+            request->operation == TargetExchangeOperation::seat_boot_proof;
+        notification->admission_requested =
+            notification->admission_requested ||
+            request->operation == TargetExchangeOperation::admission_probe;
+        return forward_inbox_frame(notification->socket, Bytes{input.begin(), input.end()});
+    }
+
+    [[nodiscard]] auto
+    serve_inbox_relay_approval_reply(PendingInboxRegistration &pending, const ByteView input,
+                                     const InboxFreshnessPacketMetadata &metadata) -> Result<void> {
+        const auto reply = decode_inbox_approval_reply(input, metadata);
+        PendingInboxRegistration::Notification *const notification = notification_for(pending);
+        if (!reply.has_value()) {
+            return reject_inbox_frame(reply.error());
+        }
+        if (notification == nullptr || !inbox_binding_matches(reply->binding, pending) ||
+            notification->approval_reply_delivered) {
+            return reject_inbox_frame(Error::denied);
+        }
+        const auto delivery = encode_inbox_approval_reply_delivery(*reply);
+        if (!delivery.has_value()) {
+            return reject_inbox_frame(delivery.error());
+        }
+        notification->approval_reply_delivered = true;
+        return forward_inbox_frame(notification->socket, *delivery);
+    }
+
+    [[nodiscard]] auto serve_inbox_relay_cancellation(PendingInboxRegistration &pending,
+                                                      const ByteView input,
+                                                      const InboxFreshnessPacketMetadata &metadata)
+        -> Result<void> {
+        const auto binding = decode_inbox_cancel_request(input, metadata);
+        PendingInboxRegistration::Notification *const notification = notification_for(pending);
+        if (!binding.has_value()) {
+            return reject_inbox_frame(binding.error());
+        }
+        if (notification == nullptr || !inbox_binding_matches(*binding, pending) ||
+            notification->outstanding_target_operation.has_value() ||
+            notification->cancellation_requested) {
+            return reject_inbox_frame(Error::denied);
+        }
+        notification->outstanding_target_operation = TargetExchangeOperation::cancel;
+        notification->cancellation_requested = true;
+        return forward_inbox_frame(notification->socket, Bytes{input.begin(), input.end()});
+    }
+
+    [[nodiscard]] auto serve_inbox_relay_frame(KernelPeer &peer, const ByteView input)
+        -> Result<void> {
+        PendingInboxRegistration *const pending =
+            inbox_registration.transform([](PendingInboxRegistration &value) { return &value; })
+                .value_or(nullptr);
+        if (pending == nullptr || !inbox_relay_is_current(*pending, peer)) {
+            revoke_inbox_registration();
+            return std::unexpected{Error::denied};
+        }
+        const auto metadata = InboxFreshnessPacketMetadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+        };
+        if (has_inbox_magic(input, 'B') || has_inbox_magic(input, 'O') ||
+            has_inbox_magic(input, 'A')) {
+            return serve_inbox_relay_target_request(*pending, input, metadata);
+        }
+        if (has_inbox_magic(input, 'U')) {
+            return serve_inbox_relay_approval_reply(*pending, input, metadata);
+        }
+        if (has_inbox_magic(input, 'K')) {
+            return serve_inbox_relay_cancellation(*pending, input, metadata);
+        }
+        return reject_inbox_frame(Error::denied);
+    }
+
+    [[nodiscard]] auto serve_inbox_notification_target_response(
+        PendingInboxRegistration &pending, const SocketIdentity &relay_socket, const ByteView input,
+        const InboxFreshnessPacketMetadata &metadata) -> Result<void> {
+        const auto response = decode_inbox_target_response(input, metadata);
+        PendingInboxRegistration::Notification *const notification = notification_for(pending);
+        if (!response.has_value()) {
+            return reject_inbox_frame(response.error());
+        }
+        if (notification == nullptr || !inbox_binding_matches(response->binding, pending) ||
+            !notification->outstanding_target_operation.has_value() ||
+            *notification->outstanding_target_operation != response->operation) {
+            return reject_inbox_frame(Error::denied);
+        }
+        notification->outstanding_target_operation.reset();
+        const auto forwarded = forward_inbox_frame(relay_socket, Bytes{input.begin(), input.end()});
+        const TargetExchangePacketMetadata target_metadata{};
+        const auto decoded_target = decode_target_exchange_wire_response(
+            response->canonical_target_response, target_metadata, response->operation);
+        if (forwarded.has_value() && decoded_target.has_value() &&
+            std::holds_alternative<TargetExchangeWireRefusal>(*decoded_target)) {
+            revoke_inbox_registration();
+        }
+        return forwarded;
+    }
+
+    [[nodiscard]] auto serve_inbox_notification_approval_result(
+        PendingInboxRegistration &pending, const SocketIdentity &relay_socket, const ByteView input,
+        const InboxFreshnessPacketMetadata &metadata) -> Result<void> {
+        const auto response = decode_inbox_approval_result(input, metadata);
+        PendingInboxRegistration::Notification *const notification = notification_for(pending);
+        if (!response.has_value()) {
+            return reject_inbox_frame(response.error());
+        }
+        if (notification == nullptr || !inbox_binding_matches(response->binding, pending) ||
+            !notification->approval_reply_delivered || notification->approval_result_submitted) {
+            return reject_inbox_frame(Error::denied);
+        }
+        if (notification->completed_session_count == maximum_completed_inbox_sessions) {
+            return reject_inbox_frame(Error::unavailable);
+        }
+        const auto forwarded = forward_inbox_frame(relay_socket, Bytes{input.begin(), input.end()});
+        if (!forwarded.has_value()) {
+            return forwarded;
+        }
+        notification->completed_session_nonces[notification->completed_session_count] =
+            notification->binding.approval_session_nonce;
+        ++notification->completed_session_count;
+        notification->approval_result_submitted = true;
+        return {};
+    }
+
+    [[nodiscard]] auto serve_inbox_notification_cancellation(
+        PendingInboxRegistration &pending, const SocketIdentity &relay_socket, const ByteView input,
+        const InboxFreshnessPacketMetadata &metadata) -> Result<void> {
+        const auto binding = decode_inbox_cancel_request(input, metadata);
+        PendingInboxRegistration::Notification *const notification = notification_for(pending);
+        if (!binding.has_value()) {
+            return reject_inbox_frame(binding.error());
+        }
+        if (notification == nullptr || !inbox_binding_matches(*binding, pending) ||
+            notification->outstanding_target_operation.has_value() ||
+            notification->cancellation_requested) {
+            return reject_inbox_frame(Error::denied);
+        }
+        notification->outstanding_target_operation = TargetExchangeOperation::cancel;
+        notification->cancellation_requested = true;
+        return forward_inbox_frame(relay_socket, Bytes{input.begin(), input.end()});
+    }
+
+    [[nodiscard]] auto serve_inbox_notification_frame(KernelPeer &peer, const ByteView input)
+        -> Result<void> {
+        PendingInboxRegistration *const pending =
+            inbox_registration.transform([](PendingInboxRegistration &value) { return &value; })
+                .value_or(nullptr);
+        PendingInboxRegistration::Relay const *const relay =
+            pending == nullptr
+                ? nullptr
+                : pending->relay
+                      .transform([](PendingInboxRegistration::Relay &value) { return &value; })
+                      .value_or(nullptr);
+        if (pending == nullptr || !inbox_notification_is_current(*pending, peer) ||
+            relay == nullptr) {
+            revoke_inbox_registration();
+            return std::unexpected{Error::denied};
+        }
+        const auto metadata = InboxFreshnessPacketMetadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+        };
+        if (has_inbox_magic(input, 'C')) {
+            return serve_inbox_notification_target_response(*pending, relay->socket, input,
+                                                            metadata);
+        }
+        if (has_inbox_magic(input, 'T')) {
+            return serve_inbox_notification_approval_result(*pending, relay->socket, input,
+                                                            metadata);
+        }
+        if (has_inbox_magic(input, 'K')) {
+            return serve_inbox_notification_cancellation(*pending, relay->socket, input, metadata);
+        }
+        return reject_inbox_frame(Error::denied);
+    }
+
+    [[nodiscard]] auto send_inbox_relay_discovery_reply(const InboxRelayDiscoveryReply &reply) const
+        -> Result<void> {
+        auto response = encode_inbox_relay_discovery_reply(reply);
+        if (!response.has_value()) {
+            return std::unexpected{response.error()};
+        }
+        return send_scoped_relay_response(client.get(), *response, {})
+                   ? Result<void>{}
+                   : Result<void>{std::unexpected{Error::unavailable}};
+    }
+
+    [[nodiscard]] auto serve_inbox_relay_query(KernelPeer &peer, const ByteView input)
+        -> Result<void> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_inbox_relay_query(input, metadata);
+        PendingInboxRegistration *const pending =
+            inbox_registration.transform([](PendingInboxRegistration &value) { return &value; })
+                .value_or(nullptr);
+        const RouteEnrollment *const enrollment = request.has_value() && policy != nullptr
+                                                      ? policy->find_route(request->route_id)
+                                                      : nullptr;
+        const auto nonce = interactive_nonce();
+        const auto connection_identity = socket_identity(client.get());
+        const int relay_pidfd = peer.pidfd() >= 0 ? ::fcntl(peer.pidfd(), F_DUPFD_CLOEXEC, 3) : -1;
+        const bool permitted =
+            request.has_value() && pending != nullptr && enrollment != nullptr &&
+            !pending->relay.has_value() && nonce.has_value() && connection_identity.has_value() &&
+            relay_pidfd >= 0 && has_current_policy_and_authority() &&
+            held_inbox_frontend_is_current(*pending) &&
+            request->route_id.value == pending->challenge.route_id.value &&
+            enrollment->route.selected_key.value == pending->challenge.selected_key.value &&
+            enrollment->route.policy_generation == pending->challenge.common_generation;
+        if (!permitted) {
+            if (relay_pidfd >= 0) {
+                (void)::close(relay_pidfd);
+            }
+            const Error error = !request.has_value() ? request.error()
+                                : !nonce.has_value() ? nonce.error()
+                                                     : Error::denied;
+            return send_inbox_relay_discovery_reply(
+                InboxRelayDiscoveryReply{InteractiveCommandWireRefusal{.error = error}});
+        }
+        pending->relay.emplace(PendingInboxRegistration::Relay{
+            .nonce = *nonce,
+            .peer = peer.process(),
+            .peer_cgroup = peer.cgroup_identity(),
+            .peer_pidfd = ReceivedFd{relay_pidfd},
+            .socket = *connection_identity,
+        });
+        const InboxRelayDiscovery discovery{
+            .route_id = pending->challenge.route_id,
+            .scope_id = pending->challenge.scope_id,
+            .inbox_nonce = pending->challenge.inbox_nonce,
+            .relay_nonce = *nonce,
+            .selected_key = pending->challenge.selected_key,
+            .common_generation = pending->challenge.common_generation,
+            .requester_broker = enrollment->requester_broker,
+            .seat_broker = enrollment->seat_broker,
+        };
+        const auto delivered =
+            send_inbox_relay_discovery_reply(InboxRelayDiscoveryReply{discovery});
+        if (!delivered.has_value()) {
+            revoke_inbox_registration();
+        }
+        return delivered;
+    }
+
+    [[nodiscard]] auto serve_inbox_claim_submission(KernelPeer &peer, const ByteView input)
+        -> Result<void> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto submission = decode_inbox_claim_submission(input, metadata);
+        PendingInboxRegistration *const pending =
+            inbox_registration.transform([](PendingInboxRegistration &value) { return &value; })
+                .value_or(nullptr);
+        PendingInboxRegistration::Relay *const relay =
+            pending == nullptr
+                ? nullptr
+                : pending->relay
+                      .transform([](PendingInboxRegistration::Relay &value) { return &value; })
+                      .value_or(nullptr);
+        const auto connection_identity = socket_identity(client.get());
+        const auto claim =
+            submission.has_value()
+                ? decode_seat_inbox_controller_claim(submission->claim_record)
+                : Result<SeatInboxControllerClaim>{std::unexpected{submission.error()}};
+        const RouteEnrollment *const enrollment =
+            claim.has_value() && policy != nullptr ? policy->find_route(claim->route_id) : nullptr;
+        const bool matches =
+            pending != nullptr && relay != nullptr && !relay->claim_verified &&
+            connection_identity.has_value() &&
+            relay->socket.device == connection_identity->device &&
+            relay->socket.inode == connection_identity->inode &&
+            same_process_identity(relay->peer, peer.process()) &&
+            relay->peer_cgroup == peer.cgroup_identity() &&
+            pidfd_is_live(relay->peer_pidfd.get()) && claim.has_value() && enrollment != nullptr &&
+            has_current_policy_and_authority() && held_inbox_frontend_is_current(*pending) &&
+            claim->route_id.value == pending->challenge.route_id.value &&
+            claim->scope_id.value == pending->challenge.scope_id.value &&
+            claim->inbox_nonce.value == pending->challenge.inbox_nonce.value &&
+            claim->relay_nonce.value == relay->nonce.value &&
+            claim->selected_key.value == pending->challenge.selected_key.value &&
+            claim->common_generation == pending->challenge.common_generation &&
+            claim->requester_broker.pinned_key == enrollment->requester_broker.pinned_key &&
+            claim->seat_broker.pinned_key == enrollment->seat_broker.pinned_key &&
+            target_result_crypto != nullptr;
+        if (!matches || !target_result_crypto
+                             ->verify_seat_inbox_controller_claim(submission->claim_record,
+                                                                  submission->signature,
+                                                                  enrollment->seat_broker)
+                             .has_value()) {
+            revoke_inbox_registration();
+            return std::unexpected{Error::denied};
+        }
+        relay->claim_verified = true;
+        return {};
+    }
+
+    [[nodiscard]] auto
+    inbox_registration_is_verified_for(const InteractiveController &controller) const -> bool {
+        const PendingInboxRegistration *const pending =
+            inbox_registration
+                .transform([](const PendingInboxRegistration &value) { return &value; })
+                .value_or(nullptr);
+        return pending != nullptr && pending->frontend_verified && pending->relay.has_value() &&
+               pending->relay->claim_verified &&
+               pending->challenge.route_id.value == controller.route_id.value &&
+               pending->challenge.scope_id.value == controller.scope_id.value &&
+               same_process_identity(pending->frontend, controller.peer) &&
+               pending->frontend_cgroup == controller.peer_cgroup &&
+               held_inbox_frontend_is_current(*pending);
+    }
+
     [[nodiscard]] auto serve_interactive_launch(KernelPeer &peer, const ByteView input)
         -> Result<void> {
         const BrokerPacketMetadata metadata{
@@ -1811,6 +2660,9 @@ struct BrokerStatusServer::Impl final {
                 controller.pending.scope().launcher.start_identity) {
             return refuse_held_interactive_controller(Error::denied);
         }
+        if (!inbox_registration_is_verified_for(controller)) {
+            return refuse_held_interactive_controller(Error::denied);
+        }
         const auto current_scope = broker->interactive_scope_is_current_internal(
             controller.route_id, controller.scope_id, controller.pending.scope().launcher);
         if (!current_scope.has_value()) {
@@ -1900,10 +2752,37 @@ struct BrokerStatusServer::Impl final {
     [[nodiscard]] auto serve_interactive_packet(KernelPeer &peer, const ByteView input)
         -> std::optional<Result<void>> {
         if (interactive_controller.has_value() && !interactive_controller->released) {
+            if (is_inbox_registration_request(input)) {
+                return serve_inbox_registration(peer, input);
+            }
+            if (is_inbox_registration_verification(input)) {
+                return serve_inbox_verification(peer, input);
+            }
             if (held_pila_requires_acknowledgement(input)) {
                 return refuse_held_interactive_controller(Error::denied);
             }
             return serve_interactive_acknowledgement(peer, input);
+        }
+        if (has_inbox_magic(input, 'M')) {
+            return serve_inbox_envelope(peer, input);
+        }
+        if (has_inbox_magic(input, 'B') || has_inbox_magic(input, 'O') ||
+            has_inbox_magic(input, 'A') || has_inbox_magic(input, 'U')) {
+            return serve_inbox_relay_frame(peer, input);
+        }
+        if (has_inbox_magic(input, 'C') || has_inbox_magic(input, 'T')) {
+            return serve_inbox_notification_frame(peer, input);
+        }
+        if (has_inbox_magic(input, 'K')) {
+            return inbox_relay_uses_socket(client.get())
+                       ? serve_inbox_relay_frame(peer, input)
+                       : serve_inbox_notification_frame(peer, input);
+        }
+        if (is_inbox_relay_query(input)) {
+            return serve_inbox_relay_query(peer, input);
+        }
+        if (is_inbox_claim_submission(input)) {
+            return serve_inbox_claim_submission(peer, input);
         }
         if (is_interactive_launch_request(input)) {
             return serve_interactive_launch(peer, input);
@@ -2587,7 +3466,15 @@ struct BrokerStatusServer::Impl final {
         }
         // The adapter delegates to Launcher, which verifies the exact captured remote peer,
         // prepared scope, cgroup, route, deadline, and held descriptor before taking ownership.
-        return found->second.operations->attach_authentication_turn(job, peer);
+        const auto attached = found->second.operations->attach_authentication_turn(job, peer);
+        if (!attached.has_value()) {
+            return std::unexpected{attached.error()};
+        }
+        if (found->second.kind != ControllerKind::direct_queued) {
+            return {};
+        }
+        return broker->mark_queued_interactive_turn_attached_internal(peer, request.request_id,
+                                                                      request.route_id);
     }
 
     [[nodiscard]] auto serve_target_authentication_turn(KernelPeer &peer, const ByteView input)
@@ -2668,6 +3555,12 @@ struct BrokerStatusServer::Impl final {
         }
         if (is_query_queued_interactive_command_request(input)) {
             return serve_query_queued_interactive_command(peer, input);
+        }
+        if (is_query_queued_interactive_readiness_request(input)) {
+            return serve_query_queued_interactive_readiness(peer, input);
+        }
+        if (is_confirm_queued_interactive_turn_request(input)) {
+            return serve_confirm_queued_interactive_turn(peer, input);
         }
         if (is_queued_origin_proof_request(input)) {
             return serve_queued_origin_proof(peer, input);
@@ -2820,6 +3713,53 @@ struct BrokerStatusServer::Impl final {
                                       InteractiveCommandWireRefusal{.error = queried.error()}});
     }
 
+    [[nodiscard]] auto serve_query_queued_interactive_readiness(KernelPeer &peer,
+                                                                const ByteView input) const
+        -> Result<Bytes> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_query_queued_interactive_readiness_request(input, metadata);
+        const auto readiness =
+            request.has_value() && broker != nullptr
+                ? broker->query_queued_interactive_readiness_internal(
+                      peer, request->request_id, request->ticket, request->route_id)
+                : Result<QueuedInteractiveCommandReadiness>{std::unexpected{
+                      request.has_value() ? Error::unsupported_operation : request.error()}};
+        return encode_query_queued_interactive_readiness_reply(
+            readiness.has_value() ? QueryQueuedInteractiveReadinessReply{*readiness}
+                                  : QueryQueuedInteractiveReadinessReply{
+                                        InteractiveCommandWireRefusal{.error = readiness.error()}});
+    }
+
+    [[nodiscard]] auto serve_confirm_queued_interactive_turn(KernelPeer &peer,
+                                                             const ByteView input) const
+        -> Result<Bytes> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_confirm_queued_interactive_turn_request(input, metadata);
+        const auto confirmed =
+            request.has_value() && broker != nullptr
+                ? broker->confirm_queued_interactive_turn_internal(
+                      peer, request->request_id, request->ticket, request->route_id)
+                : Result<void>{std::unexpected{request.has_value() ? Error::unsupported_operation
+                                                                   : request.error()}};
+        using Reply =
+            std::variant<CancelQueuedInteractiveCommandReply, InteractiveCommandWireRefusal>;
+        return encode_confirm_queued_interactive_turn_reply(
+            confirmed.has_value()
+                ? Reply{CancelQueuedInteractiveCommandReply{
+                      .request_id = request->request_id,
+                      .route_id = request->route_id,
+                  }}
+                : Reply{InteractiveCommandWireRefusal{.error = confirmed.error()}});
+    }
+
     [[nodiscard]] auto serve_queued_origin_proof(KernelPeer &peer, const ByteView input) const
         -> Result<Bytes> {
         const BrokerPacketMetadata metadata{
@@ -2935,7 +3875,7 @@ struct BrokerStatusServer::Impl final {
                requester_status_crypto == nullptr && requester_status_proof == nullptr &&
                outcomes == nullptr && target_result_crypto == nullptr &&
                status_runtime == nullptr && launchers.empty() && controllers.empty() &&
-               !interactive_controller.has_value();
+               !interactive_controller.has_value() && !inbox_registration.has_value();
     }
 
     [[nodiscard]] auto serve_admission_handoff_wire(BrokerStatusServer &server, KernelPeer &peer,
@@ -3050,6 +3990,7 @@ struct BrokerStatusServer::Impl final {
             return std::unexpected{Error::unavailable};
         }
         interactive_controller.reset();
+        revoke_inbox_registration();
         controllers.clear();
         direct_preparations = {};
         requester_status_proof.reset();
@@ -3337,6 +4278,9 @@ struct BrokerStatusServer::Impl final {
     // the broker. This declaration makes them die before each dependency during destruction.
     std::array<std::optional<DirectQueuedPreparation>, 16U> direct_preparations{};
     std::optional<InteractiveController> interactive_controller;
+    // This state is scoped to the held frontend. It contains no relay authority until a claim is
+    // verified and bound to a live PICQ connection below.
+    std::optional<PendingInboxRegistration> inbox_registration;
     std::array<ClientSlot, maximum_fair_clients> fair_clients{};
     std::size_t next_fair_client{};
     bool admission_closed{};
@@ -3602,6 +4546,24 @@ auto BrokerStatusServer::reviewed_invocation_is_eligible_for_test(
 
 auto BrokerStatusServer::held_pila_requires_acknowledgement_for_test(const ByteView input) -> bool {
     return held_pila_requires_acknowledgement(input);
+}
+
+auto BrokerStatusServer::cancel_retained_inbox_for_test() -> Result<void> {
+    const auto identity = socket_identity(impl_->client.get());
+    if (!identity) {
+        return std::unexpected{Error::unavailable};
+    }
+    Impl::PendingInboxRegistration pending{};
+    pending.relay.emplace(Impl::PendingInboxRegistration::Relay{
+        .nonce = Nonce(),
+        .peer = ProcessIdentity(),
+        .peer_cgroup = 0U,
+        .peer_pidfd = ReceivedFd{-1},
+        .socket = *identity,
+        .claim_verified = false,
+    });
+    impl_->inbox_registration.emplace(std::move(pending));
+    return impl_->cancel_interactive_controller();
 }
 
 auto BrokerStatusServer::held_pila_expired_for_test(

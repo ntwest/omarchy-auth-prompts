@@ -33,6 +33,8 @@ from privilege_origin_wire import (
     encode_origin_relay_request,
 )
 from privilege_protocol_v2 import approval_record_v2_for_challenge
+from privilege_queued_requester_wire import QueryQueuedCommandRequest
+from privilege_route_client import BrokerErrorCode
 from privilege_target_client import (
     TargetExchangeClientError,
     TargetExchangeRefused,
@@ -46,12 +48,17 @@ if TYPE_CHECKING:
         QueuedOriginProofSuccess,
     )
     from privilege_protocol import PublicKey
+    from privilege_queued_requester_wire import QueuedCommandReadiness
     from privilege_target_client import TargetExchangeClient
     from privilege_target_exchange import SignedTargetChallenge
 
 
 class DirectQueuedControllerError(ValueError):
     """The registered controller cannot establish one bound preparation result."""
+
+
+class DirectQueuedControllerEmptyQueue(DirectQueuedControllerError):
+    """Only the initial read-dispatch explicitly reported no pending command."""
 
 
 class DirectQueuedControllerUnknownOutcome(DirectQueuedControllerError):
@@ -112,7 +119,9 @@ class DirectQueuedControllerClient:
         *,
         route: DirectQueuedControllerRoute,
     ) -> None:
-        self._initialize(route=route, channel=_LocalPacketExchange(LocalBrokerChannel()))
+        self._initialize(
+            route=route, channel=_LocalPacketExchange(LocalBrokerChannel())
+        )
 
     def _initialize(
         self, *, route: DirectQueuedControllerRoute, channel: PacketExchange
@@ -120,6 +129,8 @@ class DirectQueuedControllerClient:
         self._route = route
         self._channel = channel
         self._consumed = False
+        self._prepared: PreparedDirectQueuedCommand | None = None
+        self._readiness_request: QueryQueuedCommandRequest | None = None
 
     @classmethod
     def for_test(
@@ -146,7 +157,7 @@ class DirectQueuedControllerClient:
         self._validate_challenge(dispatch, notice, challenge)
         binding = self._bind_output(dispatch, challenge)
         self._validate_binding(dispatch, challenge, binding)
-        return PreparedDirectQueuedCommand(
+        prepared = PreparedDirectQueuedCommand(
             request_id=dispatch.request_id,
             route_id=dispatch.route_id,
             ticket_digest=hashlib.sha256(dispatch.ticket).digest(),
@@ -154,6 +165,51 @@ class DirectQueuedControllerClient:
             challenge_digest=binding.challenge_digest,
             challenge=challenge,
         )
+        self._readiness_request = QueryQueuedCommandRequest(
+            request_id=dispatch.request_id,
+            ticket=dispatch.ticket,
+            route_id=dispatch.route_id,
+        )
+        self._prepared = prepared
+        return prepared
+
+    def readiness(
+        self, prepared: PreparedDirectQueuedCommand, /
+    ) -> QueuedCommandReadiness:
+        """Read only PIRT for the delivered direct command after native preparation."""
+        from privilege_queued_requester_wire import (
+            decode_queued_readiness_reply,
+            encode_queued_readiness_request,
+        )
+
+        request = self._readiness_request
+        if (
+            request is None
+            or self._prepared != prepared
+            or prepared.request_id != request.request_id
+            or prepared.route_id != request.route_id
+        ):
+            raise DirectQueuedControllerUnknownOutcome(
+                "direct queued readiness has no matching prepared command"
+            )
+        try:
+            readiness = decode_queued_readiness_reply(
+                self._exchange(
+                    encode_queued_readiness_request(request), label="turn readiness"
+                )
+            )
+        except DirectQueuedRefusal:
+            raise
+        except DirectQueuedProtocolError as error:
+            raise _unknown("turn readiness") from error
+        if (
+            readiness.request_id != prepared.request_id
+            or readiness.route_id != prepared.route_id
+        ):
+            raise DirectQueuedControllerUnknownOutcome(
+                "direct queued readiness changed prepared bindings"
+            )
+        return readiness
 
     def _exchange(self, request: bytes, *, label: str) -> bytes:
         try:
@@ -166,8 +222,12 @@ class DirectQueuedControllerClient:
             ReadQueuedDispatchRequest(route_id=self._route.route_id)
         )
         try:
-            return decode_read_queued_dispatch_reply(self._exchange(request, label="dispatch"))
-        except DirectQueuedRefusal:
+            return decode_read_queued_dispatch_reply(
+                self._exchange(request, label="dispatch")
+            )
+        except DirectQueuedRefusal as error:
+            if error.code is BrokerErrorCode.unavailable:
+                raise DirectQueuedControllerEmptyQueue("no queued command") from error
             raise
         except DirectQueuedProtocolError as error:
             raise _unknown("dispatch") from error
@@ -186,7 +246,9 @@ class DirectQueuedControllerClient:
                 "direct queued dispatch does not match its enrolled bindings"
             )
 
-    def _preflight(self, dispatch: QueuedCommandDispatch) -> OriginRelayPreflightSuccess:
+    def _preflight(
+        self, dispatch: QueuedCommandDispatch
+    ) -> OriginRelayPreflightSuccess:
         request = encode_origin_relay_request(
             OriginRelayPreflightRequest(
                 request_id=dispatch.request_id,
@@ -194,7 +256,9 @@ class DirectQueuedControllerClient:
             )
         )
         try:
-            reply = decode_origin_relay_response(self._exchange(request, label="preflight"))
+            reply = decode_origin_relay_response(
+                self._exchange(request, label="preflight")
+            )
         except OriginRelayRefusal as error:
             if error.operation is not OriginRelayOperation.preflight:
                 raise _unknown("preflight") from error
@@ -229,7 +293,9 @@ class DirectQueuedControllerClient:
             )
         )
         try:
-            return decode_queued_origin_proof_reply(self._exchange(request, label="origin proof"))
+            return decode_queued_origin_proof_reply(
+                self._exchange(request, label="origin proof")
+            )
         except DirectQueuedRefusal:
             raise
         except DirectQueuedProtocolError as error:
@@ -323,7 +389,8 @@ class DirectQueuedControllerClient:
         if (
             binding.request_id != dispatch.request_id
             or binding.route_id != dispatch.route_id
-            or binding.target_preflight_nonce != challenge.challenge.target_preflight_nonce
+            or binding.target_preflight_nonce
+            != challenge.challenge.target_preflight_nonce
             or binding.challenge_digest != expected_digest
         ):
             raise DirectQueuedControllerUnknownOutcome(

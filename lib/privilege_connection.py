@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -29,7 +28,7 @@ from privilege_ssh import (
     render_known_hosts,
     selected_identity_snapshot,
 )
-from privilege_transport import PrivateRoutePlan
+from privilege_transport import PrivateRoutePlan, connection_record_key
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -284,7 +283,7 @@ class ManagedMasterProvider:
             if runtime_root is None
             else runtime_root
         )
-        self._key = _plan_digest(self._plan)
+        self._key = connection_record_key(self._plan)
         self._store = (
             RuntimeConnectionStore(self._runtime_root) if store is None else store
         )
@@ -488,12 +487,16 @@ class ManagedMasterProvider:
         try:
             self._require_live_owner(lease)
         except LookupError as error:
-            raise ConnectionError("retained SSH master process is unavailable") from error
+            raise ConnectionError(
+                "retained SSH master process is unavailable"
+            ) from error
         try:
             control = self._inspector.inspect(lease.paths.control)
         except LookupError as error:
             self._require_live_owner(lease)
-            raise ConnectionError("retained SSH control socket is unavailable") from error
+            raise ConnectionError(
+                "retained SSH control socket is unavailable"
+            ) from error
         if (
             lease.control_device is None
             or lease.control_inode is None
@@ -518,7 +521,9 @@ class ManagedMasterProvider:
         try:
             owner = self._inspector.inspect_process(lease.owner.pid)
         except LookupError as error:
-            raise ConnectionError("retained SSH master process is unavailable") from error
+            raise ConnectionError(
+                "retained SSH master process is unavailable"
+            ) from error
         if owner is None:
             raise _DeadConnection("retained SSH master stopped")
         if owner != lease.owner:
@@ -685,7 +690,9 @@ class ManagedMasterProvider:
         try:
             owner = self._inspector.inspect_process(lease.owner.pid)
         except LookupError as error:
-            raise ConnectionError("retained SSH master process is unavailable") from error
+            raise ConnectionError(
+                "retained SSH master process is unavailable"
+            ) from error
         if owner is None:
             return True
         if owner != lease.owner:
@@ -751,26 +758,6 @@ def _validate_connection_lifetime(lifetime_seconds: int) -> None:
         raise ConnectionError(
             "SSH connection lifetime must be between 1 and 86400 seconds"
         )
-
-
-def _plan_digest(plan: PrivateRoutePlan) -> str:
-    payload = {
-        "route_id": plan.route_id.hex(),
-        "target": plan.target_machine,
-        "fingerprint": plan.selected_key_fingerprint,
-        "host": {
-            "id": plan.host.host_id,
-            "address": plan.host.address,
-            "port": plan.host.port,
-            "public_key": plan.host.public_key,
-            "identity": str(plan.host.identity_file),
-            "identity_public_key": plan.host.identity_public_key,
-            "identity_fingerprint": plan.host.identity_fingerprint,
-        },
-        "broker": plan.target_broker_pin.value.hex(),
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _private_directory(path: Path) -> None:

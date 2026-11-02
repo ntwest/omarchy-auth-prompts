@@ -32,6 +32,7 @@ _REQUIRED_ROOT_ARTIFACTS = {
     "root_scoped_relay": "root/privilege-scoped-relay",
     "root_scoped_relay_launch": "root/privilege-scoped-relay-launch",
     "root_broker_relay": "root/privilege-broker-relay",
+    "root_inbox_approval_helper": "root/privilege-inbox-approval",
     "root_seat_popup_service": "root/privilege-seat-popup-service",
 }
 _ROOT_PAYLOADS = {
@@ -40,16 +41,20 @@ _ROOT_PAYLOADS = {
     "helper_sign": "/usr/libexec/omarchy-privilege/privilege-sign",
     "helper_broker_sign": "/usr/libexec/omarchy-privilege/privilege-broker-sign",
     "native_broker": "/usr/libexec/omarchy-privilege/privilege-broker",
+    "native_seat_inbox_controller": "/usr/libexec/omarchy-privilege/privilege-seat-inbox-controller",
+    "native_seat_inbox_relay": "/usr/libexec/omarchy-privilege/privilege-seat-inbox-relay",
     "native_protocol": "/usr/share/omarchy-privilege/protocol-v2.json",
     "root_scoped_relay": "/usr/libexec/omarchy-privilege/privilege-scoped-relay",
     "root_scoped_relay_launch": "/usr/libexec/omarchy-privilege/privilege-scoped-relay-launch",
     "root_broker_relay": "/usr/libexec/omarchy-privilege/privilege-broker-relay",
+    "root_inbox_approval_helper": "/usr/libexec/omarchy-privilege/privilege-inbox-approval",
     "policy_image_preparer": "/usr/libexec/omarchy-privilege/policy-image-preparer",
     "native_invocation_inspector": "/usr/libexec/omarchy-privilege/privilege-invocation-inspect",
     "native_policy_checker": "/usr/libexec/omarchy-privilege/privilege-policy-check",
     "policy_image_manifest": "/var/lib/omarchy-privilege/policy/profile-manifest.json",
     "policy_image_snapshot": "/var/lib/omarchy-privilege/policy/profile.squashfs",
     "root_policy": "/etc/omarchy-privilege/root-policy-v1.json",
+    "root_seat_inbox_configuration": "/etc/omarchy-privilege/seat-inbox-v1.json",
     "root_lifecycle_executor": "/usr/libexec/omarchy-privilege/install-root.py",
     "root_identity_preparer": "/usr/libexec/omarchy-privilege/prepare-identity.py",
     "root_policy_preparer": "/usr/libexec/omarchy-privilege/prepare-policy.py",
@@ -86,6 +91,8 @@ _EXECUTABLE_ROLES = frozenset(
         "helper_sign",
         "helper_broker_sign",
         "native_broker",
+        "native_seat_inbox_controller",
+        "native_seat_inbox_relay",
         "native_recovery_service",
         "native_recovery_client",
         "native_activation_begin",
@@ -93,6 +100,7 @@ _EXECUTABLE_ROLES = frozenset(
         "root_scoped_relay",
         "root_scoped_relay_launch",
         "root_broker_relay",
+        "root_inbox_approval_helper",
         "policy_image_preparer",
         "native_invocation_inspector",
         "native_policy_checker",
@@ -193,6 +201,7 @@ def _bundle(tmp_path: Path) -> Path:
             "privilege_popup_reply",
             "privilege_popup_verify",
             "root_seat_popup_service",
+            "root_seat_inbox_configuration",
             "ui_manifest",
             "ui_shell",
             "ui_transport",
@@ -350,6 +359,7 @@ def _installed_privilege_payload_paths(root: Path) -> set[str]:
     plugin_directory, plugin_files = install.PLUGINS["ntw.privilege-seat"]
     payload.update(f"{plugin_directory}/{name}" for name in plugin_files)
     payload.update(install.PRIVILEGE_PLUGIN_SHARED)
+    payload.add("polkit-dialog/fido_locks.py")
     return {f"user/{path}" for path in payload}
 
 
@@ -360,6 +370,8 @@ def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> Non
         "helper_sign": "crypto/privilege-sign",
         "helper_broker_sign": "crypto/privilege-broker-sign",
         "native_broker": "native/privilege-broker",
+        "native_seat_inbox_controller": "native/privilege-seat-inbox-controller",
+        "native_seat_inbox_relay": "native/privilege-seat-inbox-relay",
         "native_recovery_service": "native/privilege-recovery-service",
         "native_recovery_client": "native/privilege-recover",
         "native_activation_begin": "native/privilege-activation-transaction-begin",
@@ -372,12 +384,14 @@ def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> Non
         "policy_image_manifest": "policy/profile-manifest.json",
         "policy_image_snapshot": "policy/profile.squashfs",
         "root_policy": "root/root-policy-v1.json",
+        "root_seat_inbox_configuration": "root/seat-inbox-v1.json",
         "root_lifecycle_executor": "root/install-root.py",
         "root_identity_preparer": "root/prepare-identity.py",
         "root_policy_preparer": "root/prepare-policy.py",
         "root_policy_image_builder": "root/build-policy-image.py",
         "privilege_popup_verify": "root/privilege-popup-verify",
         "privilege_popup_reply": "root/privilege-popup-reply",
+        "root_inbox_approval_helper": "root/privilege-inbox-approval",
         **_REQUIRED_ROOT_ARTIFACTS,
         "policy_maintenance_hook": "packaging/privilege-policy-maintenance.hook",
     }
@@ -701,7 +715,7 @@ def test_build_stages_privilege_bundle_without_current_ssh_or_plugin_changes(
     assert not (home / ".ssh").exists()
     assert (release / "privilege/inactive/manifest.json").is_file()
     assert (release / "bin/privilege-seat").is_file()
-    assert "privilege-seat" not in install.LAUNCHERS
+    assert install.LAUNCHERS["privilege-seat"] == "bin/privilege-seat"
 
 
 def test_activation_bundle_requires_each_production_role_before_any_root_lifecycle(

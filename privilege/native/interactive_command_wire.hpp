@@ -86,6 +86,8 @@ struct QueryQueuedInteractiveCommandRequest final {
 };
 using QueryQueuedInteractiveCommandReply =
     std::variant<QueuedInteractiveCommandTerminal, InteractiveCommandWireRefusal>;
+using QueryQueuedInteractiveReadinessReply =
+    std::variant<QueuedInteractiveCommandReadiness, InteractiveCommandWireRefusal>;
 
 struct QueuedOriginProofRequest final {
     RouteId route_id;
@@ -125,6 +127,8 @@ using DirectQueuedPrepareBindReply =
 [[nodiscard]] auto is_read_queued_interactive_command_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_cancel_queued_interactive_command_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_query_queued_interactive_command_request(ByteView frame) -> bool;
+[[nodiscard]] auto is_query_queued_interactive_readiness_request(ByteView frame) -> bool;
+[[nodiscard]] auto is_confirm_queued_interactive_turn_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_queued_origin_proof_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_direct_queued_prepare_bind_request(ByteView frame) -> bool;
 
@@ -211,6 +215,32 @@ encode_query_queued_interactive_command_reply(const QueryQueuedInteractiveComman
 [[nodiscard]] auto
 decode_query_queued_interactive_command_reply(ByteView frame, const BrokerPacketMetadata &metadata)
     -> Result<QueryQueuedInteractiveCommandReply>;
+[[nodiscard]] auto
+encode_query_queued_interactive_readiness_request(const QueryQueuedInteractiveCommandRequest &value)
+    -> Result<Bytes>;
+[[nodiscard]] auto
+decode_query_queued_interactive_readiness_request(ByteView frame,
+                                                  const BrokerPacketMetadata &metadata)
+    -> Result<QueryQueuedInteractiveCommandRequest>;
+[[nodiscard]] auto
+encode_query_queued_interactive_readiness_reply(const QueryQueuedInteractiveReadinessReply &reply)
+    -> Result<Bytes>;
+[[nodiscard]] auto
+decode_query_queued_interactive_readiness_reply(ByteView frame,
+                                                const BrokerPacketMetadata &metadata)
+    -> Result<QueryQueuedInteractiveReadinessReply>;
+[[nodiscard]] auto
+encode_confirm_queued_interactive_turn_request(const QueryQueuedInteractiveCommandRequest &value)
+    -> Result<Bytes>;
+[[nodiscard]] auto
+decode_confirm_queued_interactive_turn_request(ByteView frame, const BrokerPacketMetadata &metadata)
+    -> Result<QueryQueuedInteractiveCommandRequest>;
+[[nodiscard]] auto encode_confirm_queued_interactive_turn_reply(
+    const std::variant<CancelQueuedInteractiveCommandReply, InteractiveCommandWireRefusal> &reply)
+    -> Result<Bytes>;
+[[nodiscard]] auto
+decode_confirm_queued_interactive_turn_reply(ByteView frame, const BrokerPacketMetadata &metadata)
+    -> Result<std::variant<CancelQueuedInteractiveCommandReply, InteractiveCommandWireRefusal>>;
 [[nodiscard]] auto encode_queued_origin_proof_request(const QueuedOriginProofRequest &value)
     -> Result<Bytes>;
 [[nodiscard]] auto decode_queued_origin_proof_request(ByteView frame,

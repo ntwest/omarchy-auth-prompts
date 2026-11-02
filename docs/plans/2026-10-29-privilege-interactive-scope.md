@@ -1,10 +1,12 @@
 ---
 kind: plan
-status: draft
-last_verified: 2026-10-29
+status: partial
+last_verified: 2026-11-02
 ---
 
 # Privilege interactive scope implementation plan
+
+The native backend, versioned launch/release/exit codecs, and ordinary CLI/scoped-shell source composition are implemented. Component tests in `tests/native/privilege/scope_test.cpp` and `tests/test_privilege_scope_launch.py` cover policy-witness, deadline, descriptor, and prepared-versus-released checks. The [November 2 build](2026-11-02-inbox-cli-integration.md) adds required PICV registration and a separate same-frontend dispatch thread. Fresh runtime, real SSH, onward behavior, and complete terminal/descendant isolation acceptance remain open. The [current-state digest](../context/current-state.md) and [intent map](../context/intent-map.md) separate completed source from those requirements. Historical unchecked tasks below are not a missing-source inventory.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -328,4 +330,4 @@ Data-plane descriptors must not authorize scope membership. A lost result must b
 
 ## Execution Handoff
 
-Plan complete. The controller must approve the Task 1 contract and release this planning checkpoint before implementation. The user has supplied the execution model: root-controlled integration and review. No product code may begin until that approval.
+The reviewed backend is integrated. Resume at the remaining Task F ordinary-shell composition and complete terminal/process-tree acceptance. Preserve root-controlled integration and review; no live action follows from this plan's source completion.

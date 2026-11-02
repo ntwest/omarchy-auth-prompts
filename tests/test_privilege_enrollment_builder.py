@@ -6,8 +6,9 @@ import base64
 import hashlib
 import json
 import os
+import subprocess
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import privilege_enrollment as enrollment
 import pytest
@@ -20,9 +21,6 @@ from privilege_enrollment_builder import (
     VerifiedProfile,
     render_enrollment,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 _PUBLIC_0406 = (
     "sk-ssh-ed25519@openssh.com "
@@ -63,7 +61,7 @@ def _security_key(seed: int) -> tuple[str, str]:
     return public_key, fingerprint
 
 
-def _request() -> EnrollmentRenderRequest:
+def enrollment_request() -> EnrollmentRenderRequest:
     return EnrollmentRenderRequest(
         local_machine="laptop",
         machines=(
@@ -99,11 +97,58 @@ def _write_root_fixture(path: Path, contents: bytes) -> None:
     path.chmod(0o600)
 
 
+def test_root_inbox_mapping_matches_checked_connection_record_keys(
+    tmp_path: Path,
+) -> None:
+    from privilege_connection import connection_record_key
+    from privilege_transport import PrivateRoutePlan
+
+    request = enrollment_request()
+    bundle = render_enrollment(request)
+    path = tmp_path / "enrollment.json"
+    _write_root_fixture(path, bundle.public_enrollment.contents)
+    loaded = enrollment.load_root_owned(path, owner_uid=os.getuid())
+    mapping = json.loads(bundle.seat_inbox_configuration.contents)
+
+    assert list(mapping) == ["version", "runtime_base", "routes"]
+    assert mapping["version"] == 1
+    assert (
+        mapping["runtime_base"]
+        == "/run/user/1000/omarchy-auth-prompts/privilege-connection"
+    )
+    assert len(mapping["routes"]) == 2
+    for entry, key_label in zip(mapping["routes"], ("0406", "0407"), strict=True):
+        selected = loaded.select_by_key_label(
+            requester="main", target="main", seat="laptop", key_label=key_label
+        )
+        assert entry["route_id"] == selected.route_id.hex()
+        assert entry["selected_key"] == selected.key.fingerprint
+        assert entry["generation"] == request.profile.generation
+        assert entry["record_key"] == connection_record_key(
+            PrivateRoutePlan.from_selected_route(selected)
+        )
+        assert entry["host"]["public_key"] == selected.host.public_key
+        assert entry["host"]["id"] == selected.host.host_id
+        assert entry["host"]["identity_file"] == str(selected.host.identity_file)
+        assert entry["host"]["security_key_public"] == selected.host.identity_public_key
+        assert entry["seat_broker"] == base64.b64encode(
+            selected.seat.broker_public_key.value
+        ).decode("ascii")
+
+
+def test_root_inbox_mapping_omits_routes_for_other_seats() -> None:
+    request = replace(enrollment_request(), local_machine="main")
+
+    mapping = json.loads(render_enrollment(request).seat_inbox_configuration.contents)
+
+    assert mapping["routes"] == []
+
+
 def test_rendered_two_machine_subset_uses_the_existing_v2_public_loader(
     tmp_path: Path,
 ) -> None:
     """Removing canonical public enrollment fields must make this behavior fail."""
-    bundle = render_enrollment(_request())
+    bundle = render_enrollment(enrollment_request())
     path = tmp_path / "public-enrollment-v2.json"
     _write_root_fixture(path, bundle.public_enrollment.contents)
 
@@ -122,7 +167,11 @@ def test_rendered_two_machine_subset_uses_the_existing_v2_public_loader(
     assert loaded.local_machine == "laptop"
     assert selected.route_id.hex() == root_document["routes"][0]["id"]
     assert selected.key.fingerprint == _FINGERPRINT_0407
-    assert public_document["version"] == 2
+    assert public_document["version"] == 3
+    assert (
+        public_document["policy_generation"] == enrollment_request().profile.generation
+    )
+    assert loaded.policy_generation == enrollment_request().profile.generation
     assert root_document["displayed_keys"][1]["label"] == "0407"
     assert root_route["requester_broker"] == "ssh-ed25519 " + public_brokers["main"]
     assert root_route["target_broker"] == "ssh-ed25519 " + public_brokers["main"]
@@ -141,17 +190,17 @@ def test_route_identifiers_bind_broker_pins_and_keep_owner_key_rotation_separate
     None
 ):
     """Dropping broker pins from route-ID derivation would make this fail."""
-    first = render_enrollment(_request())
+    first = render_enrollment(enrollment_request())
     rotated_public, rotated_fingerprint = _security_key(27)
     rotated_owner = replace(
-        _request(),
+        enrollment_request(),
         owner_keys=(
             OwnerSecurityKey("0406", _PUBLIC_0406, _FINGERPRINT_0406),
             OwnerSecurityKey("0407", rotated_public, rotated_fingerprint),
         ),
     )
     rotated_broker = replace(
-        _request(),
+        enrollment_request(),
         machines=(
             MachinePublicFacts("main", "omarchy-main", _ed25519_wire(3)),
             MachinePublicFacts("laptop", "omarchy-legion-laptop", _ed25519_wire(2)),
@@ -172,7 +221,7 @@ def test_route_identifiers_bind_broker_pins_and_keep_owner_key_rotation_separate
 
 def test_renderer_derives_unique_ids_for_distinct_approved_topologies() -> None:
     """Collapsing distinct approved topologies onto one route ID is a bug."""
-    direct = _request().routes[0]
+    direct = enrollment_request().routes[0]
     second = RouteDefinition(
         requester="laptop",
         target="laptop",
@@ -184,7 +233,7 @@ def test_renderer_derives_unique_ids_for_distinct_approved_topologies() -> None:
         identity_file_0407="/home/ntw/.ssh/id_ed25519_sk_ntw_0407",
     )
 
-    bundle = render_enrollment(replace(_request(), routes=(direct, second)))
+    bundle = render_enrollment(replace(enrollment_request(), routes=(direct, second)))
     root_document = json.loads(bundle.root_policy.contents)
     route_ids = [route["id"] for route in root_document["routes"]]
 
@@ -196,74 +245,74 @@ def test_renderer_derives_unique_ids_for_distinct_approved_topologies() -> None:
     "render_request",
     [
         replace(
-            _request(),
+            enrollment_request(),
             routes=(
-                _request().routes[0],
-                replace(_request().routes[0], route_id=b"x" * 16),
+                enrollment_request().routes[0],
+                replace(enrollment_request().routes[0], route_id=b"x" * 16),
             ),
         ),
         replace(
-            _request(),
-            routes=(replace(_request().routes[0], seat="main"),),
+            enrollment_request(),
+            routes=(replace(enrollment_request().routes[0], seat="main"),),
         ),
         replace(
-            _request(),
+            enrollment_request(),
             machines=(
                 MachinePublicFacts("main", "omarchy-main", _ed25519_wire(1)),
                 MachinePublicFacts("laptop", "omarchy-legion-laptop", _ed25519_wire(1)),
             ),
         ),
         replace(
-            _request(),
+            enrollment_request(),
             routes=(
                 replace(
-                    _request().routes[0],
+                    enrollment_request().routes[0],
                     identity_file_0407="/root/.ssh/id_ed25519_sk_0407",
                 ),
             ),
         ),
         replace(
-            _request(),
+            enrollment_request(),
             routes=(
                 replace(
-                    _request().routes[0],
+                    enrollment_request().routes[0],
                     identity_file_0407="/home/ntw/.ssh/id_ed25519_sk_ntw_0406",
                 ),
             ),
         ),
         replace(
-            _request(),
+            enrollment_request(),
             routes=(
                 replace(
-                    _request().routes[0],
+                    enrollment_request().routes[0],
                     identity_file_0406="/home/ntw/.ssh/../.ssh/id_ed25519_sk_ntw_0406",
                 ),
             ),
         ),
         replace(
-            _request(),
+            enrollment_request(),
             routes=(
                 replace(
-                    _request().routes[0],
+                    enrollment_request().routes[0],
                     identity_file_0406="/home/ntw/.ssh//id_ed25519_sk_ntw_0406",
                 ),
             ),
         ),
         replace(
-            _request(),
-            routes=(replace(_request().routes[0], route_id=b"\0" * 16),),
+            enrollment_request(),
+            routes=(replace(enrollment_request().routes[0], route_id=b"\0" * 16),),
         ),
-        replace(_request(), owner_keys=(_request().owner_keys[0],)),
+        replace(enrollment_request(), owner_keys=(enrollment_request().owner_keys[0],)),
         replace(
-            _request(),
+            enrollment_request(),
             owner_keys=(
                 OwnerSecurityKey("0406", _PUBLIC_0406, _FINGERPRINT_0406),
                 OwnerSecurityKey("0407", _PUBLIC_0406, _FINGERPRINT_0406),
             ),
         ),
-        replace(_request(), profile=VerifiedProfile(b"p" * 63, b"b" * 32, 1)),
-        replace(_request(), profile=VerifiedProfile(b"p" * 64, b"b" * 31, 1)),
-        replace(_request(), profile=VerifiedProfile(b"p" * 64, b"b" * 32, 0)),
+        replace(enrollment_request(), profile=VerifiedProfile(b"p" * 63, b"b" * 32, 1)),
+        replace(enrollment_request(), profile=VerifiedProfile(b"p" * 64, b"b" * 31, 1)),
+        replace(enrollment_request(), profile=VerifiedProfile(b"p" * 64, b"b" * 32, 0)),
     ],
 )
 def test_renderer_refuses_ambiguous_or_nonapproved_public_inputs(
@@ -301,11 +350,34 @@ def test_renderer_rejects_owner_keys_unsupported_by_native_policy(kind: str) -> 
         "ascii"
     ).rstrip("=")
     request = replace(
-        _request(),
+        enrollment_request(),
         owner_keys=(
-            _request().owner_keys[0],
+            enrollment_request().owner_keys[0],
             OwnerSecurityKey("0407", public_key, fingerprint),
         ),
     )
     with pytest.raises(EnrollmentRenderError):
         render_enrollment(request)
+
+
+def test_renderer_imports_without_the_ui_or_private_master_runtime(
+    tmp_path: Path,
+) -> None:
+    library = str(Path(__file__).resolve().parent.parent / "lib")
+    result = subprocess.run(
+        (
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); import privilege_enrollment_builder; print('loaded')",
+            library,
+        ),
+        cwd=tmp_path,
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"loaded\n"
+    assert result.stderr == b""

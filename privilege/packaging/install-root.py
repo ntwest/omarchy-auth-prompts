@@ -40,6 +40,7 @@ _RUNTIME_OPERATIONS: Final[Mapping[str, RuntimeLifecycleOperation]] = MappingPro
 _LIFECYCLE: Final = tuple(_RUNTIME_OPERATIONS)
 _MAX_ARTIFACT_BYTES: Final = 64 * 1024 * 1024
 _MAX_MANIFEST_BYTES: Final = 1_000_000
+_MAX_U64: Final = (1 << 64) - 1
 _USER_PAYLOAD_PREFIX: Final = (
     "/home/ntw/.local/share/omarchy-auth-prompts/releases/<release>/"
 )
@@ -53,6 +54,7 @@ _PLAN_FILES: Final = (
     "public-enrollment-v2.json",
     "administrator-enrollment-v1",
     "root-policy-v1.json",
+    "seat-inbox-v1.json",
     "owner-0406",
     "owner-0407",
 )
@@ -62,6 +64,8 @@ _RUNTIME_DESTINATIONS: Final = {
     "helper_sign": "/usr/libexec/omarchy-privilege/privilege-sign",
     "helper_broker_sign": "/usr/libexec/omarchy-privilege/privilege-broker-sign",
     "native_broker": "/usr/libexec/omarchy-privilege/privilege-broker",
+    "native_seat_inbox_controller": "/usr/libexec/omarchy-privilege/privilege-seat-inbox-controller",
+    "native_seat_inbox_relay": "/usr/libexec/omarchy-privilege/privilege-seat-inbox-relay",
     "native_recovery_service": "/usr/libexec/omarchy-privilege/privilege-recovery-service",
     "native_recovery_client": "/usr/bin/privilege-recover",
     "native_activation_begin": (
@@ -74,6 +78,7 @@ _RUNTIME_DESTINATIONS: Final = {
     "root_scoped_relay": "/usr/libexec/omarchy-privilege/privilege-scoped-relay",
     "root_scoped_relay_launch": "/usr/libexec/omarchy-privilege/privilege-scoped-relay-launch",
     "root_broker_relay": "/usr/libexec/omarchy-privilege/privilege-broker-relay",
+    "root_inbox_approval_helper": "/usr/libexec/omarchy-privilege/privilege-inbox-approval",
     "policy_image_preparer": "/usr/libexec/omarchy-privilege/policy-image-preparer",
     "native_invocation_inspector": "/usr/libexec/omarchy-privilege/privilege-invocation-inspect",
     "native_policy_checker": "/usr/libexec/omarchy-privilege/privilege-policy-check",
@@ -96,6 +101,7 @@ _PLAN_DESTINATIONS: Final = {
     "public-enrollment-v2.json": "/etc/omarchy-privilege/public-enrollment-v2.json",
     "administrator-enrollment-v1": "/etc/omarchy-privilege/administrator-enrollment-v1",
     "root-policy-v1.json": "/etc/omarchy-privilege/root-policy-v1.json",
+    "seat-inbox-v1.json": "/etc/omarchy-privilege/seat-inbox-v1.json",
 }
 _IDENTITY_DESTINATIONS: Final = (
     "/var/lib/omarchy-privilege/identity/target-broker-ed25519",
@@ -136,6 +142,7 @@ class _EnrollmentPlan:
     public_enrollment_sha256: str
     administrator_enrollment_sha256: str
     root_policy_sha256: str
+    seat_inbox_configuration_sha256: str
     bootstrap_private_key_sha256: str
     owner_0406_sha256: str
     owner_0407_sha256: str
@@ -189,6 +196,7 @@ def _read_enrollment_plan(
         "public_enrollment_sha256",
         "administrator_enrollment_sha256",
         "root_policy_sha256",
+        "seat_inbox_configuration_sha256",
         "bootstrap_private_key_sha256",
         "owner_handles",
     }
@@ -209,6 +217,7 @@ def _read_enrollment_plan(
     public_enrollment = value.get("public_enrollment_sha256")
     administrator_enrollment = value.get("administrator_enrollment_sha256")
     root_policy = value.get("root_policy_sha256")
+    seat_inbox_configuration = value.get("seat_inbox_configuration_sha256")
     bootstrap_private_key = value.get("bootstrap_private_key_sha256")
     owner_0406 = owner_handles.get("0406")
     owner_0407 = owner_handles.get("0407")
@@ -219,6 +228,7 @@ def _read_enrollment_plan(
         public_enrollment_sha256=_required_sha256(public_enrollment),
         administrator_enrollment_sha256=_required_sha256(administrator_enrollment),
         root_policy_sha256=_required_sha256(root_policy),
+        seat_inbox_configuration_sha256=_required_sha256(seat_inbox_configuration),
         bootstrap_private_key_sha256=_required_sha256(bootstrap_private_key),
         owner_0406_sha256=_required_sha256(owner_0406),
         owner_0407_sha256=_required_sha256(owner_0407),
@@ -227,6 +237,7 @@ def _read_enrollment_plan(
         "public-enrollment-v2.json": plan.public_enrollment_sha256,
         "administrator-enrollment-v1": plan.administrator_enrollment_sha256,
         "root-policy-v1.json": plan.root_policy_sha256,
+        "seat-inbox-v1.json": plan.seat_inbox_configuration_sha256,
         "owner-0406": plan.owner_0406_sha256,
         "owner-0407": plan.owner_0407_sha256,
     }
@@ -500,7 +511,11 @@ def _required_array(value: object, *, label: str) -> list[object]:
 
 
 def _machine_pins(public: dict[str, object], machine: str) -> dict[str, str]:
-    if public.get("version") != 2 or public.get("local_machine") != machine:
+    if (
+        type(public.get("version")) is not int
+        or public.get("version") not in {2, 3}
+        or public.get("local_machine") != machine
+    ):
         raise RootPreparationError("public enrollment machine is invalid")
     pins: dict[str, str] = {}
     for item in _required_array(
@@ -627,11 +642,23 @@ def _validate_root_policy(
     bootstrap: Path,
     ssh_public_key: Callable[[Path], str],
 ) -> str:
-    _exact_object(
-        public,
-        {"version", "local_machine", "machines", "keys", "routes"},
-        label="public enrollment",
-    )
+    public_version = public.get("version")
+    if type(public_version) is not int:
+        raise RootPreparationError("public enrollment is invalid")
+    if public_version == 2:
+        public_fields = {"version", "local_machine", "machines", "keys", "routes"}
+    elif public_version == 3:
+        public_fields = {
+            "version",
+            "local_machine",
+            "policy_generation",
+            "machines",
+            "keys",
+            "routes",
+        }
+    else:
+        raise RootPreparationError("public enrollment is invalid")
+    _exact_object(public, public_fields, label="public enrollment")
     expected = {
         "version",
         "boot_identity",
@@ -642,8 +669,21 @@ def _validate_root_policy(
         "displayed_keys",
     }
     _exact_object(policy, expected, label="root policy")
-    if policy.get("version") != 1 or policy.get("policy_generation") != 1:
+    policy_generation = policy.get("policy_generation")
+    if (
+        policy.get("version") != 1
+        or type(policy_generation) is not int
+        or policy_generation != 1
+    ):
         raise RootPreparationError("root policy initial generation is invalid")
+    if public_version == 3:
+        public_generation = public.get("policy_generation")
+        if (
+            type(public_generation) is not int
+            or not 0 < public_generation <= _MAX_U64
+            or public_generation != policy_generation
+        ):
+            raise RootPreparationError("public enrollment generation is invalid")
     boot = _required_sha_text(policy.get("boot_identity"), label="root policy boot")
     if boot != _boot_sha256():
         raise RootPreparationError("root policy boot differs")
@@ -1001,6 +1041,12 @@ def enroll(
             plan_directory / "root-policy-v1.json",
             etc / "root-policy-v1.json",
             plan.root_policy_sha256,
+            0o600,
+        )
+        _copy_pinned(
+            plan_directory / "seat-inbox-v1.json",
+            etc / "seat-inbox-v1.json",
+            plan.seat_inbox_configuration_sha256,
             0o600,
         )
         _copy_pinned(

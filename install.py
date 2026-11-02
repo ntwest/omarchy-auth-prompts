@@ -123,6 +123,7 @@ PRIVILEGE_PLUGIN_SHARED: dict[str, str] = {
 # ~/.local/bin/<name> -> the release program it runs.
 LAUNCHERS: dict[str, str] = {
     "privilege-connection": "bin/privilege-connection",
+    "privilege-seat": "bin/privilege-seat",
     "pkexec-queued": "bin/pkexec-queued",
     "yk-has-cred": "bin/yk-has-cred",
     "auth-turn": "bin/auth-turn",

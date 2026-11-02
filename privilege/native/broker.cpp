@@ -2836,9 +2836,12 @@ auto Broker::enqueue_interactive_command_internal(KernelPeer &peer, const RouteI
             .deadline = std::min(found->second.deadline,
                                  std::chrono::steady_clock::time_point{scope->deadline}),
             .delivered_to = {.uid = 0U, .pid = 0, .start_identity = 0U},
+            .delivered_cgroup = 0U,
             .delivered_role = std::nullopt,
             .origin_proof_guard = nullptr,
             .origin_notice = std::nullopt,
+            .target_turn_attached = false,
+            .original_owner_turn_confirmed = false,
             .state = QueuedInteractiveCommand::State::queued,
             .verified_result = std::nullopt,
         });
@@ -2916,6 +2919,7 @@ auto Broker::read_queued_interactive_command_with_role_internal(
         return std::unexpected{Error::denied};
     }
     queued->second.delivered_to = controller->second.peer;
+    queued->second.delivered_cgroup = peer.cgroup_identity();
     if (binding.has_value()) {
         queued->second.delivered_role = std::move(binding);
     }
@@ -4065,6 +4069,125 @@ auto Broker::query_queued_interactive_terminal_internal(KernelPeer &peer,
         terminal.code = static_cast<std::uint8_t>(signaled->signal);
     }
     return terminal;
+}
+
+auto Broker::query_queued_interactive_readiness_internal(KernelPeer &peer,
+                                                         const RequestId &request_id,
+                                                         const QueueTicket &ticket,
+                                                         const RouteId &route_id)
+    -> Result<QueuedInteractiveCommandReadiness> {
+    if (::geteuid() != 0 || peer.pidfd() < 0 || !pidfd_is_live(peer.pidfd()) ||
+        peer.transferred_descriptor_count() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current = std::chrono::steady_clock::now();
+    std::scoped_lock const guard{mutex_};
+    discard_expired(current);
+    const auto queued = queued_commands_.find(request_id.value);
+    if (queued == queued_commands_.end() || queued->second.ticket.value != ticket.value ||
+        queued->second.scope.route_id.value != route_id.value ||
+        queued->second.deadline <= current) {
+        return std::unexpected{Error::denied};
+    }
+    const bool original_owner =
+        same_process_identity(queued->second.original_owner, peer.process()) &&
+        queued->second.original_cgroup == peer.cgroup_identity() &&
+        pidfd_is_live(queued->second.original_owner_pidfd.get());
+    const bool delivered_frontend =
+        same_process_identity(queued->second.delivered_to, peer.process()) &&
+        queued->second.delivered_cgroup == peer.cgroup_identity();
+    if (!original_owner && !delivered_frontend) {
+        return std::unexpected{Error::denied};
+    }
+    QueuedInteractiveReadinessPhase phase = QueuedInteractiveReadinessPhase::waiting;
+    if (queued->second.state == QueuedInteractiveCommand::State::prepared) {
+        phase = queued->second.target_turn_attached && queued->second.original_owner_turn_confirmed
+                    ? QueuedInteractiveReadinessPhase::turn_confirmed
+                    : QueuedInteractiveReadinessPhase::prepared;
+    } else if (queued->second.state != QueuedInteractiveCommand::State::queued) {
+        return std::unexpected{Error::denied};
+    }
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(queued->second.deadline - current);
+    if (remaining <= std::chrono::nanoseconds::zero()) {
+        return std::unexpected{Error::denied};
+    }
+    return QueuedInteractiveCommandReadiness{
+        .request_id = request_id,
+        .route_id = route_id,
+        .phase = phase,
+        .remaining_lifetime = remaining,
+    };
+}
+
+auto Broker::confirm_queued_interactive_turn_internal(KernelPeer &peer, const RequestId &request_id,
+                                                      const QueueTicket &ticket,
+                                                      const RouteId &route_id) -> Result<void> {
+    if (::geteuid() != 0 || peer.pidfd() < 0 || !pidfd_is_live(peer.pidfd()) ||
+        peer.transferred_descriptor_count() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current = std::chrono::steady_clock::now();
+    std::scoped_lock const guard{mutex_};
+    discard_expired(current);
+    const auto queued = queued_commands_.find(request_id.value);
+    if (queued == queued_commands_.end() || queued->second.ticket.value != ticket.value ||
+        queued->second.scope.route_id.value != route_id.value ||
+        queued->second.deadline <= current ||
+        queued->second.state != QueuedInteractiveCommand::State::prepared ||
+        !queued->second.target_turn_attached || queued->second.original_owner_turn_confirmed ||
+        !same_process_identity(queued->second.original_owner, peer.process()) ||
+        queued->second.original_cgroup != peer.cgroup_identity() ||
+        !pidfd_is_live(queued->second.original_owner_pidfd.get())) {
+        return std::unexpected{Error::denied};
+    }
+    queued->second.original_owner_turn_confirmed = true;
+    return {};
+}
+
+auto Broker::mark_queued_interactive_turn_attached_internal(KernelPeer &peer,
+                                                            const RequestId &request_id,
+                                                            const RouteId &route_id)
+    -> Result<void> {
+    if (::geteuid() != 0 || peer.pidfd() < 0 || !pidfd_is_live(peer.pidfd()) ||
+        peer.transferred_descriptor_count() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current = std::chrono::steady_clock::now();
+    std::scoped_lock const guard{mutex_};
+    discard_expired(current);
+    const auto queued = queued_commands_.find(request_id.value);
+    if (queued == queued_commands_.end() || queued->second.scope.route_id.value != route_id.value ||
+        queued->second.deadline <= current ||
+        queued->second.state != QueuedInteractiveCommand::State::prepared ||
+        queued->second.target_turn_attached ||
+        !same_process_identity(queued->second.original_owner, peer.process()) ||
+        queued->second.original_cgroup != peer.cgroup_identity() ||
+        !pidfd_is_live(queued->second.original_owner_pidfd.get())) {
+        return std::unexpected{Error::denied};
+    }
+    queued->second.target_turn_attached = true;
+    return {};
+}
+
+auto Broker::queued_interactive_turn_confirmed_for_inbox_internal(const RequestId &request_id,
+                                                                  const RouteId &route_id)
+    -> Result<void> {
+    if (::geteuid() != 0) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current = std::chrono::steady_clock::now();
+    std::scoped_lock const guard{mutex_};
+    discard_expired(current);
+    const auto queued = queued_commands_.find(request_id.value);
+    if (queued == queued_commands_.end() || queued->second.scope.route_id.value != route_id.value ||
+        queued->second.deadline <= current ||
+        queued->second.state != QueuedInteractiveCommand::State::prepared ||
+        !queued->second.target_turn_attached || !queued->second.original_owner_turn_confirmed ||
+        !pidfd_is_live(queued->second.original_owner_pidfd.get())) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
 }
 
 auto Broker::retain_interactive_exit_internal(const Scope &scope, const int launcher_pidfd)

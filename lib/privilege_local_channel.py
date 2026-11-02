@@ -47,7 +47,9 @@ class BrokerSocketEndpoint:
         try:
             wheel_gid = grp.getgrnam("wheel").gr_gid
         except KeyError as error:
-            raise LocalBrokerChannelError("the required wheel group is unavailable") from error
+            raise LocalBrokerChannelError(
+                "the required wheel group is unavailable"
+            ) from error
         return cls(
             anchor=_PRODUCTION_ANCHOR,
             path=_PRODUCTION_PATH,
@@ -81,7 +83,9 @@ def _normalized_absolute(path: Path) -> bool:
     return path.is_absolute() and os.path.normpath(os.fspath(path)) == os.fspath(path)
 
 
-def _check_directory(descriptor: int, *, endpoint: BrokerSocketEndpoint, exact: bool) -> None:
+def _check_directory(
+    descriptor: int, *, endpoint: BrokerSocketEndpoint, exact: bool
+) -> None:
     details = os.fstat(descriptor)
     if (
         not stat.S_ISDIR(details.st_mode)
@@ -97,27 +101,39 @@ def _check_directory(descriptor: int, *, endpoint: BrokerSocketEndpoint, exact: 
 
 
 def _open_parent(endpoint: BrokerSocketEndpoint) -> int:
-    if not _normalized_absolute(endpoint.anchor) or not _normalized_absolute(endpoint.path):
-        raise LocalBrokerChannelError("broker endpoint paths must be normalized absolute paths")
+    if not _normalized_absolute(endpoint.anchor) or not _normalized_absolute(
+        endpoint.path
+    ):
+        raise LocalBrokerChannelError(
+            "broker endpoint paths must be normalized absolute paths"
+        )
     try:
         relative = endpoint.path.relative_to(endpoint.anchor)
     except ValueError as error:
-        raise LocalBrokerChannelError("broker socket is outside its trusted anchor") from error
-    if len(relative.parts) < 2 or any(part in {"", ".", ".."} for part in relative.parts):
+        raise LocalBrokerChannelError(
+            "broker socket is outside its trusted anchor"
+        ) from error
+    if len(relative.parts) < 2 or any(
+        part in {"", ".", ".."} for part in relative.parts
+    ):
         raise LocalBrokerChannelError("broker socket path is malformed")
 
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
     try:
         descriptor = os.open(endpoint.anchor, flags)
     except OSError as error:
-        raise LocalBrokerChannelError("broker anchor cannot be opened safely") from error
+        raise LocalBrokerChannelError(
+            "broker anchor cannot be opened safely"
+        ) from error
     try:
         _check_directory(descriptor, endpoint=endpoint, exact=False)
         for index, component in enumerate(relative.parts[:-1]):
             try:
                 child = os.open(component, flags, dir_fd=descriptor)
             except OSError as error:
-                raise LocalBrokerChannelError("broker directory cannot be opened safely") from error
+                raise LocalBrokerChannelError(
+                    "broker directory cannot be opened safely"
+                ) from error
             os.close(descriptor)
             descriptor = child
             _check_directory(
@@ -156,7 +172,9 @@ def _close_received_file_descriptors(ancillary: list[tuple[int, int, bytes]]) ->
     for level, control_type, control_data in ancillary:
         if level != socket.SOL_SOCKET or control_type != socket.SCM_RIGHTS:
             continue
-        descriptor_bytes = len(control_data) - (len(control_data) % struct.calcsize("i"))
+        descriptor_bytes = len(control_data) - (
+            len(control_data) % struct.calcsize("i")
+        )
         for (descriptor,) in struct.iter_unpack("i", control_data[:descriptor_bytes]):
             try:
                 os.close(descriptor)
@@ -164,7 +182,9 @@ def _close_received_file_descriptors(ancillary: list[tuple[int, int, bytes]]) ->
                 if close_error is None:
                     close_error = error
     if close_error is not None:
-        raise LocalBrokerChannelError("broker control descriptor could not be closed") from close_error
+        raise LocalBrokerChannelError(
+            "broker control descriptor could not be closed"
+        ) from close_error
 
 
 def verify_peer_uid(peer_uid: int, endpoint: BrokerSocketEndpoint) -> None:
@@ -213,7 +233,9 @@ class LocalBrokerChannel:
     """Open one checked seqpacket connection for one route broker exchange."""
 
     def __init__(self, *, endpoint: BrokerSocketEndpoint | None = None) -> None:
-        self._endpoint = BrokerSocketEndpoint.production() if endpoint is None else endpoint
+        self._endpoint = (
+            BrokerSocketEndpoint.production() if endpoint is None else endpoint
+        )
 
     def exchange(
         self, message: bytes, *, before_receive: Callable[[], None] | None = None
@@ -224,7 +246,9 @@ class LocalBrokerChannel:
             with open_verified_broker_socket(self._endpoint) as client:
                 sent = client.send(message)
                 if sent != len(message):
-                    raise LocalBrokerChannelError("broker accepted only part of the request packet")
+                    raise LocalBrokerChannelError(
+                        "broker accepted only part of the request packet"
+                    )
                 if before_receive is not None:
                     before_receive()
                 reply, ancillary, flags, _address = client.recvmsg(
@@ -242,8 +266,12 @@ class LocalBrokerChannel:
         if flags & socket.MSG_CTRUNC:
             raise LocalBrokerChannelError("broker reply control data was truncated")
         if ancillary:
-            raise LocalBrokerChannelError("broker reply carried unexpected control data")
+            raise LocalBrokerChannelError(
+                "broker reply carried unexpected control data"
+            )
         if not reply:
-            raise LocalBrokerChannelError("broker closed the connection without a reply")
+            raise LocalBrokerChannelError(
+                "broker closed the connection without a reply"
+            )
         _validate_packet(reply, label="broker reply")
         return reply

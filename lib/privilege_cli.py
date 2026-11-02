@@ -1,11 +1,4 @@
-"""Parse the inactive ``privilege-seat`` command line without performing an action.
-
-This module deliberately owns only a stable request shape and unprivileged
-argument checks. The approval seat, selected key handle, route authorization,
-SSH channel, and privilege work belong to a future enrolled transport. Until
-that transport is installed, :func:`main` uses ``UnsupportedTransport`` and
-refuses every parsed request.
-"""
+"""Parse privilege requests and render the installed enrolled runtime's results."""
 
 from __future__ import annotations
 
@@ -84,7 +77,7 @@ class ParsedRequest:
 class BrokerClient(Protocol):
     """The injected boundary to a future authenticated, enrolled transport."""
 
-    def request(self, message: ParsedRequest) -> object:
+    def request(self, message: ParsedRequest, /) -> object:
         """Submit exactly one already-validated request without changing it."""
         ...
 
@@ -445,28 +438,71 @@ def parse_request(argv: Sequence[str]) -> ParsedRequest:
             raise CLIError(f"unsupported privilege-seat operation: {operation}")
 
 
+@dataclass(frozen=True, slots=True)
+class PrivilegeCLIResponse:
+    """A composed operation's process status and bounded user-facing report."""
+
+    exit_status: int
+    message: str | None = None
+    diagnostic: str | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.exit_status) is not int or not 0 <= self.exit_status <= 255:
+            raise ValueError("privilege CLI exit status is invalid")
+
+
 def dispatch(request: ParsedRequest, client: BrokerClient) -> object:
     """Submit exactly one parsed request through the explicitly supplied client."""
     return client.request(request)
 
 
+def _production_client() -> BrokerClient:
+    # Import after parsing: malformed requests never construct a transport.
+    from privilege_cli_runtime import ProductionPrivilegeRuntime
+
+    return ProductionPrivilegeRuntime()
+
+
+def _remote_entry(arguments: tuple[str, ...]) -> PrivilegeCLIResponse:
+    if (
+        len(arguments) != 2
+        or not 0 < len(arguments[1]) <= 32768
+        or len(arguments[1]) % 2
+        or any(character not in "0123456789abcdef" for character in arguments[1])
+    ):
+        raise CLIError("remote entry requires one bounded canonical hex frame")
+    from privilege_cli_runtime import ProductionPrivilegeRuntime
+
+    return ProductionPrivilegeRuntime().remote_entry(bytes.fromhex(arguments[1]))
+
+
 def main(
     argv: Sequence[str] | None = None, *, client: BrokerClient | None = None
 ) -> int:
-    """Parse and refuse by default until an enrolled transport is installed.
-
-    ``client`` is an integration seam. It exists for the future transport and
-    tests, not as a way to infer a live machine, SSH connection, or key. This
-    inactive CLI prints no success text for injected clients: future response
-    rendering is part of the authenticated response contract.
-    """
+    """Validate before constructing the enrolled runtime; preserve its process status."""
     arguments = tuple(sys.argv[1:] if argv is None else argv)
+    if arguments == ("--version",):
+        from settings import release_version
+
+        print(release_version())
+        return 0
     try:
-        dispatch(
-            parse_request(arguments),
-            UnsupportedTransport() if client is None else client,
-        )
+        if arguments[:1] == ("--remote-entry-v1",):
+            if client is not None:
+                raise CLIError("remote entry requires the installed composition")
+            reply = _remote_entry(arguments)
+        else:
+            reply = dispatch(
+                parse_request(arguments),
+                _production_client() if client is None else client,
+            )
     except CLIError as exc:
         print(f"privilege-seat: {exc}", file=sys.stderr)
         return 69 if isinstance(exc, TransportUnavailable) else 64
+    if isinstance(reply, PrivilegeCLIResponse):
+        if reply.message is not None:
+            print(reply.message)
+        if reply.diagnostic is not None:
+            print(f"privilege-seat: {reply.diagnostic}", file=sys.stderr)
+        return reply.exit_status
     return 0

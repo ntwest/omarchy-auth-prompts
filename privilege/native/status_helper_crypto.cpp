@@ -1,5 +1,6 @@
 #include "status_helper_crypto.hpp"
 
+#include "seat_inbox_controller.hpp"
 #include "status_session.hpp"
 #include "target_exchange_wire.hpp"
 #include "types.hpp"
@@ -453,6 +454,23 @@ auto StatusHelperCrypto::verify_target_admission_probe(const SignedTargetAdmissi
     }
     return verify_record(target_broker, probe.record, probe.signature, "target-admission-probe-v1",
                          std::byte{0xBA});
+}
+
+auto StatusHelperCrypto::verify_seat_inbox_controller_claim(
+    const ByteView record, const ByteView signature, const MachineIdentity &seat_broker) const
+    -> Result<void> {
+    const auto claim = decode_seat_inbox_controller_claim(record);
+    if (!claim.has_value()) {
+        return std::unexpected{claim.error()};
+    }
+    const auto canonical = encode_seat_inbox_controller_claim(*claim);
+    if (!canonical.has_value() || canonical->size() != record.size() ||
+        !std::ranges::equal(*canonical, record) ||
+        claim->seat_broker.pinned_key != seat_broker.pinned_key) {
+        return std::unexpected{Error::denied};
+    }
+    return verify_record(seat_broker, record, signature, "seat-inbox-controller-v1",
+                         std::byte{0xBB});
 }
 
 } // namespace omarchy::privilege

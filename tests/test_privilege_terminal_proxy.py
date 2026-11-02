@@ -18,6 +18,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 import pytest
+from privilege_inbox_wire import (
+    InboxRegistrationChallenge,
+    InboxRegistrationRequest,
+    InboxRegistrationVerification,
+    encode_inbox_registration_reply,
+    encode_inbox_registration_request,
+    encode_inbox_registration_verification,
+    encode_inbox_registration_verification_reply,
+)
 from privilege_local_channel import MAX_PACKET_BYTES, BrokerSocketEndpoint
 from privilege_scope_client import InteractiveScopeClient
 from privilege_scope_launch import (
@@ -109,7 +118,9 @@ def _request(topology: InteractiveTopology) -> InteractiveLaunchRequest:
     )
 
 
-def _prepared(identity: ProcessEntry, *, remaining_lifetime_ns: int = 2_000_000_000) -> bytes:
+def _prepared(
+    identity: ProcessEntry, *, remaining_lifetime_ns: int = 2_000_000_000
+) -> bytes:
     return b"".join(
         (
             b"PILA\x01\0",
@@ -197,7 +208,9 @@ def _received_descriptors(ancillary: list[tuple[int, int, bytes]]) -> list[int]:
         if level != socket.SOL_SOCKET or control_type != socket.SCM_RIGHTS:
             continue
         usable = len(payload) - len(payload) % _INT_BYTES
-        descriptors.extend(value[0] for value in struct.iter_unpack("i", payload[:usable]))
+        descriptors.extend(
+            value[0] for value in struct.iter_unpack("i", payload[:usable])
+        )
     return descriptors
 
 
@@ -229,10 +242,30 @@ def _start_broker(
                     [_prepared(identity, remaining_lifetime_ns=remaining_lifetime_ns)],
                     [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", pidfd))],
                 )
+                challenge = InboxRegistrationChallenge(
+                    route_id=_ROUTE,
+                    scope_id=_SCOPE,
+                    inbox_nonce=b"i" * 32,
+                    selected_key=b"\x04\x07",
+                    common_generation=9,
+                )
+                if peer.recv(MAX_PACKET_BYTES) != encode_inbox_registration_request(
+                    InboxRegistrationRequest(_ROUTE, _SCOPE)
+                ):
+                    raise AssertionError("proxy did not create an inbox registration")
+                peer.sendall(encode_inbox_registration_reply(challenge))
+                verification = InboxRegistrationVerification(_ROUTE, _SCOPE, b"i" * 32)
+                if peer.recv(
+                    MAX_PACKET_BYTES
+                ) != encode_inbox_registration_verification(verification):
+                    raise AssertionError("proxy did not verify its inbox registration")
+                peer.sendall(encode_inbox_registration_verification_reply(verification))
                 acknowledgement = peer.recv(MAX_PACKET_BYTES)
                 if not acknowledgement.startswith(b"PILK\x01"):
                     raise AssertionError("proxy did not acknowledge the held scope")
-                peer.sendall(_release(identity) if release_packet is None else release_packet)
+                peer.sendall(
+                    _release(identity) if release_packet is None else release_packet
+                )
                 action(peer, broker, identity)
         except BaseException as error:
             broker.error = error
@@ -287,8 +320,12 @@ def test_pipe_proxy_relays_large_concurrent_output_and_closes_stdin_on_eof(
                 offset += os.write(descriptor, payload[offset:])
             os.close(descriptor)
 
-        stdout_writer = threading.Thread(target=write, args=(child_stdout, expected_stdout))
-        stderr_writer = threading.Thread(target=write, args=(child_stderr, expected_stderr))
+        stdout_writer = threading.Thread(
+            target=write, args=(child_stdout, expected_stdout)
+        )
+        stderr_writer = threading.Thread(
+            target=write, args=(child_stderr, expected_stderr)
+        )
         stdout_writer.start()
         stderr_writer.start()
         while chunk := os.read(child_stdin, 16_384):
@@ -302,12 +339,18 @@ def test_pipe_proxy_relays_large_concurrent_output_and_closes_stdin_on_eof(
             raise AssertionError("fixture output writer did not finish")
 
     broker = _start_broker(endpoint, identity, pidfd, action)
+    registrations: list[InboxRegistrationChallenge] = []
     os.write(stdin_write, b"stdin survives")
     os.close(stdin_write)
     stdout_reader.start()
     stderr_reader.start()
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint),
+            after_inbox_release=lambda session: registrations.append(
+                session.inbox_registration
+            ),
+        ).run(
             _request(InteractiveTopology.PIPES),
             stdin_fd=stdin_read,
             stdout_fd=stdout_write,
@@ -326,6 +369,9 @@ def test_pipe_proxy_relays_large_concurrent_output_and_closes_stdin_on_eof(
     broker.close()
     assert not stdout_reader.is_alive()
     assert not stderr_reader.is_alive()
+    assert registrations == [
+        InboxRegistrationChallenge(_ROUTE, _SCOPE, b"i" * 32, b"\x04\x07", 9)
+    ]
     assert bytes(broker.received_stdin) == b"stdin survives"
     assert bytes(observed_stdout) == expected_stdout
     assert bytes(observed_stderr) == expected_stderr
@@ -382,7 +428,9 @@ def test_pty_proxy_passes_a_fresh_slave_and_restores_the_caller_terminal(
     broker = _start_broker(endpoint, identity, pidfd, action)
     os.write(caller_master, b"typed\n")
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint)
+        ).run(
             _request(InteractiveTopology.PTY),
             stdin_fd=caller_slave,
             stdout_fd=stdout_write,
@@ -431,7 +479,9 @@ def test_output_loss_keeps_the_native_exit_record_but_returns_client_status_74(
 
     broker = _start_broker(endpoint, identity, pidfd, action)
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint)
+        ).run(
             _request(InteractiveTopology.PIPES),
             stdin_fd=stdin_read,
             stdout_fd=stdout_write,
@@ -472,7 +522,9 @@ def test_native_unknown_exit_never_invents_a_local_status(
 
     broker = _start_broker(endpoint, identity, pidfd, action)
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint)
+        ).run(
             _request(InteractiveTopology.PIPES),
             stdin_fd=stdin_read,
             stdout_fd=stdout_write,
@@ -525,7 +577,9 @@ def test_withheld_native_exit_keeps_relaying_output_until_the_local_deadline(
     stdout_reader.start()
     started = time.monotonic()
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint)
+        ).run(
             _request(InteractiveTopology.PIPES),
             stdin_fd=stdin_read,
             stdout_fd=stdout_write,
@@ -573,7 +627,9 @@ def test_interrupt_after_native_exit_retains_the_known_exit_record(
 
     broker = _start_broker(endpoint, identity, pidfd, action)
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint)
+        ).run(
             _request(InteractiveTopology.PIPES),
             stdin_fd=stdin_read,
             stdout_fd=stdout_write,
@@ -622,7 +678,9 @@ def test_regular_file_sink_preserves_the_caller_offset_and_open_file_flags(
 
     broker = _start_broker(endpoint, identity, pidfd, action)
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint)
+        ).run(
             _request(InteractiveTopology.PIPES),
             stdin_fd=stdin_read,
             stdout_fd=output_fd,
@@ -652,7 +710,9 @@ def test_fresh_descriptor_setup_failure_closes_every_allocated_endpoint(
     stderr_fd = os.open(os.devnull, os.O_WRONLY)
     baseline = len(tuple(Path("/proc/self/fd").iterdir()))
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint)
+        ).run(
             _request(InteractiveTopology.PTY),
             stdin_fd=stdin_read,
             stdout_fd=1_000_000_000,
@@ -700,7 +760,9 @@ def test_partial_signal_handler_install_restores_the_first_handler(
     broker = _start_broker(endpoint, identity, pidfd, action)
     monkeypatch.setattr(signal, "signal", fail_sigterm)
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint)
+        ).run(
             _request(InteractiveTopology.PIPES),
             stdin_fd=stdin_read,
             stdout_fd=stdout_fd,
@@ -735,7 +797,9 @@ def test_exit_query_transport_loss_returns_unknown_without_closing_caller_stream
 
     broker = _start_broker(endpoint, identity, pidfd, action)
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint)
+        ).run(
             _request(InteractiveTopology.PIPES),
             stdin_fd=stdin_read,
             stdout_fd=stdout_write,
@@ -787,7 +851,9 @@ def test_running_records_are_polled_until_the_native_exit_record_arrives(
 
     broker = _start_broker(endpoint, identity, pidfd, action)
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint)
+        ).run(
             _request(InteractiveTopology.PIPES),
             stdin_fd=stdin_read,
             stdout_fd=stdout_write,
@@ -844,7 +910,9 @@ def test_running_record_with_held_output_still_respects_the_local_deadline(
         remaining_lifetime_ns=100_000_000,
     )
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint)
+        ).run(
             _request(InteractiveTopology.PIPES),
             stdin_fd=stdin_read,
             stdout_fd=stdout_write,
@@ -893,7 +961,9 @@ def test_pty_release_refusal_restores_caller_terminal_flags_and_handlers(
         release_packet=b"PILR\x01\x01\x02",
     )
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint)
+        ).run(
             _request(InteractiveTopology.PTY),
             stdin_fd=caller_slave,
             stdout_fd=stdout_write,
@@ -934,7 +1004,9 @@ def test_pty_prepare_failure_restores_caller_terminal_flags_and_handlers(
         for watched in (signal.SIGINT, signal.SIGTERM, signal.SIGWINCH)
     )
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint)
+        ).run(
             _request(InteractiveTopology.PTY),
             stdin_fd=caller_slave,
             stdout_fd=stdout_write,
@@ -991,7 +1063,9 @@ def test_pty_interrupt_restores_caller_terminal_flags_handlers_and_owned_fds(
 
     broker = _start_broker(endpoint, identity, pidfd, action)
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint)
+        ).run(
             _request(InteractiveTopology.PTY),
             stdin_fd=caller_slave,
             stdout_fd=stdout_write,
@@ -1058,7 +1132,9 @@ def test_ctrl_c_crosses_the_fresh_pty_line_discipline_to_its_foreground_child(
 
     broker = _start_broker(endpoint, identity, pidfd, action)
     try:
-        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+        result = InteractiveTerminalProxy(
+            InteractiveScopeClient.for_test(endpoint)
+        ).run(
             _request(InteractiveTopology.PTY),
             stdin_fd=caller_slave,
             stdout_fd=stdout_write,

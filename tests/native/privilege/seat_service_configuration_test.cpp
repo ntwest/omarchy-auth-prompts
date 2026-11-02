@@ -254,6 +254,20 @@ short_read_and_post_read_mutation_are_refused() -> bool {
                "different Omarchy path is refused");
 }
 
+[[nodiscard]] auto canonical_inbox_mapping_binds_only_root_rendered_fields() -> bool {
+    constexpr std::string_view document{
+        R"json({"version":1,"runtime_base":"/run/user/1000/omarchy-auth-prompts/privilege-connection","routes":[{"route_id":"01000000000000000000000000000000","selected_key":"SHA256:NSsP0D2efcQ6gimZM7mZa71eiN8u76JkBjZZLFRZtm0","generation":9,"requester_broker":"AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","target_broker":"AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","seat_broker":"AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","host":{"id":"target-host","address":"10.0.0.8","port":22,"public_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","identity_file":"/home/ntw/.ssh/privilege","security_key_public":"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAAAAB3NzaDpudHc="},"record_key":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}]})json"};
+    const auto parsed = privilege::parse_seat_inbox_configuration(bytes(document));
+    const auto reordered = privilege::parse_seat_inbox_configuration(bytes(
+        R"json({"runtime_base":"/run/user/1000/omarchy-auth-prompts/privilege-connection","version":1,"routes":[]})json"));
+    return check(parsed.has_value(), "canonical inbox mapping parses") &&
+           check(parsed->routes.size() == 1U && parsed->routes.front().generation == 9U &&
+                     parsed->routes.front().host.port == 22U &&
+                     parsed->routes.front().record_key[31] == std::byte{0x1F},
+                 "mapping retains route selector and fixed master profile") &&
+           check(!reordered.has_value(), "reordered mapping fields refuse");
+}
+
 } // namespace
 
 auto main() -> int {
@@ -262,7 +276,8 @@ auto main() -> int {
                    startup_configuration_is_built_from_enrolled_seat() &&
                    startup_configuration_refuses_untrusted_inputs() &&
                    observation_route_uses_enrollment_and_rejects_other_seats() &&
-                   signing_startup_uses_same_enrolled_seat_and_expiry()
+                   signing_startup_uses_same_enrolled_seat_and_expiry() &&
+                   canonical_inbox_mapping_binds_only_root_rendered_fields()
                ? 0
                : 1;
 }

@@ -1,13 +1,14 @@
 ---
 kind: spec
-status: draft
+status: active
+last_verified: 2026-11-02
 ---
 
 # One PIN entry and one touch for each delegated job
 
 Reuse a private, time-limited SSH connection to the requesting machine, with a separate constrained signer for each job. Once connected, each onward authentication needs one labelled PIN entry and one touch. The PIN card also approves the request. Opening the connection initially still needs its own PIN and touch.
 
-This draft extends the [approved design](ssh-seat-signing-design.md). The owner approved developing this approach after the live laptop-to-basement test returned `omarchy-basement` but required too many prompts. Release `33dd196` remains installed; this proposal has not changed live behavior.
+This reviewed design extends the [approved design](ssh-seat-signing-design.md). The owner approved developing this approach after the live laptop-to-basement test returned `omarchy-basement` but required too many prompts. The [architecture](../docs/architecture/seat-signing.md) records the completed session implementation and inactive release preparation. The release `33dd196` statement belongs to the original preparation checkpoint; it is not a current fleet inventory. Full physical acceptance remains in the [runbook](ssh-seat-signing-live-validation.md).
 
 ## Preserve authorization and separate job lifetimes
 
@@ -113,7 +114,7 @@ Build a new release from reviewed, tested source. Retain `33dd196` and rollback 
 
 ## Source references
 
-Build tasks: [reusable-session implementation plan](ssh-seat-signing-reuse-implementation.md).
+Implemented behavior: [reusable seat-session architecture](../docs/architecture/seat-signing.md). Remaining acceptance: [live-validation runbook](ssh-seat-signing-live-validation.md).
 
 - Current transport: `lib/seat_remote.py`, `SeatTransport.start` and `_connection`.
 - Lifecycle and admission: `lib/seat_supervisor.py`, `SeatSupervisor`, `SeatHooks` and `OuterTurn`.

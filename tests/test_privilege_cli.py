@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
@@ -50,6 +51,48 @@ class _FakeTransport:
 
 def _module() -> ModuleType:
     return import_module("privilege_cli")
+
+
+def test_cli_version_reads_only_the_release_marker_before_runtime_construction(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import settings
+
+    cli = _module()
+
+    def unavailable_runtime() -> object:
+        raise AssertionError("version constructed the enrolled runtime")
+
+    monkeypatch.setattr(settings, "release_version", lambda: "test-release")
+    monkeypatch.setattr(cli, "_production_client", unavailable_runtime)
+    assert cli.main(("--version",)) == 0
+    assert capsys.readouterr().out == "test-release\n"
+
+
+def test_cli_preserves_authenticated_nonzero_exit_and_output_diagnostic(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli = _module()
+    reply = cli.PrivilegeCLIResponse(
+        exit_status=2,
+        message="request 00112233445566778899aabbccddeeff exited 2",
+        diagnostic="output is incomplete",
+    )
+    transport = _FakeTransport(reply=reply)
+
+    status = cli.main(("run", "--on", "main", "--", "/usr/bin/ls"), client=transport)
+
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "exited 2" in captured.out
+    assert captured.err == "privilege-seat: output is incomplete\n"
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.parametrize("status", [-1, 256, True])
+def test_cli_response_refuses_invalid_process_exit_status(status: object) -> None:
+    with pytest.raises(ValueError, match="exit status"):
+        _module().PrivilegeCLIResponse(exit_status=status)
 
 
 def _parse(argv: Sequence[str]) -> _ParsedRequest:
@@ -211,15 +254,34 @@ def test_dispatch_uses_only_the_explicitly_injected_transport_once() -> None:
     assert transport.requests == [request]
 
 
-def test_main_refuses_by_default_without_opening_any_transport(
-    capsys: pytest.CaptureFixture[str],
+def test_main_uses_installed_composition_when_no_client_is_injected(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    module = _module()
+    transport = _FakeTransport(reply=module.PrivilegeCLIResponse(2))
+    monkeypatch.setattr(module, "_production_client", lambda: transport, raising=False)
+    assert module.main(("list",)) == 2
+    assert len(transport.requests) == 1
+
+
+def test_main_refuses_missing_enrollment_before_opening_transport(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+
+    def unavailable() -> _FakeTransport:
+        raise module.TransportUnavailable(
+            "root enrollment unavailable; request refused before approval"
+        )
+
+    monkeypatch.setattr(module, "_production_client", unavailable)
     exit_code = _module().main(("open", "--on", "main", "--key", "0406"))
 
     captured = capsys.readouterr()
     assert exit_code == 69
     assert captured.out == ""
-    assert "remote privilege transport is not installed" in captured.err
+    assert "root enrollment unavailable" in captured.err
     assert "request refused before approval" in captured.err
 
 
@@ -242,6 +304,44 @@ def test_launcher_import_does_not_parse_arguments_or_construct_a_transport() -> 
     namespace = run_path(str(launcher), run_name="privilege_seat_test")
 
     assert callable(namespace["_main"])
+
+
+def test_isolated_launcher_imports_complete_runtime_before_enrollment_refusal(
+    tmp_path: Path,
+) -> None:
+    repository = Path(__file__).parent.parent
+    script = """
+import sys
+from pathlib import Path
+from runpy import run_path
+repository = Path(sys.argv[1])
+missing = Path(sys.argv[2])
+sys.path.insert(0, str(repository / 'lib'))
+import privilege_enrollment
+privilege_enrollment._PRODUCTION_ENROLLMENT_ANCHOR = missing.parent
+privilege_enrollment._PRODUCTION_ENROLLMENT_PATH = missing
+sys.argv = ['privilege-seat', 'list']
+run_path(str(repository / 'bin' / 'privilege-seat'), run_name='__main__')
+"""
+    result = subprocess.run(
+        (
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            script,
+            str(repository),
+            str(tmp_path / "missing.json"),
+        ),
+        cwd=tmp_path,
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 69, result.stderr
+    assert result.stdout == b""
+    assert b"privilege-seat:" in result.stderr
+    assert b"Traceback" not in result.stderr
 
 
 def test_enter_starts_a_new_local_scope_with_explicit_seat_and_key() -> None:
@@ -287,6 +387,10 @@ def test_enter_refuses_inference_or_existing_process_adoption(
 
 def test_enter_default_dispatch_still_refuses_without_released_backend(
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        _module(), "_production_client", lambda: _module().UnsupportedTransport()
+    )
     assert _module().main(("enter", "--seat", "main", "--key", "0407")) == 69
     assert "refused before approval" in capsys.readouterr().err

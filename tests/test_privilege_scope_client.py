@@ -25,6 +25,7 @@ from privilege_inbox_wire import (
 )
 from privilege_local_channel import MAX_PACKET_BYTES, BrokerSocketEndpoint
 from privilege_scope_client import (
+    InboxVerificationStatus,
     InteractiveScopeClient,
     InteractiveScopeProtocolError,
     InteractiveScopeRefusal,
@@ -228,11 +229,11 @@ def test_prepare_holds_then_release_and_query_use_one_verified_socket(
         prepared_sent.set()
         acknowledgement = peer.recv(MAX_PACKET_BYTES)
         acknowledgement_seen.set()
-        assert acknowledgement == encode_interactive_acknowledgement(
+        assert acknowledgement == encode_interactive_acknowledgement(session.prepared)
+        peer.sendall(_release(identity))
+        assert peer.recv(MAX_PACKET_BYTES) == encode_interactive_exit_query(
             session.prepared
         )
-        peer.sendall(_release(identity))
-        assert peer.recv(MAX_PACKET_BYTES) == encode_interactive_exit_query(session.prepared)
         peer.sendall(_exit(identity, 1, 42))
 
     server = _serve(endpoint, action)
@@ -298,8 +299,111 @@ def test_prepare_inbox_verifies_the_held_scope_before_pilk(
             _request(), stdio_fds=(slave,)
         )
         assert session.inbox_challenge == challenge
+        assert session.inbox_registration == challenge
         session.release()
         session.close()
+    finally:
+        os.close(master)
+        os.close(slave)
+    server.stop()
+
+
+def test_prepare_inbox_polls_only_picv_until_native_registration_is_ready(
+    endpoint: BrokerSocketEndpoint,
+    child_identity: tuple[subprocess.Popen[bytes], int, ProcessEntry],
+) -> None:
+    """A transient native registration delay must not create another held scope."""
+    _child, pidfd, identity = child_identity
+    challenge = InboxRegistrationChallenge(
+        route_id=_ROUTE,
+        scope_id=_SCOPE,
+        inbox_nonce=b"i" * 32,
+        selected_key=b"\x04\x07",
+        common_generation=9,
+    )
+    verification = InboxRegistrationVerification(_ROUTE, _SCOPE, challenge.inbox_nonce)
+    received: list[bytes] = []
+
+    def action(peer: socket.socket, _server: _Server) -> None:
+        peer.sendmsg(
+            [_prepared(identity)],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", pidfd))],
+        )
+        received.append(peer.recv(MAX_PACKET_BYTES))
+        peer.sendall(encode_inbox_registration_reply(challenge))
+        for response in (
+            b"PICV\x01\x01\x05",
+            b"PICV\x01\x01\x05",
+            encode_inbox_registration_verification_reply(verification),
+        ):
+            received.append(peer.recv(MAX_PACKET_BYTES))
+            peer.sendall(response)
+        received.append(peer.recv(MAX_PACKET_BYTES))
+        peer.sendall(_release(identity))
+
+    server = _serve(endpoint, action)
+    master, slave = os.openpty()
+    try:
+        session = InteractiveScopeClient.for_test(endpoint).prepare_inbox(
+            _request(), stdio_fds=(slave,)
+        )
+        session.release()
+        session.close()
+    finally:
+        os.close(master)
+        os.close(slave)
+    server.stop()
+    assert received == [
+        encode_inbox_registration_request(InboxRegistrationRequest(_ROUTE, _SCOPE)),
+        encode_inbox_registration_verification(verification),
+        encode_inbox_registration_verification(verification),
+        encode_inbox_registration_verification(verification),
+        encode_interactive_acknowledgement(session.prepared),
+    ]
+
+
+def test_pending_picv_retains_one_held_socket_without_permitting_release(
+    endpoint: BrokerSocketEndpoint,
+    child_identity: tuple[subprocess.Popen[bytes], int, ProcessEntry],
+) -> None:
+    """Only typed ``unavailable`` preserves the held session for the next PICV poll."""
+    _child, pidfd, identity = child_identity
+    challenge = InboxRegistrationChallenge(
+        route_id=_ROUTE,
+        scope_id=_SCOPE,
+        inbox_nonce=b"i" * 32,
+        selected_key=b"\x04\x07",
+        common_generation=9,
+    )
+
+    def action(peer: socket.socket, _server: _Server) -> None:
+        peer.sendmsg(
+            [_prepared(identity)],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", pidfd))],
+        )
+        assert peer.recv(MAX_PACKET_BYTES) == encode_inbox_registration_request(
+            InboxRegistrationRequest(_ROUTE, _SCOPE)
+        )
+        peer.sendall(encode_inbox_registration_reply(challenge))
+        assert peer.recv(MAX_PACKET_BYTES) == encode_inbox_registration_verification(
+            InboxRegistrationVerification(_ROUTE, _SCOPE, challenge.inbox_nonce)
+        )
+        peer.sendall(b"PICV\x01\x01\x05")
+        peer.settimeout(1.0)
+        assert peer.recv(1) == b""
+
+    server = _serve(endpoint, action)
+    master, slave = os.openpty()
+    try:
+        session = InteractiveScopeClient.for_test(endpoint).prepare(
+            _request(), stdio_fds=(slave,)
+        )
+        session.begin_inbox_registration()
+        assert session.verify_inbox_registration() is InboxVerificationStatus.PENDING
+        with pytest.raises(
+            InteractiveScopeProtocolError, match="verification is required"
+        ):
+            session.release()
     finally:
         os.close(master)
         os.close(slave)
@@ -369,7 +473,9 @@ def test_prepare_rejects_bad_preparation_without_acknowledging_and_closes_pidfd(
     baseline = _descriptor_count()
     try:
         with pytest.raises(InteractiveScopeUnknownOutcome, match="preparation"):
-            InteractiveScopeClient.for_test(endpoint).prepare(_request(), stdio_fds=(slave,))
+            InteractiveScopeClient.for_test(endpoint).prepare(
+                _request(), stdio_fds=(slave,)
+            )
         server.stop()
         assert _descriptor_count() == baseline - 1
     finally:
@@ -388,7 +494,9 @@ def test_prepare_preserves_only_a_well_formed_native_refusal(
     master, slave = os.openpty()
     try:
         with pytest.raises(InteractiveScopeRefusal) as refusal:
-            InteractiveScopeClient.for_test(endpoint).prepare(_request(), stdio_fds=(slave,))
+            InteractiveScopeClient.for_test(endpoint).prepare(
+                _request(), stdio_fds=(slave,)
+            )
     finally:
         os.close(master)
         os.close(slave)
@@ -419,7 +527,9 @@ def test_prepare_rejects_a_pidfd_that_does_not_bind_the_prepared_process(
     master, slave = os.openpty()
     try:
         with pytest.raises(InteractiveScopeUnknownOutcome, match="preparation"):
-            InteractiveScopeClient.for_test(endpoint).prepare(_request(), stdio_fds=(slave,))
+            InteractiveScopeClient.for_test(endpoint).prepare(
+                _request(), stdio_fds=(slave,)
+            )
     finally:
         os.close(master)
         os.close(slave)
@@ -454,7 +564,9 @@ def test_prepare_closes_every_pidfd_when_preparation_has_the_wrong_count(
     baseline = _descriptor_count()
     try:
         with pytest.raises(InteractiveScopeUnknownOutcome, match="preparation"):
-            InteractiveScopeClient.for_test(endpoint).prepare(_request(), stdio_fds=(slave,))
+            InteractiveScopeClient.for_test(endpoint).prepare(
+                _request(), stdio_fds=(slave,)
+            )
         server.stop()
         assert _descriptor_count() == baseline - 1
     finally:
@@ -479,7 +591,9 @@ def test_prepare_closes_received_pidfd_before_rejecting_truncated_reply(
     baseline = _descriptor_count()
     try:
         with pytest.raises(InteractiveScopeUnknownOutcome, match="preparation"):
-            InteractiveScopeClient.for_test(endpoint).prepare(_request(), stdio_fds=(slave,))
+            InteractiveScopeClient.for_test(endpoint).prepare(
+                _request(), stdio_fds=(slave,)
+            )
         server.stop()
         assert _descriptor_count() == baseline - 1
     finally:
@@ -562,8 +676,14 @@ def test_query_requires_confirmed_release_and_exact_native_process_binding(
         )
         assert peer.recv(MAX_PACKET_BYTES)
         peer.sendall(_release(identity))
-        assert peer.recv(MAX_PACKET_BYTES) == encode_interactive_exit_query(session.prepared)
-        peer.sendall(_exit(identity, 0).replace(identity.pid.to_bytes(4, "big"), b"\0\0\0\x01", 1))
+        assert peer.recv(MAX_PACKET_BYTES) == encode_interactive_exit_query(
+            session.prepared
+        )
+        peer.sendall(
+            _exit(identity, 0).replace(
+                identity.pid.to_bytes(4, "big"), b"\0\0\0\x01", 1
+            )
+        )
 
     server = _serve(endpoint, action)
     master, slave = os.openpty()
@@ -630,11 +750,15 @@ def test_pending_exit_query_is_nonblocking_and_restores_the_socket_timeout(
         )
         assert peer.recv(MAX_PACKET_BYTES)
         peer.sendall(_release(identity))
-        assert peer.recv(MAX_PACKET_BYTES) == encode_interactive_exit_query(session.prepared)
+        assert peer.recv(MAX_PACKET_BYTES) == encode_interactive_exit_query(
+            session.prepared
+        )
         query_seen.set()
         assert send_reply.wait(1.0)
         peer.sendall(_exit(identity, 1, 42))
-        assert peer.recv(MAX_PACKET_BYTES) == encode_interactive_exit_query(session.prepared)
+        assert peer.recv(MAX_PACKET_BYTES) == encode_interactive_exit_query(
+            session.prepared
+        )
         time.sleep(0.02)
         peer.sendall(_exit(identity, 1, 7))
 
@@ -672,7 +796,9 @@ def test_pending_exit_query_is_nonblocking_and_restores_the_socket_timeout(
     server.stop()
 
 
-def test_begin_exit_query_does_not_block_when_the_owned_socket_send_queue_is_full() -> None:
+def test_begin_exit_query_does_not_block_when_the_owned_socket_send_queue_is_full() -> (
+    None
+):
     """Setting nonblocking mode after PILQ would wait for the socket timeout here."""
     client, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4_096)
@@ -691,7 +817,9 @@ def test_begin_exit_query_does_not_block_when_the_owned_socket_send_queue_is_ful
     close_peer = threading.Event()
 
     def release() -> None:
-        assert peer.recv(MAX_PACKET_BYTES) == encode_interactive_acknowledgement(prepared)
+        assert peer.recv(MAX_PACKET_BYTES) == encode_interactive_acknowledgement(
+            prepared
+        )
         peer.sendall(
             b"PILR\x01\0"
             + _ROUTE
@@ -730,7 +858,9 @@ def test_begin_exit_query_does_not_block_when_the_owned_socket_send_queue_is_ful
 
 
 @pytest.mark.parametrize("stdio_fds", [(), (3, 3), (-1,), (True,)])
-def test_prepare_rejects_invalid_stdio_before_connecting(stdio_fds: tuple[int, ...]) -> None:
+def test_prepare_rejects_invalid_stdio_before_connecting(
+    stdio_fds: tuple[int, ...],
+) -> None:
     endpoint = BrokerSocketEndpoint.for_test(
         anchor=Path("/"),
         path=Path("/missing/broker.sock"),
@@ -738,4 +868,6 @@ def test_prepare_rejects_invalid_stdio_before_connecting(stdio_fds: tuple[int, .
         group_gid=os.getgid(),
     )
     with pytest.raises(InteractiveScopeProtocolError, match="stdio"):
-        InteractiveScopeClient.for_test(endpoint).prepare(_request(), stdio_fds=stdio_fds)
+        InteractiveScopeClient.for_test(endpoint).prepare(
+            _request(), stdio_fds=stdio_fds
+        )

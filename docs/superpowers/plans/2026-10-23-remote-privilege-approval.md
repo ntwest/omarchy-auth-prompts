@@ -1,9 +1,12 @@
 ---
 kind: plan
-status: draft
+status: partial
+last_verified: 2026-11-02
 ---
 
 # Remote Privilege Approval Implementation Plan
+
+Native, Python, UI, and lifecycle components are substantially integrated. The [architecture](../../architecture/remote-privilege.md) records completed behavior and the new inbox/PICV, ordinary CLI, and shell/status source integration. The [accepted proof](../../proof/2026-11-01-direct-queued-software-seat-proof.md) establishes five bounded original-requester software-seat cases on its older frozen source. This broad product plan remains open for fresh runtime acceptance, real SSH, onward, crash/reboot, physical acceptance, and release work. Use the [intent map](../../context/intent-map.md) for current order. Historical unchecked tasks below are requirements, not proof that their source is absent.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 

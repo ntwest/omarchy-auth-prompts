@@ -1,10 +1,12 @@
 ---
 kind: plan
-status: draft
-last_verified: 2026-10-29
+status: partial
+last_verified: 2026-11-02
 ---
 
 # Privilege entry runtime implementation plan
+
+The entry adapter and ordinary CLI composition are implemented and component-reviewed. [Current architecture](../architecture/remote-privilege.md) records classification-before-preparation, borrowed parent routes, signed-result preservation, and output-loss handling. The [November 2 build](2026-11-02-inbox-cli-integration.md) supplies the default enrolled runtime and original-requester wrapper. Fresh runtime acceptance remains open in [Task F](2026-10-29-remote-privilege-parallel-delivery.md#task-f-integrate-validate-and-release). The checklist below retains requirements; unchecked boxes do not prove missing source. The bounded native guest proof does not establish this general adapter's complete product path.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -278,8 +280,8 @@ Expected: PASS. Do not run a full suite, SSH/live test, install, hardware, or na
 - Closed stdin is fixed for version 1. Separate concurrent output, opaque root context validation, and request-owned relay/session/pump closure are explicitly F-owned. Task 4 consumes them only after F's release.
 - Parent leases are never closed by A. Task 5 covers zero parent lifecycle closures and terminal-result preservation.
 
-The plan intentionally stops at the Task 0 checkpoint: controller acceptance of the proposed capability and F's authenticated dataplane release are prerequisites for production general-command execution. No product code begins before that review.
+The original Task 0 checkpoint has passed for component source. Production general-command composition still requires F's authoritative classifier and authenticated output path. The component adapter alone cannot activate that path.
 
 ## Execution Handoff
 
-The controller should review the interfaces, especially the F-owned capability and output-authenticity/bounds decision. After approval, execute Tasks 1–3. Execute Task 4 only after F supplies the released authenticated dataplane and fixtures. Shared CLI, wrapper, classification, native wire, and release work remain with the integrator.
+Resume at Task F's remaining production composition and acceptance. Preserve the accepted adapter and its tests. Shared CLI, wrapper, classification, native wire, and release work remain with the integrator; do not redispatch completed component tasks.

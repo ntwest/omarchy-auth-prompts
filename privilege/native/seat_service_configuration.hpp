@@ -6,17 +6,48 @@
 #include "seat_challenge_verifier.hpp"
 #include "types.hpp"
 
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <vector>
 
 namespace omarchy::privilege {
 
 struct SeatServiceExpiryConfiguration final {
     std::chrono::nanoseconds admission_open_lifetime{};
     std::chrono::nanoseconds maximum_reply_lifetime{};
+};
+
+struct SeatInboxMappedHost final {
+    std::string id;
+    std::string address;
+    std::uint16_t port{};
+    std::string public_key;
+    std::filesystem::path identity_file;
+    std::string security_key_public;
+};
+
+// Every record is rendered by root from the same enrollment that opens the user master. The
+// management request cannot name these values; the UID1000 runtime record is only a locator.
+struct SeatInboxMappedRoute final {
+    RouteId route_id;
+    HardwareKeyFingerprint selected_key;
+    PolicyGeneration generation{};
+    MachineIdentity requester_broker;
+    MachineIdentity target_broker;
+    MachineIdentity seat_broker;
+    SeatInboxMappedHost host;
+    std::array<std::byte, 32U> record_key{};
+};
+
+struct SeatInboxConfiguration final {
+    std::filesystem::path runtime_base;
+    std::vector<SeatInboxMappedRoute> routes;
 };
 
 namespace detail {
@@ -31,8 +62,17 @@ struct SeatServiceConfigurationSnapshot final {
     ssize_t bytes_read{};
 };
 
+struct SeatInboxConfigurationSnapshot final {
+    ByteView contents;
+    struct stat opened{};
+    struct stat after_read{};
+    ssize_t bytes_read{};
+};
+
 [[nodiscard]] auto validate_root_owned_seat_service_configuration_snapshot(
     const SeatServiceConfigurationSnapshot &snapshot) -> Result<SeatServiceExpiryConfiguration>;
+[[nodiscard]] auto validate_root_owned_seat_inbox_configuration_snapshot(
+    const SeatInboxConfigurationSnapshot &snapshot) -> Result<SeatInboxConfiguration>;
 
 } // namespace detail
 
@@ -45,6 +85,13 @@ struct SeatServiceConfigurationSnapshot final {
 [[nodiscard]] auto
 load_root_owned_seat_service_expiry_configuration(const std::filesystem::path &path)
     -> Result<SeatServiceExpiryConfiguration>;
+
+// Accepts one canonical no-whitespace JSON rendering with fixed field order. The renderer is
+// root-owned; rejecting JSON escapes and reordered fields removes alternate configuration forms.
+[[nodiscard]] auto parse_seat_inbox_configuration(ByteView document)
+    -> Result<SeatInboxConfiguration>;
+[[nodiscard]] auto load_root_owned_seat_inbox_configuration(const std::filesystem::path &path)
+    -> Result<SeatInboxConfiguration>;
 
 // Builds only the fixed root-controller configuration from already authenticated startup
 // inputs. It performs no account, filesystem, or root operation, so its invariants have a

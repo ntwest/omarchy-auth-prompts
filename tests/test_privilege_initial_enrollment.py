@@ -83,7 +83,11 @@ def _owner_key(label: str) -> tuple[str, str]:
 
 
 def _staging(
-    tmp_path: Path, machine: Literal["main", "laptop"] = "main"
+    tmp_path: Path,
+    machine: Literal["main", "laptop"] = "main",
+    *,
+    public_version: object = 2,
+    public_generation: object = 1,
 ) -> tuple[Path, str, str, dict[Path, str], Path]:
     root = tmp_path / "root-staging"
     root.mkdir(mode=0o700)
@@ -96,8 +100,8 @@ def _staging(
     fingerprint_0406, public_0406 = _owner_key("0406")
     fingerprint_0407, public_0407 = _owner_key("0407")
     route_id = "4" * 32
-    public = {
-        "version": 2,
+    public: dict[str, object] = {
+        "version": public_version,
         "local_machine": machine,
         "machines": [
             {"id": "laptop", "label": "laptop", "broker_public_key": laptop_pin},
@@ -126,6 +130,8 @@ def _staging(
             }
         ],
     }
+    if public_version == 3:
+        public["policy_generation"] = public_generation
     boot = _sha(Path("/proc/sys/kernel/random/boot_id").read_bytes())
     policy = {
         "version": 1,
@@ -174,6 +180,7 @@ def _staging(
         json.dumps(policy, separators=(",", ":"), sort_keys=True).encode() + b"\n"
     )
     admin_bytes = b"version=1\nuid=1000\n"
+    inbox_configuration_bytes = b'{"version":1,"runtime_base":"/run/user/1000/omarchy-auth-prompts/privilege-connection","routes":[]}'
     image_bytes = b"immutable-policy-image"
     profile = {
         "state": "pending-activation",
@@ -213,6 +220,7 @@ def _staging(
         "public-enrollment-v2.json": public_bytes,
         "administrator-enrollment-v1": admin_bytes,
         "root-policy-v1.json": policy_bytes,
+        "seat-inbox-v1.json": inbox_configuration_bytes,
         "owner-0406": b"owner-handle-0406",
         "owner-0407": b"owner-handle-0407",
     }
@@ -225,6 +233,7 @@ def _staging(
         "public_enrollment_sha256": _sha(public_bytes),
         "administrator_enrollment_sha256": _sha(admin_bytes),
         "root_policy_sha256": _sha(policy_bytes),
+        "seat_inbox_configuration_sha256": _sha(inbox_configuration_bytes),
         "bootstrap_private_key_sha256": _sha(b"software-key"),
         "owner_handles": {
             "0406": _sha(plan_inputs["owner-0406"]),
@@ -264,6 +273,7 @@ def _staging(
             "policy_image_manifest",
             "policy_image_snapshot",
             "root_policy",
+            "root_seat_inbox_configuration",
         ],
         "required_local_inputs": ["input"],
     }
@@ -342,11 +352,92 @@ def test_initial_enrollment_publishes_only_bound_fixed_artifacts(
     )
     assert (destination / "etc/omarchy-privilege/handles/0406").is_file()
     assert (destination / "etc/omarchy-privilege/handles/0407").is_file()
+    inbox_configuration = destination / "etc/omarchy-privilege/seat-inbox-v1.json"
+    assert inbox_configuration.read_bytes() == (
+        b'{"version":1,"runtime_base":"/run/user/1000/omarchy-auth-prompts/privilege-connection","routes":[]}'
+    )
+    assert stat.S_IMODE(inbox_configuration.stat().st_mode) == 0o600
     staged = profile_directory / "policy.squashfs"
     installed = state / "policy/profile.squashfs"
     assert installed.stat().st_ino == staged.stat().st_ino
     broker_relay = destination / "usr/libexec/omarchy-privilege/privilege-broker-relay"
     assert stat.S_IMODE(broker_relay.stat().st_mode) == 0o755
+
+
+def test_initial_enrollment_accepts_v3_public_enrollment_bound_to_root_policy(
+    tmp_path: Path,
+) -> None:
+    """Removing v3 support must prevent installation of renderer output."""
+    module = _module()
+    root, candidate_sha, plan_sha, keys, _profile_directory = _staging(
+        tmp_path, public_version=3
+    )
+    destination = tmp_path / "destination"
+    destination.mkdir(mode=0o700)
+
+    module.enroll(
+        candidate_sha,
+        plan_sha,
+        staging_root=root,
+        destination_root=destination,
+        required_uid=os.getuid(),
+        effective_uid=os.getuid(),
+        ssh_public_key=keys.__getitem__,
+    )
+
+    assert (destination / "etc/omarchy-privilege/installed").exists()
+
+
+@pytest.mark.parametrize("generation", [True, 0, 1 << 64, 2])
+def test_initial_enrollment_refuses_unbound_v3_public_enrollment_generation(
+    tmp_path: Path, generation: object
+) -> None:
+    """Omitting v3 generation validation would install a detached public policy."""
+    module = _module()
+    root, candidate_sha, plan_sha, keys, _profile_directory = _staging(
+        tmp_path, public_version=3, public_generation=generation
+    )
+    destination = tmp_path / "destination"
+    destination.mkdir(mode=0o700)
+
+    with pytest.raises(module.RootPreparationError):
+        module.enroll(
+            candidate_sha,
+            plan_sha,
+            staging_root=root,
+            destination_root=destination,
+            required_uid=os.getuid(),
+            effective_uid=os.getuid(),
+            ssh_public_key=keys.__getitem__,
+        )
+
+    assert not (destination / "etc/omarchy-privilege/installed").exists()
+
+
+@pytest.mark.parametrize("version", [2.0, 3.0, True])
+def test_initial_enrollment_refuses_noninteger_public_enrollment_versions(
+    tmp_path: Path, version: object
+) -> None:
+    """Numeric equality must not turn float versions into accepted wire formats."""
+    module = _module()
+    root, candidate_sha, plan_sha, keys, _profile_directory = _staging(
+        tmp_path, public_version=version
+    )
+    destination = tmp_path / "destination"
+    destination.mkdir(mode=0o700)
+
+    with pytest.raises(module.RootPreparationError, match="public enrollment"):
+        module.enroll(
+            candidate_sha,
+            plan_sha,
+            staging_root=root,
+            destination_root=destination,
+            required_uid=os.getuid(),
+            effective_uid=os.getuid(),
+            ssh_public_key=keys.__getitem__,
+        )
+
+    assert not (destination / "etc/omarchy-privilege/installed").exists()
 
 
 def test_initial_enrollment_failure_leaves_only_maintenance_state(
@@ -372,6 +463,30 @@ def test_initial_enrollment_failure_leaves_only_maintenance_state(
 
     assert not (destination / "etc/omarchy-privilege/installed").exists()
     assert not (destination / "var/lib/omarchy-privilege/mode").exists()
+
+
+def test_initial_enrollment_refuses_a_changed_pinned_seat_inbox_configuration(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    root, candidate_sha, plan_sha, keys, _profile_directory = _staging(tmp_path)
+    configuration = root / "enrollment/main" / plan_sha / "seat-inbox-v1.json"
+    configuration.write_bytes(b'{"version":1,"runtime_base":"changed","routes":[]}')
+    destination = tmp_path / "destination"
+    destination.mkdir(mode=0o700)
+
+    with pytest.raises(module.RootPreparationError):
+        module.enroll(
+            candidate_sha,
+            plan_sha,
+            staging_root=root,
+            destination_root=destination,
+            required_uid=os.getuid(),
+            effective_uid=os.getuid(),
+            ssh_public_key=keys.__getitem__,
+        )
+
+    assert not (destination / "etc/omarchy-privilege/installed").exists()
 
 
 def test_initial_enrollment_refuses_a_profile_image_that_differs_from_manifest(

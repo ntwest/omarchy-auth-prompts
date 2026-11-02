@@ -37,6 +37,31 @@ def _install(root: Path, mode: str) -> None:
     state.chmod(0o600)
 
 
+def test_classification_preserves_only_the_authenticated_remote_route(
+    tmp_path: Path,
+) -> None:
+    _install(tmp_path, "enabled")
+    proof = RootPathProof(root=tmp_path, required_uid=os.getuid())
+    broker = _Broker(b"\x01" + b"r" * 16)
+
+    selected = privilege_router.classify_scope_with_broker(tmp_path, proof, broker)
+
+    assert selected.decision is RoutingDecision.REMOTE
+    assert selected.route_id == b"r" * 16
+    assert broker.requests == [b"PRPC\x01\x03"]
+
+
+def test_local_classification_carries_no_remote_route(tmp_path: Path) -> None:
+    proof = RootPathProof(root=tmp_path, required_uid=os.getuid())
+    broker = _Broker(b"\x01" + b"r" * 16)
+
+    selected = privilege_router.classify_scope_with_broker(tmp_path, proof, broker)
+
+    assert selected.decision is RoutingDecision.LOCAL
+    assert selected.route_id is None
+    assert not broker.requests
+
+
 def test_enabled_scope_uses_broker_classification_without_local_fallback(
     tmp_path: Path,
 ) -> None:

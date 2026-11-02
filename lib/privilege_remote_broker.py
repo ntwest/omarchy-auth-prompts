@@ -7,15 +7,19 @@ master lease; this module neither establishes SSH nor selects credentials.
 
 from __future__ import annotations
 
+import os
+import time
 from typing import TYPE_CHECKING, Protocol, final
 
 from privilege_local_channel import MAX_PACKET_BYTES
+from privilege_master_provider import SubprocessPrivilegeSshRunner
 from privilege_route_client import (
     BrokerRouteRefusal,
     OpenRoute,
     RouteClient,
     RouteLease,
 )
+from privilege_ssh import LocalRuntimeInspector
 from privilege_target_ssh import SubprocessRelayStarter
 from privilege_transport import PrivateRoutePlan
 
@@ -101,6 +105,21 @@ def _read_exact(process: RelayProcess, size: int) -> bytes:
 def _require_packet(message: bytes, *, label: str) -> None:
     if not message or len(message) > MAX_PACKET_BYTES:
         raise RemoteBrokerExchangeError(f"remote broker {label} has invalid length")
+
+
+def existing_broker_exchange(
+    selected: SelectedRoute, lease: PrivilegeSshLease
+) -> RemoteBrokerSshExchange:
+    """Compose only an existing enrolled master; no authentication or renewal."""
+    return RemoteBrokerSshExchange(
+        plan=PrivateRoutePlan.from_selected_route(selected),
+        lease=lease,
+        clock=time.monotonic,
+        uid=os.getuid(),
+        inspector=LocalRuntimeInspector(),
+        runner=SubprocessPrivilegeSshRunner(),
+        environment={"PATH": "/usr/bin:/bin", "SSH_ASKPASS_REQUIRE": "never"},
+    )
 
 
 @final
@@ -306,7 +325,8 @@ class RemoteBrokerRouteLifecycle:
         if (
             lease.route_id != self._local_lease.route_id
             or lease.selected_key != self._local_lease.selected_key
-            or not 0 < lease.remaining_lifetime_ns
+            or not 0
+            < lease.remaining_lifetime_ns
             <= self._local_lease.remaining_lifetime_ns
         ):
             raise RemoteBrokerRouteError(

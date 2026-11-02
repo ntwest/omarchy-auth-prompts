@@ -30,6 +30,7 @@ UNAVAILABLE_ROLES = frozenset(
         "policy_image_manifest",
         "policy_image_snapshot",
         "root_policy",
+        "root_seat_inbox_configuration",
     }
 )
 RELAY_BUILDERS = {
@@ -38,9 +39,12 @@ RELAY_BUILDERS = {
     "root_broker_relay": "build-broker-relay.py",
     "privilege_popup_verify": "build-popup-verifier.py",
     "privilege_popup_reply": "build-popup-reply.py",
+    "root_inbox_approval_helper": "build-inbox-approval.py",
 }
 NATIVE_SOURCES = {
     "native_broker": "omarchy_privilege_broker_service",
+    "native_seat_inbox_controller": "omarchy_privilege_seat_inbox_controller_process",
+    "native_seat_inbox_relay": "omarchy_privilege_seat_inbox_relay",
     "native_recovery_service": "privilege-recovery-service",
     "native_recovery_client": "privilege-recover",
     "native_activation_begin": "omarchy_privilege_activation_transaction_begin",

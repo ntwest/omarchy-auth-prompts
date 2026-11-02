@@ -167,6 +167,9 @@ class BrokerStatusServer final {
                                              const Invocation &invocation) -> Result<bool>;
 
     [[nodiscard]] static auto held_pila_requires_acknowledgement_for_test(ByteView input) -> bool;
+    // Exercises cancellation with only an actual retained transport identity. It creates no
+    // controller, policy, claim, or authority and is absent from the production library.
+    [[nodiscard]] auto cancel_retained_inbox_for_test() -> Result<void>;
     [[nodiscard]] static auto
     held_pila_expired_for_test(std::chrono::steady_clock::time_point prepared,
                                std::chrono::steady_clock::time_point now) -> bool;

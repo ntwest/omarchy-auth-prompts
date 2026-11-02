@@ -1,7 +1,7 @@
 ---
 kind: plan
-status: active
-last_verified: 2026-11-01
+status: partial
+last_verified: 2026-11-02
 ---
 
 # Remote privilege parallel delivery implementation plan
@@ -14,7 +14,7 @@ last_verified: 2026-11-01
 
 **Tech Stack:** System Python 3.14+ and standard library, existing native C++, OpenSSH, stock polkit, QML/JavaScript, pytest and native test fixtures.
 
-**Spec:** [Remote approval design](../../plans/remote-privilege-approval-design.md), [verified rollout](../_archive/handoff/2026-10-29-085836-reusable-connection-live-verified.md), and [connection implementation](../superpowers/plans/2026-10-28-reusable-privilege-connection.md).
+**Spec:** [Remote approval design](../../plans/remote-privilege-approval-design.md), [verified rollout](../_archive/handoff/2026-10-29-085836-reusable-connection-live-verified.md), and [connection implementation](../architecture/remote-privilege.md).
 
 This is a coordination plan. It defines ownership, dependencies, contracts and acceptance. Each track needs a reviewed implementation plan with exact new signatures and tests before product code starts. The ordinary-SSH entry proposal also needs a design amendment; the current design explicitly excludes plain SSH scope propagation.
 
@@ -22,7 +22,7 @@ The owner resumed source integration on October 31. The [archived handoff](../_a
 
 The [bounded software-seat proof](../proof/2026-11-01-direct-queued-software-seat-proof.md) now covers Broker-owned original-requester approval, native execution, retained output and durable settlement in isolated guests. Inbox/PICV, CLI, real SSH, physical approval, onward behavior and crash/reboot recovery remain separate Task F work.
 
-The [direct queued execution plan](2026-11-01-direct-queued-execution-bridge.md) defined the native bridge used by this bounded proof.
+The completed direct queued bridge, codecs, and prepared-output plans have been promoted to [architecture](../architecture/remote-privilege.md). Their [retirement record](../context/decisions.md) preserves the evidence. The [intent map](../context/intent-map.md) is the current ordered list of remaining work. A–E have integrated component source; Task F and its acceptance obligations remain incomplete. Historical boxes below preserve contract detail and are not a missing-code inventory.
 
 ## Global Constraints
 
@@ -138,7 +138,7 @@ The [direct queued execution plan](2026-11-01-direct-queued-execution-bridge.md)
 
 ## Task F: Integrate, validate and release
 
-**Component plans:** [Prepared output](2026-10-29-privilege-prepared-output.md); [native integration](2026-10-29-privilege-native-integration.md), phase one only; [direct queued codecs](2026-11-01-direct-queued-codecs.md). The [native lifecycle plan](2026-10-29-privilege-native-lifecycle.md) is a draft awaiting contract review.
+**Completed components:** [Prepared output, direct codecs, and native bridge](../architecture/remote-privilege.md). **Open plans:** [native integration](2026-10-29-privilege-native-integration.md) and [native lifecycle](2026-10-29-privilege-native-lifecycle.md). Lifecycle source prerequisites are integrated; the wider fault/reboot acceptance remains open.
 
 **Owner:** Integrator. Fixture preparation can run as worker slots free; physical execution is serial.
 

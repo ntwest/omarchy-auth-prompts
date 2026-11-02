@@ -1,25 +1,25 @@
 ---
 kind: plan
 status: active
-last_verified: 2026-10-31
+last_verified: 2026-11-02
 ---
 
 # Authentication roadmap
 
 Local prompt serialization and delegated SSH signing are implemented. The largest remaining work is integrating the separate remote-privilege build, completing its acceptance, and building boot unlock. The old September roadmap understated C2 and omitted the privilege work.
 
-This review covers master `363c859`, coordinator `eef71f7`, connection notices `dbf0d8d`, and the machine-config records cited below. Read the [architecture](../docs/architecture.md) for component boundaries. Existing checkbox plans preserve their original task detail; unchecked boxes alone are not evidence that code is missing.
+The remote sections now include proof source `982306a` and the November 2 documentation reconciliation. The earlier local audit covered master `363c859`, coordinator `eef71f7`, connection notices `dbf0d8d`, and the dated machine-config records below. Read the [architecture](../docs/architecture.md) for component boundaries. Existing checkbox plans preserve their original task detail; unchecked boxes alone are not evidence that code is missing.
 
-## Delivery status on 2026-10-31
+## Delivery status on 2026-11-02
 
 | Work | Evidence and status | Remaining gate |
 | --- | --- | --- |
 | M1: polkit key/PIN dialog | Implemented and used through release-installed user plugins. [Dialog history](dialog.md). | Root-owned dialog patch/pacman hook and upstream distribution remain undelivered. |
 | C1: shared queue and SSH gate | Implemented on master. [Plan](../docs/superpowers/plans/2026-10-05-c1-ssh-turns.md). | Preserve login, reuse and cleanup behavior through later integration. |
 | C2: polkit/key contention coordination | Implemented, including PAM waiter, companion and system installer. Legion's machine note records live C2 installation. [Plan](../docs/superpowers/plans/2026-10-06-c2-key-busy-turns.md), [fingerprint addendum](../docs/superpowers/plans/2026-10-07-c2-fingerprint-addendum.md). | Reconcile per-machine versions and outstanding physical cases; do not repeat the old claim that C2 is unbuilt. |
-| Delegated seat signing | Production implementation and simulated evidence on master. [Implementation](ssh-seat-signing-production-implementation.md), [acceptance](ssh-seat-signing-live-validation.md). | Reconcile later branch rollout records with the full seat/key/target acceptance matrix. |
+| Delegated seat signing | Production implementation and simulated evidence on master. [Implementation](../docs/architecture/seat-signing.md), [acceptance](ssh-seat-signing-live-validation.md). | Reconcile later branch rollout records with the full seat/key/target acceptance matrix. |
 | SSH connection-pending notices | Built on `fix/ssh-connection-notices`, `dbf0d8d`; machine-config records approved activation on Oct 24. | Coordinator `748c542` already carries the same three runtime modules; retain them during integration. Ordinary requester/purpose prompt text remains a proposal. |
-| Remote privilege approval | Resumed source integration on `ssh-seat-signing-design`, based on `eef71f7`. Reviewed handoff, packaging, locking, startup, queued-reply and fresh authority-binding repairs are integrated. Five fresh lifecycle guests passed on one frozen candidate. Narrow reusable-connection path has older live evidence. | Controller/CLI/output wiring, onward delegation, remaining acceptance and release re-staging. |
+| Remote privilege approval | Inbox/PICV, ordinary CLI and shell/status source integration now exists and passes native gates. Five older same-source Broker-owned software-seat guests prove bounded approval, execution, original-requester output, and durable settlement. [Architecture](../docs/architecture/remote-privilege.md), [accepted proof](../docs/proof/2026-11-01-direct-queued-software-seat-proof.md). | Fresh inbox/CLI runtime acceptance, real SSH/onward, fault/reboot and physical acceptance, candidate freeze, and supervised release. |
 | M2: key manager and authentication profiles | [Key manager](key-manager.md), [key-only failures](key-only-failures.md), [PAM proposal](../docs/proposals/omarchy-pam-profiles.md). No complete key-management product established by this review. | Profile decisions, recovery and two-key testing, management UI/CLI and acceptance. |
 | M3: distribution and upstream | Draft investigations and reports exist. [pam-u2f](pam-u2f.md), [lock asymmetry](upstream-lock-asymmetry.md), [Quickshell handoff](../handoffs/2026-10-05-quickshell-polkit-queue-patch.md). | Verify present upstream/package state and report disposition before treating drafts as sent or patches as upstreamed. |
 | M4: boot unlock | Design and phase-1 tasks exist; no `boot/` implementation in the reviewed master or coordinator. [LUKS overview](luks.md), [build plan](../docs/superpowers/plans/2026-10-10-m4-boot-unlock.md). | Helper implementation and scratch-LUKS proof, then boot service, remote client, rehearsal and machine rollout. |
@@ -48,7 +48,7 @@ The machine boot plan (`/mnt/work/projects/machine-configuration-omarchy-main/do
 
 ## What to do next
 
-1. Continue Task F in the coordinator. Authentication-ledger hooks pass the native gate, including terminal-child settlement retry tests. The new guest fixture reaches successful signing, then fails at held-process stdout duplication. Bind output through the verified Broker/original-requester path and prove real Launcher/polkit settlement there. Complete native controller/inbox/freshness and ordinary CLI dispatch. Preserve the ported master cleanup correction, integrated connection notices, owner's dirty master files, and retained evidence.
+1. Continue final verification and fresh runtime acceptance for the [inbox and CLI build](../docs/plans/2026-11-02-inbox-cli-integration.md). Its source now composes registration, freshness, ordinary dispatch, interactive entry, and detached status. The older Broker-owned original-requester execution/output/settlement proof remains bounded to its frozen source. Complete installed prompt acceptance against the [remaining-work list](../docs/context/intent-map.md). Preserve the integrated master cleanup correction, connection notices, unrelated dirty files, and retained evidence.
 2. Complete the remaining lifecycle acceptance: concurrent handoffs, internal reply/dispatch ordering, crash/reboot recovery and live committed-job conservation. Automate the fresh-onboarding prerequisite order. Finish onward role/grant/output barriers separately. Do not add a Main → Basement SSH shortcut.
 3. Freeze the complete candidate and refresh its source, generation and release pins. Run Python, JavaScript, shell and native gates; then complete approved physical acceptance across seats, keys and targets. Keep unknown execution outcomes unknown and never replay completed requests.
 4. Reconcile machine records and release contents before another rollout. Preserve the primary checkout's unrelated work during source integration.
@@ -62,13 +62,13 @@ The bounded lifecycle proof passed five fresh guests on runtime source `001b200b
 
 That proof does not cover concurrent handoffs, internal success-reply ordering, crash/reboot or live-job outcomes. The fixture stages the approved recovery-policy artifact before capture; fresh production onboarding must still automate that order. Its native gate passed strict lint across 155 files and all 74 tests. Exact reports and raw evidence are retained under the coordinator's `.privilege-build/resume-20261031/activation-final-five/`.
 
-The later Launcher hook slice passed the native gate across 156 lint inputs and all 75 tests. Its tests cover shared production ordering and polling with real temporary ledger files, including uncertain exchanges and terminal-child settlement retry. They do not establish real guest execution or the complete original-owner protocol chain. Evidence is retained in `.privilege-build/resume-20261031/launcher-auth-ledger-report.txt` and the paired gate logs and exit files.
+The later direct queued proof supersedes the failed Launcher/component output experiment as the current execution checkpoint. Five fresh guests at source `982306a7b43d096fc28d775c78c94888e4164117` proved true exit 0, exact nonempty stdout/stderr with expected ls exit 2, two precommit loss refusals, and postcommit frontend death with the same root child surviving to truthful settlement. The installed Broker remained the sole OutcomeStore owner.
 
-The new `activation-handoff-launcher` fixture uses genuine production initial activation. It fences an empty broker before replacing it with a status-only component host; it does not exercise production dispatch. Four acceptance attempts and one diagnostic guest remain failed. The latest attempt signs successfully, then fails with `stdout_duplicate errno=9` before held-process startup. No accepted ledger snapshot set or Finished0 outcome exists. Output writers belong to Broker's verified queued-prepare path, so the next proof must compose that path with the original requester. Do not weaken its binding to make the component fixture pass.
+The [proof report](../docs/proof/2026-11-01-direct-queued-software-seat-proof.md) owns the A–K decision. Its committed manifest pins 5,440 files across 25 retained attempts plus final gate records. Every collection still says `accepted:false`. The source gate passed 3,745 Python tests with 171 skips, JavaScript and shell checks, and zero Ruff/basedpyright findings; each final guest passed 75 native tests. Earlier failed attempts remain failed evidence.
 
-The fixture's final checks passed 243 focused tests. The full repository run passed 3,343 tests with 171 skips; six parent-directory checks added afterward passed in the final 121-test fixture run. Read `.privilege-build/resume-20261031/launcher-guest-acceptance-report.txt` and the frozen manifests for exact evidence. These software-key guest attempts establish no hardware, production-controller or live-job acceptance.
+This bounded software-seat proof establishes neither complete inbox/CLI composition nor real SSH, physical keys, onward, crash/reboot, or deployment acceptance. The manifest detects later changes but cannot detect malicious same-UID host tampering before sealing. No new runtime or hardware test ran during the docs migration.
 
-The local installed-release marker reads `df471d8`. The privilege handoff records that baseline with a narrow live laptop path, while master still contains older pre-rollout seat documentation. This review did not run a full installed drift check or inspect root-only state on every machine. Treat dated rollout reports as evidence for their exact tests, not blanket production acceptance.
+The earlier audit recorded installed-release marker `df471d8`; this documentation pass did not recheck it. The privilege handoff records that baseline with a narrow live laptop path, while master still contains older pre-rollout seat documentation. This review did not run a full installed drift check or inspect root-only state on every machine. Treat dated rollout reports as evidence for their exact tests, not blanket production acceptance.
 
 The initial docgraph check reported nine dangling directory references. Replacing those directory links with inline paths cleared the dangling-reference gate; six orphan advisories remained at that check. Existing uncommitted handoffs, the Legion note and SSH mesh edits were read as working evidence and left untouched.
 

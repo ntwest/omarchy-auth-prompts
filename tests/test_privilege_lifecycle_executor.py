@@ -218,6 +218,8 @@ class _Backend:
     verity: str = "2" * 64
     boot: str = "4" * 64
     root_policy_generation: int = 1
+    public_version: object = 2
+    public_generation: object | None = None
     prepared_authority_sha: str = "7" * 64
     prepare_output: str | None = None
     context_ok: bool = True
@@ -267,17 +269,24 @@ class _Backend:
                 },
                 sort_keys=True,
             ).encode(),
-            "public-enrollment-v2.json": json.dumps(
-                {
-                    "version": 2,
-                    "local_machine": "laptop",
-                    "routes": [{"seat": "laptop"}],
-                },
-                sort_keys=True,
-            ).encode(),
+            "public-enrollment-v2.json": self._public_enrollment(),
         }
         self.events.append(f"read:{path.name}")
         return names[path.name]
+
+    def _public_enrollment(self) -> bytes:
+        public: dict[str, object] = {
+            "version": self.public_version,
+            "local_machine": "laptop",
+            "routes": [{"seat": "laptop"}],
+        }
+        if self.public_version == 3:
+            public["policy_generation"] = (
+                self.root_policy_generation
+                if self.public_generation is None
+                else self.public_generation
+            )
+        return json.dumps(public, sort_keys=True).encode()
 
     def boot_sha256(self) -> str:
         self.events.append("boot")
@@ -526,6 +535,57 @@ def test_initial_activation_prepares_before_it_starts_closed_services() -> None:
     handoff = backend.events.index("admission-handoff")
     assert prepare < broker < pending < enabled < handoff
     assert not any("policy-image-preparer activate" in event for event in backend.events)
+
+
+def test_initial_activation_accepts_v3_public_enrollment_bound_to_root_policy() -> None:
+    """Reverting the v3 reader compatibility would reject the current renderer output."""
+    module = _module()
+    backend = _Backend(
+        module,
+        public_version=3,
+        broker=module.BrokerStatus(True, True, 0),
+    )
+
+    _lifecycle(module, backend).initial_activate()
+
+    assert "write-enabled" in backend.events
+
+
+@pytest.mark.parametrize("generation", [True, 0, 1 << 64, 2])
+def test_initial_activation_refuses_unbound_v3_public_enrollment_generation(
+    generation: object,
+) -> None:
+    """A v3 generation must be the positive u64 rooted in the active policy."""
+    module = _module()
+    backend = _Backend(
+        module,
+        public_version=3,
+        public_generation=generation,
+        broker=module.BrokerStatus(True, True, 0),
+    )
+
+    with pytest.raises(module.LifecycleError, match="public enrollment"):
+        _lifecycle(module, backend).initial_activate()
+
+    assert "write-enabled" not in backend.events
+
+
+@pytest.mark.parametrize("version", [2.0, 3.0, True])
+def test_initial_activation_refuses_noninteger_public_enrollment_versions(
+    version: object,
+) -> None:
+    """A float that equals a supported version is not a valid enrollment version."""
+    module = _module()
+    backend = _Backend(
+        module,
+        public_version=version,
+        broker=module.BrokerStatus(True, True, 0),
+    )
+
+    with pytest.raises(module.LifecycleError, match="public enrollment"):
+        _lifecycle(module, backend).initial_activate()
+
+    assert "write-enabled" not in backend.events
 
 
 def test_reactivate_refuses_unequal_epoch_and_root_policy_generation() -> None:

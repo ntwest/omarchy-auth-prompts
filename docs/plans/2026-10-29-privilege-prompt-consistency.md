@@ -1,10 +1,12 @@
 ---
 kind: plan
-status: draft
-last_verified: 2026-10-29
+status: partial
+last_verified: 2026-11-02
 ---
 
 # Privilege Prompt Consistency Implementation Plan
+
+Prompt model and QML changes are integrated. Remote root approval keeps verified command context and separates identifiers into diagnostics. SSH and local polkit show their own available context without inventing command verification. The retained coordination ledger records component review, 71 offscreen captures, and an independent sampled visual review; installed-shell behavior was not reviewed. Full physical/installed prompt, keyboard, stale-request, and cancellation acceptance remains open in [Task F](2026-10-29-remote-privilege-parallel-delivery.md#task-f-integrate-validate-and-release). Do not repeat completed source work from the historical unchecked tasks below.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -16,7 +18,7 @@ last_verified: 2026-10-29
 
 **Spec:** [Remote privilege approval design](../../plans/remote-privilege-approval-design.md), especially its card presentation requirements; [parallel delivery plan](2026-10-29-remote-privilege-parallel-delivery.md), Task C. The controller's frozen payload and diagnostics instruction overrides the older design example that shows Request in primary content.
 
-This draft is a review checkpoint. Do not change product code until the controller reviews and releases it. Implement in the assigned worktree on branch `privilege-parallel-ui`, based on `c2723a26c78bb50be5d93cb3fe37da6ce0756b43`.
+The original review checkpoint used branch `privilege-parallel-ui` at base `c2723a26c78bb50be5d93cb3fe37da6ce0756b43`. Its accepted component is now integrated. Continue installed prompt and physical acceptance through Task F rather than restarting that worker plan.
 
 ## Global Constraints
 
@@ -143,8 +145,8 @@ Do not parse arbitrary descriptions for IDs. Extract a diagnostic Job ID only fr
 
 ## Review checkpoint and integration boundaries
 
-No implementation or live acceptance has run for this draft. The three JavaScript suites are the worker's primary gate; the two existing polkit wiring modules are a scoped regression check. Repository-wide `make gate` and `make test` remain with the integrator under the parallel brief's override.
+The component implementation and offscreen review are recorded in the opening status summary. Installed-shell acceptance remains open. The three JavaScript suites and polkit wiring modules cover the component; repository-wide gates and supervised deployment remain with the integrator.
 
 The controller must link and index this plan from its owned documentation, since docgraph MCP resolves the worker path to the main repository. The worker must not rebuild or stage another worktree's documentation index. This branch stages the new plan only.
 
-The controller provides the substantive implementation-plan review and final readability edit required by `write-readably`. Both remain pending at this checkpoint. Freeze frontmatter and the Superpowers header/required headings during readability editing. If the controller changes the layout proposal, update the concrete tests before implementation release.
+The retained ledger records completed component review and the plan's earlier prose passes. New layout changes require matching tests and review. Preserve frontmatter, the Superpowers header, and required headings during readability editing.

@@ -1,13 +1,16 @@
 ---
 kind: spec
-status: draft
+status: partial
+last_verified: 2026-11-02
 ---
 
 # Approve remote root commands from the owner's current machine
 
 Add a separate, opt-in privilege approval service. A root-owned broker on the execution machine prepares one invocation. The owner approves that invocation with a PIN and touch on the machine where they are sitting. The broker then runs stock `pkexec` as `ntw` and answers only its own process's polkit challenge. Local authentication keeps its existing path.
 
-The owner approved this direction, all four routes, interchangeable keys and a third popup accent. This document is the proposed design for review. Inactive source and tests exist, but no new credential, service, PAM change or root authorization policy has been installed for this feature. The deployed SSH and popup release remains `7398bbd`.
+The owner approved this direction, all four routes, interchangeable keys and a third popup accent. This remains the requirements authority for the unfinished product. The [architecture](../docs/architecture/remote-privilege.md) records implemented behavior and the accepted bounded software-seat proof. The [October 29 live record](../docs/_archive/handoff/2026-10-29-085836-reusable-connection-live-verified.md) establishes an older narrow laptop path; the former no-install claim and release `7398bbd` describe an earlier checkpoint.
+
+Inbox/PICV, ordinary CLI composition, real SSH, physical-key, onward, crash/reboot, and release acceptance remain open. The [intent map](../docs/context/intent-map.md) records their order. No live policy or service changed during the documentation reconciliation.
 
 The [implementation plan](../docs/superpowers/plans/2026-10-23-remote-privilege-approval.md) turns this design into build tasks.
 

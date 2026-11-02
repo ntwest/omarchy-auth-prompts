@@ -1,5 +1,6 @@
 #pragma once
 
+#include "seat_inbox_controller.hpp"
 #include "status_session.hpp"
 #include "target_exchange_wire.hpp"
 
@@ -56,6 +57,11 @@ class StatusHelperCrypto final : public StatusRecordSigner, public StatusRecordV
         -> Result<SignedTargetAdmissionProbe>;
     [[nodiscard]] auto verify_target_admission_probe(const SignedTargetAdmissionProbe &probe,
                                                      const MachineIdentity &target_broker) const
+        -> Result<void>;
+    // SIC is signed by the enrolled seat broker under its dedicated purpose. The caller still
+    // compares the decoded claim with its locally retained route and live relay binding.
+    [[nodiscard]] auto verify_seat_inbox_controller_claim(ByteView record, ByteView signature,
+                                                          const MachineIdentity &seat_broker) const
         -> Result<void>;
 
   private:

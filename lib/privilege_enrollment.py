@@ -113,7 +113,16 @@ class _EnrollmentDecoder:
     def _string(self) -> str:
         self.position += 1
         result: list[str] = []
-        escapes = {"\"": "\"", "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+        escapes = {
+            '"': '"',
+            "\\": "\\",
+            "/": "/",
+            "b": "\b",
+            "f": "\f",
+            "n": "\n",
+            "r": "\r",
+            "t": "\t",
+        }
         while self.position < len(self.source):
             character = self.source[self.position]
             self.position += 1
@@ -130,7 +139,10 @@ class _EnrollmentDecoder:
             self.position += 1
             if escaped == "u":
                 encoded = self.source[self.position : self.position + 4]
-                if len(encoded) != 4 or re.fullmatch(r"[0-9a-fA-F]{4}", encoded) is None:
+                if (
+                    len(encoded) != 4
+                    or re.fullmatch(r"[0-9a-fA-F]{4}", encoded) is None
+                ):
                     raise EnrollmentError("enrollment is not valid JSON")
                 result.append(chr(int(encoded, 16)))
                 self.position += 4
@@ -145,17 +157,25 @@ class _EnrollmentDecoder:
         start = self.position
         if self._consume("-"):
             pass
-        if self.position == len(self.source) or not self.source[self.position].isdigit():
+        if (
+            self.position == len(self.source)
+            or not self.source[self.position].isdigit()
+        ):
             raise EnrollmentError("enrollment is not valid JSON")
         if self.source[self.position] == "0":
             self.position += 1
         else:
-            while self.position < len(self.source) and self.source[self.position].isdigit():
+            while (
+                self.position < len(self.source)
+                and self.source[self.position].isdigit()
+            ):
                 self.position += 1
         return int(self.source[start : self.position])
 
     def _space(self) -> None:
-        while self.position < len(self.source) and self.source[self.position] in " \t\r\n":
+        while (
+            self.position < len(self.source) and self.source[self.position] in " \t\r\n"
+        ):
             self.position += 1
 
     def _consume(self, token: str) -> bool:
@@ -221,11 +241,20 @@ class PrivilegeEnrollment:
         keys: Mapping[str, KeyEnrollment],
         routes: Mapping[tuple[str, str, str], RouteEnrollment],
         local_machine: str | None,
+        policy_generation: int | None = None,
     ) -> None:
         self._machines = dict(machines)
         self._keys = dict(keys)
         self._routes = dict(routes)
         self._local_machine = local_machine
+        self._policy_generation = policy_generation
+
+    @property
+    def policy_generation(self) -> int:
+        """Require the root-rendered generation before composing new operations."""
+        if self._policy_generation is None:
+            raise EnrollmentError("production composition needs v3 policy generation")
+        return self._policy_generation
 
     @property
     def local_machine(self) -> str:
@@ -267,7 +296,9 @@ class PrivilegeEnrollment:
             or key_fingerprint not in route.allowed_fingerprints
             or route.identity_files.get(key_fingerprint) is None
         ):
-            raise EnrollmentError("requested privilege route or selected key is not enrolled")
+            raise EnrollmentError(
+                "requested privilege route or selected key is not enrolled"
+            )
         route_requester = self._machines.get(requester)
         route_target = self._machines.get(target)
         route_seat = self._machines.get(seat)
@@ -304,7 +335,9 @@ class PrivilegeEnrollment:
         key_label: str,
     ) -> SelectedRoute:
         """Select one route by the exact root-enrolled CLI key label."""
-        matching_keys = tuple(key for key in self._keys.values() if key.label == key_label)
+        matching_keys = tuple(
+            key for key in self._keys.values() if key.label == key_label
+        )
         if len(matching_keys) != 1:
             raise EnrollmentError("selected key label is not enrolled")
         return self.select(
@@ -336,7 +369,9 @@ def _array(value: JsonValue, label: str) -> list[JsonValue]:
     return value
 
 
-def _exact_fields(value: Mapping[str, JsonValue], expected: frozenset[str], label: str) -> None:
+def _exact_fields(
+    value: Mapping[str, JsonValue], expected: frozenset[str], label: str
+) -> None:
     if frozenset(value) != expected:
         raise EnrollmentError(f"{label} has missing or extra fields")
 
@@ -403,7 +438,9 @@ def _key(value: JsonValue) -> KeyEnrollment:
     fingerprint = _fingerprint(document["fingerprint"], "key fingerprint")
     public_key = _string(document["public_key"], "key public key")
     if _SSH_SK_PUBLIC_KEY.fullmatch(public_key) is None:
-        raise EnrollmentError("key public key must be an SSH Ed25519 security-key public key")
+        raise EnrollmentError(
+            "key public key must be an SSH Ed25519 security-key public key"
+        )
     try:
         _, derived_fingerprint, _ = public_identity(public_key, security_key=True)
     except ValueError as error:
@@ -418,7 +455,9 @@ def _key(value: JsonValue) -> KeyEnrollment:
 
 
 def _route(
-    value: JsonValue, machines: Mapping[str, MachineEnrollment], keys: Mapping[str, KeyEnrollment]
+    value: JsonValue,
+    machines: Mapping[str, MachineEnrollment],
+    keys: Mapping[str, KeyEnrollment],
 ) -> RouteEnrollment:
     document = _object(value, "route")
     _exact_fields(
@@ -436,10 +475,18 @@ def _route(
         raise EnrollmentError("route names an unknown machine")
     raw_selected = _array(document["selected_keys"], "selected keys")
     selected = tuple(_fingerprint(item, "selected key") for item in raw_selected)
-    if not selected or len(set(selected)) != len(selected) or any(item not in keys for item in selected):
+    if (
+        not selected
+        or len(set(selected)) != len(selected)
+        or any(item not in keys for item in selected)
+    ):
         raise EnrollmentError("route selected keys are not exactly enrolled")
     host = _object(document["host"], "route host")
-    _exact_fields(host, frozenset({"address", "port", "public_key", "identity_files"}), "route host")
+    _exact_fields(
+        host,
+        frozenset({"address", "port", "public_key", "identity_files"}),
+        "route host",
+    )
     address = _string(host["address"], "host address")
     port = host["port"]
     if not isinstance(port, int) or isinstance(port, bool):
@@ -447,8 +494,13 @@ def _route(
     host_public_key = _string(host["public_key"], "host public key")
     identity_files_object = _object(host["identity_files"], "host identity files")
     if frozenset(identity_files_object) != frozenset(selected):
-        raise EnrollmentError("host identity files must cover exactly the selected keys")
-    identity_files = {fingerprint: _identity_file(identity_files_object[fingerprint]) for fingerprint in selected}
+        raise EnrollmentError(
+            "host identity files must cover exactly the selected keys"
+        )
+    identity_files = {
+        fingerprint: _identity_file(identity_files_object[fingerprint])
+        for fingerprint in selected
+    }
     if len(set(identity_files.values())) != len(identity_files):
         raise EnrollmentError("host identity files must not select multiple keys")
     try:
@@ -491,13 +543,19 @@ def _check_directory(descriptor: int, *, owner_uid: int) -> None:
 
 
 def _read_root_owned_beneath(*, anchor: Path, path: Path, owner_uid: int) -> bytes:
-    if not _normalized_absolute(anchor) or not _normalized_absolute(path) or owner_uid < 0:
+    if (
+        not _normalized_absolute(anchor)
+        or not _normalized_absolute(path)
+        or owner_uid < 0
+    ):
         raise EnrollmentError("enrollment path is invalid")
     try:
         relative = path.relative_to(anchor)
     except ValueError as error:
         raise EnrollmentError("enrollment is outside its trusted anchor") from error
-    if not relative.parts or any(component in {"", ".", ".."} for component in relative.parts):
+    if not relative.parts or any(
+        component in {"", ".", ".."} for component in relative.parts
+    ):
         raise EnrollmentError("enrollment path is invalid")
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
     try:
@@ -510,7 +568,9 @@ def _read_root_owned_beneath(*, anchor: Path, path: Path, owner_uid: int) -> byt
             try:
                 child = os.open(component, directory_flags, dir_fd=parent)
             except OSError as error:
-                raise EnrollmentError("enrollment directory cannot be opened safely") from error
+                raise EnrollmentError(
+                    "enrollment directory cannot be opened safely"
+                ) from error
             os.close(parent)
             parent = child
             _check_directory(parent, owner_uid=owner_uid)
@@ -557,8 +617,11 @@ def _load_document(raw: bytes, *, require_v2: bool) -> PrivilegeEnrollment:
         raise EnrollmentError("enrollment is not valid UTF-8 JSON") from error
     document = _object(decoded, "enrollment")
     version = document.get("version")
+    policy_generation: int | None = None
     if version == 1 and not isinstance(version, bool):
-        _exact_fields(document, frozenset({"version", "machines", "keys", "routes"}), "enrollment")
+        _exact_fields(
+            document, frozenset({"version", "machines", "keys", "routes"}), "enrollment"
+        )
         local_machine: str | None = None
     elif version == 2 and not isinstance(version, bool):
         _exact_fields(
@@ -567,15 +630,39 @@ def _load_document(raw: bytes, *, require_v2: bool) -> PrivilegeEnrollment:
             "enrollment",
         )
         local_machine = _machine_id(document["local_machine"], "local machine")
+    elif version == 3 and not isinstance(version, bool):
+        _exact_fields(
+            document,
+            frozenset(
+                {
+                    "version",
+                    "machines",
+                    "keys",
+                    "routes",
+                    "local_machine",
+                    "policy_generation",
+                }
+            ),
+            "enrollment",
+        )
+        local_machine = _machine_id(document["local_machine"], "local machine")
+        generation = document["policy_generation"]
+        if type(generation) is not int or not 0 < generation <= 0xFFFF_FFFF_FFFF_FFFF:
+            raise EnrollmentError("enrolled policy generation is invalid")
+        policy_generation = generation
     else:
         raise EnrollmentError("enrollment version is unsupported")
-    machines_list = [_machine(item) for item in _array(document["machines"], "machines")]
+    machines_list = [
+        _machine(item) for item in _array(document["machines"], "machines")
+    ]
     machines = {item.machine_id: item for item in machines_list}
     if not machines or len(machines) != len(machines_list):
         raise EnrollmentError("machine enrollment has duplicate or empty IDs")
     if len({item.label for item in machines_list}) != len(machines_list):
         raise EnrollmentError("machine enrollment has duplicate display labels")
-    if len({item.broker_public_key.value for item in machines_list}) != len(machines_list):
+    if len({item.broker_public_key.value for item in machines_list}) != len(
+        machines_list
+    ):
         raise EnrollmentError("machine enrollment has duplicate broker pins")
     if local_machine is not None and local_machine not in machines:
         raise EnrollmentError("local machine is not enrolled")
@@ -589,7 +676,9 @@ def _load_document(raw: bytes, *, require_v2: bool) -> PrivilegeEnrollment:
         raise EnrollmentError("key enrollment has duplicate display labels")
     if len({item.public_key for item in keys_list}) != len(keys_list):
         raise EnrollmentError("key enrollment has duplicate public keys")
-    routes_list = [_route(item, machines, keys) for item in _array(document["routes"], "routes")]
+    routes_list = [
+        _route(item, machines, keys) for item in _array(document["routes"], "routes")
+    ]
     routes = {(item.requester, item.target, item.seat): item for item in routes_list}
     if not routes or len(routes) != len(routes_list):
         raise EnrollmentError("route enrollment has duplicate or empty routes")
@@ -600,6 +689,7 @@ def _load_document(raw: bytes, *, require_v2: bool) -> PrivilegeEnrollment:
         keys=keys,
         routes=routes,
         local_machine=local_machine,
+        policy_generation=policy_generation,
     )
 
 
@@ -610,7 +700,7 @@ def load_root_owned(path: Path, *, owner_uid: int = 0) -> PrivilegeEnrollment:
 
 
 def load_production_enrollment() -> PrivilegeEnrollment:
-    """Load only the fixed v2 production enrollment through root-owned directories."""
+    """Load the fixed production enrollment through root-owned directories."""
     raw = _read_root_owned_beneath(
         anchor=_PRODUCTION_ENROLLMENT_ANCHOR,
         path=_PRODUCTION_ENROLLMENT_PATH,

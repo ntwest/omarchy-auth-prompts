@@ -1,5 +1,6 @@
 #include "status_helper_crypto.hpp"
 
+#include "seat_inbox_controller.hpp"
 #include "status_session.hpp"
 #include "target_exchange_wire.hpp"
 #include "types.hpp"
@@ -171,6 +172,47 @@ target_admission_probe_uses_distinct_domain(const privilege::StatusHelperCrypto 
            elapsed < privilege::StatusHelperCrypto::target_admission_signing_reserve();
 }
 
+[[nodiscard]] auto
+seat_inbox_controller_uses_distinct_domain(const privilege::StatusHelperCrypto &adapter,
+                                           const privilege::MachineIdentity &identity) -> bool {
+    const privilege::SeatInboxControllerClaim claim{
+        .route_id = {.value = {std::byte{1}}},
+        .scope_id = {.value = {std::byte{2}}},
+        .inbox_nonce = {.value = std::array<std::byte, 32U>{std::byte{3}}},
+        .relay_nonce = {.value = std::array<std::byte, 32U>{std::byte{4}}},
+        .selected_key = {.value = bytes("fixture-selected-key")},
+        .common_generation = 7U,
+        .requester_broker = {.pinned_key = bytes("fixture-requester-key")},
+        .seat_broker = identity,
+        .controller = {.uid = 1'000U, .pid = 42, .start_identity = 9U},
+        .controller_executable_sha256 = std::array<std::byte, 32U>{std::byte{5}},
+    };
+    const auto record = privilege::encode_seat_inbox_controller_claim(claim);
+    privilege::Bytes signature = bytes("fixture-seat-inbox-controller-v1-signature:");
+    if (record.has_value()) {
+        signature.insert(signature.end(), record->begin(), record->end());
+    }
+    const auto verified =
+        record.has_value()
+            ? adapter.verify_seat_inbox_controller_claim(*record, signature, identity)
+            : privilege::Result<void>{std::unexpected{privilege::Error::invalid_input}};
+    const privilege::MachineIdentity wrong_identity{.pinned_key = bytes("other-seat-key")};
+    const auto wrong_identity_result =
+        record.has_value()
+            ? adapter.verify_seat_inbox_controller_claim(*record, signature, wrong_identity)
+            : privilege::Result<void>{std::unexpected{privilege::Error::invalid_input}};
+    if (!signature.empty()) {
+        signature.back() ^= std::byte{1};
+    }
+    const auto changed_signature =
+        record.has_value()
+            ? adapter.verify_seat_inbox_controller_claim(*record, signature, identity)
+            : privilege::Result<void>{std::unexpected{privilege::Error::invalid_input}};
+    return record.has_value() && verified.has_value() && !wrong_identity_result.has_value() &&
+           wrong_identity_result.error() == privilege::Error::denied &&
+           !changed_signature.has_value() && changed_signature.error() == privilege::Error::denied;
+}
+
 [[nodiscard]] auto adapter_uses_status_domain_in_isolated_root() -> bool {
     const std::filesystem::path root =
         std::filesystem::current_path() / ("status-helper-fixture-" + std::to_string(::getpid()));
@@ -200,7 +242,7 @@ target_admission_probe_uses_distinct_domain(const privilege::StatusHelperCrypto 
             "import sys\n"
             "request = sys.stdin.buffer.read()\n"
             "purpose = {'status': 5, 'target-exchange-result-v1': 184, "
-            "'target-admission-probe-v1': 186}.get(sys.argv[4])\n"
+            "'target-admission-probe-v1': 186, 'seat-inbox-controller-v1': 187}.get(sys.argv[4])\n"
             "if purpose is None or not request.startswith(b'PVRQ\\x01' + bytes([purpose])):\n"
             "    sys.exit(64)\n"
             "offset = 6\n"
@@ -219,7 +261,8 @@ target_admission_probe_uses_distinct_domain(const privilege::StatusHelperCrypto 
             "record = field()\n"
             "signature = field()\n"
             "if (purpose == 184 and not record.startswith(b'PTXR\\x01\\xb8')) or (purpose == 186 "
-            "and not record.startswith(b'TAP\\x01')):\n"
+            "and not record.startswith(b'TAP\\x01')) or (purpose == 187 and not "
+            "record.startswith(b'SIC\\x01\\xbb')):\n"
             "    sys.exit(64)\n"
             "if offset != len(request) or key != b'fixture-broker-key' or "
             "signature != b'fixture-' + sys.argv[4].encode() + b'-signature:' + record:\n"
@@ -261,9 +304,11 @@ target_admission_probe_uses_distinct_domain(const privilege::StatusHelperCrypto 
             adapter.has_value() && target_result_uses_distinct_domain(**adapter, identity);
         const bool target_probe_valid =
             adapter.has_value() && target_admission_probe_uses_distinct_domain(**adapter, identity);
+        const bool seat_inbox_controller_valid =
+            adapter.has_value() && seat_inbox_controller_uses_distinct_domain(**adapter, identity);
         _exit(files && adapter.has_value() && signature.has_value() && verified.has_value() &&
                       !modified.has_value() && modified.error() == privilege::Error::denied &&
-                      target_result_valid && target_probe_valid
+                      target_result_valid && target_probe_valid && seat_inbox_controller_valid
                   ? 0
                   : 1);
     }

@@ -221,6 +221,7 @@ def test_default_materialization_keeps_the_legacy_laptop_route_and_plan_schema(
         "public_enrollment_sha256",
         "administrator_enrollment_sha256",
         "root_policy_sha256",
+        "seat_inbox_configuration_sha256",
         "bootstrap_private_key_sha256",
         "owner_handles",
     }
@@ -265,6 +266,7 @@ def test_target_role_proof_materializes_a_separate_frozen_main_target_asset_bund
         "public_enrollment_sha256",
         "administrator_enrollment_sha256",
         "root_policy_sha256",
+        "seat_inbox_configuration_sha256",
         "bootstrap_private_key_sha256",
         "owner_handles",
     }

@@ -63,6 +63,17 @@ struct QueuedInteractiveCommandTerminal final {
     QueuedCommandStatus status{QueuedCommandStatus::unknown};
     std::optional<std::uint8_t> code;
 };
+enum class QueuedInteractiveReadinessPhase : std::uint8_t {
+    waiting = 0U,
+    prepared = 1U,
+    turn_confirmed = 2U,
+};
+struct QueuedInteractiveCommandReadiness final {
+    RequestId request_id;
+    RouteId route_id;
+    QueuedInteractiveReadinessPhase phase{QueuedInteractiveReadinessPhase::waiting};
+    std::chrono::nanoseconds remaining_lifetime{};
+};
 
 // A role witness is minted once for one released interactive-controller registration. Revocation
 // is permanent, so a same-PID replacement role cannot revive a capability that retained an older

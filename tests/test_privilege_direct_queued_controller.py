@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 import pytest
 from privilege_direct_queued_controller import (
     DirectQueuedControllerClient,
+    DirectQueuedControllerEmptyQueue,
     DirectQueuedControllerRoute,
     DirectQueuedControllerUnknownOutcome,
 )
@@ -45,6 +46,13 @@ from privilege_protocol_v2 import (
     approval_record_v2_for_challenge,
     encode_challenge_v2,
     origin_proof_binding_digest,
+)
+from privilege_queued_requester_wire import (
+    QueryQueuedCommandRequest,
+    QueuedCommandPhase,
+    QueuedCommandReadiness,
+    encode_queued_readiness_reply,
+    encode_queued_readiness_request,
 )
 from privilege_requester_proof_wire import (
     encode_invocation_record,
@@ -264,7 +272,9 @@ def _origin(
 
 
 def _successful_responses(fixture: _Fixture) -> list[bytes]:
-    digest = approval_record_v2_for_challenge(fixture.challenge.challenge).challenge_digest
+    digest = approval_record_v2_for_challenge(
+        fixture.challenge.challenge
+    ).challenge_digest
     return [
         encode_read_queued_dispatch_reply(fixture.dispatch),
         encode_origin_relay_response(fixture.notice),
@@ -307,14 +317,17 @@ def test_prepare_next_binds_the_exact_queued_owner_sequence() -> None:
     assert prepared.target_preflight_nonce == fixture.notice.target_nonce
     assert prepared.challenge_digest == expected_digest
     assert prepared.challenge == fixture.challenge
-    assert decode_read_queued_dispatch_request(channel.sent[0]) == ReadQueuedDispatchRequest(
-        route_id=fixture.route.route_id
-    )
+    assert decode_read_queued_dispatch_request(
+        channel.sent[0]
+    ) == ReadQueuedDispatchRequest(route_id=fixture.route.route_id)
     assert decode_origin_relay_request(channel.sent[1]) == OriginRelayPreflightRequest(
         request_id=fixture.dispatch.request_id,
         invocation_digest=fixture.dispatch.invocation_digest,
     )
-    assert decode_queued_origin_proof_request(channel.sent[2]).ticket == fixture.dispatch.ticket
+    assert (
+        decode_queued_origin_proof_request(channel.sent[2]).ticket
+        == fixture.dispatch.ticket
+    )
     prepared_request = decode_target_exchange_request(
         channel.sent[3], metadata=TargetExchangePacketMetadata()
     )
@@ -326,6 +339,44 @@ def test_prepare_next_binds_the_exact_queued_owner_sequence() -> None:
         fixture.dispatch.ticket,
         fixture.challenge,
     )
+
+
+def test_readiness_uses_retained_ticket_only_after_direct_preparation() -> None:
+    """Changing the saved ticket must make the frontend PIRT query fail at native binding."""
+    fixture = _fixture()
+    readiness = QueuedCommandReadiness(
+        request_id=fixture.dispatch.request_id,
+        route_id=fixture.route.route_id,
+        phase=QueuedCommandPhase.turn_confirmed,
+        remaining_lifetime_ns=1_000_000,
+    )
+    channel = _Channel(
+        [*_successful_responses(fixture), encode_queued_readiness_reply(readiness)]
+    )
+    controller = _controller(fixture, channel)
+
+    prepared = controller.prepare_next()
+
+    assert controller.readiness(prepared) == readiness
+    assert channel.sent[-1] == encode_queued_readiness_request(
+        QueryQueuedCommandRequest(
+            request_id=fixture.dispatch.request_id,
+            ticket=fixture.dispatch.ticket,
+            route_id=fixture.route.route_id,
+        )
+    )
+
+
+def test_readiness_refuses_a_copied_prepared_value_before_pirt() -> None:
+    """Replacing one prepared field must not turn a copied PIRD view into PIRT authority."""
+    fixture = _fixture()
+    channel = _Channel(_successful_responses(fixture))
+    controller = _controller(fixture, channel)
+    prepared = controller.prepare_next()
+
+    with pytest.raises(DirectQueuedControllerUnknownOutcome):
+        controller.readiness(replace(prepared, ticket_digest=b"x" * 32))
+    assert len(channel.sent) == 5
 
 
 def test_prepare_next_refuses_a_dispatch_digest_before_preflight() -> None:
@@ -421,7 +472,9 @@ def test_prepare_next_rejects_changed_target_policy_facts(
         frame=encode_challenge_v2(changed_value),
     )
     responses = _successful_responses(fixture)
-    responses[3] = encode_target_exchange_response(TargetPrepareSuccess(changed_challenge))
+    responses[3] = encode_target_exchange_response(
+        TargetPrepareSuccess(changed_challenge)
+    )
     channel = _Channel(responses)
 
     with pytest.raises(DirectQueuedControllerUnknownOutcome):
@@ -506,7 +559,9 @@ def test_prepare_next_stops_at_each_dispatch_terminal_reply(
     _assert_exchange_prefix(channel, 1)
 
 
-@pytest.mark.parametrize("change", ["route", "mode", "target_pin", "requester_pin", "digest"])
+@pytest.mark.parametrize(
+    "change", ["route", "mode", "target_pin", "requester_pin", "digest"]
+)
 def test_prepare_next_rejects_each_changed_dispatch_binding(change: str) -> None:
     fixture = _fixture()
     if change == "route":
@@ -582,7 +637,9 @@ def test_prepare_next_rejects_a_preflight_success_for_another_operation() -> Non
     channel = _Channel(
         [
             encode_read_queued_dispatch_reply(fixture.dispatch),
-            encode_origin_relay_response(OriginRelayActivateSuccess(fixture.route.route_id)),
+            encode_origin_relay_response(
+                OriginRelayActivateSuccess(fixture.route.route_id)
+            ),
         ]
     )
 
@@ -746,7 +803,10 @@ def test_prepare_next_rejects_a_target_challenge_that_fails_verification() -> No
     [
         (b"", DirectQueuedControllerUnknownOutcome),
         (b"malformed", DirectQueuedControllerUnknownOutcome),
-        (encode_direct_queued_prepare_bind_reply(BrokerErrorCode.denied), DirectQueuedRefusal),
+        (
+            encode_direct_queued_prepare_bind_reply(BrokerErrorCode.denied),
+            DirectQueuedRefusal,
+        ),
     ],
 )
 def test_prepare_next_stops_at_each_output_binding_terminal_reply(
@@ -766,7 +826,9 @@ def test_prepare_next_stops_at_each_output_binding_terminal_reply(
 @pytest.mark.parametrize("change", ["route", "request", "nonce", "digest"])
 def test_prepare_next_rejects_each_changed_output_binding_field(change: str) -> None:
     fixture = _fixture()
-    digest = approval_record_v2_for_challenge(fixture.challenge.challenge).challenge_digest
+    digest = approval_record_v2_for_challenge(
+        fixture.challenge.challenge
+    ).challenge_digest
     binding = PreparedCommandBinding(
         request_id=fixture.dispatch.request_id,
         route_id=fixture.route.route_id,
@@ -827,3 +889,25 @@ def test_prepare_next_does_not_retry_after_keyboard_interrupt() -> None:
         client.prepare_next()
 
     _assert_exchange_prefix(channel, 1)
+
+
+def test_only_initial_dispatch_unavailable_is_an_empty_queue() -> None:
+    fixture = _fixture()
+    channel = _Channel([b"PIRD\x01\x01\x05"])
+    controller = _controller(fixture, channel)
+    with pytest.raises(DirectQueuedControllerEmptyQueue):
+        controller.prepare_next()
+    with pytest.raises(DirectQueuedControllerUnknownOutcome):
+        controller.prepare_next()
+    assert len(channel.sent) == 1
+
+
+def test_later_unavailable_refusal_is_never_an_empty_queue() -> None:
+    fixture = _fixture()
+    responses = _successful_responses(fixture)
+    responses[-1] = b"PIPV\x01\x01\x05"
+    channel = _Channel(responses)
+    with pytest.raises(DirectQueuedRefusal) as refusal:
+        _controller(fixture, channel).prepare_next()
+    assert refusal.value.code is BrokerErrorCode.unavailable
+    assert len(channel.sent) == 5

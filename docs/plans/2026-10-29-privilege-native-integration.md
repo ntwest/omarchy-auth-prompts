@@ -1,7 +1,7 @@
 ---
 kind: plan
-status: draft
-last_verified: 2026-10-29
+status: partial
+last_verified: 2026-11-02
 ---
 
 # Privilege Native Integration Implementation Plan
@@ -16,7 +16,7 @@ last_verified: 2026-10-29
 
 **Spec:** [Remote approval design](../../plans/remote-privilege-approval-design.md), [parallel delivery plan](2026-10-29-remote-privilege-parallel-delivery.md), [entry runtime plan](2026-10-29-privilege-entry-runtime.md), and [interactive scope plan](2026-10-29-privilege-interactive-scope.md).
 
-This is the controller-review checkpoint. It defines native work only. It does not authorize product code, a service start, installation, SSH, hardware authentication, or a live root command.
+This document retains the reviewed native contracts and remaining integration work. The current-state section distinguishes implemented source from unfinished composition. It supplies no new service-start, installation, SSH, hardware-authentication, or live-root authorization.
 
 ## Global Constraints
 
@@ -42,11 +42,9 @@ This is the controller-review checkpoint. It defines native work only. It does n
 
 ## Current Gaps That This Plan Closes
 
-`scope.cpp` already implements the pending interactive child and rejects an absent policy witness. It is not reachable: `Broker` has no interactive factory, `BrokerStatusServer` has no policy-witness installer, and `broker_wire` has no interactive packet family.
+Interactive factories, witness installation, packet families, and the direct queued execution bridge now exist. Five same-source guests establish the [bounded original-requester proof](../proof/2026-11-01-direct-queued-software-seat-proof.md). The [architecture](../architecture/remote-privilege.md) records retained writer ownership, separate frontend roles, native execution, and durable settlement. The former missing-factory and inherited-output descriptions were baseline findings, not current blockers.
 
-The current `Broker::launch_scoped_relay_internal` accepts only two relay descriptors, permits one scope on a lease, and then releases a fixed relay. That model cannot serve an interactive parent plus later commands. The replacement keeps one registered parent scope and stores command-specific records beneath it.
-
-`Launcher::run_pkexec_child` redirects stdin to `/dev/null` but lets stdout and stderr inherit the broker context. `TargetExchangeSshChannel` uses SSH standard streams for framed control. Neither is an authenticated output plane, so neither may be reused.
+Inbox/PICV registration and freshness composition, ordinary CLI/scoped-shell dispatch, and detached status now have source integration in the [November 2 build](2026-11-02-inbox-cli-integration.md). Native gates pass; fresh runtime acceptance remains in progress. The onward role/grant/output mediator and wider terminal/process-tree acceptance remain unfinished. Control frames must remain separate from program bytes. The [intent map](../context/intent-map.md) lists remaining product and acceptance work. Task steps below retain the original contracts; do not repeat accepted source solely because their boxes remain unchecked.
 
 ## File Boundaries
 
@@ -370,7 +368,7 @@ Version one accepts only real writable FD-backed stdout/stderr sinks. A `ByteSin
 
 ### Task 3: Queue commands below one interactive parent
 
-**Status:** Draft. Begin only after the accepted phase-one source is integrated. This task implements the direct requester-equals-target path completely; it must refuse onward commands until Task 4's role-grant and mediator path is present.
+**Status:** Partial. The direct Broker-owned execution bridge has bounded software-seat acceptance. Inbox/PICV/PIF registration and full product composition remain open. Onward commands must still refuse until Task 4's role-grant and mediator path is present.
 
 **Files:** Create `privilege/native/interactive_command_wire.hpp`, `privilege/native/interactive_command_wire.cpp`, `privilege/native/queued_command.hpp`, `privilege/native/queued_command.cpp`, `privilege/native/seat_inbox_controller.hpp`, `privilege/native/seat_inbox_controller.cpp`, and focused native tests. Modify `privilege/native/CMakeLists.txt`, `privilege/native/gate.sh`, `privilege/native/broker.hpp`, `privilege/native/broker.cpp`, `privilege/native/broker_server.hpp`, `privilege/native/broker_server.cpp`, `privilege/native/broker_wire.hpp`, `privilege/native/broker_wire.cpp`, `privilege/native/requester_origin_proof.hpp`, `privilege/native/requester_origin_proof.cpp`, `privilege/native/requester_submissions.hpp`, `privilege/native/requester_submissions.cpp`, `privilege/native/launcher.hpp`, `privilege/native/launcher.cpp`, `privilege/crypto/approval-helper.c`, `privilege/crypto/crypto_suite.sh`, `privilege/crypto/build.sh`, `privilege/crypto/recipe.sh`, `privilege/crypto/build-reviewed.sh`, `privilege/protocol-v2.json`, `privilege/lab/provenance.sh`, and their focused tests/fixture inputs. Create `tests/native/privilege/interactive_command_test.cpp`, `tests/native/privilege/requester_origin_proof_test.cpp`, and inbox-controller test additions. F owns the `privilege-seat open` persistent Laptop controller/control-passenger and Main ordinary-SSH frontend integration; it must not reuse `lib/privilege_broker_relay.py`, whose source is one-shot only.
 
@@ -446,4 +444,4 @@ Version one accepts only real writable FD-backed stdout/stderr sinks. A `ByteSin
 
 ## Execution Handoff
 
-Plan complete and saved to `docs/plans/2026-10-29-privilege-native-integration.md`. The agreed execution model is controller-controlled integration and review. Please review the native/Python wire contract and release the checkpoint before any native product code is written.
+The native direct bridge and its bounded guest proof are complete. Resume at inbox/PICV and the remaining product/acceptance boundaries in the current-state section. Keep controller-controlled integration and review; the onward contract still needs its own acceptance.

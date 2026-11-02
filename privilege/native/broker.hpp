@@ -338,6 +338,23 @@ class Broker final {
                                                const QueueTicket &ticket, const RouteId &route_id)
         -> Result<QueuedInteractiveCommandTerminal>;
     [[nodiscard]] auto
+    query_queued_interactive_readiness_internal(KernelPeer &peer, const RequestId &request_id,
+                                                const QueueTicket &ticket, const RouteId &route_id)
+        -> Result<QueuedInteractiveCommandReadiness>;
+    [[nodiscard]] auto
+    confirm_queued_interactive_turn_internal(KernelPeer &peer, const RequestId &request_id,
+                                             const QueueTicket &ticket, const RouteId &route_id)
+        -> Result<void>;
+    [[nodiscard]] auto mark_queued_interactive_turn_attached_internal(KernelPeer &peer,
+                                                                      const RequestId &request_id,
+                                                                      const RouteId &route_id)
+        -> Result<void>;
+    // Root-internal gate for the already authenticated PIFM path. It exposes no queue state:
+    // success means this exact retained direct job reached both actual-turn and owner-confirmed.
+    [[nodiscard]] auto
+    queued_interactive_turn_confirmed_for_inbox_internal(const RequestId &request_id,
+                                                         const RouteId &route_id) -> Result<void>;
+    [[nodiscard]] auto
     claim_queued_original_owner_internal(KernelPeer &peer, const RequestId &request_id,
                                          const QueueTicket &ticket, const RouteId &route_id,
                                          const OriginPreflightNotice &notice)
@@ -430,11 +447,14 @@ class Broker final {
         OutputWriterPair writers;
         std::chrono::steady_clock::time_point deadline;
         ProcessIdentity delivered_to;
+        CgroupIdentity delivered_cgroup{};
         std::optional<DirectQueuedRoleBinding> delivered_role;
         bool origin_proof_claimed{};
         bool direct_prepare_claimed{};
         std::shared_ptr<QueuedOriginalOwnerGuard> origin_proof_guard;
         std::optional<QueuedTargetNotice> origin_notice;
+        bool target_turn_attached{};
+        bool original_owner_turn_confirmed{};
         State state{State::queued};
         std::optional<ExecutionResult> verified_result;
     };

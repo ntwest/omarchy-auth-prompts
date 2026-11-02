@@ -1,10 +1,12 @@
 ---
 kind: plan
-status: proposed
-last_verified: 2026-10-29
+status: partial
+last_verified: 2026-11-02
 ---
 
 # Detached privilege-status recovery implementation plan
+
+Native verification, requester-proof codecs, and separate pinned target/requester relay adapters are implemented and component-tested. Production relay resolution and ordinary CLI result mapping are also implemented and component-tested. Their failures remain Unknown without route creation, implicit authentication, or command resubmission. The resolver takes generation from root-owned v3 enrollment. Replacement-process end-to-end acceptance remains open. See the [intent map](../context/intent-map.md), [November 2 build](2026-11-02-inbox-cli-integration.md), and `lib/privilege_status_runtime.py`. Historical unchecked tasks below preserve requirements, not a missing-source inventory.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -294,4 +296,4 @@ client = StatusRecoveryClient(
 
 ## Execution handoff
 
-This plan is ready for root review. It does not authorize product implementation, native edits, service changes, installation, live SSH, hardware use, or release until the root approves the plan and releases the implementation task.
+The reviewed adapter source is integrated. Resume at Task F's explicit original-requester and target relay resolution, CLI mapping, and replacement-process acceptance. Do not repeat completed fake-backed component work or infer live authorization from its completion.

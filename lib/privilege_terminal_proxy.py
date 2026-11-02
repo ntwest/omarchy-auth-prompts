@@ -122,7 +122,9 @@ def _result(
     status = _terminal_status(terminal)
     if not output_complete:
         status = _UNKNOWN_STATUS
-    if diagnostic is None and (terminal is None or terminal.kind is InteractiveExitKind.UNKNOWN):
+    if diagnostic is None and (
+        terminal is None or terminal.kind is InteractiveExitKind.UNKNOWN
+    ):
         diagnostic = "interactive terminal state is unknown"
     return InteractiveProxyResult(terminal, output_complete, status, diagnostic)
 
@@ -141,10 +143,12 @@ class InteractiveTerminalProxy:
         *,
         clock: Callable[[], float] | None = None,
         sleeper: Callable[[float], None] | None = None,
+        after_inbox_release: Callable[[InteractiveScopeSession], None] | None = None,
     ) -> None:
         self._client = client
         self._clock = time.monotonic if clock is None else clock
         self._sleeper = time.sleep if sleeper is None else sleeper
+        self._after_inbox_release = after_inbox_release
 
     def run(
         self,
@@ -156,7 +160,9 @@ class InteractiveTerminalProxy:
     ) -> InteractiveProxyResult:
         """Run the relay without closing or retaining the caller's descriptors."""
         if not self._valid_stdio(stdin_fd, stdout_fd, stderr_fd):
-            return _result(None, output_complete=False, diagnostic="invalid standard streams")
+            return _result(
+                None, output_complete=False, diagnostic="invalid standard streams"
+            )
         if threading.current_thread() is not threading.main_thread():
             return _result(
                 None,
@@ -175,9 +181,11 @@ class InteractiveTerminalProxy:
             if request.topology is InteractiveTopology.PTY:
                 _copy_terminal_settings(stdin_fd, client_fds[0])
             started = self._clock()
-            session = self._client.prepare(request, stdio_fds=client_fds)
+            session = self._client.prepare_inbox(request, stdio_fds=client_fds)
             self._close_client_ends(client_fds, fresh)
             session.release()
+            if self._after_inbox_release is not None:
+                self._after_inbox_release(session)
             restore_handlers = self._install_handlers(
                 stdin_fd=stdin_fd,
                 terminal_fd=relay_streams[0].source if relay_streams else None,
@@ -209,7 +217,7 @@ class InteractiveTerminalProxy:
                 output_complete=False,
                 diagnostic="interactive terminal relay interrupted",
             )
-        except (InteractiveScopeProtocolError, OSError, termios.error):
+        except InteractiveScopeProtocolError, OSError, termios.error:
             return _result(
                 None,
                 output_complete=False,
@@ -229,9 +237,8 @@ class InteractiveTerminalProxy:
     @staticmethod
     def _valid_stdio(stdin_fd: int, stdout_fd: int, stderr_fd: int) -> bool:
         descriptors = (stdin_fd, stdout_fd, stderr_fd)
-        return (
-            len(set(descriptors)) == 3
-            and all(type(descriptor) is int and descriptor >= 0 for descriptor in descriptors)
+        return len(set(descriptors)) == 3 and all(
+            type(descriptor) is int and descriptor >= 0 for descriptor in descriptors
         )
 
     @staticmethod
@@ -266,7 +273,9 @@ class InteractiveTerminalProxy:
                     fresh,
                 )
             if request.topology is not InteractiveTopology.PIPES:
-                raise InteractiveScopeProtocolError("interactive terminal topology is unsupported")
+                raise InteractiveScopeProtocolError(
+                    "interactive terminal topology is unsupported"
+                )
             child_stdin, proxy_stdin = os.pipe2(os.O_CLOEXEC)
             fresh.extend((child_stdin, proxy_stdin))
             proxy_stdout, child_stdout = os.pipe2(os.O_CLOEXEC)
@@ -374,7 +383,9 @@ class InteractiveTerminalProxy:
                 return _result(
                     terminal,
                     output_complete=output_complete,
-                    diagnostic=None if output_complete else "interactive output is incomplete",
+                    diagnostic=None
+                    if output_complete
+                    else "interactive output is incomplete",
                 )
             if terminal is not None and all(
                 not stream.source_open and not stream.buffer for stream in streams
@@ -382,21 +393,34 @@ class InteractiveTerminalProxy:
                 return _result(
                     terminal,
                     output_complete=output_complete,
-                    diagnostic=None if output_complete else "interactive output is incomplete",
+                    diagnostic=None
+                    if output_complete
+                    else "interactive output is incomplete",
                 )
 
             poller = select.poll()
             if stdin_open and len(stdin_buffer) < _BUFFER_LIMIT:
-                poller.register(stdin_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+                poller.register(
+                    stdin_fd, select.POLLIN | select.POLLHUP | select.POLLERR
+                )
             for stream in streams:
                 if stream.source_open and len(stream.buffer) < _BUFFER_LIMIT:
-                    poller.register(stream.source, select.POLLIN | select.POLLHUP | select.POLLERR)
+                    poller.register(
+                        stream.source, select.POLLIN | select.POLLHUP | select.POLLERR
+                    )
                 if stream.sink_open and stream.buffer:
-                    poller.register(stream.sink, select.POLLOUT | select.POLLERR | select.POLLHUP)
+                    poller.register(
+                        stream.sink, select.POLLOUT | select.POLLERR | select.POLLHUP
+                    )
             if input_target_open and stdin_buffer:
-                poller.register(input_target, select.POLLOUT | select.POLLERR | select.POLLHUP)
+                poller.register(
+                    input_target, select.POLLOUT | select.POLLERR | select.POLLHUP
+                )
             if query_pending:
-                poller.register(session.exit_query_fileno, select.POLLIN | select.POLLERR | select.POLLHUP)
+                poller.register(
+                    session.exit_query_fileno,
+                    select.POLLIN | select.POLLERR | select.POLLHUP,
+                )
 
             try:
                 ready_events = poller.poll(_POLL_MILLISECONDS)
@@ -443,10 +467,17 @@ class InteractiveTerminalProxy:
                             stream.buffer.clear()
                             output_complete = False
                         else:
-                            output_complete = self._write_stream(stream) and output_complete
+                            output_complete = (
+                                self._write_stream(stream) and output_complete
+                            )
                 if input_target_open and descriptor == input_target and stdin_buffer:
                     input_target_open = self._write_input(input_target, stdin_buffer)
-            if not stdin_open and not stdin_buffer and close_input_on_eof and input_target_open:
+            if (
+                not stdin_open
+                and not stdin_buffer
+                and close_input_on_eof
+                and input_target_open
+            ):
                 _close(input_target)
                 input_target_open = False
             if any(len(stream.buffer) > _BUFFER_LIMIT for stream in streams):

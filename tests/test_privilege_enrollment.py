@@ -26,7 +26,9 @@ def _security_key(seed: int) -> tuple[str, str]:
         )
     )
     public_key = f"{kind.decode('ascii')} {base64.b64encode(blob).decode('ascii')}"
-    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode(
+        "ascii"
+    ).rstrip("=")
     return public_key, fingerprint
 
 
@@ -39,6 +41,46 @@ type JsonValue = bool | int | str | list[JsonValue] | dict[str, JsonValue] | Non
 
 def _broker_blob(value: bytes) -> str:
     return base64.b64encode(value).decode("ascii")
+
+
+def test_v3_exposes_only_a_root_enrolled_policy_generation(tmp_path: Path) -> None:
+    document = _v2_document()
+    document["version"] = 3
+    document["policy_generation"] = 7
+    path = tmp_path / "enrollment.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    path.chmod(0o600)
+
+    loaded = enrollment.load_root_owned(path, owner_uid=os.getuid())
+
+    assert loaded.policy_generation == 7
+    assert loaded.local_machine == "main"
+
+
+@pytest.mark.parametrize("generation", [None, 0, -1, True, 1 << 64, "7"])
+def test_v3_refuses_missing_or_invalid_generation(
+    tmp_path: Path, generation: JsonValue
+) -> None:
+    document = _v2_document()
+    document["version"] = 3
+    if generation is not None:
+        document["policy_generation"] = generation
+    path = tmp_path / "enrollment.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    path.chmod(0o600)
+
+    with pytest.raises(enrollment.EnrollmentError):
+        enrollment.load_root_owned(path, owner_uid=os.getuid())
+
+
+def test_v2_cannot_supply_a_generation_for_new_composition(tmp_path: Path) -> None:
+    path = tmp_path / "enrollment.json"
+    path.write_text(json.dumps(_v2_document()), encoding="utf-8")
+    path.chmod(0o600)
+    loaded = enrollment.load_root_owned(path, owner_uid=os.getuid())
+
+    with pytest.raises(enrollment.EnrollmentError, match="generation"):
+        _ = loaded.policy_generation
 
 
 def _document() -> dict[str, JsonValue]:
@@ -128,7 +170,10 @@ def test_loads_exact_public_pins_and_selects_one_enrolled_route(tmp_path: Path) 
     assert selected.host.host_id == "basement"
     assert selected.host.identity_file == Path("/home/ntw/.ssh/id_ed25519_sk_0407")
     assert selected.key.label == "YubiKey 0407"
-    assert loaded.machine_label(selected.target.broker_public_key.value) == "omarchy-basement"
+    assert (
+        loaded.machine_label(selected.target.broker_public_key.value)
+        == "omarchy-basement"
+    )
     assert loaded.key_label(_KEY_0407.encode("ascii")) == "YubiKey 0407"
     assert loaded.key_label(b"not-an-enrolled-key") is None
 
@@ -137,12 +182,20 @@ def test_loads_exact_public_pins_and_selects_one_enrolled_route(tmp_path: Path) 
     ("old", "new"),
     [
         ('"seat": "laptop"', '"seat": "unknown"'),
-        (f'"selected_keys": ["{_KEY_0406}", "{_KEY_0407}"]', '"selected_keys": ["SHA256:' + "C" * 43 + '"]'),
+        (
+            f'"selected_keys": ["{_KEY_0406}", "{_KEY_0407}"]',
+            '"selected_keys": ["SHA256:' + "C" * 43 + '"]',
+        ),
         ('"label": "omarchy-main"', '"label": "unknown machine"'),
-        ('"broker_public_key": "' + _broker_blob(b"m" * 51) + '"', '"broker_public_key": "not-base64"'),
+        (
+            '"broker_public_key": "' + _broker_blob(b"m" * 51) + '"',
+            '"broker_public_key": "not-base64"',
+        ),
     ],
 )
-def test_rejects_unknown_or_malformed_enrollment(tmp_path: Path, old: str, new: str) -> None:
+def test_rejects_unknown_or_malformed_enrollment(
+    tmp_path: Path, old: str, new: str
+) -> None:
     path = tmp_path / "enrollment.json"
     text = json.dumps(_document()).replace(old, new, 1)
     path.write_text(text, encoding="utf-8")
@@ -175,7 +228,9 @@ def test_rejects_noncanonical_route_identifier(tmp_path: Path, route_id: str) ->
         enrollment.load_root_owned(path, owner_uid=os.getuid())
 
 
-def test_rejects_duplicate_route_identifier_across_distinct_routes(tmp_path: Path) -> None:
+def test_rejects_duplicate_route_identifier_across_distinct_routes(
+    tmp_path: Path,
+) -> None:
     """A route ID has one immutable topology and cannot select a different route."""
     path = tmp_path / "enrollment.json"
     document = _document()
@@ -194,7 +249,9 @@ def test_rejects_duplicate_route_identifier_across_distinct_routes(tmp_path: Pat
         enrollment.load_root_owned(path, owner_uid=os.getuid())
 
 
-def test_v2_exposes_the_root_enrolled_local_machine_and_exact_key_label(tmp_path: Path) -> None:
+def test_v2_exposes_the_root_enrolled_local_machine_and_exact_key_label(
+    tmp_path: Path,
+) -> None:
     path = tmp_path / "enrollment.json"
     document = _v2_document()
     keys = document["keys"]
@@ -222,7 +279,9 @@ def test_v2_exposes_the_root_enrolled_local_machine_and_exact_key_label(tmp_path
     "local_machine",
     ["unknown"],
 )
-def test_v2_refuses_an_unknown_or_unenrolled_local_machine(tmp_path: Path, local_machine: str) -> None:
+def test_v2_refuses_an_unknown_or_unenrolled_local_machine(
+    tmp_path: Path, local_machine: str
+) -> None:
     path = tmp_path / "enrollment.json"
     document = _v2_document()
     document["local_machine"] = local_machine
@@ -232,7 +291,9 @@ def test_v2_refuses_an_unknown_or_unenrolled_local_machine(tmp_path: Path, local
         enrollment.load_root_owned(path, owner_uid=os.getuid())
 
 
-def test_production_reader_refuses_a_writable_or_symlinked_parent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_production_reader_refuses_a_writable_or_symlinked_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The fixed production path is opened descriptor-by-descriptor from its trusted anchor."""
     anchor = tmp_path / "anchor"
     directory = anchor / "omarchy-privilege"
@@ -257,14 +318,19 @@ def test_production_reader_refuses_a_writable_or_symlinked_parent(tmp_path: Path
     target.chmod(0o700)
     replacement = anchor / "replacement"
     replacement.symlink_to(target, target_is_directory=True)
-    monkeypatch.setattr(enrollment, "_PRODUCTION_ENROLLMENT_PATH", replacement / path.name)
+    monkeypatch.setattr(
+        enrollment, "_PRODUCTION_ENROLLMENT_PATH", replacement / path.name
+    )
     with pytest.raises(enrollment.EnrollmentError, match="directory"):
         enrollment.load_production_enrollment()
 
 
 def test_rejects_duplicate_json_fields_before_route_selection(tmp_path: Path) -> None:
     path = tmp_path / "enrollment.json"
-    path.write_text('{"version":1,"version":1,"machines":[],"keys":[],"routes":[]}', encoding="utf-8")
+    path.write_text(
+        '{"version":1,"version":1,"machines":[],"keys":[],"routes":[]}',
+        encoding="utf-8",
+    )
     path.chmod(0o644)
 
     with pytest.raises(enrollment.EnrollmentError):

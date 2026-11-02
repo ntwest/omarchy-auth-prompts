@@ -1231,14 +1231,24 @@ class Lifecycle:
         public = _document(
             self.backend.read(self.paths.public), label="public enrollment"
         )
+        public_version = public.get("version")
         local = public.get("local_machine")
         routes = public.get("routes")
         if (
-            public.get("version") != 2
+            type(public_version) is not int
+            or public_version not in {2, 3}
             or not isinstance(local, str)
             or not isinstance(routes, list)
         ):
             raise LifecycleError("public enrollment is invalid")
+        if public_version == 3:
+            public_generation = public.get("policy_generation")
+            if (
+                type(public_generation) is not int
+                or not 0 < public_generation <= _MAX_U64
+                or public_generation != generation
+            ):
+                raise LifecycleError("public enrollment is invalid")
         starts_seat = any(
             isinstance(route, dict) and route.get("seat") == local for route in routes
         )

@@ -1,10 +1,12 @@
 ---
 kind: plan
-status: active
-last_verified: 2026-10-29
+status: partial
+last_verified: 2026-11-02
 ---
 
 # Privilege lifecycle recovery Implementation Plan
+
+Lifecycle source and activation prerequisites are substantially integrated. The [architecture](../architecture/remote-privilege.md#authentication-and-lifecycle-records-preserve-uncertainty) records later-epoch reactivation, settlement, pending/acknowledged admission, startup, and rollback ordering. Five isolated lifecycle guests passed their bounded activation/drift/reply-failure cases. Concurrent handoffs, successful-reply dispatch, crash/reboot, committed-job replacement, complete rollback, fresh-onboarding order, and supervised release acceptance remain open. Historical unchecked steps below do not establish missing implementation.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -464,7 +466,7 @@ git commit -m "test: prove privilege lifecycle recovery in fixtures"
 
 Task E can implement and test the pure lifecycle, parser, hook, fake-backend transaction reader, and fake-backend order now. It cannot claim broker-down recovery, isolated VM acceptance, reactivation, or release readiness until Task F delivers and tests `/usr/libexec/omarchy-privilege/privilege-maintenance-settle`; `/usr/libexec/omarchy-privilege/privilege-reactivation-quiesce` and its no-kill active-job refusal; `/usr/libexec/omarchy-privilege/privilege-activation-transaction-begin` and its atomic root-owned writer; `/usr/libexec/omarchy-privilege/privilege-admission-handoff`; the boot-guard bridge; the direct-peer recovery socket and its native admission vectors; the custom stock-polkit recovery action; installed-artifact wiring; and fixture proof that managed or unknown original callers are rejected before a polkit prompt, an old broker cannot survive replacement, no remote admission occurs before a matching durable acknowledgement, and no old boot acknowledgement is accepted.
 
-Stop after the plan review. Do not write product code, alter native broker/server files, build a candidate, run a VM, install artifacts, restart services, authenticate, or perform live rollout from this checkpoint.
+That stop gate governed the original plan-review checkpoint. The source prerequisites are now integrated. Continue remaining isolated acceptance through Task F; installation, service restarts, physical authentication, and live rollout remain a separate supervised stage.
 
 ## Plan self-review
 
@@ -476,4 +478,4 @@ Stop after the plan review. Do not write product code, alter native broker/serve
 
 ## Execution Handoff
 
-Plan complete and saved to `docs/plans/2026-10-29-privilege-lifecycle-recovery.md`. This is a planning checkpoint only. The integrator must review the Task F native settlement dependency and approve this plan before implementation begins.
+The component and native prerequisites are integrated. Resume at the remaining lifecycle fault/reboot, committed-job, fresh-onboarding, and rollback acceptance. The opening status summary and intent map define current scope; earlier planning checkpoints do not require rebuilding accepted source.

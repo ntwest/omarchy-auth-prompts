@@ -526,7 +526,7 @@ add_library(omarchy_privilege_status_helper_crypto
 )
 add_library(omarchy::privilege_status_helper_crypto ALIAS omarchy_privilege_status_helper_crypto)
 target_link_libraries(omarchy_privilege_status_helper_crypto PUBLIC omarchy::privilege_status_session
-    omarchy::privilege_target_exchange_wire)
+    omarchy::privilege_target_exchange_wire omarchy::privilege_seat_inbox_controller)
 target_include_directories(omarchy_privilege_status_helper_crypto PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_status_helper_crypto PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_status_helper_crypto PROPERTIES CXX_EXTENSIONS OFF)
@@ -710,7 +710,7 @@ target_link_libraries(omarchy_privilege_broker_server PUBLIC omarchy::privilege_
     omarchy::privilege_requester_status_proof omarchy::privilege_requester_status_proof_wire
     omarchy::privilege_status_helper_crypto omarchy::privilege_target_controller
     omarchy::privilege_target_authentication_turn_wire omarchy::privilege_target_exchange_wire
-    omarchy::privilege_target_seat_state
+    omarchy::privilege_target_seat_state omarchy::privilege_inbox_freshness_wire
     omarchy::privilege_seat_observation_verifier omarchy::privilege_seat_runtime_sources)
 target_include_directories(omarchy_privilege_broker_server PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_broker_server PUBLIC cxx_std_23)
@@ -736,7 +736,7 @@ if(BUILD_TESTING)
         omarchy::privilege_requester_proof_wire omarchy::privilege_requester_status_proof
         omarchy::privilege_requester_status_proof_wire omarchy::privilege_status_helper_crypto
         omarchy::privilege_target_controller omarchy::privilege_target_authentication_turn_wire
-        omarchy::privilege_target_exchange_wire
+        omarchy::privilege_target_exchange_wire omarchy::privilege_inbox_freshness_wire
         omarchy::privilege_target_seat_state omarchy::privilege_seat_observation_verifier
         omarchy::privilege_seat_runtime_sources
     )
@@ -823,6 +823,7 @@ target_link_libraries(omarchy_privilege_seat_service PRIVATE
     omarchy::privilege_root_seat_signing_controller
     omarchy::privilege_seat_admission_socket
     omarchy::privilege_seat_signing_socket
+    omarchy::privilege_seat_inbox_signing_socket
     omarchy::privilege_seat_context_socket omarchy::privilege_seat_service_configuration
     omarchy::privilege_seat_key_binding omarchy_privilege_seat_hardware_signer)
 set_target_properties(omarchy_privilege_seat_service PROPERTIES CXX_EXTENSIONS OFF)
@@ -863,6 +864,99 @@ target_link_libraries(omarchy_privilege_seat_inbox_controller PUBLIC omarchy::pr
 target_include_directories(omarchy_privilege_seat_inbox_controller PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_seat_inbox_controller PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_seat_inbox_controller PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_seat_inbox_issuer
+    "${CMAKE_CURRENT_SOURCE_DIR}/seat_inbox_issuer.cpp"
+)
+add_library(omarchy::privilege_seat_inbox_issuer ALIAS omarchy_privilege_seat_inbox_issuer)
+target_link_libraries(omarchy_privilege_seat_inbox_issuer PUBLIC
+    omarchy::privilege_seat_inbox_controller omarchy::privilege_interactive_command_wire
+    omarchy::privilege_seat_inbox_supervisor)
+target_include_directories(omarchy_privilege_seat_inbox_issuer PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_seat_inbox_issuer PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_seat_inbox_issuer PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_seat_inbox_signing_wire
+    "${CMAKE_CURRENT_SOURCE_DIR}/seat_inbox_signing_wire.cpp"
+)
+add_library(omarchy::privilege_seat_inbox_signing_wire ALIAS
+    omarchy_privilege_seat_inbox_signing_wire)
+target_link_libraries(omarchy_privilege_seat_inbox_signing_wire PUBLIC
+    omarchy::privilege_seat_inbox_issuer)
+target_include_directories(omarchy_privilege_seat_inbox_signing_wire PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_seat_inbox_signing_wire PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_seat_inbox_signing_wire PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_seat_inbox_signing_socket
+    "${CMAKE_CURRENT_SOURCE_DIR}/seat_inbox_signing_socket.cpp"
+)
+add_library(omarchy::privilege_seat_inbox_signing_socket ALIAS
+    omarchy_privilege_seat_inbox_signing_socket)
+target_link_libraries(omarchy_privilege_seat_inbox_signing_socket PUBLIC
+    omarchy::privilege_seat_inbox_signing_wire)
+target_include_directories(omarchy_privilege_seat_inbox_signing_socket PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_seat_inbox_signing_socket PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_seat_inbox_signing_socket PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_seat_inbox_management_wire
+    "${CMAKE_CURRENT_SOURCE_DIR}/seat_inbox_management_wire.cpp"
+)
+add_library(omarchy::privilege_seat_inbox_management_wire ALIAS
+    omarchy_privilege_seat_inbox_management_wire)
+target_link_libraries(omarchy_privilege_seat_inbox_management_wire PUBLIC omarchy::privilege_types)
+target_include_directories(omarchy_privilege_seat_inbox_management_wire PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_seat_inbox_management_wire PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_seat_inbox_management_wire PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_seat_inbox_master_verifier
+    "${CMAKE_CURRENT_SOURCE_DIR}/seat_inbox_master_verifier.cpp"
+)
+add_library(omarchy::privilege_seat_inbox_master_verifier ALIAS
+    omarchy_privilege_seat_inbox_master_verifier)
+target_link_libraries(omarchy_privilege_seat_inbox_master_verifier PUBLIC
+    omarchy::privilege_seat_inbox_supervisor)
+target_include_directories(omarchy_privilege_seat_inbox_master_verifier PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_seat_inbox_master_verifier PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_seat_inbox_master_verifier PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_seat_inbox_master_backend
+    "${CMAKE_CURRENT_SOURCE_DIR}/seat_inbox_master_backend.cpp"
+)
+add_library(omarchy::privilege_seat_inbox_master_backend ALIAS
+    omarchy_privilege_seat_inbox_master_backend)
+target_link_libraries(omarchy_privilege_seat_inbox_master_backend PUBLIC
+    omarchy::privilege_seat_inbox_master_verifier)
+target_include_directories(omarchy_privilege_seat_inbox_master_backend PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_seat_inbox_master_backend PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_seat_inbox_master_backend PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_seat_inbox_supervisor
+    "${CMAKE_CURRENT_SOURCE_DIR}/seat_inbox_supervisor.cpp"
+)
+add_library(omarchy::privilege_seat_inbox_supervisor ALIAS omarchy_privilege_seat_inbox_supervisor)
+target_link_libraries(omarchy_privilege_seat_inbox_supervisor PUBLIC
+    omarchy::privilege_broker omarchy::privilege_seat_inbox_management_wire)
+target_include_directories(omarchy_privilege_seat_inbox_supervisor PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_seat_inbox_supervisor PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_seat_inbox_supervisor PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_seat_inbox_management_socket
+    "${CMAKE_CURRENT_SOURCE_DIR}/seat_inbox_management_socket.cpp"
+)
+add_library(omarchy::privilege_seat_inbox_management_socket ALIAS
+    omarchy_privilege_seat_inbox_management_socket)
+target_link_libraries(omarchy_privilege_seat_inbox_management_socket PUBLIC
+    omarchy::privilege_seat_inbox_management_wire omarchy::privilege_seat_inbox_supervisor)
+target_include_directories(omarchy_privilege_seat_inbox_management_socket PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_seat_inbox_management_socket PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_seat_inbox_management_socket PROPERTIES CXX_EXTENSIONS OFF)
 
 add_library(omarchy_privilege_seat_controller_role
     "${CMAKE_CURRENT_SOURCE_DIR}/seat_controller_role.cpp"
@@ -928,6 +1022,17 @@ target_link_libraries(omarchy_privilege_interactive_command_wire PUBLIC
 target_include_directories(omarchy_privilege_interactive_command_wire PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_interactive_command_wire PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_interactive_command_wire PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_inbox_freshness_wire
+    "${CMAKE_CURRENT_SOURCE_DIR}/inbox_freshness_wire.cpp"
+)
+add_library(omarchy::privilege_inbox_freshness_wire ALIAS omarchy_privilege_inbox_freshness_wire)
+target_link_libraries(omarchy_privilege_inbox_freshness_wire PUBLIC
+    omarchy::privilege_target_exchange_wire)
+target_include_directories(omarchy_privilege_inbox_freshness_wire PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_inbox_freshness_wire PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_inbox_freshness_wire PROPERTIES CXX_EXTENSIONS OFF)
 
 add_library(omarchy_privilege_queued_command
     "${CMAKE_CURRENT_SOURCE_DIR}/queued_command.cpp"
@@ -1634,6 +1739,61 @@ target_link_libraries(privilege_interactive_command_wire_test PRIVATE
     omarchy::privilege_interactive_command_wire)
 set_target_properties(privilege_interactive_command_wire_test PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_inbox_freshness_wire_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/inbox_freshness_wire_test.cpp"
+)
+target_link_libraries(privilege_inbox_freshness_wire_test PRIVATE
+    omarchy::privilege_inbox_freshness_wire)
+set_target_properties(privilege_inbox_freshness_wire_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_seat_inbox_issuer_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_inbox_issuer_test.cpp"
+)
+target_link_libraries(privilege_seat_inbox_issuer_test PRIVATE omarchy::privilege_seat_inbox_issuer)
+set_target_properties(privilege_seat_inbox_issuer_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_seat_inbox_signing_wire_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_inbox_signing_wire_test.cpp"
+)
+target_link_libraries(privilege_seat_inbox_signing_wire_test PRIVATE
+    omarchy::privilege_seat_inbox_signing_wire)
+set_target_properties(privilege_seat_inbox_signing_wire_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_seat_inbox_management_wire_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_inbox_management_wire_test.cpp"
+)
+target_link_libraries(privilege_seat_inbox_management_wire_test PRIVATE
+    omarchy::privilege_seat_inbox_management_wire)
+set_target_properties(privilege_seat_inbox_management_wire_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_seat_inbox_master_verifier_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_inbox_master_verifier_test.cpp"
+)
+target_link_libraries(privilege_seat_inbox_master_verifier_test PRIVATE
+    omarchy::privilege_seat_inbox_master_verifier)
+set_target_properties(privilege_seat_inbox_master_verifier_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_seat_inbox_master_backend_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_inbox_master_backend_test.cpp"
+)
+target_link_libraries(privilege_seat_inbox_master_backend_test PRIVATE
+    omarchy::privilege_seat_inbox_master_backend)
+set_target_properties(privilege_seat_inbox_master_backend_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_seat_inbox_supervisor_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_inbox_supervisor_test.cpp"
+)
+target_link_libraries(privilege_seat_inbox_supervisor_test PRIVATE
+    omarchy::privilege_seat_inbox_supervisor)
+set_target_properties(privilege_seat_inbox_supervisor_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_seat_inbox_management_socket_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_inbox_management_socket_test.cpp"
+)
+target_link_libraries(privilege_seat_inbox_management_socket_test PRIVATE
+    omarchy::privilege_seat_inbox_management_socket)
+set_target_properties(privilege_seat_inbox_management_socket_test PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_seat_controller_role_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_controller_role_test.cpp"
 )
@@ -1743,6 +1903,56 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
             -Wformat=2 -Wcast-align
         )
     endif()
+endif()
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    foreach(target omarchy_privilege_inbox_freshness_wire privilege_inbox_freshness_wire_test
+                   omarchy_privilege_seat_inbox_issuer privilege_seat_inbox_issuer_test
+                   omarchy_privilege_seat_inbox_signing_wire privilege_seat_inbox_signing_wire_test
+                   omarchy_privilege_seat_inbox_signing_socket
+                   omarchy_privilege_seat_inbox_management_wire
+                   privilege_seat_inbox_management_wire_test omarchy_privilege_seat_inbox_supervisor
+                   privilege_seat_inbox_supervisor_test
+                   omarchy_privilege_seat_inbox_master_verifier
+                   privilege_seat_inbox_master_verifier_test
+                   omarchy_privilege_seat_inbox_master_backend
+                   privilege_seat_inbox_master_backend_test
+                   omarchy_privilege_seat_inbox_management_socket
+                   privilege_seat_inbox_management_socket_test)
+        target_compile_options(${target} PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Wconversion
+            -Wsign-conversion
+            -Wshadow
+            -Wold-style-cast
+            -Wnon-virtual-dtor
+            -Woverloaded-virtual
+            -Wnull-dereference
+            -Wdouble-promotion
+            -Wformat=2
+            -Wcast-align
+        )
+    endforeach()
+endif()
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    foreach(target omarchy_privilege_inbox_freshness_wire privilege_inbox_freshness_wire_test
+                   omarchy_privilege_seat_inbox_issuer privilege_seat_inbox_issuer_test
+                   omarchy_privilege_seat_inbox_signing_wire privilege_seat_inbox_signing_wire_test
+                   omarchy_privilege_seat_inbox_signing_socket
+                   omarchy_privilege_seat_inbox_management_wire
+                   privilege_seat_inbox_management_wire_test omarchy_privilege_seat_inbox_supervisor
+                   privilege_seat_inbox_supervisor_test
+                   omarchy_privilege_seat_inbox_master_verifier
+                   privilege_seat_inbox_master_verifier_test
+                   omarchy_privilege_seat_inbox_master_backend
+                   privilege_seat_inbox_master_backend_test
+                   omarchy_privilege_seat_inbox_management_socket
+                   privilege_seat_inbox_management_socket_test)
+        target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)
+    endforeach()
 endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -1863,6 +2073,18 @@ if(BUILD_TESTING)
     add_test(NAME privilege_interactive_launch_wire_test COMMAND privilege_interactive_launch_wire_test)
     add_test(NAME privilege_interactive_exit_test COMMAND privilege_interactive_exit_test)
     add_test(NAME privilege_interactive_command_wire_test COMMAND privilege_interactive_command_wire_test)
+    add_test(NAME privilege_inbox_freshness_wire_test COMMAND privilege_inbox_freshness_wire_test)
+    add_test(NAME privilege_seat_inbox_issuer_test COMMAND privilege_seat_inbox_issuer_test)
+    add_test(NAME privilege_seat_inbox_signing_wire_test COMMAND privilege_seat_inbox_signing_wire_test)
+    add_test(NAME privilege_seat_inbox_management_wire_test
+             COMMAND privilege_seat_inbox_management_wire_test)
+    add_test(NAME privilege_seat_inbox_master_verifier_test
+             COMMAND privilege_seat_inbox_master_verifier_test)
+    add_test(NAME privilege_seat_inbox_master_backend_test
+             COMMAND privilege_seat_inbox_master_backend_test)
+    add_test(NAME privilege_seat_inbox_supervisor_test COMMAND privilege_seat_inbox_supervisor_test)
+    add_test(NAME privilege_seat_inbox_management_socket_test
+             COMMAND privilege_seat_inbox_management_socket_test)
     add_test(NAME privilege_seat_controller_role_test COMMAND privilege_seat_controller_role_test)
     add_test(NAME privilege_queued_command_test COMMAND privilege_queued_command_test)
     add_test(NAME privilege_interactive_broker_factory_test COMMAND privilege_interactive_broker_factory_test)
@@ -1873,3 +2095,43 @@ if(BUILD_TESTING)
     add_test(NAME privilege_scope_outcome_marker_test COMMAND privilege_scope_outcome_marker_test
         $<TARGET_FILE:privilege_scope_suite> $<TARGET_FILE:privilege_outcomes_test>)
 endif()
+
+add_library(omarchy_privilege_seat_inbox_runtime seat_inbox_runtime.cpp)
+target_include_directories(omarchy_privilege_seat_inbox_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_seat_inbox_runtime PUBLIC cxx_std_23)
+target_link_libraries(omarchy_privilege_seat_inbox_runtime PUBLIC omarchy::privilege_types OpenSSL::Crypto)
+add_library(omarchy_privilege_seat_inbox_process_supervisor seat_inbox_process_supervisor.cpp)
+target_link_libraries(omarchy_privilege_seat_inbox_process_supervisor PUBLIC omarchy_privilege_seat_inbox_runtime omarchy::privilege_seat_inbox_master_backend)
+add_executable(privilege_seat_inbox_process_supervisor_test "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_inbox_process_supervisor_test.cpp")
+target_link_libraries(privilege_seat_inbox_process_supervisor_test PRIVATE omarchy_privilege_seat_inbox_process_supervisor)
+if(BUILD_TESTING)
+    add_test(NAME privilege_seat_inbox_process_supervisor_test COMMAND privilege_seat_inbox_process_supervisor_test)
+endif()
+foreach(target omarchy_privilege_seat_inbox_runtime omarchy_privilege_seat_inbox_process_supervisor privilege_seat_inbox_process_supervisor_test)
+    set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wold-style-cast -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion -Wformat=2 -Wcast-align -Wimplicit-fallthrough)
+endforeach()
+
+add_library(omarchy_privilege_seat_inbox_controller_runtime seat_inbox_controller_runtime.cpp)
+target_link_libraries(omarchy_privilege_seat_inbox_controller_runtime PUBLIC omarchy_privilege_seat_inbox_runtime omarchy::privilege_inbox_freshness_wire omarchy::privilege_seat_inbox_management_wire omarchy::privilege_seat_inbox_signing_wire)
+add_library(omarchy_privilege_seat_inbox_fixed_signer seat_inbox_fixed_signer.cpp)
+target_link_libraries(omarchy_privilege_seat_inbox_fixed_signer PUBLIC omarchy_privilege_seat_inbox_runtime omarchy::privilege_seat_inbox_issuer)
+add_executable(omarchy_privilege_seat_inbox_controller_process seat_inbox_controller_main.cpp)
+target_link_libraries(omarchy_privilege_seat_inbox_controller_process PRIVATE omarchy_privilege_seat_inbox_controller_runtime)
+add_executable(omarchy_privilege_seat_inbox_relay seat_inbox_relay_main.cpp)
+target_link_libraries(omarchy_privilege_seat_inbox_relay PRIVATE omarchy_privilege_seat_inbox_controller_runtime)
+foreach(target omarchy_privilege_seat_inbox_controller_runtime omarchy_privilege_seat_inbox_fixed_signer omarchy_privilege_seat_inbox_controller_process omarchy_privilege_seat_inbox_relay)
+    set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wold-style-cast -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion -Wformat=2 -Wcast-align -Wimplicit-fallthrough)
+endforeach()
+target_link_libraries(omarchy_privilege_seat_service PRIVATE omarchy_privilege_seat_inbox_process_supervisor omarchy_privilege_seat_inbox_fixed_signer omarchy::privilege_seat_inbox_management_socket)
+target_link_libraries(omarchy_privilege_seat_inbox_master_backend PUBLIC omarchy_privilege_seat_inbox_runtime)
+target_link_libraries(omarchy_privilege_seat_inbox_signing_socket PUBLIC omarchy_privilege_seat_inbox_runtime)
+add_executable(privilege_seat_inbox_controller_runtime_test "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_inbox_controller_runtime_test.cpp")
+target_link_libraries(privilege_seat_inbox_controller_runtime_test PRIVATE omarchy_privilege_seat_inbox_controller_runtime)
+target_compile_options(privilege_seat_inbox_controller_runtime_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wold-style-cast -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion -Wformat=2 -Wcast-align -Wimplicit-fallthrough)
+set_target_properties(privilege_seat_inbox_controller_runtime_test PROPERTIES CXX_EXTENSIONS OFF)
+if(BUILD_TESTING)
+    add_test(NAME privilege_seat_inbox_controller_runtime_test COMMAND privilege_seat_inbox_controller_runtime_test)
+endif()
+target_link_libraries(omarchy_privilege_seat_inbox_management_socket PUBLIC omarchy_privilege_seat_inbox_runtime)

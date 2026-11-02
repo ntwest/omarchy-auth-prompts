@@ -105,6 +105,16 @@ def test_launcher_runs_the_current_release(home: Path) -> None:
     assert done.stdout == "t1 a b c\n"
 
 
+def test_installed_privilege_seat_launcher_reports_its_staged_version(home: Path) -> None:
+    install.install("t1", home=home, out=Out())
+    launcher = install.Layout(home).bin / "privilege-seat"
+    done = subprocess.run([str(launcher), "--version"], capture_output=True, text=True,
+                          timeout=10, check=False)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == "t1\n"
+    assert done.stderr == ""
+
+
 def python_source(tmp_path: Path, printed: str | None) -> Path:
     """A one-program source tree whose Python launcher prints VERSION (or `printed`)."""
     src = tmp_path / "src"

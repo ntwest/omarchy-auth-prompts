@@ -6,6 +6,7 @@
 #include "types.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -84,8 +85,8 @@ terminal_matches(const privilege::Result<privilege::QueryQueuedInteractiveComman
                              ? privilege::decode_inbox_registration_request(*encoded, {})
                              : privilege::Result<privilege::InboxRegistrationRequest>{
                                    std::unexpected{privilege::Error::invalid_input}};
-    const auto literal =
-        hex_bytes("50494348010102030405060708090a0b0c0d0e0f102122232425262728292a2b2c2d2e2f30");
+    const auto literal = hex_bytes("50494348010102030405060708090a0b0c0d0e0f10212"
+                                   "2232425262728292a2b2c2d2e2f30");
     const auto literal_decoded = privilege::decode_inbox_registration_request(literal, {});
     privilege::Bytes truncated = literal;
     truncated.pop_back();
@@ -139,23 +140,26 @@ template <typename Decoder>
                 .target_nonce = nonce(0x61U),
                 .target_boot_identity =
                     {
-                        .value = hex_bytes(
-                            "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0"),
+                        .value = hex_bytes("8182838485868788898a8b8c8d8e8f9091929"
+                                           "39495969798999a9b9c9d9e9fa0"),
                     },
                 .target_policy_generation = 9U,
                 .invocation_digest =
                     {
-                        .value = hex_bytes(
-                            "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0"),
+                        .value = hex_bytes("a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b"
+                                           "3b4b5b6b7b8b9babbbcbdbebfc0"),
                     },
             },
     };
-    const auto literal =
-        hex_bytes("5049524f010102030405060708090a0b0c0d0e0f102122232425262728292a2b2c2d2e2f30"
-                  "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465"
-                  "666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8000000020818283848586"
-                  "8788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa00000000000000009a1a2a3a4"
-                  "a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0");
+    const auto literal = hex_bytes("5049524f010102030405060708090a0b0c0d0e0f102122232425262728292a"
+                                   "2b2c2d2e2f30"
+                                   "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
+                                   "606162636465"
+                                   "666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8000000020"
+                                   "818283848586"
+                                   "8788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa00000000000"
+                                   "000009a1a2a3a4"
+                                   "a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0");
     const auto encoded = privilege::encode_queued_origin_proof_request(request);
     const auto decoded = privilege::decode_queued_origin_proof_request(literal, {});
     const auto refusal = hex_bytes("50494f53010102");
@@ -206,9 +210,11 @@ template <typename Decoder>
                          *decoded_refusal),
                  "PIOS literal refusal decodes") &&
            check(!mismatched_encoded.has_value(),
-                 "PIOS rejects an outer requester pin that differs from the signed POR record") &&
+                 "PIOS rejects an outer requester pin that differs from the "
+                 "signed POR record") &&
            check(matching_encoded.has_value() && !decoded_mismatched_outer_pin.has_value(),
-                 "PIOS decoder rejects a wire requester pin that differs from the signed POR "
+                 "PIOS decoder rejects a wire requester pin that differs from "
+                 "the signed POR "
                  "record") &&
            rejects_zero_descriptor_frame_negatives(
                literal, privilege::decode_queued_origin_proof_request, "PIRO") &&
@@ -217,13 +223,16 @@ template <typename Decoder>
 }
 
 [[nodiscard]] auto pipb_pipv_literal_vectors() -> bool {
-    const privilege::Bytes malformed_pipb = hex_bytes(
-        "50495042010102030405060708090a0b0c0d0e0f2122232425262728292a2b2c2d2e2f4142434445464748"
-        "494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60");
-    const privilege::Bytes success = hex_bytes(
-        "5049505601002122232425262728292a2b2c2d2e2f300102030405060708090a0b0c0d0e0f10414243444546"
-        "4748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2"
-        "b3b4b5b6b7b8b9babbbcbdbebfc0");
+    const privilege::Bytes malformed_pipb =
+        hex_bytes("50495042010102030405060708090a0b0c0d0e0f2122232425262728292a2b"
+                  "2c2d2e2f4142434445464748"
+                  "494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60");
+    const privilege::Bytes success =
+        hex_bytes("5049505601002122232425262728292a2b2c2d2e2f30010203040506070809"
+                  "0a0b0c0d0e0f10414243444546"
+                  "4748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60a1a2a3a4a5"
+                  "a6a7a8a9aaabacadaeafb0b1b2"
+                  "b3b4b5b6b7b8b9babbbcbdbebfc0");
     const auto decoded = privilege::decode_direct_queued_prepare_bind_reply(success, {});
     const auto *const bound =
         decoded.has_value() ? std::get_if<privilege::DirectQueuedPrepareBindSuccess>(&*decoded)
@@ -245,8 +254,8 @@ template <typename Decoder>
                      bound->route_id.value == route().value &&
                      bound->target_nonce.value == nonce(0x41U).value &&
                      bound->challenge_digest.value ==
-                         hex_bytes(
-                             "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0"),
+                         hex_bytes("a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b"
+                                   "7b8b9babbbcbdbebfc0"),
                  "PIPV literal success decodes exact four facts") &&
            check(refusal.has_value() &&
                      std::holds_alternative<privilege::InteractiveCommandWireRefusal>(*refusal),
@@ -360,16 +369,17 @@ template <typename Decoder>
     return check(pica.has_value() && *pica == pica_literal, "PICA literal success vector") &&
            check(picq.has_value() && *picq == picq_literal, "PICQ literal vector") &&
            check(picd.has_value() && *picd == picd_literal, "PICD literal success vector") &&
-           check(
-               sic.has_value() &&
-                   *sic ==
-                       hex_bytes(
-                           "53494301bb0102030405060708090a0b0c0d0e0f102122232425262728292a2b2c2d2e2"
-                           "f304142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162"
-                           "636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8000020407000"
-                           "0000000000009000000020102000000020304000003e8000003e9000000000000000201"
-                           "00000000000000000000000000000000000000000000000000000000000000"),
-               "SIC literal vector") &&
+           check(sic.has_value() && *sic == hex_bytes("53494301bb0102030405060708090a0b0c0d0e0f1"
+                                                      "02122232425262728292a2b2c2d2e2"
+                                                      "f304142434445464748494a4b4c4d4e4f50515253"
+                                                      "5455565758595a5b5c5d5e5f606162"
+                                                      "636465666768696a6b6c6d6e6f707172737475767"
+                                                      "778797a7b7c7d7e7f8000020407000"
+                                                      "00000000000090000000201020000000203040000"
+                                                      "03e8000003e9000000000000000201"
+                                                      "00000000000000000000000000000000000000000"
+                                                      "000000000000000000000"),
+                 "SIC literal vector") &&
            check(pics.has_value() && *pics == pics_literal, "PICS literal SIC envelope") &&
            check(picv_request.has_value() && *picv_request == picv_request_literal,
                  "PICV request literal vector") &&
@@ -452,7 +462,8 @@ template <std::size_t Size>
         hex_bytes("5049560100000001000000022f61000000022f610000000169000000012f0000000165"
                   "000000000172000003e8");
     const auto pirq_literal =
-        hex_bytes("50495251010102030405060708090a0b0c0d0e0f100000002d504956010000000100000002"
+        hex_bytes("50495251010102030405060708090a0b0c0d0e0f100000002d5049560100000001000000"
+                  "02"
                   "2f61000000022f610000000169000000012f0000000165000000000172000003e800");
     const privilege::QueueInteractiveCommandRequest request{
         .route_id = route(),
@@ -467,39 +478,49 @@ template <std::size_t Size>
         .mode = privilege::QueuedCommandMode::direct,
     };
     const auto pira_literal =
-        hex_bytes("504952410100101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
-                  "303132333435363738393a3b3c3d3e3f000102030405060708090a0b0c0d0e0f606162636465"
+        hex_bytes("504952410100101112131415161718191a1b1c1d1e1f202122232425262728"
+                  "292a2b2c2d2e2f"
+                  "303132333435363738393a3b3c3d3e3f000102030405060708090a0b0c0d0e"
+                  "0f606162636465"
                   "666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f00");
     const auto pira_refusal = hex_bytes("50495241010102");
     const auto pirn_literal = hex_bytes("5049524e010102030405060708090a0b0c0d0e0f10");
     const auto pirc_literal =
-        hex_bytes("5049524301101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+        hex_bytes("5049524301101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e"
+                  "2f"
                   "303132333435363738393a3b3c3d3e3f000102030405060708090a0b0c0d0e0f");
-    const auto picc_literal =
-        hex_bytes("504943430100101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f");
+    const auto picc_literal = hex_bytes("504943430100101112131415161718191a1b1c1d"
+                                        "1e1f000102030405060708090a0b0c0d0e0f");
     const auto picc_refusal = hex_bytes("50494343010102");
     const auto pirw_literal =
-        hex_bytes("5049525701101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+        hex_bytes("5049525701101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e"
+                  "2f"
                   "303132333435363738393a3b3c3d3e3f000102030405060708090a0b0c0d0e0f");
-    const auto pirx_pending =
-        hex_bytes("504952580100101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f00");
+    const auto pirx_pending = hex_bytes("504952580100101112131415161718191a1b1c1d"
+                                        "1e1f000102030405060708090a0b0c0d0e0f00");
     const auto pirx_not_started =
-        hex_bytes("504952580100101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f01");
+        hex_bytes("504952580100101112131415161718191a1b1c1d1e1f000102030405060708"
+                  "090a0b0c0d0e0f01");
     const auto pirx_committed =
-        hex_bytes("504952580100101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f02");
-    const auto pirx_exited = hex_bytes(
-        "504952580100101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f032a");
-    const auto pirx_signaled = hex_bytes(
-        "504952580100101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f040f");
-    const auto pirx_unknown =
-        hex_bytes("504952580100101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f05");
+        hex_bytes("504952580100101112131415161718191a1b1c1d1e1f000102030405060708"
+                  "090a0b0c0d0e0f02");
+    const auto pirx_exited = hex_bytes("504952580100101112131415161718191a1b1c1d1"
+                                       "e1f000102030405060708090a0b0c0d0e0f032a");
+    const auto pirx_signaled =
+        hex_bytes("504952580100101112131415161718191a1b1c1d1e1f000102030405060708"
+                  "090a0b0c0d0e0f040f");
+    const auto pirx_unknown = hex_bytes("504952580100101112131415161718191a1b1c1d"
+                                        "1e1f000102030405060708090a0b0c0d0e0f05");
     const auto pirx_refusal = hex_bytes("50495258010102");
-    const auto pird_literal =
-        hex_bytes("504952440100101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
-                  "303132333435363738393a3b3c3d3e3f000102030405060708090a0b0c0d0e0f0000002d504956"
-                  "0100000001000000022f61000000022f610000000169000000012f00000001650000000001720000"
-                  "03e8606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f00000002aabb"
-                  "00000002ccdd000000000000000001");
+    const auto pird_literal = hex_bytes("504952440100101112131415161718191a1b1c1d"
+                                        "1e1f202122232425262728292a2b2c2d2e2f"
+                                        "303132333435363738393a3b3c3d3e3f00010203"
+                                        "0405060708090a0b0c0d0e0f0000002d504956"
+                                        "0100000001000000022f61000000022f61000000"
+                                        "0169000000012f00000001650000000001720000"
+                                        "03e8606162636465666768696a6b6c6d6e6f7071"
+                                        "72737475767778797a7b7c7d7e7f00000002aabb"
+                                        "00000002ccdd000000000000000001");
     const privilege::ReadQueuedInteractiveCommandRequest read{.route_id = route()};
     const privilege::CancelQueuedInteractiveCommandRequest cancel{
         .request_id = receipt.request_id,
@@ -707,12 +728,81 @@ template <std::size_t Size>
            check(!privilege::decode_seat_inbox_controller_claim(trailing),
                  "SIC rejects trailing data");
 }
+
+[[nodiscard]] auto pirt_piry_pita_pity_vectors() -> bool {
+    privilege::QueueTicket ticket;
+    for (std::size_t index{}; index < ticket.value.size(); ++index) {
+        ticket.value[index] = static_cast<std::byte>(index + 0x41U);
+    }
+    const privilege::QueryQueuedInteractiveCommandRequest request{
+        .request_id = scope(),
+        .ticket = ticket,
+        .route_id = route(),
+    };
+    const auto pirt = privilege::encode_query_queued_interactive_readiness_request(request);
+    const auto decoded_pirt =
+        pirt.has_value() ? privilege::decode_query_queued_interactive_readiness_request(*pirt, {})
+                         : privilege::Result<privilege::QueryQueuedInteractiveCommandRequest>{
+                               std::unexpected{privilege::Error::invalid_input}};
+    const privilege::QueuedInteractiveCommandReadiness readiness{
+        .request_id = request.request_id,
+        .route_id = request.route_id,
+        .phase = privilege::QueuedInteractiveReadinessPhase::turn_confirmed,
+        .remaining_lifetime = std::chrono::nanoseconds{25},
+    };
+    const auto piry = privilege::encode_query_queued_interactive_readiness_reply(readiness);
+    const auto decoded_piry =
+        piry.has_value() ? privilege::decode_query_queued_interactive_readiness_reply(*piry, {})
+                         : privilege::Result<privilege::QueryQueuedInteractiveReadinessReply>{
+                               std::unexpected{privilege::Error::invalid_input}};
+    const auto pita = privilege::encode_confirm_queued_interactive_turn_request(request);
+    const auto decoded_pita =
+        pita.has_value() ? privilege::decode_confirm_queued_interactive_turn_request(*pita, {})
+                         : privilege::Result<privilege::QueryQueuedInteractiveCommandRequest>{
+                               std::unexpected{privilege::Error::invalid_input}};
+    const auto pity = privilege::encode_confirm_queued_interactive_turn_reply(
+        privilege::CancelQueuedInteractiveCommandReply{
+            .request_id = request.request_id,
+            .route_id = request.route_id,
+        });
+    const auto decoded_pity =
+        pity.has_value()
+            ? privilege::decode_confirm_queued_interactive_turn_reply(*pity, {})
+            : privilege::Result<std::variant<privilege::CancelQueuedInteractiveCommandReply,
+                                             privilege::InteractiveCommandWireRefusal>>{
+                  std::unexpected{privilege::Error::invalid_input}};
+    const auto *const piry_value =
+        decoded_piry.has_value()
+            ? std::get_if<privilege::QueuedInteractiveCommandReadiness>(&*decoded_piry)
+            : nullptr;
+    return check(pirt.has_value() && decoded_pirt.has_value() &&
+                     decoded_pirt->ticket.value == ticket.value,
+                 "PIRT round-trips owner receipt") &&
+           check(piry_value != nullptr &&
+                     piry_value->phase ==
+                         privilege::QueuedInteractiveReadinessPhase::turn_confirmed &&
+                     piry_value->remaining_lifetime == readiness.remaining_lifetime,
+                 "PIRY carries native turn-confirmed lifetime") &&
+           check(pita.has_value() && decoded_pita.has_value() &&
+                     decoded_pita->request_id.value == request.request_id.value,
+                 "PITA round-trips one-use confirmation tuple") &&
+           check(decoded_pity.has_value() &&
+                     std::holds_alternative<privilege::CancelQueuedInteractiveCommandReply>(
+                         *decoded_pity),
+                 "PITY confirms without ticket echo") &&
+           check(!privilege::decode_query_queued_interactive_readiness_request(
+                     *pirt, {.received_file_descriptors = 1U}),
+                 "PIRT rejects descriptors") &&
+           check(!privilege::decode_confirm_queued_interactive_turn_request(
+                     *pita, {.packet_truncated = true}),
+                 "PITA rejects truncation");
+}
 } // namespace
 
 int main() {
     return canonical_inbox_vectors() && piro_literal_vectors() && pipb_pipv_literal_vectors() &&
                    sic_is_canonical_and_bound() && pic_family_literal_vectors() &&
-                   pirq_pira_literal_vectors()
+                   pirq_pira_literal_vectors() && pirt_piry_pita_pity_vectors()
                ? 0
                : 1;
 }

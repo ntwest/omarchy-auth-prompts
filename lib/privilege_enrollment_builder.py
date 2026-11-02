@@ -18,7 +18,9 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Final, Literal, TypedDict
 
+from privilege_protocol import PublicKey
 from privilege_ssh import HostEnrollment, PrivilegeSshError
+from privilege_transport import PrivateRoutePlan, connection_record_key
 from seat_policy import public_identity
 
 type KeyLabel = Literal["0406", "0407"]
@@ -114,11 +116,38 @@ class RenderedDocument:
 
 @dataclass(frozen=True, slots=True)
 class EnrollmentBundle:
-    """The three inactive enrollment artifacts rendered from one immutable input."""
+    """Inactive enrollment artifacts rendered from one immutable input."""
 
     public_enrollment: RenderedDocument
     root_policy: RenderedDocument
     administrator_enrollment: RenderedDocument
+    seat_inbox_configuration: RenderedDocument
+
+
+class _InboxHost(TypedDict):
+    id: str
+    address: str
+    port: int
+    public_key: str
+    identity_file: str
+    security_key_public: str
+
+
+class _InboxRoute(TypedDict):
+    route_id: str
+    selected_key: str
+    generation: int
+    requester_broker: str
+    target_broker: str
+    seat_broker: str
+    host: _InboxHost
+    record_key: str
+
+
+class _InboxConfiguration(TypedDict):
+    version: int
+    runtime_base: str
+    routes: list[_InboxRoute]
 
 
 class _PublicMachine(TypedDict):
@@ -152,6 +181,7 @@ class _PublicRoute(TypedDict):
 class _PublicEnrollment(TypedDict):
     version: int
     local_machine: str
+    policy_generation: int
     machines: list[_PublicMachine]
     keys: list[_PublicKey]
     routes: list[_PublicRoute]
@@ -374,7 +404,68 @@ def render_enrollment(request: EnrollmentRenderRequest) -> EnrollmentBundle:
     selected_keys = [keys[label].fingerprint for label in _OWNER_KEY_LABELS]
     public_routes: list[_PublicRoute] = []
     root_routes: list[_RootRoute] = []
+    inbox_routes: list[_InboxRoute] = []
     for route, route_id, identity_files in rendered_routes:
+        if route.seat == request.local_machine:
+            for key_label in _OWNER_KEY_LABELS:
+                key = keys[key_label]
+                host = HostEnrollment(
+                    host_id=route.target,
+                    address=route.address,
+                    port=route.port,
+                    public_key=route.server_host_public_key,
+                    identity_file=Path(identity_files[key_label]),
+                    identity_public_key=key.public_key,
+                    identity_fingerprint=key.fingerprint,
+                )
+                plan = PrivateRoutePlan(
+                    route_id=route_id,
+                    target_machine=route.target,
+                    selected_key_fingerprint=key.fingerprint,
+                    host=host,
+                    target_broker_pin=PublicKey(
+                        machines[route.target].broker_public_key
+                    ),
+                )
+                strings = (
+                    route.address,
+                    route.server_host_public_key,
+                    identity_files[key_label],
+                    key.public_key,
+                )
+                if any(
+                    not value.isascii()
+                    or any(ord(char) < 32 or char in '\\"' for char in value)
+                    for value in strings
+                ):
+                    raise EnrollmentRenderError(
+                        "seat inbox mapping needs printable ASCII without JSON escapes"
+                    )
+                inbox_routes.append(
+                    {
+                        "route_id": route_id.hex(),
+                        "selected_key": key.fingerprint,
+                        "generation": request.profile.generation,
+                        "requester_broker": base64.b64encode(
+                            machines[route.requester].broker_public_key
+                        ).decode("ascii"),
+                        "target_broker": base64.b64encode(
+                            machines[route.target].broker_public_key
+                        ).decode("ascii"),
+                        "seat_broker": base64.b64encode(
+                            machines[route.seat].broker_public_key
+                        ).decode("ascii"),
+                        "host": {
+                            "id": route.target,
+                            "address": route.address,
+                            "port": route.port,
+                            "public_key": route.server_host_public_key,
+                            "identity_file": identity_files[key_label],
+                            "security_key_public": key.public_key,
+                        },
+                        "record_key": connection_record_key(plan),
+                    }
+                )
         public_routes.append(
             {
                 "route_id": route_id.hex(),
@@ -410,8 +501,9 @@ def render_enrollment(request: EnrollmentRenderRequest) -> EnrollmentBundle:
             }
         )
     public_enrollment: _PublicEnrollment = {
-        "version": 2,
+        "version": 3,
         "local_machine": request.local_machine,
+        "policy_generation": request.profile.generation,
         "machines": [
             {
                 "id": machine.machine_id,
@@ -452,10 +544,21 @@ def render_enrollment(request: EnrollmentRenderRequest) -> EnrollmentBundle:
         contents=b"version=1\nuid=1000\n",
         sha256=hashlib.sha256(b"version=1\nuid=1000\n").hexdigest(),
     )
+    inbox_configuration: _InboxConfiguration = {
+        "version": 1,
+        "runtime_base": "/run/user/1000/omarchy-auth-prompts/privilege-connection",
+        "routes": inbox_routes,
+    }
+    inbox_bytes = json.dumps(
+        inbox_configuration, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
     return EnrollmentBundle(
         public_enrollment=_canonical_document(public_enrollment),
         root_policy=_canonical_document(root_policy),
         administrator_enrollment=administrator_enrollment,
+        seat_inbox_configuration=RenderedDocument(
+            contents=inbox_bytes, sha256=hashlib.sha256(inbox_bytes).hexdigest()
+        ),
     )
 
 

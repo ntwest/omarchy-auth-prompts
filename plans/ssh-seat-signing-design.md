@@ -1,20 +1,20 @@
 ---
 kind: spec
 status: active
+last_verified: 2026-11-02
 ---
 
 # Approve remote SSH logins at the owner's seat
 
 Use a dedicated, destination-constrained signing agent at the owner's seat for each explicitly started remote job. Keep agent forwarding disabled by default. This design extends [the mesh design](ssh-mesh-design.md). Implementation follows the reviewed phase plan; live configuration changes need separate approval.
 
-Owner approved this design on 2026-10-20, with configurable expiry. The [first implementation phase](ssh-seat-signing-implementation.md) tests whether the required OpenSSH integration stays small. Live configuration changes remain unapproved.
+Owner approved this design on 2026-10-20, with configurable expiry. The [feasibility report](ssh-seat-signing-feasibility.md) established the narrow OpenSSH hook. The [architecture](../docs/architecture/seat-signing.md) now records completed job/session implementation and inactive release preparation.
 
 Production implementation now includes pinned job policy, labelled prompt cleanup, direct remote
 transfers and optional inactive release packaging. Evidence remains simulated: fake keys and
 disposable localhost SSH endpoints, plus production artifact metadata checks. The
 [live-validation runbook](ssh-seat-signing-live-validation.md) keeps the direct laptop baselines,
-both physical seat matrices and desktop acceptance pending. No production installation or
-physical-key acceptance is claimed.
+both physical seat matrices and desktop acceptance pending. Later dated machine records supersede blanket no-install claims for their named operations. They do not establish this complete physical matrix. New live changes require their own supervised rollout.
 
 ## Required behavior and current evidence
 

@@ -83,6 +83,12 @@ The archive manifest was generated and checked against all 5,440 files. The outp
 - `.privilege-build/direct-queued-attempts/frontend-precommit-loss.VfIcvbfw`
 - `.privilege-build/direct-queued-attempts/frontend-postcommit-loss.B072dl5h`
 
+## Documentation after this checkpoint
+
+The November 2 documentation migration promotes completed implementation into [remote privilege architecture](../architecture/remote-privilege.md) and [seat-signing architecture](../architecture/seat-signing.md). Seven completed plans are retired with a [decision record](../context/decisions.md). Broader plans remain partial. The [current-state digest](../context/current-state.md) and [intent map](../context/intent-map.md) are the current reading path. This documentation change neither expands the accepted proof nor changes the source anchor above.
+
+The owner then authorized the [inbox and CLI integration build](../plans/2026-11-02-inbox-cli-integration.md). Its source includes genuine PICV, root-supervised controller/relay processes, bounded freshness, ordinary CLI dispatch, interactive entry, original-requester output, and detached status. Native gates pass; fresh runtime acceptance remains in progress. Continue from that plan and the current-state digest before using the older next-step list below. This later source work does not expand the five guests' accepted claims.
+
 ## Resume steps
 
 1. Check this handoff, the committed proof report and manifest, and the final repository gate logs. Preserve every old archive and the user's untracked native build.

@@ -7,7 +7,7 @@ import socket
 import stat
 import struct
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -85,7 +85,9 @@ def _serve_once(
         except BaseException as error:
             server.failure = error
 
-    server = _Server(listener=listener, received=received, thread=threading.Thread(target=run))
+    server = _Server(
+        listener=listener, received=received, thread=threading.Thread(target=run)
+    )
     server.thread.start()
     return server
 
@@ -125,9 +127,12 @@ def test_exchange_runs_the_local_barrier_after_send_and_before_receiving_reply(
         events.append("barrier")
         barrier_complete.set()
 
-    assert LocalBrokerChannel(endpoint=endpoint).exchange(
-        b"request", before_receive=before_receive
-    ) == b"reply"
+    assert (
+        LocalBrokerChannel(endpoint=endpoint).exchange(
+            b"request", before_receive=before_receive
+        )
+        == b"reply"
+    )
 
     server.stop()
     assert events == ["barrier", "reply"]
@@ -167,7 +172,9 @@ def test_exchange_refuses_a_socket_parent_with_group_write(
         LocalBrokerChannel(endpoint=endpoint).exchange(b"PRPC\x01\x03")
 
 
-def test_exchange_refuses_a_symlinked_socket(endpoint: BrokerSocketEndpoint, tmp_path: Path) -> None:
+def test_exchange_refuses_a_symlinked_socket(
+    endpoint: BrokerSocketEndpoint, tmp_path: Path
+) -> None:
     target = tmp_path / "other.sock"
     target.touch()
     endpoint.path.symlink_to(target)
@@ -189,8 +196,59 @@ def test_exchange_refuses_a_symlinked_runtime_parent(
         LocalBrokerChannel(endpoint=endpoint).exchange(b"PRPC\x01\x03")
 
 
+def test_open_parent_uses_search_only_handles_without_relaxing_checks(
+    tmp_path: Path,
+) -> None:
+    parent = tmp_path / "search-only"
+    parent.mkdir(mode=0o700)
+    endpoint = BrokerSocketEndpoint(
+        anchor=tmp_path,
+        path=parent / "broker.sock",
+        owner_uid=os.getuid(),
+        group_gid=os.getgid(),
+        parent_mode=0o111,
+        socket_mode=0o660,
+    )
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        listener.bind(os.fspath(endpoint.path))
+        endpoint.path.chmod(0o660)
+        listener.listen(1)
+        parent.chmod(0o111)
+        read_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        with pytest.raises(PermissionError):
+            os.open(parent, read_flags)
+
+        with (
+            privilege_local_channel.open_verified_broker_socket(endpoint) as client,
+            listener.accept()[0] as peer,
+        ):
+            assert peer.getsockname() == os.fspath(endpoint.path)
+            assert client.getpeername() == os.fspath(endpoint.path)
+
+        with pytest.raises(LocalBrokerChannelError, match="ownership"):
+            privilege_local_channel.open_verified_broker_socket(
+                replace(endpoint, owner_uid=endpoint.owner_uid + 1)
+            )
+        with pytest.raises(LocalBrokerChannelError, match="enrolled mode"):
+            privilege_local_channel.open_verified_broker_socket(
+                replace(endpoint, parent_mode=0o750)
+            )
+        linked = tmp_path / "linked"
+        linked.symlink_to(parent, target_is_directory=True)
+        with pytest.raises(LocalBrokerChannelError, match="directory"):
+            privilege_local_channel.open_verified_broker_socket(
+                replace(endpoint, path=linked / "broker.sock")
+            )
+    finally:
+        parent.chmod(0o700)
+        listener.close()
+
+
 def test_exchange_refuses_truncated_reply(endpoint: BrokerSocketEndpoint) -> None:
-    server = _serve_once(endpoint, lambda peer: peer.sendall(b"x" * (MAX_FRAME_BYTES + 1)))
+    server = _serve_once(
+        endpoint, lambda peer: peer.sendall(b"x" * (MAX_FRAME_BYTES + 1))
+    )
 
     with pytest.raises(LocalBrokerChannelError, match="truncated"):
         LocalBrokerChannel(endpoint=endpoint).exchange(b"PRPC\x01\x03")
@@ -269,7 +327,9 @@ def test_exchange_closes_delivered_descriptors_before_rejecting_truncated_contro
             os.close(descriptor)
 
 
-def test_exchange_refuses_late_close_without_retry(endpoint: BrokerSocketEndpoint) -> None:
+def test_exchange_refuses_late_close_without_retry(
+    endpoint: BrokerSocketEndpoint,
+) -> None:
     server = _serve_once(endpoint, lambda _peer: None)
 
     with pytest.raises(LocalBrokerChannelError, match="closed"):

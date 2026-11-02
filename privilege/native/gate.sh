@@ -221,6 +221,44 @@ readonly seat_controller_role_test="${repository_dir}/tests/native/privilege/sea
 readonly interactive_command_wire_header="${source_dir}/interactive_command_wire.hpp"
 readonly interactive_command_wire="${source_dir}/interactive_command_wire.cpp"
 readonly interactive_command_wire_test="${repository_dir}/tests/native/privilege/interactive_command_wire_test.cpp"
+readonly inbox_freshness_wire_header="${source_dir}/inbox_freshness_wire.hpp"
+readonly inbox_freshness_wire="${source_dir}/inbox_freshness_wire.cpp"
+readonly inbox_freshness_wire_test="${repository_dir}/tests/native/privilege/inbox_freshness_wire_test.cpp"
+readonly seat_inbox_issuer_header="${source_dir}/seat_inbox_issuer.hpp"
+readonly seat_inbox_issuer="${source_dir}/seat_inbox_issuer.cpp"
+readonly seat_inbox_issuer_test="${repository_dir}/tests/native/privilege/seat_inbox_issuer_test.cpp"
+readonly seat_inbox_signing_wire_header="${source_dir}/seat_inbox_signing_wire.hpp"
+readonly seat_inbox_signing_wire="${source_dir}/seat_inbox_signing_wire.cpp"
+readonly seat_inbox_signing_wire_test="${repository_dir}/tests/native/privilege/seat_inbox_signing_wire_test.cpp"
+readonly seat_inbox_signing_socket_header="${source_dir}/seat_inbox_signing_socket.hpp"
+readonly seat_inbox_signing_socket="${source_dir}/seat_inbox_signing_socket.cpp"
+readonly seat_inbox_management_wire_header="${source_dir}/seat_inbox_management_wire.hpp"
+readonly seat_inbox_management_wire="${source_dir}/seat_inbox_management_wire.cpp"
+readonly seat_inbox_management_wire_test="${repository_dir}/tests/native/privilege/seat_inbox_management_wire_test.cpp"
+readonly seat_inbox_master_verifier_header="${source_dir}/seat_inbox_master_verifier.hpp"
+readonly seat_inbox_master_verifier="${source_dir}/seat_inbox_master_verifier.cpp"
+readonly seat_inbox_master_verifier_test="${repository_dir}/tests/native/privilege/seat_inbox_master_verifier_test.cpp"
+readonly seat_inbox_master_backend_header="${source_dir}/seat_inbox_master_backend.hpp"
+readonly seat_inbox_master_backend="${source_dir}/seat_inbox_master_backend.cpp"
+readonly seat_inbox_master_backend_test="${repository_dir}/tests/native/privilege/seat_inbox_master_backend_test.cpp"
+readonly seat_inbox_supervisor_header="${source_dir}/seat_inbox_supervisor.hpp"
+readonly seat_inbox_supervisor="${source_dir}/seat_inbox_supervisor.cpp"
+readonly seat_inbox_supervisor_test="${repository_dir}/tests/native/privilege/seat_inbox_supervisor_test.cpp"
+readonly seat_inbox_management_socket_header="${source_dir}/seat_inbox_management_socket.hpp"
+readonly seat_inbox_management_socket="${source_dir}/seat_inbox_management_socket.cpp"
+readonly seat_inbox_management_socket_test="${repository_dir}/tests/native/privilege/seat_inbox_management_socket_test.cpp"
+readonly seat_inbox_runtime_header="${source_dir}/seat_inbox_runtime.hpp"
+readonly seat_inbox_runtime="${source_dir}/seat_inbox_runtime.cpp"
+readonly seat_inbox_process_supervisor_header="${source_dir}/seat_inbox_process_supervisor.hpp"
+readonly seat_inbox_process_supervisor="${source_dir}/seat_inbox_process_supervisor.cpp"
+readonly seat_inbox_process_supervisor_test="${repository_dir}/tests/native/privilege/seat_inbox_process_supervisor_test.cpp"
+readonly seat_inbox_controller_runtime_header="${source_dir}/seat_inbox_controller_runtime.hpp"
+readonly seat_inbox_controller_runtime="${source_dir}/seat_inbox_controller_runtime.cpp"
+readonly seat_inbox_controller_runtime_test="${repository_dir}/tests/native/privilege/seat_inbox_controller_runtime_test.cpp"
+readonly seat_inbox_fixed_signer_header="${source_dir}/seat_inbox_fixed_signer.hpp"
+readonly seat_inbox_fixed_signer="${source_dir}/seat_inbox_fixed_signer.cpp"
+readonly seat_inbox_controller_main="${source_dir}/seat_inbox_controller_main.cpp"
+readonly seat_inbox_relay_main="${source_dir}/seat_inbox_relay_main.cpp"
 readonly queued_command_header="${source_dir}/queued_command.hpp"
 readonly queued_command="${source_dir}/queued_command.cpp"
 readonly queued_command_test="${repository_dir}/tests/native/privilege/queued_command_test.cpp"
@@ -314,6 +352,20 @@ run_format() {
         "${seat_inbox_controller_header}" "${seat_inbox_controller}" \
         "${seat_controller_role_header}" "${seat_controller_role}" "${seat_controller_role_test}" \
         "${interactive_command_wire_header}" "${interactive_command_wire}" "${interactive_command_wire_test}" \
+        "${inbox_freshness_wire_header}" "${inbox_freshness_wire}" "${inbox_freshness_wire_test}" \
+        "${seat_inbox_issuer_header}" "${seat_inbox_issuer}" "${seat_inbox_issuer_test}" \
+        "${seat_inbox_signing_wire_header}" "${seat_inbox_signing_wire}" "${seat_inbox_signing_wire_test}" \
+        "${seat_inbox_signing_socket_header}" "${seat_inbox_signing_socket}" \
+        "${seat_inbox_management_wire_header}" "${seat_inbox_management_wire}" "${seat_inbox_management_wire_test}" \
+        "${seat_inbox_master_verifier_header}" "${seat_inbox_master_verifier}" "${seat_inbox_master_verifier_test}" \
+        "${seat_inbox_master_backend_header}" "${seat_inbox_master_backend}" "${seat_inbox_master_backend_test}" \
+        "${seat_inbox_supervisor_header}" "${seat_inbox_supervisor}" "${seat_inbox_supervisor_test}" \
+        "${seat_inbox_management_socket_header}" "${seat_inbox_management_socket}" "${seat_inbox_management_socket_test}" \
+        "${seat_inbox_runtime_header}" "${seat_inbox_runtime}" \
+        "${seat_inbox_process_supervisor_header}" "${seat_inbox_process_supervisor}" "${seat_inbox_process_supervisor_test}" \
+        "${seat_inbox_controller_runtime_header}" "${seat_inbox_controller_runtime}" "${seat_inbox_controller_runtime_test}" \
+        "${seat_inbox_fixed_signer_header}" "${seat_inbox_fixed_signer}" \
+        "${seat_inbox_controller_main}" "${seat_inbox_relay_main}" \
         "${queued_command_header}" "${queued_command}" "${queued_command_test}" \
         "${interactive_broker_factory_test}" \
         "${broker_server_header}" "${broker_server}" "${broker_main}" "${policy_check_header}" "${policy_check_main}" "${policy_check_entry}" "${policy_check_test}" "${broker_server_test}" \
@@ -386,6 +438,19 @@ run_lint() {
         "${interactive_exit}" "${interactive_exit_test}" "${interactive_broker_factory_test}" \
         "${seat_inbox_controller}" "${seat_controller_role}" "${seat_controller_role_test}" \
         "${interactive_command_wire}" "${interactive_command_wire_test}" \
+        "${inbox_freshness_wire}" "${inbox_freshness_wire_test}" \
+        "${seat_inbox_issuer}" "${seat_inbox_issuer_test}" \
+        "${seat_inbox_signing_wire}" "${seat_inbox_signing_wire_test}" \
+        "${seat_inbox_signing_socket}" \
+        "${seat_inbox_management_wire}" "${seat_inbox_management_wire_test}" \
+        "${seat_inbox_master_verifier}" "${seat_inbox_master_verifier_test}" \
+        "${seat_inbox_master_backend}" "${seat_inbox_master_backend_test}" \
+        "${seat_inbox_supervisor}" "${seat_inbox_supervisor_test}" \
+        "${seat_inbox_management_socket}" "${seat_inbox_management_socket_test}" \
+        "${seat_inbox_runtime}" \
+        "${seat_inbox_process_supervisor}" "${seat_inbox_process_supervisor_test}" \
+        "${seat_inbox_controller_runtime}" "${seat_inbox_controller_runtime_test}" \
+        "${seat_inbox_fixed_signer}" "${seat_inbox_controller_main}" "${seat_inbox_relay_main}" \
         "${queued_command}" "${queued_command_test}" \
         "${broker_server}" "${broker_main}" "${policy_check_main}" "${policy_check_entry}" "${policy_check_test}" "${broker_server_test}" \
         "${broker_executor}" "${broker_executor_test}"

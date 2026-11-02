@@ -114,14 +114,17 @@ def _serve_once(
     def run() -> None:
         try:
             with listener.accept()[0] as peer:
-                request, ancillary, flags, _address = peer.recvmsg(65_536, socket.CMSG_SPACE(8))
+                request, ancillary, flags, _address = peer.recvmsg(
+                    65_536, socket.CMSG_SPACE(8)
+                )
                 if flags:
                     raise AssertionError("request unexpectedly truncated")
                 server.requests.append(request)
                 for level, kind, data in ancillary:
                     if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
                         server.descriptors.extend(
-                            descriptor for (descriptor,) in struct.iter_unpack("i", data)
+                            descriptor
+                            for (descriptor,) in struct.iter_unpack("i", data)
                         )
                 action(server, peer)
         except BaseException as error:
@@ -163,7 +166,10 @@ def test_submit_passes_exact_two_borrowed_writer_descriptors_and_keeps_them_open
         server = _serve_once(endpoint, reply)
         client = QueuedRequesterClient.for_test(route_id=ROUTE_ID, endpoint=endpoint)
 
-        assert client.submit(invocation, stdout_fd=stdout_write, stderr_fd=stderr_write) == receipt
+        assert (
+            client.submit(invocation, stdout_fd=stdout_write, stderr_fd=stderr_write)
+            == receipt
+        )
         server.stop()
         assert os.read(stdout_read, 3) == b"out"
         assert os.read(stderr_read, 3) == b"err"
@@ -220,12 +226,14 @@ def test_accepted_submit_never_sends_a_second_packet(
     try:
         server = _serve_once(
             endpoint,
-            lambda _server, peer: peer.sendall(encode_queue_command_reply(_receipt(invocation))),
+            lambda _server, peer: peer.sendall(
+                encode_queue_command_reply(_receipt(invocation))
+            ),
         )
         client = QueuedRequesterClient.for_test(route_id=ROUTE_ID, endpoint=endpoint)
-        assert client.submit(invocation, stdout_fd=stdout_write, stderr_fd=stderr_write) == _receipt(
-            invocation
-        )
+        assert client.submit(
+            invocation, stdout_fd=stdout_write, stderr_fd=stderr_write
+        ) == _receipt(invocation)
         server.stop()
         monkeypatch.setattr(
             privilege_queued_requester_client,
@@ -316,10 +324,17 @@ def test_submit_closes_reply_descriptors_before_rejecting_control_data(
     reply_descriptor = os.open(os.devnull, os.O_RDONLY)
     server: _Server | None = None
     try:
+
         def reply_with_descriptor(_server: _Server, peer: socket.socket) -> None:
             peer.sendmsg(
                 [encode_queue_command_reply(_receipt(invocation))],
-                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", reply_descriptor))],
+                [
+                    (
+                        socket.SOL_SOCKET,
+                        socket.SCM_RIGHTS,
+                        struct.pack("i", reply_descriptor),
+                    )
+                ],
             )
 
         server = _serve_once(endpoint, reply_with_descriptor)
@@ -333,7 +348,13 @@ def test_submit_closes_reply_descriptors_before_rejecting_control_data(
         server.descriptors.clear()
         assert len(list(Path("/proc/self/fd").iterdir())) == descriptor_count - 1
     finally:
-        for descriptor in (stdout_read, stdout_write, stderr_read, stderr_write, reply_descriptor):
+        for descriptor in (
+            stdout_read,
+            stdout_write,
+            stderr_read,
+            stderr_write,
+            reply_descriptor,
+        ):
             os.close(descriptor)
         if server is not None:
             for descriptor in server.descriptors:
@@ -347,7 +368,9 @@ def test_submit_rejects_a_truncated_reply_without_sending_again(
     stderr_read, stderr_write = os.pipe()
     server: _Server | None = None
     try:
-        server = _serve_once(endpoint, lambda _server, peer: peer.sendall(b"x" * 65_537))
+        server = _serve_once(
+            endpoint, lambda _server, peer: peer.sendall(b"x" * 65_537)
+        )
         client = QueuedRequesterClient.for_test(route_id=ROUTE_ID, endpoint=endpoint)
         with pytest.raises(QueuedRequesterUnknownOutcome, match="bound receipt"):
             client.submit(_invocation(), stdout_fd=stdout_write, stderr_fd=stderr_write)
@@ -372,6 +395,7 @@ def test_submit_rejects_control_truncation_without_replay_and_keeps_borrowed_des
     reply_descriptors = [os.open(os.devnull, os.O_RDONLY) for _ in range(5)]
     server: _Server | None = None
     try:
+
         def send_truncated_control(_server: _Server, peer: socket.socket) -> None:
             peer.sendmsg(
                 [encode_queue_command_reply(_receipt(invocation))],
@@ -406,7 +430,13 @@ def test_submit_rejects_control_truncation_without_replay_and_keeps_borrowed_des
         os.fstat(stdout_write)
         os.fstat(stderr_write)
     finally:
-        for descriptor in (stdout_read, stdout_write, stderr_read, stderr_write, *reply_descriptors):
+        for descriptor in (
+            stdout_read,
+            stdout_write,
+            stderr_read,
+            stderr_write,
+            *reply_descriptors,
+        ):
             os.close(descriptor)
         if server is not None:
             for descriptor in server.descriptors:
@@ -452,7 +482,9 @@ def test_query_uses_accepted_receipt_binds_route_and_preserves_receipt_after_los
         query_server.stop()
 
         def reply_wrong_request(server: _Server, peer: socket.socket) -> None:
-            assert decode_query_queued_command_request(server.requests[0]) == QueryQueuedCommandRequest(
+            assert decode_query_queued_command_request(
+                server.requests[0]
+            ) == QueryQueuedCommandRequest(
                 request_id=REQUEST_ID,
                 ticket=TICKET,
                 route_id=ROUTE_ID,
@@ -473,7 +505,9 @@ def test_query_uses_accepted_receipt_binds_route_and_preserves_receipt_after_los
         query_server.stop()
 
         def reply_wrong_route(server: _Server, peer: socket.socket) -> None:
-            assert decode_query_queued_command_request(server.requests[0]) == QueryQueuedCommandRequest(
+            assert decode_query_queued_command_request(
+                server.requests[0]
+            ) == QueryQueuedCommandRequest(
                 request_id=REQUEST_ID,
                 ticket=TICKET,
                 route_id=ROUTE_ID,
@@ -498,8 +532,11 @@ def test_query_uses_accepted_receipt_binds_route_and_preserves_receipt_after_los
             route_id=ROUTE_ID,
             status=QueuedCommandStatus.committed,
         )
+
         def reply_query(server: _Server, peer: socket.socket) -> None:
-            assert decode_query_queued_command_request(server.requests[0]) == QueryQueuedCommandRequest(
+            assert decode_query_queued_command_request(
+                server.requests[0]
+            ) == QueryQueuedCommandRequest(
                 request_id=REQUEST_ID,
                 ticket=TICKET,
                 route_id=ROUTE_ID,
@@ -542,7 +579,9 @@ def test_forked_client_refuses_submit_and_query_before_transport(
     try:
         server = _serve_once(
             endpoint,
-            lambda _server, peer: peer.sendall(encode_queue_command_reply(_receipt(invocation))),
+            lambda _server, peer: peer.sendall(
+                encode_queue_command_reply(_receipt(invocation))
+            ),
         )
         client = QueuedRequesterClient.for_test(route_id=ROUTE_ID, endpoint=endpoint)
         client.submit(invocation, stdout_fd=stdout_write, stderr_fd=stderr_write)
@@ -574,7 +613,9 @@ def test_short_send_and_keyboard_interrupt_consume_submission_without_closing_bo
         def __exit__(self, _kind: object, _value: object, _traceback: object) -> None:
             return None
 
-        def sendmsg(self, buffers: list[bytes], ancillary: list[tuple[int, int, bytes]]) -> int:
+        def sendmsg(
+            self, buffers: list[bytes], ancillary: list[tuple[int, int, bytes]]
+        ) -> int:
             assert len(buffers) == 1
             assert len(ancillary) == 1
             return len(buffers[0]) - 1
@@ -582,6 +623,7 @@ def test_short_send_and_keyboard_interrupt_consume_submission_without_closing_bo
     stdout_read, stdout_write = os.pipe()
     stderr_read, stderr_write = os.pipe()
     try:
+
         def open_short_socket(_endpoint: BrokerSocketEndpoint) -> _ShortSendSocket:
             return _ShortSendSocket()
 
@@ -603,14 +645,18 @@ def test_short_send_and_keyboard_interrupt_consume_submission_without_closing_bo
         os.fstat(stdout_write)
         os.fstat(stderr_write)
 
-        interrupting = QueuedRequesterClient.for_test(route_id=ROUTE_ID, endpoint=endpoint)
+        interrupting = QueuedRequesterClient.for_test(
+            route_id=ROUTE_ID, endpoint=endpoint
+        )
 
         def interrupt(_packet: bytes, _first: int, _second: int) -> bytes:
             raise KeyboardInterrupt
 
         monkeypatch.setattr(interrupting, "_exchange_with_descriptors", interrupt)
         with pytest.raises(KeyboardInterrupt):
-            interrupting.submit(_invocation(), stdout_fd=stdout_write, stderr_fd=stderr_write)
+            interrupting.submit(
+                _invocation(), stdout_fd=stdout_write, stderr_fd=stderr_write
+            )
 
         def forbid_exchange(_packet: bytes, _first: int, _second: int) -> bytes:
             raise AssertionError("a consumed interrupting submission exchanged again")
@@ -621,9 +667,92 @@ def test_short_send_and_keyboard_interrupt_consume_submission_without_closing_bo
             forbid_exchange,
         )
         with pytest.raises(QueuedRequesterUnknownOutcome, match="already consumed"):
-            interrupting.submit(_invocation(), stdout_fd=stdout_write, stderr_fd=stderr_write)
+            interrupting.submit(
+                _invocation(), stdout_fd=stdout_write, stderr_fd=stderr_write
+            )
         os.fstat(stdout_write)
         os.fstat(stderr_write)
     finally:
         for descriptor in (stdout_read, stdout_write, stderr_read, stderr_write):
+            os.close(descriptor)
+
+
+def _accepted_client(
+    endpoint: BrokerSocketEndpoint,
+) -> tuple[QueuedRequesterClient, list[int]]:
+    invocation = _invocation()
+    descriptors = list(os.pipe()) + list(os.pipe())
+    server = _serve_once(
+        endpoint,
+        lambda _server, peer: peer.sendall(
+            encode_queue_command_reply(_receipt(invocation))
+        ),
+    )
+    client = QueuedRequesterClient.for_test(route_id=ROUTE_ID, endpoint=endpoint)
+    try:
+        client.submit(invocation, stdout_fd=descriptors[1], stderr_fd=descriptors[3])
+        server.stop()
+    except BaseException:
+        for descriptor in descriptors + server.descriptors:
+            os.close(descriptor)
+        raise
+    return client, descriptors + server.descriptors
+
+
+def test_original_owner_readiness_retains_exact_receipt(
+    endpoint: BrokerSocketEndpoint,
+) -> None:
+    import privilege_queued_requester_wire as wire
+
+    client, descriptors = _accepted_client(endpoint)
+    value = wire.QueuedCommandReadiness(
+        REQUEST_ID, ROUTE_ID, wire.QueuedCommandPhase.prepared, 100_000
+    )
+    server = _serve_once(
+        endpoint,
+        lambda _server, peer: peer.sendall(wire.encode_queued_readiness_reply(value)),
+    )
+    try:
+        assert client.readiness() == value
+        server.stop()
+        assert server.requests == [b"PIRT\x01" + REQUEST_ID + TICKET + ROUTE_ID]
+        assert not server.descriptors
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
+
+
+def test_lost_turn_reply_sends_no_confirmation_and_is_never_retried(
+    endpoint: BrokerSocketEndpoint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import privilege_scoped_relay
+
+    client, descriptors = _accepted_client(endpoint)
+    lock = privilege_scoped_relay.AuthenticationTurnLock(os.dup(descriptors[0]))
+    attachments: list[bytes] = []
+
+    def lose_reply(
+        request_id: bytes, _route_id: bytes, _lock: object, **_options: object
+    ) -> None:
+        attachments.append(request_id)
+        raise privilege_scoped_relay.PrivilegeScopedRelayError("reply lost")
+
+    def forbid_confirmation(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("lost TATA reached PITA exchange")
+
+    monkeypatch.setattr(
+        privilege_scoped_relay, "attach_authentication_turn", lose_reply
+    )
+    monkeypatch.setattr(
+        privilege_queued_requester_client, "LocalBrokerChannel", forbid_confirmation
+    )
+    try:
+        with pytest.raises(QueuedRequesterUnknownOutcome):
+            client.attach_turn(lock)
+        with pytest.raises(QueuedRequesterUnknownOutcome):
+            client.attach_turn(lock)
+        assert attachments == [REQUEST_ID]
+    finally:
+        lock.close()
+        for descriptor in descriptors:
             os.close(descriptor)

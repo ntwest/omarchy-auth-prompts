@@ -4,6 +4,11 @@
 #include "root_seat_signing_controller.hpp"
 #include "seat_admission_socket.hpp"
 #include "seat_context_socket.hpp"
+#include "seat_inbox_fixed_signer.hpp"
+#include "seat_inbox_issuer.hpp"
+#include "seat_inbox_management_socket.hpp"
+#include "seat_inbox_process_supervisor.hpp"
+#include "seat_inbox_signing_socket.hpp"
 #include "seat_key_binding.hpp"
 #include "seat_service_configuration.hpp"
 #include "seat_signing_socket.hpp"
@@ -12,12 +17,16 @@
 #include <array>
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <expected>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <pwd.h>
 #include <sys/poll.h>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -29,6 +38,7 @@ constexpr char managed_account[]{"ntw"};
 constexpr char root_policy_path[]{"/etc/omarchy-privilege/root-policy-v1.json"};
 constexpr char expiry_configuration_path[]{"/etc/omarchy-privilege/seat-service-v1.conf"};
 constexpr int loop_wait_milliseconds{25};
+constexpr char inbox_configuration_path[]{"/etc/omarchy-privilege/seat-inbox-v1.json"};
 
 [[nodiscard]] auto stop_requested() noexcept -> volatile std::sig_atomic_t & {
     static volatile std::sig_atomic_t requested{};
@@ -50,10 +60,82 @@ extern "C" auto request_stop(const int) -> void { stop_requested() = 1; }
            std::signal(SIGINT, request_stop) != SIG_ERR;
 }
 
+auto report_startup_failure(const char *const stage) -> void {
+    (void)::fputs("seat-service startup stage=", stderr);
+    (void)::fputs(stage, stderr);
+    (void)::fputc('\n', stderr);
+}
+
+auto report_startup_input_failure(const bool popup_uid, const bool policy) -> void {
+    if (!popup_uid) {
+        report_startup_failure("managed-account");
+        return;
+    }
+    if (!policy) {
+        report_startup_failure("root-policy");
+        return;
+    }
+    report_startup_failure("expiry-configuration");
+}
+
+struct InboxServices final {
+    std::unique_ptr<privilege::SeatInboxSupervisor> supervisor;
+    std::unique_ptr<privilege::RootSeatInboxIssuer> issuer;
+    std::unique_ptr<privilege::SeatInboxManagementSocket> management;
+    std::unique_ptr<privilege::SeatInboxSigningSocket> signing;
+};
+[[nodiscard]] auto create_inbox_services(const std::vector<privilege::RouteEnrollment> &routes,
+                                         const std::filesystem::path &key,
+                                         const privilege::UserId uid)
+    -> privilege::Result<InboxServices> {
+    const auto configuration =
+        privilege::load_root_owned_seat_inbox_configuration(inbox_configuration_path);
+    if (!configuration) {
+        report_startup_failure("inbox-configuration");
+        return std::unexpected{configuration.error()};
+    }
+    auto supervisor = privilege::create_root_owned_seat_inbox_supervisor(routes, *configuration);
+    auto signer = privilege::create_root_owned_seat_inbox_signer(key);
+    if (!supervisor) {
+        report_startup_failure("inbox-supervisor");
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    if (!signer) {
+        report_startup_failure("inbox-signer");
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    auto issuer =
+        privilege::RootSeatInboxIssuer::create_for_supervisor(**supervisor, std::move(*signer));
+    if (!issuer) {
+        report_startup_failure("inbox-issuer");
+        return std::unexpected{issuer.error()};
+    }
+    auto management = privilege::SeatInboxManagementSocket::create(uid, **supervisor);
+    auto signing = privilege::SeatInboxSigningSocket::create(uid, **issuer);
+    if (!management) {
+        report_startup_failure("inbox-management-socket");
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    if (!signing) {
+        report_startup_failure("inbox-signing-socket");
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    return InboxServices{
+        .supervisor = std::move(*supervisor),
+        .issuer = std::move(*issuer),
+        .management = std::move(*management),
+        .signing = std::move(*signing),
+    };
+}
 } // namespace
 
 auto main() -> int {
-    if (::geteuid() != root_uid || !install_signal_handlers()) {
+    if (::geteuid() != root_uid) {
+        report_startup_failure("euid");
+        return 1;
+    }
+    if (!install_signal_handlers()) {
+        report_startup_failure("signal-handlers");
         return 1;
     }
     const auto popup_uid = expected_popup_uid();
@@ -61,57 +143,105 @@ auto main() -> int {
     const auto expiry =
         privilege::load_root_owned_seat_service_expiry_configuration(expiry_configuration_path);
     if (!popup_uid.has_value() || !policy.has_value() || !expiry.has_value()) {
+        report_startup_input_failure(popup_uid.has_value(), policy.has_value());
         return 1;
     }
     const auto configuration =
         privilege::build_seat_service_startup_configuration(policy->routes(), *popup_uid, *expiry);
     if (!configuration.has_value()) {
+        report_startup_failure("seat-service-configuration");
         return 1;
     }
     const auto signing_configuration = privilege::build_seat_signing_startup_configuration(
         policy->routes(), *configuration, *expiry);
     if (!signing_configuration.has_value()) {
+        report_startup_failure("seat-signing-configuration");
         return 1;
     }
     if (!privilege::verify_root_owned_seat_key_binding(configuration->issuer.private_key,
                                                        configuration->issuer.issuer)
              .has_value()) {
+        report_startup_failure("seat-key-binding");
         return 1;
     }
     auto controller = privilege::RootSeatAdmissionController::create_root_owned(*configuration);
     auto signing_controller =
         privilege::RootSeatSigningController::create_root_owned(*signing_configuration);
-    if (!controller.has_value() || !signing_controller.has_value()) {
+    if (!controller.has_value()) {
+        report_startup_failure("admission-controller");
+        return 1;
+    }
+    if (!signing_controller.has_value()) {
+        report_startup_failure("signing-controller");
+        return 1;
+    }
+    auto inbox =
+        create_inbox_services(policy->routes(), configuration->issuer.private_key, *popup_uid);
+    if (!inbox) {
+        return 1;
+    }
+    const auto inbox_management_fd = inbox->management->listener_fd();
+    const auto inbox_signing_fd = inbox->signing->listener_fd();
+    if (!inbox_management_fd) {
+        report_startup_failure("inbox-management-listener");
+        return 1;
+    }
+    if (!inbox_signing_fd) {
+        report_startup_failure("inbox-signing-listener");
         return 1;
     }
     auto admission = privilege::SeatAdmissionSocket::create(*popup_uid, **controller, *policy);
     auto context = privilege::SeatContextSocket::create(*popup_uid, (*controller)->popup_service());
     auto signing = privilege::SeatSigningSocket::create(*popup_uid, **signing_controller);
-    if (!admission.has_value() || !context.has_value() || !signing.has_value()) {
+    if (!admission.has_value()) {
+        report_startup_failure("admission-socket");
+        return 1;
+    }
+    if (!context.has_value()) {
+        report_startup_failure("context-socket");
+        return 1;
+    }
+    if (!signing.has_value()) {
+        report_startup_failure("signing-socket");
         return 1;
     }
     const auto admission_fd = (*admission)->listener_fd();
     const auto context_fd = (*context)->listener_fd();
     const auto signing_fd = (*signing)->listener_fd();
-    if (!admission_fd.has_value() || !context_fd.has_value() || !signing_fd.has_value()) {
+    if (!admission_fd.has_value()) {
+        report_startup_failure("admission-listener");
+        return 1;
+    }
+    if (!context_fd.has_value()) {
+        report_startup_failure("context-listener");
+        return 1;
+    }
+    if (!signing_fd.has_value()) {
+        report_startup_failure("signing-listener");
         return 1;
     }
 
     while (stop_requested() == 0) {
         (*controller)->tick();
         (*signing_controller)->tick();
+        inbox->supervisor->tick();
         if (!(*admission)->progress().has_value() || !(*context)->progress().has_value() ||
-            !(*signing)->progress().has_value()) {
+            !(*signing)->progress().has_value() || !inbox->management->progress().has_value() ||
+            !inbox->signing->progress().has_value()) {
+            report_startup_failure("event-loop-progress");
             return 1;
         }
-        std::array<pollfd, 3U> ready{
+        std::array<pollfd, 5U> ready{
             {
                 {.fd = *admission_fd, .events = POLLIN, .revents = 0},
                 {.fd = *context_fd, .events = POLLIN, .revents = 0},
                 {.fd = *signing_fd, .events = POLLIN, .revents = 0},
+                {.fd = *inbox_management_fd, .events = POLLIN, .revents = 0},
+                {.fd = *inbox_signing_fd, .events = POLLIN, .revents = 0},
             },
         };
         if (::poll(ready.data(), ready.size(), loop_wait_milliseconds) < 0 && errno != EINTR) {
+            report_startup_failure("event-loop-poll");
             return 1;
         }
     }

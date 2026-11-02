@@ -241,6 +241,7 @@ def materialize(*, candidate_sha256: str, profile_directory: Path) -> str:
         "public-enrollment-v2.json": bundle.public_enrollment.contents,
         "administrator-enrollment-v1": bundle.administrator_enrollment.contents,
         "root-policy-v1.json": bundle.root_policy.contents,
+        "seat-inbox-v1.json": bundle.seat_inbox_configuration.contents,
         "owner-0406": handle_0406.read_bytes(),
         "owner-0407": handle_0407.read_bytes(),
     }
@@ -257,6 +258,7 @@ def materialize(*, candidate_sha256: str, profile_directory: Path) -> str:
         "public_enrollment_sha256": _sha256(inputs["public-enrollment-v2.json"]),
         "administrator_enrollment_sha256": _sha256(inputs["administrator-enrollment-v1"]),
         "root_policy_sha256": _sha256(inputs["root-policy-v1.json"]),
+        "seat_inbox_configuration_sha256": _sha256(inputs["seat-inbox-v1.json"]),
         "bootstrap_private_key_sha256": _sha256(bootstrap.read_bytes()),
         "owner_handles": {
             "0406": _sha256(inputs["owner-0406"]),

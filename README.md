@@ -34,9 +34,9 @@ privilege-connection disconnect --on laptop --key 0407
 
 The default connection lifetime is one hour; the maximum is 24 hours. Calling Connect again reports the existing expiry without renewing it. Status may check the existing SSH control socket but never starts authentication. Disconnect closes only the checked connection and does not undo a committed command.
 
-The direct remote `true` test reuses this connection and still opens fresh approval routes for every request. Normal remote dispatch through `privilege-seat` and `pkexec-queued` remains under development. The [implementation plan](docs/superpowers/plans/2026-10-28-reusable-privilege-connection.md) records the connection checks and acceptance tests.
+The direct remote `true` test reuses this connection and still opens fresh approval routes for every request. The [remote privilege architecture](docs/architecture/remote-privilege.md) records the completed connection, direct queued components, and new inbox/CLI source. Five isolated software-seat guests prove Broker-owned original-requester approval, execution, output, and settlement on their older frozen source. Normal `privilege-seat` and `pkexec-queued` dispatch now has source integration and component tests; fresh runtime acceptance remains in progress.
 
-The [parallel delivery plan](docs/plans/2026-10-29-remote-privilege-parallel-delivery.md) assigns the remaining command, shell, UI, recovery and maintenance work.
+The [remaining-work list](docs/context/intent-map.md) orders inbox/PICV, CLI, shell/status, real SSH/onward, recovery, physical acceptance, and release work. The [parallel delivery plan](docs/plans/2026-10-29-remote-privilege-parallel-delivery.md) retains exact requirements.
 
 ## What is here
 
@@ -121,7 +121,7 @@ The source refuses `BatchMode=yes` SSH without a live ControlMaster only when th
 
 ## One turn for every prompt
 
-The [remote privilege approval design](plans/remote-privilege-approval-design.md) defines approval from either main or laptop with either owner key. Its [implementation plan](docs/superpowers/plans/2026-10-23-remote-privilege-approval.md) starts with an isolated stock-polkit proof. The deployed SSH feature does not provide remote polkit approval.
+The [remote privilege approval design](plans/remote-privilege-approval-design.md) defines approval from either main or laptop with either owner key. Its [remaining implementation plan](docs/superpowers/plans/2026-10-23-remote-privilege-approval.md) covers the broader product. Delegated SSH signing and remote polkit approval remain separate services with separate acceptance.
 
 Two prompts must never be live at once: a PIN typed into the wrong one costs a YubiKey PIN retry
 (3 in a row block the key until replugged, 8 permanently) or an account password attempt, a touch

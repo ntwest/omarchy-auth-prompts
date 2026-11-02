@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -94,6 +95,53 @@ def test_candidate_is_deterministic_inventory_with_only_local_roles_unavailable(
         privilege_candidate_builder.UNAVAILABLE_ROLES
     )
     assert not (first.destination / ".relay").exists()
+
+
+def test_candidate_stages_fido_locks_for_isolated_cli_runtime_import(
+    tmp_path: Path,
+) -> None:
+    """Removing fido_locks from the catalogue must break the staged runtime import."""
+    candidate = _builder(tmp_path).build(tmp_path / "candidate")
+    source_root = Path(__file__).resolve().parent.parent
+    library = candidate.destination / "user/lib"
+    dialog = candidate.destination / "user/polkit-dialog"
+
+    loaded = subprocess.run(
+        (
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            "import sys; sys.path[:0] = sys.argv[1:3]; import privilege_cli_runtime; print('loaded')",
+            str(library),
+            str(dialog),
+        ),
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10,
+    )
+
+    assert loaded.returncode == 0, loaded.stderr
+    assert loaded.stdout == "loaded\n"
+    assert (dialog / "fido_locks.py").read_bytes() == (
+        source_root / "polkit-dialog/fido_locks.py"
+    ).read_bytes()
+
+
+def test_candidate_catalogue_requires_the_inbox_native_and_root_artifacts() -> None:
+    assert privilege_candidate_builder.NATIVE_SOURCES == {
+        **privilege_candidate_builder.NATIVE_SOURCES,
+        "native_seat_inbox_controller": (
+            "omarchy_privilege_seat_inbox_controller_process"
+        ),
+        "native_seat_inbox_relay": "omarchy_privilege_seat_inbox_relay",
+    }
+    assert privilege_candidate_builder.RELAY_BUILDERS["root_inbox_approval_helper"] == (
+        "build-inbox-approval.py"
+    )
+    assert (
+        "root_seat_inbox_configuration" in privilege_candidate_builder.UNAVAILABLE_ROLES
+    )
 
 
 def test_candidate_refuses_missing_required_native_artifact(tmp_path: Path) -> None:

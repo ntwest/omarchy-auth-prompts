@@ -1,10 +1,12 @@
 ---
 kind: plan
-status: draft
-last_verified: 2026-10-29
+status: partial
+last_verified: 2026-11-02
 ---
 
 # Native privilege lifecycle implementation plan
+
+Native profile preparation, activation handoff, recovery, settlement, and boot-guard prerequisites are implemented. The [architecture](../architecture/remote-privilege.md#authentication-and-lifecycle-records-preserve-uncertainty) records current behavior and bounded guest evidence. This plan stays open for its full crash/reboot, replacement, recovery, and rollback acceptance matrix. Source presence and the separate direct-command proof do not close those cases. Earlier draft/task wording below preserves the original contract and sequence.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -173,4 +175,4 @@ Independent record and offline-reader work may proceed in parallel after Phase 1
 
 ## Execution handoff
 
-This plan is ready for root review. Product code begins only after Phase 1 accepts the prepared-authority and durable-record contracts.
+Prepared-authority and durable-record source prerequisites are integrated. Resume at the remaining acceptance matrix described in the opening summary. Preserve the accepted contracts and require reviewed, isolated evidence for new runtime claims.

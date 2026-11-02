@@ -6,9 +6,11 @@ verified local socket, transports bounded packets, and owns its received pidfd.
 
 from __future__ import annotations
 
+import math
 import os
 import socket
 import struct
+import time
 from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Never, Self, final
@@ -30,6 +32,7 @@ from privilege_local_channel import (
     LocalBrokerChannelError,
     open_verified_broker_socket,
 )
+from privilege_route_client import BrokerErrorCode
 from privilege_scope_launch import (
     InteractiveScopeProtocolError,
     InteractiveScopeRefusal,
@@ -64,7 +67,16 @@ class _SessionState(Enum):
     CLOSED = auto()
 
 
-def _received_descriptors(ancillary: list[tuple[int, int, bytes]]) -> tuple[list[int], bool]:
+class InboxVerificationStatus(Enum):
+    """The only nonterminal outcomes of one native ``PICV`` request."""
+
+    PENDING = auto()
+    VERIFIED = auto()
+
+
+def _received_descriptors(
+    ancillary: list[tuple[int, int, bytes]],
+) -> tuple[list[int], bool]:
     descriptors: list[int] = []
     valid = True
     for level, control_type, payload in ancillary:
@@ -139,13 +151,9 @@ def _validate_pidfd(prepared: InteractiveLaunchPrepared, descriptor: int) -> Non
         raise _unknown("preparation", error) from error
     pid_values = [line[4:] for line in contents if line.startswith("Pid:")]
     if len(pid_values) != 1 or not pid_values[0].strip().isdigit():
-        raise InteractiveScopeUnknownOutcome(
-            "interactive scope preparation is unknown"
-        )
+        raise InteractiveScopeUnknownOutcome("interactive scope preparation is unknown")
     if int(pid_values[0]) != prepared.launcher_pid:
-        raise InteractiveScopeUnknownOutcome(
-            "interactive scope preparation is unknown"
-        )
+        raise InteractiveScopeUnknownOutcome("interactive scope preparation is unknown")
     try:
         observed = LocalRuntimeInspector().inspect_process(prepared.launcher_pid)
     except LookupError as error:
@@ -156,9 +164,7 @@ def _validate_pidfd(prepared: InteractiveLaunchPrepared, descriptor: int) -> Non
         or observed.pid != prepared.launcher_pid
         or observed.start_time != prepared.launcher_start_identity
     ):
-        raise InteractiveScopeUnknownOutcome(
-            "interactive scope preparation is unknown"
-        )
+        raise InteractiveScopeUnknownOutcome("interactive scope preparation is unknown")
 
 
 def _receive_prepared(
@@ -247,7 +253,18 @@ class InteractiveScopeSession:
         """Return held inbox data only after the native PICA response is bound."""
         return self._inbox_challenge
 
-    def _checked_client(self, *, action: str, required_state: _SessionState) -> socket.socket:
+    @property
+    def inbox_registration(self) -> InboxRegistrationChallenge:
+        """Return only verified PICA correlation after PICV, without creating authority."""
+        if not self._inbox_verified or self._inbox_challenge is None:
+            raise InteractiveScopeProtocolError(
+                "interactive scope inbox registration is not verified"
+            )
+        return self._inbox_challenge
+
+    def _checked_client(
+        self, *, action: str, required_state: _SessionState
+    ) -> socket.socket:
         if self._state is not required_state or self._client is None:
             raise InteractiveScopeProtocolError(
                 f"interactive scope {action} is not available"
@@ -256,7 +273,9 @@ class InteractiveScopeSession:
 
     def release(self) -> None:
         """Acknowledge once and accept only the matching successful release confirmation."""
-        client = self._checked_client(action="release", required_state=_SessionState.HELD)
+        client = self._checked_client(
+            action="release", required_state=_SessionState.HELD
+        )
         if self._inbox_challenge is not None and not self._inbox_verified:
             self.close()
             raise InteractiveScopeProtocolError(
@@ -316,8 +335,10 @@ class InteractiveScopeSession:
         self._inbox_challenge = challenge
         return challenge
 
-    def verify_inbox_registration(self) -> None:
-        """Require an exact zero-descriptor PICV echo before PILK can release scope."""
+    def verify_inbox_registration(
+        self, *, timeout_seconds: float | None = None
+    ) -> InboxVerificationStatus:
+        """Return pending only for native unavailable on this still-held socket."""
         challenge = self._inbox_challenge
         if challenge is None:
             self.close()
@@ -336,7 +357,18 @@ class InteractiveScopeSession:
             scope_id=challenge.scope_id,
             inbox_nonce=challenge.inbox_nonce,
         )
+        if timeout_seconds is not None and (
+            not isinstance(timeout_seconds, float) or timeout_seconds <= 0.0
+        ):
+            self.close()
+            raise InteractiveScopeProtocolError(
+                "interactive scope inbox verification timeout is invalid"
+            )
+        original_timeout: float | None = None
         try:
+            if timeout_seconds is not None:
+                original_timeout = client.gettimeout()
+                client.settimeout(timeout_seconds)
             _send_packet(
                 client,
                 encode_inbox_registration_verification(expected),
@@ -348,18 +380,32 @@ class InteractiveScopeSession:
                     "command inbox verification does not match held challenge"
                 )
         except InboxRefusal as error:
+            if error.code is BrokerErrorCode.unavailable:
+                return InboxVerificationStatus.PENDING
             self.close()
             raise InteractiveScopeRefusal(error.code) from error
         except (InboxProtocolError, InteractiveScopeProtocolError) as error:
             self.close()
             raise _unknown("inbox verification", error) from error
+        finally:
+            if original_timeout is not None:
+                try:
+                    client.settimeout(original_timeout)
+                except OSError as error:
+                    self.close()
+                    raise _unknown("inbox verification", error) from error
         self._inbox_verified = True
+        return InboxVerificationStatus.VERIFIED
 
     def query_exit(self) -> InteractiveExitRecord:
         """Return only a native ``PILX`` record bound to this released scope."""
         if self._exit_query_pending:
-            raise InteractiveScopeProtocolError("interactive scope exit query is already pending")
-        client = self._checked_client(action="exit query", required_state=_SessionState.RELEASED)
+            raise InteractiveScopeProtocolError(
+                "interactive scope exit query is already pending"
+            )
+        client = self._checked_client(
+            action="exit query", required_state=_SessionState.RELEASED
+        )
         try:
             _send_packet(
                 client,
@@ -381,15 +427,23 @@ class InteractiveScopeSession:
     def exit_query_fileno(self) -> int:
         """Return the owned socket descriptor only while an exit reply is pending."""
         if not self._exit_query_pending:
-            raise InteractiveScopeProtocolError("interactive scope exit query is not pending")
-        client = self._checked_client(action="exit query", required_state=_SessionState.RELEASED)
+            raise InteractiveScopeProtocolError(
+                "interactive scope exit query is not pending"
+            )
+        client = self._checked_client(
+            action="exit query", required_state=_SessionState.RELEASED
+        )
         return client.fileno()
 
     def begin_exit_query(self) -> None:
         """Send one ``PILQ`` and make the owned socket nonblocking for polling."""
         if self._exit_query_pending:
-            raise InteractiveScopeProtocolError("interactive scope exit query is already pending")
-        client = self._checked_client(action="exit query", required_state=_SessionState.RELEASED)
+            raise InteractiveScopeProtocolError(
+                "interactive scope exit query is already pending"
+            )
+        client = self._checked_client(
+            action="exit query", required_state=_SessionState.RELEASED
+        )
         try:
             timeout = client.gettimeout()
             client.setblocking(False)
@@ -411,7 +465,9 @@ class InteractiveScopeSession:
         timeout = self._exit_query_timeout
         self._exit_query_pending = False
         self._exit_query_timeout = None
-        client = self._checked_client(action="exit query", required_state=_SessionState.RELEASED)
+        client = self._checked_client(
+            action="exit query", required_state=_SessionState.RELEASED
+        )
         try:
             client.settimeout(timeout)
         except OSError as error:
@@ -421,8 +477,12 @@ class InteractiveScopeSession:
     def poll_exit_query(self) -> InteractiveExitRecord | None:
         """Consume at most one pending native reply without blocking the relay."""
         if not self._exit_query_pending:
-            raise InteractiveScopeProtocolError("interactive scope exit query is not pending")
-        client = self._checked_client(action="exit query", required_state=_SessionState.RELEASED)
+            raise InteractiveScopeProtocolError(
+                "interactive scope exit query is not pending"
+            )
+        client = self._checked_client(
+            action="exit query", required_state=_SessionState.RELEASED
+        )
         try:
             packet = _receive_control_reply(client, label="exit")
         except BlockingIOError:
@@ -490,7 +550,10 @@ class InteractiveScopeClient:
         if (
             len(stdio_fds) != expected_count
             or len(set(stdio_fds)) != len(stdio_fds)
-            or any(type(descriptor) is not int or descriptor < 0 for descriptor in stdio_fds)
+            or any(
+                type(descriptor) is not int or descriptor < 0
+                for descriptor in stdio_fds
+            )
         ):
             raise InteractiveScopeProtocolError(
                 "interactive scope stdio descriptors are invalid"
@@ -538,8 +601,28 @@ class InteractiveScopeClient:
         session = self.prepare(request, stdio_fds=stdio_fds)
         try:
             session.begin_inbox_registration()
-            session.verify_inbox_registration()
+            deadline = time.monotonic() + (
+                session.prepared.remaining_lifetime_ns / 1_000_000_000
+            )
+            remaining = deadline - time.monotonic()
+            attempts = math.ceil(remaining / 0.025) + 1
+            for attempt in range(attempts):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise InteractiveScopeUnknownOutcome(
+                        "interactive scope inbox registration expired"
+                    )
+                status = session.verify_inbox_registration(timeout_seconds=remaining)
+                if status is InboxVerificationStatus.VERIFIED:
+                    return session
+                if attempt + 1 == attempts:
+                    break
+                delay = min(0.025, deadline - time.monotonic())
+                if delay > 0.0:
+                    time.sleep(delay)
+            raise InteractiveScopeUnknownOutcome(
+                "interactive scope inbox registration expired"
+            )
         except InteractiveScopeProtocolError:
             session.close()
             raise
-        return session
