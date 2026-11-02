@@ -11,7 +11,7 @@ Five fresh guests on source commit `982306a7b43d096fc28d775c78c94888e4164117` de
 ## Agent Index
 
 - Decision: Accept the bounded direct queued software-seat proof described here; retain every collector's `accepted:false` field because collection alone is never an acceptance decision.
-- Evidence: Five final-source archives and the committed 5,440-file SHA-256 manifest `docs/proof/2026-11-01-direct-queued-attempts.sha256`.
+- Evidence: Five final-source archives and the committed SHA-256 manifest `docs/proof/2026-11-01-direct-queued-attempts.sha256`, covering 5,440 archive files and three final gate records.
 - Limit: The archive manifest detects later changes against this commit. It does not protect against a malicious process with the host user's permissions before the manifest was committed.
 - Next: Keep inbox/PICV, CLI, real SSH, physical key, onward and crash/reboot acceptance separate from this result.
 
@@ -25,7 +25,7 @@ Five fresh guests on source commit `982306a7b43d096fc28d775c78c94888e4164117` de
 | Frontend dies before commit | `frontend-precommit-loss.VfIcvbfw` | `CANCELLED`, no child; authentication `SETTLED` | Root killed the pinned frontend with pidfd while polkit was stopped; the original leaf later exited during cleanup. |
 | Frontend dies after commit | `frontend-postcommit-loss.B072dl5h` | `PREPARED` → `COMMITTED` → `EXITED`, code 0; authentication `PREPARED` → `AUTHENTICATING` → `SETTLED` | Root observed the exact UID 0 `/usr/bin/sleep 10` child alive after the pinned frontend had exited from pidfd `SIGKILL`. |
 
-Each archive has `collection:"complete"`, `exit_code:0` and `accepted:false`. The coordinator decoded the untouched serial frames, then this audit checked the raw native records and their SHA-256 hashes. The manifest pins all 25 retained attempt archives, including 13 failed attempts whose `collection.json` files still say `accepted:false`. The manifest itself has SHA-256 `a49d430a41554de94b2deccd94d0b91299e5573a3a9b5d63eb08f431f776f673` before this commit.
+Each archive has `collection:"complete"`, `exit_code:0` and `accepted:false`. The coordinator decoded the untouched serial frames, then this audit checked the raw native records and their SHA-256 hashes. The manifest pins all 25 retained attempt archives, including 13 failed attempts whose `collection.json` files still say `accepted:false`. It also pins the final gate logs and source-commit record. The final manifest has SHA-256 `12d7a9569ed9501d78f3f1ad9c6def34710c0a7c07c49763acd87bfdbc61f9b6` before this commit.
 
 ## A–K acceptance decision
 
@@ -51,7 +51,7 @@ The same disk's policy inventory hashes to `52aaaba1efa8ad287b400fc5706c90c925ca
 
 ## Verification and evidence limits
 
-The same-commit source gate passed 3,745 Python tests with 171 skips in 282.23 seconds, plus JavaScript and shell checks. Its logs are `.privilege-build/resume-20261101-goal/final-source-{make-gate,test-serial}.log`. Each final guest ran the native strict gate: all 75 native tests passed. Relevant native negative tests are in `tests/native/privilege/broker_test.cpp`, `broker_server_test.cpp`, and `queued_command_test.cpp`. Relevant Python negative tests are in `tests/test_privilege_direct_queued_{controller,coordinator,evidence,runtime}.py`. The postcommit report orders durable `COMMITTED` before a live root child. It then records frontend pidfd `SIGKILL`, observed frontend exit `-9`, the same child still live, and durable `EXITED`/`SETTLED`.
+The same-commit source gate passed 3,745 Python tests with 171 skips in 282.23 seconds, plus JavaScript and shell checks. The committed manifest pins both `.privilege-build/resume-20261101-goal/final-source-{make-gate,test-serial}.log` files and `docs/proof/2026-11-01-final-source-commit.txt`. That record matches the `source-commit` file in each final archive. Each final guest ran the native strict gate: all 75 native tests passed. Relevant native negative tests are in `tests/native/privilege/broker_test.cpp`, `broker_server_test.cpp`, and `queued_command_test.cpp`. Relevant Python negative tests are in `tests/test_privilege_direct_queued_{controller,coordinator,evidence,runtime}.py`. The postcommit report orders durable `COMMITTED` before a live root child. It then records frontend pidfd `SIGKILL`, observed frontend exit `-9`, the same child still live, and durable `EXITED`/`SETTLED`.
 
 An independent ordinary review found four evidence issues. This report supplies the A–K decision, links the native and Python negative gates, and recovers the reviewed output mapping from the final output guest. Its request for host-root archive ownership conflicts with the no-host-root scope. The committed SHA-256 manifest gives a reproducible change check from this point; it makes no claim against a malicious same-UID host process before sealing.
 

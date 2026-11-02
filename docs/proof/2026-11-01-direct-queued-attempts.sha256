@@ -5438,3 +5438,6 @@ c2eff2ee6b05f737c7559c37caab28be0f442f2c30f7f4c4e6ed9d2ccf6897a6  .privilege-bui
 ffd4f3c05d715c9918fcc4a428854682cde186851a48229e8aecdadbf34d89ab  .privilege-build/direct-queued-attempts/true.zBYKDSGj/source-commit
 6b08bc01c9df2a8904bd5056b37fb1705da4368e5cf2da23cf46c6c9a31d4413  .privilege-build/direct-queued-attempts/true.zBYKDSGj/source-inputs.sha256
 52fa0834b06c6b8e30ea9464244d42d0a1a62a5c9bb3ba80a2b942408f715889  .privilege-build/direct-queued-attempts/true.zBYKDSGj/source-paths.nul
+66b1168707bd78f31c34af425701722270c62f238885b9876929bd7a15c38e64  .privilege-build/resume-20261101-goal/final-source-make-gate.log
+a3b4378d83c46ff775b048f87a2eea32d285a2f0abda35fb8119edf9d1ec7ad1  .privilege-build/resume-20261101-goal/final-source-test-serial.log
+fcf1dac6f385dac85372b7d361f06a70e2b506a9c8cff89a4d5880f3d91fe201  docs/proof/2026-11-01-final-source-commit.txt

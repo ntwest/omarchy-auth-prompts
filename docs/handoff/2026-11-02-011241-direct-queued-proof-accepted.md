@@ -30,7 +30,7 @@ The owner asked for small verified pieces until a genuine Broker-owned original-
 
 ## Done
 
-Source commit `982306a7b43d096fc28d775c78c94888e4164117` is the common source for the five final guest cases. The [bounded proof report](../proof/2026-11-01-direct-queued-software-seat-proof.md) gives the A–K decision and exact case paths. The companion SHA-256 manifest pins 5,440 files across all 25 retained attempt archives.
+Source commit `982306a7b43d096fc28d775c78c94888e4164117` is the common source for the five final guest cases. The [bounded proof report](../proof/2026-11-01-direct-queued-software-seat-proof.md) gives the A–K decision and exact case paths. The companion SHA-256 manifest pins 5,440 files across all 25 attempt archives, plus the final gate logs and source-commit record.
 
 The positive `/usr/bin/true` case finished with code 0 and two retained empty streams. The `/usr/bin/ls` case delivered exact nonempty stdout and stderr to the original requester, both EOF, and the expected native code 2. The guest's reviewed `AUTH_ADMIN` mapping and profile inventory were recovered read-only from the retained disk and matched by hash.
 
@@ -58,7 +58,7 @@ Keep guest software-seat proof distinct from physical key or live product accept
 
 ## Current state
 
-Work only in this worktree. The source tree was clean at `982306a` except the pre-existing untracked `privilege/native/build/`, which belongs to the user and must not be touched. This closure wave adds the proof report, archive manifest and new handoff, and updates two plans.
+Work only in this worktree. The source tree was clean at `982306a` except the pre-existing untracked `privilege/native/build/`, which belongs to the user and must not be touched. This closure wave adds the proof report, archive manifest, gate source record and new handoff, and updates two plans.
 
 No installed service, host-root configuration, physical key, live SSH, push or rollout changed in this proof wave.
 
@@ -72,6 +72,7 @@ The archive manifest was generated and checked against all 5,440 files. The outp
 
 - `docs/proof/2026-11-01-direct-queued-software-seat-proof.md`
 - `docs/proof/2026-11-01-direct-queued-attempts.sha256`
+- `docs/proof/2026-11-01-final-source-commit.txt`
 - `.privilege-build/resume-20261101-goal/checkpoint.txt`
 - `.privilege-build/resume-20261101-goal/proof-acceptance.txt`
 - `.privilege-build/resume-20261101-goal/final-source-make-gate.log`
