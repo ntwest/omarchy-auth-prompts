@@ -63,4 +63,18 @@ last_verified: 2026-11-07
 - [x] Record the physical test sequence, user observations and uncertain chronology separately from source findings.
 - [x] Record that cancellation-after-PIN was not physically accepted: the expected popup was absent on a subsequent request.
 - [x] Keep concurrent physical queue advancement, disconnect, expiry and locked-seat cases open until demonstrated.
-- [ ] Prepare a reviewed candidate before deciding on installation and renewed physical tests.
+- [x] Prepare a reviewed candidate before deciding on installation and renewed physical tests.
+
+## Inactive candidate metadata
+
+```toml
+source_commit = "452ff756f2ec929ba8718f79170b658f87fd0c28"
+user_release = "452ff75"
+user_release_path = "/home/ntw/.local/share/omarchy-auth-prompts/releases/452ff75"
+user_release_manifest_sha256 = "c93824a201fb69340ba252a426f9c2681089a0757a08d371c9cfd646769ffacc"
+root_candidate_path = ".privilege-build/ordinary-ssh-acceptance-20261107/candidate-452ff75/root/privilege-seat-popup-service"
+root_candidate_sha256 = "8c28372335569f5f036def7fea6c10945d213f76bd57f81b530963073eb87b2a"
+installed_user_release = "20261107-ordinary-ssh-a754a36"
+installed_seat_binary_sha256 = "b6c4ec6a2d99f8e1c3401dc830aa7cd3c0d17c3b763dfbff519b69cf11b84a83"
+activation_performed = false
+```
