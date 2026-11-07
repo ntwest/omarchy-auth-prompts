@@ -38,6 +38,8 @@ constexpr std::size_t reply_header_bytes{1U + request_id_hex_bytes + request_key
 constexpr std::size_t maximum_pin_bytes{1'024U};
 constexpr std::size_t maximum_reply_bytes{reply_header_bytes + maximum_pin_bytes};
 constexpr std::string_view abstract_prefix{"omarchy-privilege-root-"};
+constexpr auto maximum_post_pin_peer_wait = std::chrono::milliseconds{250};
+constexpr std::size_t maximum_post_pin_accepts_per_check{4U};
 
 class Descriptor final {
   public:
@@ -283,6 +285,86 @@ auto send_popup_reply_receipt(const int descriptor) noexcept -> bool {
     }
 }
 
+auto popup_reply_process_start_identity(const ProcessId pid)
+    -> std::optional<ProcessStartIdentity> {
+    return process_start_identity(pid);
+}
+
+auto poll_popup_reply_frame(const int descriptor, const ProcessId expected_pid,
+                            const ProcessStartIdentity expected_start) -> Result<PopupReplyFrame> {
+    pollfd waiting{.fd = descriptor, .events = POLLIN, .revents = 0};
+    const int ready = ::poll(&waiting, 1U, 0);
+    if (ready == 0) {
+        return PopupReplyFrame{};
+    }
+    if (ready < 0 || std::bit_and<short>{}(waiting.revents, static_cast<short>(POLLNVAL)) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    if (std::bit_and<short>{}(waiting.revents, static_cast<short>(POLLIN)) == 0) {
+        return std::bit_and<short>{}(waiting.revents, static_cast<short>(POLLERR)) != 0
+                   ? Result<PopupReplyFrame>{std::unexpected{Error::unavailable}}
+                   : Result<PopupReplyFrame>{std::unexpected{Error::denied}};
+    }
+    Bytes frame(maximum_reply_bytes + 1U);
+    WipeBytes const wipe{frame};
+    iovec payload{.iov_base = frame.data(), .iov_len = frame.size()};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1U;
+    const ssize_t count = ::recvmsg(descriptor, &message, 0);
+    if (count < 0) {
+        return ((errno == EAGAIN || errno == EWOULDBLOCK) &&
+                std::bit_and<short>{}(waiting.revents, static_cast<short>(POLLERR)) == 0)
+                   ? Result<PopupReplyFrame>{PopupReplyFrame{}}
+                   : Result<PopupReplyFrame>{std::unexpected{Error::unavailable}};
+    }
+    const auto after = process_start_identity(expected_pid);
+    if (!after.has_value()) {
+        return std::unexpected{Error::unavailable};
+    }
+    if (!accepts_popup_reply_flags(message.msg_flags) || *after != expected_start ||
+        std::cmp_greater(count, maximum_reply_bytes)) {
+        return std::unexpected{Error::denied};
+    }
+    frame.resize(static_cast<std::size_t>(count));
+    return PopupReplyFrame{.complete = true, .value = std::move(frame)};
+}
+
+auto poll_popup_reply_peers(
+    const std::array<PopupReplyPeer, maximum_pending_popup_reply_peers> &peers)
+    -> Result<std::array<PopupReplyPeerPoll, maximum_pending_popup_reply_peers>> {
+    std::array<PopupReplyPeerPoll, maximum_pending_popup_reply_peers> result{};
+    for (std::size_t index{}; index < peers.size(); ++index) {
+        const PopupReplyPeer &peer = peers[index];
+        if (peer.descriptor < 0) {
+            continue;
+        }
+        auto frame = poll_popup_reply_frame(peer.descriptor, peer.pid, peer.start_identity);
+        if (!frame.has_value()) {
+            if (frame.error() == Error::unavailable) {
+                for (auto &polled : result) {
+                    WipeBytes const wipe{polled.frame.value};
+                }
+                return std::unexpected{frame.error()};
+            }
+            result[index].rejected = true;
+            continue;
+        }
+        result[index].frame = std::move(*frame);
+    }
+    return result;
+}
+
+auto popup_reply_peer_deadline(const std::chrono::steady_clock::time_point accepted) noexcept
+    -> std::chrono::steady_clock::time_point {
+    return accepted + maximum_post_pin_peer_wait;
+}
+
+auto popup_reply_peer_expired(const std::chrono::steady_clock::time_point deadline,
+                              const std::chrono::steady_clock::time_point now) noexcept -> bool {
+    return now >= deadline;
+}
+
 } // namespace detail
 
 namespace {
@@ -308,17 +390,16 @@ class RootPopupReplySocketEndpoint final : public RootPopupReplyEndpoint {
                                            const std::chrono::nanoseconds deadline,
                                            const SeatPopupReplyGuard *guard)
         -> Result<Bytes> override {
-        if (consumed_ || !listener_.valid() || !nonzero(request_id)) {
+        if (pin_consumed_ || !listener_.valid() || !nonzero(request_id)) {
             return std::unexpected{Error::denied};
         }
-        consumed_ = true;
-        const Descriptor listener{std::move(listener_)};
-        const auto listener_ready = detail::wait_for_popup_reply(listener.get(), deadline, guard);
+        pin_consumed_ = true;
+        const auto listener_ready = detail::wait_for_popup_reply(listener_.get(), deadline, guard);
         if (!listener_ready.has_value()) {
             return std::unexpected{listener_ready.error()};
         }
         const Descriptor peer{
-            ::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK)};
+            ::accept4(listener_.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK)};
         if (!peer.valid()) {
             return std::unexpected{Error::unavailable};
         }
@@ -374,14 +455,202 @@ class RootPopupReplySocketEndpoint final : public RootPopupReplyEndpoint {
         if (!decoded->has_value()) {
             return std::unexpected{Error::denied};
         }
-        return std::move(*decoded.value());
+        Bytes result = std::move(*decoded.value());
+        return result;
+    }
+
+    [[nodiscard]] auto check_cancellation(const RequestId &request_id, const ByteView request_key,
+                                          const std::chrono::nanoseconds deadline)
+        -> Result<void> override {
+        if (!pin_consumed_ || cancellation_consumed_ || !listener_.valid() ||
+            !nonzero(request_id)) {
+            return std::unexpected{Error::denied};
+        }
+        const auto live = poll_timeout(deadline);
+        if (!live.has_value()) {
+            return std::unexpected{live.error()};
+        }
+        discard_expired_peers();
+        const auto collected = collect_pending_peers();
+        if (!collected.has_value()) {
+            return std::unexpected{collected.error()};
+        }
+        return check_pending_peers(request_id, request_key);
     }
 
   private:
+    struct PendingPeer final {
+        Descriptor descriptor;
+        ProcessId pid{};
+        ProcessStartIdentity start_identity{};
+        std::chrono::steady_clock::time_point deadline;
+    };
+
+    [[nodiscard]] auto listener_readable() const -> Result<bool> {
+        constexpr auto failure_events = static_cast<short>(POLLERR | POLLHUP | POLLNVAL);
+        pollfd waiting{.fd = listener_.get(), .events = POLLIN, .revents = 0};
+        const int ready = ::poll(&waiting, 1U, 0);
+        if (ready == 0) {
+            return false;
+        }
+        if (ready < 0 || std::bit_and<short>{}(waiting.revents, failure_events) != 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        if (std::bit_and<short>{}(waiting.revents, static_cast<short>(POLLIN)) != 0) {
+            return true;
+        }
+        return std::unexpected{Error::unavailable};
+    }
+
+    [[nodiscard]] auto pending_peer_count() const noexcept -> std::size_t {
+        return static_cast<std::size_t>(std::ranges::count_if(
+            pending_peers_, [](const auto &peer) { return peer.has_value(); }));
+    }
+
+    auto discard_expired_peers() noexcept -> void {
+        const auto now = std::chrono::steady_clock::now();
+        for (auto &peer : pending_peers_) {
+            if (peer.has_value() && detail::popup_reply_peer_expired(peer->deadline, now)) {
+                peer.reset();
+            }
+        }
+    }
+
+    [[nodiscard]] auto accept_pending_peer() -> Result<bool> {
+        const auto readable = listener_readable();
+        if (!readable.has_value() || !*readable) {
+            return readable;
+        }
+        if (pending_peer_count() == pending_peers_.size()) {
+            return std::unexpected{Error::unavailable};
+        }
+        Descriptor peer{::accept4(listener_.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK)};
+        if (!peer.valid()) {
+            return (errno == EAGAIN || errno == EWOULDBLOCK)
+                       ? Result<bool>{false}
+                       : Result<bool>{std::unexpected{Error::unavailable}};
+        }
+        ucred credentials{};
+        socklen_t credential_size = sizeof(credentials);
+        if (::getsockopt(peer.get(), SOL_SOCKET, SO_PEERCRED, &credentials, &credential_size) !=
+                0 ||
+            credential_size != sizeof(credentials) || credentials.pid <= 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        if (credentials.uid != expected_popup_uid_) {
+            return true;
+        }
+        const auto start =
+            detail::popup_reply_process_start_identity(static_cast<ProcessId>(credentials.pid));
+        if (!start.has_value()) {
+            return std::unexpected{Error::unavailable};
+        }
+        const auto empty = std::ranges::find_if(
+            pending_peers_, [](const auto &pending) { return !pending.has_value(); });
+        empty->emplace(PendingPeer{
+            .descriptor = std::move(peer),
+            .pid = static_cast<ProcessId>(credentials.pid),
+            .start_identity = *start,
+            .deadline = detail::popup_reply_peer_deadline(std::chrono::steady_clock::now()),
+        });
+        return true;
+    }
+
+    [[nodiscard]] auto collect_pending_peers() -> Result<void> {
+        for (std::size_t accepted{}; accepted < maximum_post_pin_accepts_per_check; ++accepted) {
+            const auto next = accept_pending_peer();
+            if (!next.has_value()) {
+                return std::unexpected{next.error()};
+            }
+            if (!*next) {
+                return {};
+            }
+        }
+        const auto readable = listener_readable();
+        if (!readable.has_value()) {
+            return std::unexpected{readable.error()};
+        }
+        return *readable ? Result<void>{std::unexpected{Error::unavailable}} : Result<void>{};
+    }
+
+    [[nodiscard]] auto check_pending_peers(const RequestId &request_id, const ByteView request_key)
+        -> Result<void> {
+        std::array<detail::PopupReplyPeer, detail::maximum_pending_popup_reply_peers> peers{};
+        for (std::size_t index{}; index < pending_peers_.size(); ++index) {
+            const std::optional<PendingPeer> &pending = pending_peers_[index];
+            if (pending.has_value()) {
+                const PendingPeer &value = *pending;
+                peers[index] = {
+                    .descriptor = value.descriptor.get(),
+                    .pid = value.pid,
+                    .start_identity = value.start_identity,
+                };
+            }
+        }
+        auto polled = detail::poll_popup_reply_peers(peers);
+        if (!polled.has_value()) {
+            return std::unexpected{polled.error()};
+        }
+        struct WipePolledFrames final {
+            explicit WipePolledFrames(
+                std::array<detail::PopupReplyPeerPoll, detail::maximum_pending_popup_reply_peers>
+                    &value) noexcept
+                : value_{value} {}
+            WipePolledFrames(const WipePolledFrames &) = delete;
+            auto operator=(const WipePolledFrames &) -> WipePolledFrames & = delete;
+            WipePolledFrames(WipePolledFrames &&) = delete;
+            auto operator=(WipePolledFrames &&) -> WipePolledFrames & = delete;
+            ~WipePolledFrames() {
+                for (auto &peer : value_) {
+                    WipeBytes const wipe{peer.frame.value};
+                }
+            }
+
+          private:
+            std::array<detail::PopupReplyPeerPoll, detail::maximum_pending_popup_reply_peers>
+                &value_;
+        };
+        WipePolledFrames const wipe_polled{*polled};
+        for (std::size_t index{}; index < pending_peers_.size(); ++index) {
+            auto &peer = pending_peers_[index];
+            if (!peer.has_value()) {
+                continue;
+            }
+            if ((*polled)[index].rejected) {
+                peer.reset();
+                continue;
+            }
+            detail::PopupReplyFrame &received = (*polled)[index].frame;
+            if (!received.complete) {
+                continue;
+            }
+            WipeBytes const wipe{received.value};
+            if (received.value.size() != reply_header_bytes ||
+                received.value.front() != std::byte{'C'}) {
+                peer.reset();
+                continue;
+            }
+            const auto decoded =
+                decode_root_popup_reply_frame(received.value, request_id, request_key);
+            if (!decoded.has_value() || decoded->has_value()) {
+                peer.reset();
+                continue;
+            }
+            cancellation_consumed_ = true;
+            static_cast<void>(detail::send_popup_reply_receipt(peer->descriptor.get()));
+            peer.reset();
+            return std::unexpected{Error::cancelled};
+        }
+        return {};
+    }
+
     Descriptor listener_;
     RootPopupReplyIdentity identity_;
     UserId expected_popup_uid_{};
-    bool consumed_{};
+    bool pin_consumed_{};
+    bool cancellation_consumed_{};
+    std::array<std::optional<PendingPeer>, detail::maximum_pending_popup_reply_peers>
+        pending_peers_;
 };
 
 } // namespace

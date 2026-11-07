@@ -187,6 +187,14 @@ Activation releases only recorded runtime masks after verified native preparatio
 - Recorded gates: 75 native tests in each final guest; 3,745 Python tests with 171 skips, JavaScript and shell checks, and zero Ruff or basedpyright findings on the frozen source. These are historical gate results, not a new source test run.
 - Verified: 2026-11-02 by read-only source review, retained gate-log inspection, handoff pointer validation, and a successful complete SHA-256 manifest check.
 
+## Post-PIN cancellation stays bound through hardware signing
+
+The source root service retains its authenticated reply endpoint in a move-only PIN lease while hardware signing runs. Its signer guard checks controller state, lock state, deadline and cancellation. A valid cancellation is latched, prevents approval from returning, and uses the existing signer path to stop owned helper processes. PIN and reply buffers are wiped on cleanup. This source repair is not yet installed.
+
+After consuming the PIN once, the endpoint accepts only cancellation for the same request and reply key. It retains peer UID and process-start checks. Two pending peer slots, a 250 ms per-peer lifetime and four accepts per check bound its work. The guard checks every retained peer so a silent connection cannot hide a queued cancellation. Undrained queued work or uncertain I/O refuses approval. Verified wrong-bound or malformed frames are discarded.
+
+The [acceptance record](../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) separates these source tests from the remaining physical cancellation and missing-popup cases. The code adds no command authority, policy grant or automatic replay.
+
 ## Shared authentication presentation
 
 Local Polkit, SSH askpass and remote root approval use the canonical shared card. The [UI architecture](authentication-ui.md) owns titles, keyboard controls, inline Details, color, process attribution and optional agent context. Adapters retain authentication authority. Sharing presentation does not merge the SSH and root protocols.

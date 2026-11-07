@@ -28,16 +28,22 @@ Completion observations do not replace verified native status. Uncertain command
 
 The existing blocking cold connection/key dialog has no cancellation handle. It can continue to completion or timeout after carrier disconnect. A cancelled cold open that later succeeds attempts to close only its fresh route; failed cleanup remains unresolved.
 
+The source listener now owns a non-daemon server worker. Teardown shuts down its accepted sockets, then waits for in-flight acquisition and cleanup before removing the listener. A cold open can therefore delay teardown for its existing bound of up to 240 seconds. This prevents abandoned cleanup; it does not make the dialog immediately cancellable.
+
+Coordinator state transitions claim each route close once. Runtime and native-status calls stay outside that state lock. An unfinished or failed close cannot acknowledge release or permit reuse.
+
 ## Recorded installation covers one ordinary SSH root case
 
 Release `20261107-ordinary-ssh-a754a36` is recorded active with verified manifests on all four machines. Main-to-Legion `pkexec-queued /usr/bin/true` returned exit zero without manual route opening. The temporary route closed and the queue emptied. This is bounded acceptance, not the full physical matrix.
 
-Repeated requests in a surviving shell, cancellation, expiry, disconnect and locked-seat acceptance remain open. The [roadmap](../../plans/README.md) keeps those cases separate from Asus-target, other-seat, second-key and recovery checks. The [deployment architecture](remote-privilege-deployment.md) retains exact release hashes, rollback history and test counts.
+Two further main-to-Legion requests completed in one surviving shell on November 7. A later cancelled card returned status 69, followed by the owner's report of a missing approval popup on a subsequent request. The [acceptance record](../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) preserves terminal results and their limits.
+
+Cancellation recovery, wider repeated-request coverage, expiry, disconnect and locked-seat acceptance remain open. The [roadmap](../../plans/README.md) keeps those cases separate from Asus-target, other-seat, second-key and recovery checks. The [deployment architecture](remote-privilege-deployment.md) retains exact release hashes, rollback history and test counts.
 
 ## Evidence
 
 - Code: [source coordination](../../lib/privilege_ssh_session.py), [control client](../../lib/privilege_ssh_client.py), [target entry](../../lib/privilege_ssh_entry.py), [wrapper](../../bin/pkexec-queued), and [packaging](../../install.py).
-- Tests: [source session](../../tests/test_privilege_ssh_session.py), [control client](../../tests/test_privilege_ssh_client.py), and [target entry](../../tests/test_privilege_ssh_entry.py).
+- Tests: [source session](../../tests/test_privilege_ssh_session.py), [control client](../../tests/test_privilege_ssh_client.py), [target entry](../../tests/test_privilege_ssh_entry.py), and [repeated-request and teardown composition](../../tests/test_privilege_ssh_acceptance.py).
 - Requirements: [ordinary SSH design](../specs/2026-11-06-ordinary-ssh-root-approval-design.md) and [partially accepted implementation plan](../plans/2026-11-06-ordinary-ssh-entry-implementation.md).
 - Source: `679c7a2` implements entry; `a754a36` fixes carrier identity selection; `e8b9c37` records live acceptance.
 - Verified: 2026-11-07 through read-only source and committed deployment-record review. No new physical acceptance ran during this migration.

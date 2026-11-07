@@ -166,6 +166,119 @@ auto append_hex(privilege::Bytes &output, const std::array<std::byte, Size> &val
            check(closed_first && closed_second, "receipt test sockets close");
 }
 
+[[nodiscard]] auto delayed_popup_reply_is_read_after_peer_close() -> bool {
+    std::array<int, 2U> pair{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair.data()) != 0) {
+        return check(false, "delayed reply socket pair opens");
+    }
+    const auto start = privilege::detail::popup_reply_process_start_identity(::getpid());
+    if (!start.has_value()) {
+        (void)::close(pair[0]);
+        (void)::close(pair[1]);
+        return check(false, "test peer has a process start identity");
+    }
+    const auto waiting = privilege::detail::poll_popup_reply_frame(pair[0], ::getpid(), *start);
+    const privilege::Bytes expected{std::byte{'C'}, std::byte{'d'}, std::byte{'e'}, std::byte{'l'}};
+    const bool sent = ::send(pair[1], expected.data(), expected.size(), MSG_NOSIGNAL) ==
+                      static_cast<ssize_t>(expected.size());
+    const bool closed_peer = ::close(pair[1]) == 0;
+    const auto received =
+        sent ? privilege::detail::poll_popup_reply_frame(pair[0], ::getpid(), *start)
+             : privilege::Result<privilege::detail::PopupReplyFrame>{
+                   std::unexpected{privilege::Error::unavailable}};
+    const bool closed_receiver = ::close(pair[0]) == 0;
+    return check(waiting.has_value() && !waiting->complete,
+                 "a connected popup peer may send its reply after a later guard poll") &&
+           check(received.has_value() && received->complete && received->value == expected,
+                 "a queued popup reply is drained even when the peer has already closed") &&
+           check(closed_peer && closed_receiver, "delayed reply test sockets close");
+}
+
+[[nodiscard]] auto silent_popup_peer_does_not_hide_a_queued_reply() -> bool {
+    std::array<int, 2U> silent{-1, -1};
+    std::array<int, 2U> reply{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, silent.data()) !=
+            0 ||
+        ::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, reply.data()) !=
+            0) {
+        return check(false, "silent and queued reply socket pairs open");
+    }
+    const auto start = privilege::detail::popup_reply_process_start_identity(::getpid());
+    const privilege::Bytes expected{std::byte{'C'}, std::byte{'q'}, std::byte{'u'}, std::byte{'e'}};
+    const bool sent =
+        start.has_value() && ::send(reply[1], expected.data(), expected.size(), MSG_NOSIGNAL) ==
+                                 static_cast<ssize_t>(expected.size());
+    const std::array<privilege::detail::PopupReplyPeer,
+                     privilege::detail::maximum_pending_popup_reply_peers>
+        peers{
+            privilege::detail::PopupReplyPeer{
+                .descriptor = silent[0],
+                .pid = ::getpid(),
+                .start_identity = start.value_or(0U),
+            },
+            privilege::detail::PopupReplyPeer{
+                .descriptor = reply[0],
+                .pid = ::getpid(),
+                .start_identity = start.value_or(0U),
+            },
+    };
+    const auto polled = privilege::detail::poll_popup_reply_peers(peers);
+    const bool closed_silent_first = ::close(silent[0]) == 0;
+    const bool closed_silent_second = ::close(silent[1]) == 0;
+    const bool closed_reply_first = ::close(reply[0]) == 0;
+    const bool closed_reply_second = ::close(reply[1]) == 0;
+    return check(start.has_value() && polled.has_value() && !(*polled)[0].rejected &&
+                     !(*polled)[0].frame.complete,
+                 "a silent popup peer is retained without blocking another peer") &&
+           check(sent && polled.has_value() && !(*polled)[1].rejected &&
+                     (*polled)[1].frame.complete && (*polled)[1].frame.value == expected,
+                 "a queued cancellation reply remains visible behind a silent popup peer") &&
+           check(closed_silent_first && closed_silent_second && closed_reply_first &&
+                     closed_reply_second,
+                 "silent and queued reply test sockets close");
+}
+
+[[nodiscard]] auto silent_popup_peer_has_a_bounded_lifetime() -> bool {
+    const auto accepted = std::chrono::steady_clock::time_point{};
+    const auto deadline = privilege::detail::popup_reply_peer_deadline(accepted);
+    return check(!privilege::detail::popup_reply_peer_expired(deadline, accepted),
+                 "a newly accepted popup peer remains available for its reply") &&
+           check(privilege::detail::popup_reply_peer_expired(deadline, deadline),
+                 "a silent popup peer expires at its bounded reply deadline");
+}
+
+[[nodiscard]] auto indeterminate_popup_peer_is_not_reported_as_rejected() -> bool {
+    const int closed_descriptor = ::dup(STDIN_FILENO);
+    if (closed_descriptor < 0 || ::close(closed_descriptor) != 0) {
+        return check(false, "closed popup peer descriptor is available");
+    }
+    const std::array<privilege::detail::PopupReplyPeer,
+                     privilege::detail::maximum_pending_popup_reply_peers>
+        peers{privilege::detail::PopupReplyPeer{.descriptor = closed_descriptor}};
+    const auto polled = privilege::detail::poll_popup_reply_peers(peers);
+    return check(!polled.has_value() && polled.error() == privilege::Error::unavailable,
+                 "an indeterminate popup peer must fail closed rather than look rejected");
+}
+
+[[nodiscard]] auto unavailable_popup_peer_identity_fails_closed() -> bool {
+    std::array<int, 2U> pair{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair.data()) != 0) {
+        return check(false, "unavailable identity socket pair opens");
+    }
+    const privilege::Bytes frame{std::byte{'C'}};
+    const bool sent = ::send(pair[1], frame.data(), frame.size(), MSG_NOSIGNAL) ==
+                      static_cast<ssize_t>(frame.size());
+    const std::array<privilege::detail::PopupReplyPeer,
+                     privilege::detail::maximum_pending_popup_reply_peers>
+        peers{privilege::detail::PopupReplyPeer{.descriptor = pair[0]}};
+    const auto polled = privilege::detail::poll_popup_reply_peers(peers);
+    const bool closed_first = ::close(pair[0]) == 0;
+    const bool closed_second = ::close(pair[1]) == 0;
+    return check(sent && !polled.has_value() && polled.error() == privilege::Error::unavailable,
+                 "an unreadable popup peer identity fails closed rather than looking rejected") &&
+           check(closed_first && closed_second, "unavailable identity test sockets close");
+}
+
 [[nodiscard]] auto ancillary_rights_are_refused() -> bool {
     std::array<int, 2U> pair{-1, -1};
     std::array<int, 2U> pipe{-1, -1};
@@ -258,7 +371,13 @@ auto main() -> int {
                    decoder_refuses_mismatches_and_malformed_pin() &&
                    listener_refuses_unprivileged_or_root_popup_uid() &&
                    connected_peer_without_a_frame_expires() && ancillary_rights_are_refused() &&
-                   accepted_reply_receipt_is_exact() && cancellation_interrupts_missing_pin()
+                   accepted_reply_receipt_is_exact() &&
+                   delayed_popup_reply_is_read_after_peer_close() &&
+                   silent_popup_peer_does_not_hide_a_queued_reply() &&
+                   silent_popup_peer_has_a_bounded_lifetime() &&
+                   indeterminate_popup_peer_is_not_reported_as_rejected() &&
+                   unavailable_popup_peer_identity_fails_closed() &&
+                   cancellation_interrupts_missing_pin()
                ? 0
                : 1;
 }

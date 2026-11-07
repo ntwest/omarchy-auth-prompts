@@ -108,6 +108,12 @@ class RootPopupReplyEndpoint {
         }
         return receive_pin(request_id, request_key, deadline);
     }
+    // After a PIN is accepted, this nonblocking check accepts only the same endpoint's exact C
+    // frame. A wrong, malformed, or incomplete peer reply is rejected without affecting signing.
+    [[nodiscard]] virtual auto check_cancellation(const RequestId &, ByteView,
+                                                  std::chrono::nanoseconds) -> Result<void> {
+        return {};
+    }
 };
 
 class RootPopupReplyListener {
@@ -187,6 +193,37 @@ class SeatPopupAdmissionService final {
         bool verifier_context_claimed{};
     };
 
+  public:
+    // This move-only lease keeps the authenticated cancellation endpoint alive only while the
+    // root hardware operation can still use the PIN. claim_pin() is private to the controller.
+    struct ClaimedPin final {
+      private:
+        friend class SeatPopupAdmissionService;
+        friend class RootSeatAdmissionController;
+        friend struct detail::SeatPopupAdmissionTestAccess;
+        ClaimedPin(Bytes pin_value, std::unique_ptr<RootPopupReplyEndpoint> endpoint_value,
+                   RequestId request_id_value, Bytes request_key_value,
+                   std::chrono::nanoseconds deadline_value) noexcept;
+
+      public:
+        ClaimedPin(const ClaimedPin &) = delete;
+        auto operator=(const ClaimedPin &) -> ClaimedPin & = delete;
+        ClaimedPin(ClaimedPin &&) = default;
+        auto operator=(ClaimedPin &&) -> ClaimedPin & = delete;
+        ~ClaimedPin();
+
+        [[nodiscard]] auto check_cancellation() -> Result<void>;
+
+      private:
+        Bytes pin;
+        std::unique_ptr<RootPopupReplyEndpoint> endpoint;
+        RequestId request_id;
+        Bytes request_key;
+        std::chrono::nanoseconds deadline{};
+        bool cancelled{};
+    };
+
+  private:
     class ConstructionToken final {
       private:
         friend class SeatPopupAdmissionService;
@@ -237,7 +274,7 @@ class SeatPopupAdmissionService final {
     // service tests define the otherwise incomplete test-access friend in their own translation
     // unit.
     [[nodiscard]] auto claim_pin(const RequestId &request_id, const SeatPopupReplyGuard *guard)
-        -> Result<Bytes>;
+        -> Result<ClaimedPin>;
     [[nodiscard]] auto await_verifier_context(const RequestId &request_id,
                                               const SeatPopupReplyGuard &guard) -> Result<void>;
     [[nodiscard]] auto lock_is_unlocked() const -> Result<void>;

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from fcntl import LOCK_EX, LOCK_NB, LOCK_UN, flock
 from pathlib import Path
@@ -261,6 +262,7 @@ class PrivateControlListener:
     _thread: threading.Thread = field(init=False)
     _stop: threading.Event = field(init=False)
     _streams: set[socket.socket] = field(init=False, default_factory=set)
+    _streams_lock: threading.Lock = field(init=False, default_factory=threading.Lock)
 
     def __enter__(self) -> PrivateControlListener:
         runtime = Path(f"/run/user/{os.getuid()}")
@@ -275,7 +277,7 @@ class PrivateControlListener:
         self._listener.listen(8)
         self._listener.settimeout(0.2)
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread = threading.Thread(target=self._serve)
         self._thread.start()
         return self
 
@@ -289,10 +291,12 @@ class PrivateControlListener:
         del exception_type, exception, traceback
         self._stop.set()
         self._listener.close()
-        for stream in self._streams.copy():
-            stream.close()
+        with self._streams_lock:
+            streams = tuple(self._streams)
+        for stream in streams:
+            _close_control_stream(stream)
         self.coordinator.abort()
-        self._thread.join(timeout=1.0)
+        self._thread.join()
         try:
             metadata = os.lstat(self.path)
             if stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == os.getuid():
@@ -318,17 +322,33 @@ class PrivateControlListener:
             except OSError:
                 return
             with stream:
-                self._streams.add(stream)
+                with self._streams_lock:
+                    if self._stop.is_set():
+                        return
+                    self._streams.add(stream)
                 descriptor = acquire_route_lock(self.hint.route_id, stop=self._stop)
                 if descriptor is None:
-                    self._streams.discard(stream)
+                    with self._streams_lock:
+                        self._streams.discard(stream)
                     continue
                 try:
-                    server.serve(stream)
+                    if not self._stop.is_set():
+                        server.serve(stream)
                 finally:
                     flock(descriptor, LOCK_UN)
                     os.close(descriptor)
-                    self._streams.discard(stream)
+                    with self._streams_lock:
+                        self._streams.discard(stream)
+
+
+def _close_control_stream(stream: socket.socket) -> None:
+    """Wake a blocked control-server recv, tolerating a concurrently ended peer."""
+    # A peer or serving thread may already have ended this one owned stream.
+    with suppress(OSError):
+        stream.shutdown(socket.SHUT_RDWR)
+    # Closing an already-ended descriptor needs no further source cleanup.
+    with suppress(OSError):
+        stream.close()
 
 
 @dataclass(slots=True)
@@ -345,12 +365,15 @@ class SourceRouteCoordinator:
     _opened: bool = False
     _ready: bool = False
     _cancelled: bool = False
+    _closing: bool = False
+    _state_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def acquire(self) -> None:
         """Open a fresh paired route through the existing checked runtime."""
-        if self._opened or self._cancelled:
-            raise SSHSessionError("privilege SSH session control failed")
-        self._ready = False
+        with self._state_lock:
+            if self._opened or self._cancelled or self._closing:
+                raise SSHSessionError("privilege SSH session control failed")
+            self._ready = False
         response = self.runtime_request(
             (
                 "open",
@@ -364,40 +387,62 @@ class SourceRouteCoordinator:
         )
         if response.exit_status != 0:
             raise SSHSessionError("privilege SSH session control failed")
-        self._opened = True
-        if self._cancelled and not self._ready:
-            self._close_owned_route()
+        with self._state_lock:
+            self._opened = True
+            close_claimed = self._cancelled and self._claim_close_locked()
+        if close_claimed:
+            self._close_claimed_route()
             raise SSHSessionError("privilege SSH session control failed")
 
     def ready(self) -> None:
         """Forbid eager route close once the target could have submitted work."""
-        self._ready = True
+        with self._state_lock:
+            if self._opened and not self._closing:
+                self._ready = True
 
     def finish(self, observation: CompletionObservation) -> bool:
         """Close the owned route only after a typed native outcome agrees."""
-        if not self._opened:
-            return False
-        if observation.kind == "not_submitted":
-            return self._close_owned_route()
+        with self._state_lock:
+            if not self._opened or self._closing:
+                return False
+            if observation.kind == "not_submitted":
+                close_claimed = self._claim_close_locked()
+            else:
+                close_claimed = False
+        if close_claimed:
+            return self._close_claimed_route()
         if observation.request_id is None or not observation.output_complete:
             return False
         if not self.status_matches(self.hint, observation):
             return False
-        return self._close_owned_route()
+        with self._state_lock:
+            if not self._claim_close_locked():
+                return False
+        return self._close_claimed_route()
 
-    def _close_owned_route(self) -> bool:
+    def _claim_close_locked(self) -> bool:
+        if not self._opened or self._closing:
+            return False
+        self._closing = True
+        return True
+
+    def _close_claimed_route(self) -> bool:
         response = self.runtime_request(("close", "--on", self.hint.target))
         if response.exit_status != 0:
             return False
-        self._opened = False
-        self._ready = False
+        with self._state_lock:
+            self._opened = False
+            self._ready = False
+            self._closing = False
         return True
 
     def abort(self) -> None:
         """Close a fresh owned route if its control peer or carrier disappears."""
-        self._cancelled = True
-        if self._opened and not self._ready:
-            self._close_owned_route()
+        with self._state_lock:
+            self._cancelled = True
+            close_claimed = not self._ready and self._claim_close_locked()
+        if close_claimed:
+            self._close_claimed_route()
 
 
 def _port(text: str) -> int | None:

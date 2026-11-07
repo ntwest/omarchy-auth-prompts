@@ -179,6 +179,29 @@ class RootSeatAdmissionController::ApprovalGuard final : public SeatHardwareAppr
     Nonce nonce_;
 };
 
+namespace {
+
+class PostPinCancellationGuard final : public SeatHardwareApprovalGuard {
+  public:
+    PostPinCancellationGuard(const SeatHardwareApprovalGuard &approval_guard,
+                             SeatPopupAdmissionService::ClaimedPin &claimed_pin) noexcept
+        : approval_guard_{approval_guard}, claimed_pin_{claimed_pin} {}
+
+    [[nodiscard]] auto check() const -> Result<void> override {
+        const auto live = approval_guard_.check();
+        if (!live.has_value()) {
+            return std::unexpected{live.error()};
+        }
+        return claimed_pin_.check_cancellation();
+    }
+
+  private:
+    const SeatHardwareApprovalGuard &approval_guard_;
+    SeatPopupAdmissionService::ClaimedPin &claimed_pin_;
+};
+
+} // namespace
+
 class RootSeatAdmissionController::DispatchVerifier final : public SeatPopupRequestVerifier {
   public:
     [[nodiscard]] auto install(const RequestId &request_id,
@@ -344,22 +367,26 @@ auto RootSeatAdmissionController::sign_approval(const RequestId &request_id,
         static_cast<void>(cancelled);
         return std::unexpected{live.error()};
     }
-    auto pin = popup_service_->claim_pin(request_id, &guard);
-    if (!pin.has_value()) {
-        log_admission_failure(claim_pin_stage, pin.error());
-        return std::unexpected{pin.error()};
+    auto claimed_pin = popup_service_->claim_pin(request_id, &guard);
+    if (!claimed_pin.has_value()) {
+        log_admission_failure(claim_pin_stage, claimed_pin.error());
+        return std::unexpected{claimed_pin.error()};
     }
-    const WipePin wipe{*pin};
-    // The root endpoint bounds and validates the PIN. Always erase its only returned buffer,
-    // including when cancellation arrives between receiving the PIN and starting the helper.
-    const auto before_signing = guard.check();
-    if (!before_signing.has_value()) {
-        log_admission_failure(before_signing_stage, before_signing.error());
+    const PostPinCancellationGuard cancellation_guard{guard, *claimed_pin};
+    Result<Bytes> signature{std::unexpected{Error::cancelled}};
+    {
+        const WipePin wipe{claimed_pin->pin};
+        // The root endpoint bounds and validates the PIN. Always erase its only returned buffer,
+        // including when cancellation arrives between receiving the PIN and starting the helper.
+        const auto before_signing = cancellation_guard.check();
+        if (!before_signing.has_value()) {
+            log_admission_failure(before_signing_stage, before_signing.error());
+        }
+        signature = before_signing.has_value()
+                        ? signer.sign(record, claimed_pin->pin, cancellation_guard)
+                        : Result<Bytes>{std::unexpected{before_signing.error()}};
     }
-    auto signature = before_signing.has_value()
-                         ? signer.sign(record, *pin, guard)
-                         : Result<Bytes>{std::unexpected{before_signing.error()}};
-    const auto after_signing = guard.check();
+    const auto after_signing = cancellation_guard.check();
     if (!after_signing.has_value()) {
         return std::unexpected{after_signing.error()};
     }

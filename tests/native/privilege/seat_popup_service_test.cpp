@@ -22,7 +22,12 @@ namespace omarchy::privilege::detail {
 struct SeatPopupAdmissionTestAccess final {
     [[nodiscard]] static auto claim_pin(SeatPopupAdmissionService &service,
                                         const RequestId &request) -> Result<Bytes> {
-        return service.claim_pin(request, nullptr);
+        auto claimed = service.claim_pin(request, nullptr);
+        if (!claimed.has_value()) {
+            return std::unexpected{claimed.error()};
+        }
+        Bytes pin = std::move(claimed->pin);
+        return pin;
     }
 };
 } // namespace omarchy::privilege::detail

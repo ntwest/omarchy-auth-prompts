@@ -14,7 +14,7 @@ Ordinary SSH entry is implemented and active on all four machines. Repeated-requ
 
 | Priority | Need | State |
 | --- | --- | --- |
-| 1 | Complete ordinary SSH approval acceptance. | Release `20261107-ordinary-ssh-a754a36` is active on all four machines. Main-to-Legion root `/usr/bin/true` passed without manual route opening. Repeated requests, cancellation, expiry, disconnect, locked-seat behavior and shell survival need live results. The cold connection/key dialog can continue to timeout after disconnect. |
+| 1 | Complete ordinary SSH approval acceptance. | Release `20261107-ordinary-ssh-a754a36` is active on all four machines. Two main-to-Legion root `/usr/bin/true` requests passed in one surviving shell. Cancellation recovery is unaccepted after a missing-popup report; post-PIN cancellation, queue progression, expiry, disconnect and locked-seat cases remain open. Source repairs passed review and automated checks but are not installed. The cold connection/key dialog can continue to timeout after disconnect. |
 | 2 | Four-machine live acceptance. | Asus target, physical root approvals from Legion/Asus, key 0406, fresh Legion local password, and basement/Asus cached UI checks remain open. Twelve enrolled routes are not twelve verified routes. |
 | 3 | Clear failures and proven queue advancement. | Missing requester directory fixed on all four. Retain receipt IDs and distinguish pre-queue refusal, waiting, cancellation, expiry and unknown execution. Test two sequential approvals. |
 | 4 | Recovery and release acceptance. | Interactive descendants, replacement-process status, controller loss, concurrent lifecycle work, crash/reboot and integrated rollback remain incomplete. Freeze matching source/runtime manifests. |
@@ -54,3 +54,9 @@ Older unresolved policy choices remain: disposition of the private lock-screen f
 ## Legacy-unverified sweep
 
 The scoped migration began with ten stale warnings, zero errors and no legacy-unverified findings. Default docgraph discovery omits some `plans/` and `machines/` material, and no `docgraph.toml` workflow is configured. This is not a completed repository-wide legacy audit. Historical stale warnings outside this migration remain separate debt.
+
+## November 7 cancellation acceptance findings
+
+The [post-PIN cancellation plan](../plans/2026-11-07-post-pin-cancellation.md) tracks the current source repair. The [acceptance record](../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) retains exact terminal markers and their limits. Two ordinary-SSH root requests completed in one surviving Legion shell. A cancelled card returned status 69. On a subsequent request, the owner reported only a waiting notification and no approval popup before a key touch. Later terminal results alone do not establish correct approval presentation or cancellation recovery.
+
+Source review confirmed that the installed candidate's pre-repair reply listener closed after receiving the PIN, while the card still offered Cancel during touch wait. The reviewed source repair retains cancellation through signing, but is not installed. A separately reproduced QML null-details error has a source fix and an isolated regression test; it is not yet the established cause of the missing popup. Live testing is paused; the queue and route list were empty when the test session closed.

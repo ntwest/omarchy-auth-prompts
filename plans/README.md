@@ -37,7 +37,9 @@ Source `679c7a2` implements this path; `a754a36` fixes identity selection for th
 
 Ordinary SSH from main completed a laptop root `/usr/bin/true` request with exit zero and no manual route opening. The route closed and queue emptied. Automated integration and real software-key reverse-forwarding checks passed.
 
-Repeated requests, cancellation, shell survival and the wider seat/key matrix still need live acceptance. The existing blocking cold connection/key dialog lacks a cancellation handle and can continue to its timeout after disconnect. See the [candidate evidence](../docs/architecture/remote-privilege-deployment.md#ordinary-ssh-candidate).
+Cancellation recovery, repeated requests across the wider seat/key matrix and shell survival after failures still need live acceptance. The existing blocking cold connection/key dialog lacks a cancellation handle and can continue to its timeout after disconnect. See the [candidate evidence](../docs/architecture/remote-privilege-deployment.md#ordinary-ssh-candidate).
+
+November 7 live tests completed two requests in one surviving Legion shell and cancelled a later card with status 69. A subsequent request showed only a waiting notification according to the owner. Source review separately confirmed that the installed native reply endpoint closes after PIN consumption, leaving the card's Cancel action unable to stop the hardware-touch wait. Source repairs passed automated checks and review. Install and verify the reviewed repair before resuming physical cancellation acceptance. The [acceptance record](../docs/proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) preserves the uncertain chronology; the [repair plan](../docs/plans/2026-11-07-post-pin-cancellation.md) tracks the remaining steps. No repair is installed yet.
 
 ## 2. Finish the live machine and UI checks
 

@@ -200,6 +200,45 @@ TestCase {
         keyClick(Qt.Key_Escape)
         compare(cancels.count, 1)
     }
+    function test_remote_touch_keeps_cancel_available_after_pin_submission() {
+        var remote = createTemporaryObject(remoteFactory, tests)
+        verify(remote !== null)
+        remote.payload = Object.assign({}, remote.payload, {expiresInSeconds:90})
+        remote.pinInput.text = "fixture-only"
+        remote.submit()
+        compare(remote.pinInput.text, "")
+
+        remote.payload = Object.assign({}, remote.payload, {phase:"touch"})
+        waitForRendering(remote)
+        verify(!remote.canApprove)
+        verify(remote.canCancel)
+        cancels.target = remote
+        remote.focusInput()
+        keyClick(Qt.Key_Escape)
+        compare(cancels.count, 1)
+    }
+    function test_remote_close_clears_pin_without_binding_errors() {
+        failOnWarning(/TypeError/)
+        var remote = createTemporaryObject(remoteFactory, tests)
+        verify(remote !== null)
+        var firstPayload = Object.assign({}, remote.payload, {expiresInSeconds:90})
+        remote.payload = firstPayload
+        remote.pinInput.text = "fixture-only"
+        verify(remote.canApprove)
+
+        remote.payload = ({})
+        waitForRendering(remote)
+        compare(remote.canApprove, false)
+        compare(remote.canCancel, false)
+        compare(remote.pinInput.text, "")
+
+        remote.payload = Object.assign({}, firstPayload,
+            {requestId:"fedcba9876543210fedcba9876543210"})
+        waitForRendering(remote)
+        verify(remote.canApprove)
+        compare(remote.pinInput.text, "")
+        compare(remote.lastRequestId, "fedcba9876543210fedcba9876543210")
+    }
     function test_unknown_details_are_not_invented() {
         card.detailsExpanded = true
         var detail = findChild(card, "detailRow0")

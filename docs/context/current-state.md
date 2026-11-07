@@ -44,6 +44,8 @@ For uncertain direct/inbox dispatch, installed diagnostics retain safe stage lab
 
 A two-request unit composition test passed. Physical queue progression remains a separate live check.
 
+November 7 ordinary-SSH testing completed two root requests in one surviving Legion shell. A later cancellation returned status 69. The owner reported no approval popup on a subsequent request, so cancellation recovery remains unaccepted despite later zero exits. Source review confirmed a separate post-PIN cancellation gap: the installed reply endpoint closes before hardware-touch signing completes. The [acceptance record](../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) and [repair plan](../plans/2026-11-07-post-pin-cancellation.md) retain the evidence and open cases. Source repairs passed review and automated checks; installed artifacts are unchanged.
+
 The five accepted software-seat guests belong to proof source `982306a7b43d096fc28d775c78c94888e4164117`. Their [proof report](../proof/2026-11-01-direct-queued-software-seat-proof.md) does not establish acceptance of every later installed change. The [historical checkpoint archive](../_archive/context/2026-11-06-remote-privilege-state.md) preserves earlier gate counts, upgrade matrices, candidate hashes and failed attempts.
 
 ## Next work and boundaries

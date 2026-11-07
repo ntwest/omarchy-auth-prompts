@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -118,7 +119,8 @@ template <std::size_t Size>
     };
 }
 
-[[nodiscard]] auto popup_request(const privilege::RootPolicy &policy)
+[[nodiscard]] auto popup_request(const privilege::RootPolicy &policy,
+                                 const std::byte request_id_byte = std::byte{2})
     -> privilege::Result<privilege::SeatAdmissionBeginWireRequest> {
     const privilege::RouteId route{.value = filled<16U>(std::byte{1})};
     const auto *const enrolled = policy.find_route(route);
@@ -128,7 +130,7 @@ template <std::size_t Size>
     privilege::ChallengeV2 challenge{
         .protocol_version = 2U,
         .purpose = privilege::SignedPurpose::challenge_v2,
-        .request_id = {.value = filled<16U>(std::byte{2})},
+        .request_id = {.value = filled<16U>(request_id_byte)},
         .target_nonce = {.value = filled<32U>(std::byte{3})},
         .broker_boot_identity = {.value = privilege::Bytes(32U, std::byte{4})},
         .policy_generation = policy.policy_generation(),
@@ -222,15 +224,40 @@ class Lock final : public privilege::SeatPopupLockSource {
     privilege::SeatPopupLockState value{privilege::SeatPopupLockState::unlocked};
 };
 
+struct ReplyState final {
+    std::atomic_bool cancellation_requested;
+    bool cancellation_binding_matches{true};
+    privilege::RequestId accepted_request_id{};
+    privilege::Bytes accepted_request_key;
+};
+
 class Endpoint final : public privilege::RootPopupReplyEndpoint {
   public:
+    explicit Endpoint(ReplyState &state) noexcept : state_{state} {}
+
     [[nodiscard]] auto identity() const -> const privilege::RootPopupReplyIdentity & override {
         return identity_;
     }
-    [[nodiscard]] auto receive_pin(const privilege::RequestId &, privilege::ByteView,
-                                   std::chrono::nanoseconds)
+    [[nodiscard]] auto receive_pin(const privilege::RequestId &request_id,
+                                   const privilege::ByteView request_key, std::chrono::nanoseconds)
         -> privilege::Result<privilege::Bytes> override {
-        return bytes("123456");
+        state_.accepted_request_id = request_id;
+        state_.accepted_request_key.assign(request_key.begin(), request_key.end());
+        return state_.cancellation_requested.load()
+                   ? privilege::Result<privilege::Bytes>{std::unexpected{
+                         privilege::Error::cancelled}}
+                   : privilege::Result<privilege::Bytes>{bytes("123456")};
+    }
+    [[nodiscard]] auto check_cancellation(const privilege::RequestId &request_id,
+                                          const privilege::ByteView request_key,
+                                          std::chrono::nanoseconds)
+        -> privilege::Result<void> override {
+        const bool exact_binding = state_.cancellation_binding_matches &&
+                                   request_id.value == state_.accepted_request_id.value &&
+                                   std::ranges::equal(request_key, state_.accepted_request_key);
+        return state_.cancellation_requested.load() && exact_binding
+                   ? privilege::Result<void>{std::unexpected{privilege::Error::cancelled}}
+                   : privilege::Result<void>{};
     }
 
   private:
@@ -240,6 +267,7 @@ class Endpoint final : public privilege::RootPopupReplyEndpoint {
         .pid = 9,
         .start_identity = 10U,
     };
+    ReplyState &state_;
 };
 
 class Listener final : public privilege::RootPopupReplyListener {
@@ -247,9 +275,10 @@ class Listener final : public privilege::RootPopupReplyListener {
     [[nodiscard]] auto open(const privilege::RequestId &)
         -> privilege::Result<std::unique_ptr<privilege::RootPopupReplyEndpoint>> override {
         ++calls;
-        return std::make_unique<Endpoint>();
+        return std::make_unique<Endpoint>(reply_state);
     }
     unsigned int calls{};
+    ReplyState reply_state;
 };
 
 class Issuer final : public privilege::PopupAdmissionIssuer {
@@ -584,9 +613,40 @@ class HardwareSigner final : public privilege::SeatHardwareApprovalSigner {
     privilege::ApprovalRecordV2 seen;
 };
 
-[[nodiscard]] auto admit_for_signing(Fixture &value, const bool context_ready = true)
+class CancellingHardwareSigner final : public privilege::SeatHardwareApprovalSigner {
+  public:
+    explicit CancellingHardwareSigner(std::atomic_bool &cancellation_requested) noexcept
+        : cancellation_requested_{cancellation_requested} {}
+
+    [[nodiscard]] auto sign(const privilege::ApprovalRecordV2 &, privilege::ByteView,
+                            const privilege::SeatHardwareApprovalGuard &guard)
+        -> privilege::Result<privilege::Bytes> override {
+        ++calls_;
+        cancellation_requested_.store(true);
+        const auto first_check = guard.check();
+        const auto second_check = guard.check();
+        both_checks_cancelled_ = !first_check.has_value() && !second_check.has_value() &&
+                                 first_check.error() == privilege::Error::cancelled &&
+                                 second_check.error() == privilege::Error::cancelled;
+        return first_check.has_value() || second_check.has_value()
+                   ? privilege::Result<privilege::Bytes>{bytes("hardware-signature")}
+                   : privilege::Result<privilege::Bytes>{
+                         std::unexpected{privilege::Error::cancelled}};
+    }
+
+    [[nodiscard]] auto call_count() const noexcept -> unsigned int { return calls_; }
+    [[nodiscard]] auto checks_cancelled() const noexcept -> bool { return both_checks_cancelled_; }
+
+  private:
+    std::atomic_bool &cancellation_requested_;
+    unsigned int calls_{};
+    bool both_checks_cancelled_{};
+};
+
+[[nodiscard]] auto admit_for_signing(Fixture &value, const bool context_ready = true,
+                                     const std::byte request_id_byte = std::byte{2})
     -> privilege::Result<privilege::ChallengeV2> {
-    const auto request = popup_request(*value.policy);
+    const auto request = popup_request(*value.policy, request_id_byte);
     if (!request.has_value()) {
         return std::unexpected{request.error()};
     }
@@ -663,6 +723,47 @@ class HardwareSigner final : public privilege::SeatHardwareApprovalSigner {
     return true;
 }
 
+[[nodiscard]] auto post_pin_cancellation_stops_signer() -> bool {
+    auto value = fixture();
+    const auto challenge = admit_for_signing(value);
+    if (!challenge.has_value()) {
+        return false;
+    }
+    CancellingHardwareSigner signer{value.listener->reply_state.cancellation_requested};
+    const auto result = value.controller->sign_approval(challenge->request_id, signer);
+    const bool cancellation_sent = value.listener->reply_state.cancellation_requested.load();
+    value.listener->reply_state.cancellation_requested.store(false);
+    const auto fresh = admit_for_signing(value, true, std::byte{3});
+    HardwareSigner fresh_signer;
+    const auto fresh_result = fresh.has_value()
+                                  ? value.controller->sign_approval(fresh->request_id, fresh_signer)
+                                  : privilege::Result<privilege::SignedSeatHardwareApproval>{
+                                        std::unexpected{fresh.error()}};
+    return check(cancellation_sent && signer.call_count() == 1U,
+                 "the test models a cancel reply after the root consumed the "
+                 "PIN") &&
+           check(signer.checks_cancelled(),
+                 "accepted cancellation remains latched for later signer checks") &&
+           check(!result.has_value() && result.error() == privilege::Error::cancelled,
+                 "post-PIN cancellation prevents a hardware approval") &&
+           check(fresh_result.has_value() && fresh_signer.calls == 1U,
+                 "a fresh request after cancellation signs without stale "
+                 "cancellation state");
+}
+
+[[nodiscard]] auto wrong_bound_post_pin_cancellation_does_not_cancel() -> bool {
+    auto value = fixture();
+    const auto challenge = admit_for_signing(value);
+    if (!challenge.has_value()) {
+        return false;
+    }
+    value.listener->reply_state.cancellation_binding_matches = false;
+    CancellingHardwareSigner signer{value.listener->reply_state.cancellation_requested};
+    const auto result = value.controller->sign_approval(challenge->request_id, signer);
+    return check(result.has_value() && signer.call_count() == 1U && !signer.checks_cancelled(),
+                 "a wrong-bound post-PIN cancellation cannot cancel the request");
+}
+
 [[nodiscard]] auto signing_waits_for_the_fixed_popup_verifier() -> bool {
     auto value = fixture();
     const auto challenge = admit_for_signing(value, false);
@@ -688,6 +789,8 @@ int main() {
                    test_lock_expiry_and_substitution_refuse() &&
                    test_retained_challenge_signs_once() &&
                    test_signing_loss_and_failure_consume_approval() &&
+                   post_pin_cancellation_stops_signer() &&
+                   wrong_bound_post_pin_cancellation_does_not_cancel() &&
                    signing_waits_for_the_fixed_popup_verifier()
                ? 0
                : 1;

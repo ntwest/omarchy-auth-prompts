@@ -1,0 +1,66 @@
+---
+kind: plan
+status: active
+owner: ntw
+created: 2026-11-07
+last_verified: 2026-11-07
+---
+
+# Post-PIN cancellation implementation plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox syntax for tracking.
+
+**Goal:** Keep cancellation effective after PIN submission and before hardware touch, then verify fresh requests and cleanup.
+
+**Architecture:** Retain a request-bound cancellation path throughout native signing. Preserve the existing user-session identity checks, reply tokens, one-use PIN, deadlines and no-replay rules. Repair the separate QML null-details transition without claiming it explains the missing popup.
+
+**Tech Stack:** Existing C++ native service, Python control protocol, QML cards and Qt tests.
+
+**Spec:** The [ordinary-SSH design](../specs/2026-11-06-ordinary-ssh-root-approval-design.md) requires cancellation and disconnect behavior to preserve command authority and outcomes. The [shared UI architecture](../architecture/authentication-ui.md) owns the cancellation controls.
+
+## Global Constraints
+
+- Preserve per-command approval and original-requester output. Never replay an uncertain command.
+- Keep exact request ID, reply-key, peer UID and process identity checks. Consume each PIN once and wipe it after use.
+- Never enumerate or read `privilege/native/build/`; use the isolated `.privilege-build/native` gate.
+- No live installation, service restart, policy change or hardware probing during source verification.
+- Live observations and isolated component proofs establish different results.
+- Any further live Polkit test includes its approve/cancel instruction in the command arguments and in chat, as required by the owner's current agent rules. Unsupported arguments do not justify widening policy.
+
+## Review Focus
+
+- Cancellation before PIN, after PIN, during touch wait and after signing completes.
+- Wrong request tokens, wrong peers, repeated replies and late cancellation.
+- Expiry, controller loss, queue progression and cleanup of signer descendants.
+- Fresh request after cancellation, with no stale PIN or old card context.
+- Unknown outcome retention and original-requester output preservation.
+
+### Task 1: Verify the existing SSH-session composition
+
+**Files:** `tests/test_privilege_ssh_acceptance.py`.
+
+- [x] Exercise repeated verified requests through the same source listener.
+- [x] Exercise native-confirmed nonexecution followed by a fresh request.
+- [x] Verify unknown/incomplete outcomes retain recovery ownership and refuse unsafe reuse.
+- [x] Verify disconnect before and after readiness with event-controlled fake transport.
+- [x] Reproduce and repair premature daemon teardown, blocked idle-peer receive, and duplicate close under a concurrent abort.
+- [x] Complete independent Python review after the gate. `make gate` and 36 scoped SSH tests passed; focused review found no remaining actionable issues.
+
+### Task 2: Repair card teardown and native cancellation
+
+**Files:** `ssh-askpass/plugin/PrivilegeCard.qml`, `tests/fixtures/auth-card/tst_auth_card.qml`, native reply endpoint/service/controller files and their native tests.
+
+- [x] Reproduce the null-details binding warning with a failing Qt test.
+- [x] Guard missing details and verify a fresh card opens without stale PIN state.
+- [x] Reproduce cancellation after PIN consumption in an isolated native test.
+- [x] Retain and check request-bound cancellation while signing waits for hardware.
+- [x] Prove cancellation prevents approval and permits a fresh request in isolated tests. The existing hardware-signer guard remains responsible for owned child cleanup; physical hardware-release acceptance remains open.
+- [x] Check bound cancellation, delayed and closed peers, cancellation latching, peer expiry and the existing reply-validation/endpoint-cleanup cases in native tests.
+- [x] Run native format, strict build, tidy and tests, then independent review. The final full gate passed all 199 tidy inputs and 92 native tests; focused review found no remaining actionable issues.
+
+### Task 3: Reconcile evidence before further live acceptance
+
+- [x] Record the physical test sequence, user observations and uncertain chronology separately from source findings.
+- [x] Record that cancellation-after-PIN was not physically accepted: the expected popup was absent on a subsequent request.
+- [x] Keep concurrent physical queue advancement, disconnect, expiry and locked-seat cases open until demonstrated.
+- [ ] Prepare a reviewed candidate before deciding on installation and renewed physical tests.

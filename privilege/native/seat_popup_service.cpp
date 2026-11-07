@@ -102,6 +102,32 @@ SeatPopupAdmissionService::Pending::~Pending() {
     wipe(card_record);
 }
 
+SeatPopupAdmissionService::ClaimedPin::ClaimedPin(
+    Bytes pin_value, std::unique_ptr<RootPopupReplyEndpoint> endpoint_value,
+    const RequestId request_id_value, Bytes request_key_value,
+    const std::chrono::nanoseconds deadline_value) noexcept
+    : pin{std::move(pin_value)}, endpoint{std::move(endpoint_value)}, request_id{request_id_value},
+      request_key{std::move(request_key_value)}, deadline{deadline_value} {}
+
+SeatPopupAdmissionService::ClaimedPin::~ClaimedPin() {
+    wipe(pin);
+    wipe(request_key);
+}
+
+auto SeatPopupAdmissionService::ClaimedPin::check_cancellation() -> Result<void> {
+    if (!endpoint) {
+        return std::unexpected{Error::denied};
+    }
+    if (cancelled) {
+        return std::unexpected{Error::cancelled};
+    }
+    const auto checked = endpoint->check_cancellation(request_id, request_key, deadline);
+    if (!checked.has_value() && checked.error() == Error::cancelled) {
+        cancelled = true;
+    }
+    return checked;
+}
+
 auto SeatPopupAdmissionService::create(
     SeatPopupAdmissionPolicy policy, SeatPopupRequestVerifier &request_verifier,
     SeatPopupLockSource &lock_source, SeatPopupClock &clock, SeatPopupNonceSource &nonces,
@@ -458,7 +484,7 @@ auto SeatPopupAdmissionService::await_verifier_context(const RequestId &request_
 }
 
 auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id,
-                                          const SeatPopupReplyGuard *guard) -> Result<Bytes> {
+                                          const SeatPopupReplyGuard *guard) -> Result<ClaimedPin> {
     if (guard != nullptr) {
         const auto context = await_verifier_context(request_id, *guard);
         if (!context.has_value()) {
@@ -495,8 +521,6 @@ auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id,
     }
     auto pin = pending.endpoint->receive_pin_guarded(request_id, pending.request_key,
                                                      pending.reply_deadline, guard);
-    wipe(pending.request_key);
-    wipe(pending.admission.admission.request_key);
     const auto after_lock = lock_is_unlocked();
     if (!pin.has_value()) {
         return std::unexpected{pin.error()};
@@ -505,7 +529,9 @@ auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id,
         wipe(*pin);
         return std::unexpected{after_lock.has_value() ? Error::expired : after_lock.error()};
     }
-    return std::move(*pin);
+    wipe(pending.admission.admission.request_key);
+    return ClaimedPin{std::move(*pin), std::move(pending.endpoint), request_id,
+                      std::move(pending.request_key), pending.reply_deadline};
 }
 
 auto SeatPopupAdmissionService::lock_is_unlocked() const -> Result<void> {

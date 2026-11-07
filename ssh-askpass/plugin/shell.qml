@@ -416,7 +416,7 @@ Item {
       warning: root.presentation.warning
       detailRows: root.presentation.details
       requestingProcess: root.requestingProcess
-      processUnavailableText: root.remoteApproval ? "Remote process: not provided by the requester" : "Requesting process: Unavailable"
+      processUnavailableText: root.remoteApproval ? "Remote process details unavailable" : "Requesting process: Unavailable"
       requestIdentity: root.requestKey + ":" + root.replyPath
       promptLabel: root.presentation.promptLabel
       submitLabel: root.presentation.submitLabel

@@ -31,7 +31,7 @@ Item {
     property bool submitted: false
     property alias diagnosticsExpanded: authCard.detailsExpanded
     readonly property bool pinPhase: presentation !== null && presentation.showInput
-    readonly property bool canApprove: pinPhase && !details.preview && !submitted
+    readonly property bool canApprove: details !== null && pinPhase && !details.preview && !submitted
     readonly property bool canCancel: details !== null && !details.preview
     property color background: Commons.Color.polkit.background
     property color foreground: Commons.Color.polkit.text
@@ -150,7 +150,7 @@ Item {
         warning: root.presentation ? root.presentation.warning : ""
         detailRows: root.presentation ? root.presentation.details : []
         requestIdentity: String(root.payload.requestId || "")
-        processUnavailableText: "Remote process: not provided by the requester"
+        processUnavailableText: "Remote process details unavailable"
         showInput: root.presentation !== null && root.presentation.showInput
         showSubmit: root.presentation !== null && root.presentation.showSubmit
         submitLabel: "Approve"
