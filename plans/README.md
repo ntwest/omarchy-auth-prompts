@@ -8,7 +8,7 @@ last_verified: 2026-11-07
 
 # Authentication delivery roadmap
 
-Complete acceptance of ordinary SSH remote root approval next. The feature is active on all four machines, and main-to-Legion `/usr/bin/true` passed without manual route setup. Repeated requests, cancellation, shell survival and the wider physical matrix remain open. Then finish recovery acceptance and remaining failure cases.
+Complete acceptance of ordinary SSH remote root approval next. Main-to-Legion repeated requests, post-PIN cancellation and a following fresh approval passed in a surviving shell. Concurrent queue progression, disconnect, expiry, locked-seat behavior and the wider physical matrix remain open. Then finish broader recovery acceptance and remaining failure cases.
 
 The [protocol architecture](../docs/architecture/remote-privilege.md), [UI architecture](../docs/architecture/authentication-ui.md) and [deployment architecture](../docs/architecture/remote-privilege-deployment.md) own completed behavior. The [current-state digest](../docs/context/current-state.md) is the short operational entry point. Older checkbox plans are evidence for their scope, not a competing priority list.
 
@@ -19,7 +19,7 @@ The [protocol architecture](../docs/architecture/remote-privilege.md), [UI archi
 | Local queue and Polkit integration | Shared turns, SSH gate, PAM waiter and companion are implemented. | Arbitrary FIDO clients do not automatically cooperate. |
 | Shared authentication card | Polkit, SSH and remote root share short titles, keyboard controls and inline Details. | Confirm cached local UI reload and appearance on basement/Asus. |
 | Delegated SSH signing | Implemented; main-to-Legion and delegated Legion-to-main demonstrations passed. | Complete its [physical runbook](ssh-seat-signing-live-validation.md). |
-| Direct remote root | Four targets, three seats, twelve enrolled direct routes, generation two. Main approved Legion and basement `id -u` through the normal CLI. | Other physical seat/key/target combinations remain unverified. |
+| Direct remote root | Four targets, three seats and twelve enrolled direct routes. Main is generation three; other installations retain generation two. Main approved Legion and basement `id -u` through the normal CLI before the repair. | Other physical seat/key/target combinations remain unverified. |
 | Fresh requester startup | Missing lock directory now created safely on all four installations. | Boot and broader recovery acceptance remain open. |
 | Root upgrade source | Historical source and bounded guest evidence exist. | Superseded as a delivery prerequisite. No new upgrader/reinstall tool. |
 
@@ -33,13 +33,13 @@ Done means a fresh ordinary SSH session can request an approved command through 
 
 The reviewed executable/action policy still applies. Automatic session entry does not approve arbitrary root commands or widen that policy. Any needed policy extension must be explicit and separately reviewed.
 
-Source `679c7a2` implements this path; `a754a36` fixes identity selection for the independent carrier when an ordinary SSH master already exists. Release `20261107-ordinary-ssh-a754a36` is active with verified manifests on all four machines.
+Source `679c7a2` implements this path; `a754a36` fixes identity selection for the independent carrier when an ordinary SSH master already exists. The later repaired main and Legion versions are recorded in the [deployment architecture](../docs/architecture/remote-privilege-deployment.md#current-artifact-identity); basement and Asus retain the earlier release.
 
 Ordinary SSH from main completed a laptop root `/usr/bin/true` request with exit zero and no manual route opening. The route closed and queue emptied. Automated integration and real software-key reverse-forwarding checks passed.
 
-Cancellation recovery, repeated requests across the wider seat/key matrix and shell survival after failures still need live acceptance. The existing blocking cold connection/key dialog lacks a cancellation handle and can continue to its timeout after disconnect. See the [candidate evidence](../docs/architecture/remote-privilege-deployment.md#ordinary-ssh-candidate).
+Post-PIN cancellation and a fresh approved request now pass on main-to-Legion with key 0407. Concurrent queue progression and the wider seat/key and failure matrix still need live acceptance. The existing blocking cold connection/key dialog lacks a cancellation handle and can continue to its timeout after disconnect. See the [candidate evidence](../docs/architecture/remote-privilege-deployment.md#ordinary-ssh-candidate).
 
-November 7 live tests completed two requests in one surviving Legion shell and cancelled a later card with status 69. A subsequent request showed only a waiting notification according to the owner. Source review separately confirmed that the installed native reply endpoint closes after PIN consumption, leaving the card's Cancel action unable to stop the hardware-touch wait. Source repairs passed automated checks and review. Install and verify the reviewed repair before resuming physical cancellation acceptance. The [acceptance record](../docs/proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) preserves the uncertain chronology; the [repair plan](../docs/plans/2026-11-07-post-pin-cancellation.md) tracks the remaining steps. No repair is installed yet.
+The first November 7 tests exposed a missing-popup report and a native cancellation endpoint that closed after PIN consumption. Installed repairs now preserve cancellation through signing and propagate it to the target. They also repair maintenance recovery, independent seat/target generations and source-listener failure handling. The [acceptance record](../docs/proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) preserves both the uncertain earlier chronology and the later successful post-PIN cancellation. The [repair plan](../docs/plans/2026-11-07-post-pin-cancellation.md) keeps the untested cases explicit.
 
 ## 2. Finish the live machine and UI checks
 

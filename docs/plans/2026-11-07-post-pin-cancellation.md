@@ -54,18 +54,30 @@ last_verified: 2026-11-07
 - [x] Guard missing details and verify a fresh card opens without stale PIN state.
 - [x] Reproduce cancellation after PIN consumption in an isolated native test.
 - [x] Retain and check request-bound cancellation while signing waits for hardware.
-- [x] Prove cancellation prevents approval and permits a fresh request in isolated tests. The existing hardware-signer guard remains responsible for owned child cleanup; physical hardware-release acceptance remains open.
+- [x] Prove cancellation prevents approval and permits a fresh request in isolated tests. The existing hardware-signer guard remains responsible for owned child cleanup. Physical post-PIN cancellation and a following fresh key approval also passed on main.
 - [x] Check bound cancellation, delayed and closed peers, cancellation latching, peer expiry and the existing reply-validation/endpoint-cleanup cases in native tests.
 - [x] Run native format, strict build, tidy and tests, then independent review. The final full gate passed all 199 tidy inputs and 92 native tests; focused review found no remaining actionable issues.
 
 ### Task 3: Reconcile evidence before further live acceptance
 
 - [x] Record the physical test sequence, user observations and uncertain chronology separately from source findings.
-- [x] Record that cancellation-after-PIN was not physically accepted: the expected popup was absent on a subsequent request.
+- [x] Record that the initial cancellation-after-PIN attempt was not physically accepted: the expected popup was absent on a subsequent request.
 - [x] Keep concurrent physical queue advancement, disconnect, expiry and locked-seat cases open until demonstrated.
 - [x] Prepare a reviewed candidate before deciding on installation and renewed physical tests.
 
+### Task 4: Install and verify the reported repair
+
+- [x] Install the reviewed main-seat repair and verify its running artifact identity.
+- [x] Repair the sealed helper's target cancellation, completed-maintenance recovery and independent seat/target generation checks.
+- [x] Verify physical post-PIN cancellation with key 0407: `CANCEL-AFTER-PIN-5` returned 69 without interruption and the native signer logged cancellation after PIN claim.
+- [x] Approve a fresh distinct request in the same shell: `APPROVE-AFTER-PIN-CANCEL-6` returned zero; routes and queue emptied.
+- [ ] Complete concurrent physical queue progression, disconnect, expiry, locked-seat and wider key/seat acceptance through the roadmap.
+
+The [acceptance record](../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md#final-post-pin-cancellation-and-fresh-approval-passed) owns the observed scope and exact versions. The main-seat bug repair is accepted; the wider cases remain open.
+
 ## Inactive candidate metadata
+
+This is the historical checkpoint before the first activation. Current installed identities are recorded in the acceptance record and deployment architecture.
 
 ```toml
 source_commit = "452ff756f2ec929ba8718f79170b658f87fd0c28"

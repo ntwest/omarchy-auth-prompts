@@ -6,9 +6,9 @@ created: 2026-11-07
 last_verified: 2026-11-07
 ---
 
-# Repeated SSH requests worked; cancellation acceptance remains open
+# Repeated SSH requests and post-PIN cancellation passed on main-to-Legion
 
-Two root requests completed in one ordinary SSH session. A cancelled card returned status 69, and later requests returned zero. The owner reported a missing approval popup after cancellation. Those later terminal successes do not establish correct approval presentation or successful cancellation recovery.
+The final repaired main-to-Legion series cancelled a root request after PIN submission and completed a fresh approved request in the same shell. Both cleaned up their routes and authentication turns. Earlier tests reported a missing popup and ambiguous terminal successes; that history remains below and is not reinterpreted as success.
 
 ## Installed candidate and physical setup
 
@@ -54,7 +54,7 @@ A second review found a concurrent close race between cold-open completion and a
 
 The Qt checks also verify that Cancel remains available after PIN submission enters the touch phase. That verifies the UI signal only; native enforcement needs its separate regression and installed acceptance.
 
-The [repair plan](../plans/2026-11-07-post-pin-cancellation.md) owns native cancellation work and review. Concurrent physical queue advancement, cancellation after PIN before touch, missing-popup reproduction, disconnect, expiry and locked-seat cases remain open. No unknown request may be replayed.
+At this initial checkpoint, the [repair plan](../plans/2026-11-07-post-pin-cancellation.md) kept native cancellation and physical acceptance open. Post-PIN cancellation passed in the final installed series below. Concurrent physical queue advancement, missing-popup reproduction, disconnect, expiry and locked-seat cases remain open. No unknown request may be replayed.
 
 ## Reviewed source verification
 
@@ -71,6 +71,55 @@ The final reviewed source passed:
 
 An earlier full integration attempt exposed shared route IDs in the new parallel tests. Each case now has its own UUID route and removes only its validated test-owned lock. The final full run passed without native compiler contention. An earlier native lint result was also incomplete; the final parent-run gate is authoritative.
 
-The verified source is not installed. A clean source commit and inactive candidate precede any decision to replace the running main-seat service or reload the prompt UI. No physical acceptance claim is advanced by these source results.
+At this checkpoint, the verified source was not installed. A clean source commit and inactive candidate preceded the main-seat update below. These source results alone did not advance physical acceptance.
 
 Local ignored evidence is retained under `.privilege-build/ordinary-ssh-acceptance-20261107/`: the failing/passing Qt logs and bounded card/service journal extracts. The API tool transcript retains terminal markers and owner observations. Source and installed candidate identity remain separate.
+
+## Installed repair exposed cancellation propagation and maintenance recovery gaps
+
+Release `452ff75` and the reviewed native seat service were installed on main. The owner saw a blue PIN card followed by a purple key-touch card and cancelled the purple card. The native signer recorded `stage=12 error=4 exit=0` at 09:38:16 EST. Error four is cancellation. The card closed, but the command did not return until interrupted. The same Legion shell, PID `159235`, survived.
+
+The source trace found a separate propagation defect. When local approval failed before target commit, the sealed inbox helper stopped its local session but did not send the target cancellation. Commit `9b849bf` adds that exact cancellation. A local cleanup failure cannot skip it or replace the original card outcome. Failures after target approval remain uncertain and do not trigger another cancellation or execution.
+
+At 09:41:38 EST, another session installed Aspell. The package's shared library matched the broad maintenance hook. The hook stopped the seat service, settled zero committed jobs, advanced main's epoch from two to three and removed the managed authority. The unit file remained present. Its absence from the loaded-unit listing was initially misreported as removal.
+
+The recovery helper authenticated successfully but failed when it tried to settle through the removed authority again. The repaired helper verifies stock maintenance state, the root broker's closed admission and zero-job response, and the current policy and authentication records. It then retires that exact broker and verifies its process, cgroup, listener and terminal outcomes. A distinct completed-maintenance result prevents a second epoch advance. The hook now covers the measured authentication dependencies instead of every shared library; Aspell no longer matches.
+
+## Main was restored without resetting its counter
+
+The owner approved a manual restoration using the existing checked lifecycle operations. Main reached enabled generation three at 13:25 EST. Its identities, keys, reviewed policy image and command outcomes were retained. The first seat restart failed because the manual renderer added a newline to the strict inbox configuration. Removing only that newline brought the seat service up at 13:26 EST.
+
+The original restoration artifacts and policy inputs remain in root-only storage at `/var/lib/omarchy-privilege-staging/maintenance-cancellation-repair.VdZqnCog`. The user release was then advanced to `9b849bf` on main and Legion, with empty drift on both.
+
+Two later attempts stopped before a purple root request. `CANCEL-TOUCH-TEST` returned 69 after a cold connection failure. `CANCEL-ROOT-2` returned 69 after inbox registration refused. Neither result establishes successful root cancellation. Both owned SSH sessions were closed, and main's route list was empty.
+
+Those attempts exposed invalid comparisons between a seat's generation and a target's generation. Commit `7d3bdba` keeps the inbox's target generation bound to the exact root-owned route and broker mapping. The local policy remains at generation three while Legion remains at generation two. The sealed helper also retains route, key and broker checks without equating these different counters.
+
+That commit also distinguishes a known refusal before any route open from an uncertain transport failure. Only the former permits a fresh request through the same source listener. Uncertain opens and closes retain their unresolved state and cannot authorize replay. Local Polkit cards now keep the requested action visible below the title.
+
+At the `7d3bdba` checkpoint, main and Legion selected that user release with empty drift. Main's loaded seat-service executable matched `1233757988b4af4ba88ac55509dd830dbd2cbf483946c169dbf07a052f37c984`; its sealed helper matched `efe59b3d5635fd32d84832e952ec9dfeaad457ceecbfba3e5fbeff85232111fb`. The prior pair is retained at `/var/lib/omarchy-privilege-staging/inbox-generation-repair.2OACgIYu`.
+
+The final source checks for that checkpoint passed 4,483 Python tests, 187 skips and five existing warnings, plus JavaScript, shell and 20 Qt checks. The native gate passed all 199 clang-tidy inputs and 92 tests. Independent Python and native review found no remaining actionable issues in those changes. A separate completion-status correction and physical cancellation acceptance were still pending.
+
+## Final post-PIN cancellation and fresh approval passed
+
+Main then activated `29daf43`, with manifest SHA-256 `e31622b9f4a7680baec4bbc92cf45ec72ae9abd8cb96d20b080f416bd2977c92` and empty installed drift. Legion retained verified user release `7d3bdba` and policy generation two. Main retained policy generation three and the seat artifacts listed above. A checked SSH connection was opened separately before this final series. These cases therefore do not prove a fully cold setup-and-root-approval sequence.
+
+The completion correction uses the existing live native requester proof when requester and target are the same machine. That proof verifies the target's current policy generation and durable submission. The source seat's counter is not used as the expected target generation. Signed challenge and answer bindings remain exact; a native-proof refusal yields unknown without an answer request. Different-requester routes retain explicit generation constraints.
+
+Every command below used `/home/ntw/.local/bin/pkexec-queued /usr/bin/true` with the marker as an argument. The Legion shell stayed at PID `313908`.
+
+| Command marker | Result | Observation and limit |
+| --- | --- | --- |
+| `CANCEL-ROOT-3` | Exit 69 in eight seconds. | The owner reported a purple card and thought cancellation preceded PIN submission. The exact phase remains uncertain. |
+| `APPROVE-AFTER-CANCEL-4` | Exit 0 in twelve seconds. | A distinct approved request completed in the same shell. |
+| `CANCEL-AFTER-PIN-5` | Exit 69 in thirteen seconds, without interruption. | At 14:07:25 EST the native service logged `stage=12 error=4 exit=0`, confirming cancellation in the hardware-signing stage after PIN claim. |
+| `APPROVE-AFTER-PIN-CANCEL-6` | Exit 0 in twenty-two seconds. | A distinct fresh approval completed after that post-PIN cancellation. |
+
+Main's native route list and authentication queue were empty after each case. Its seat service remained active as PID `2729288`. The owned SSH shell was closed normally after the last check. The preexisting ordinary SSH master was not closed or changed.
+
+The owner separately confirmed that the earlier `CANCEL-TOUCH-TEST` cancelled a blue connection card. That earlier refusal is not a native root-cancellation result. It exposed the expected transport-error boundary that could kill the source listener; isolated regression tests now cover a fresh request after a proven pre-route refusal and refusal of reuse after an uncertain open.
+
+Final verification passed `make gate`, 4,487 Python tests with 187 skips and five existing warnings, JavaScript and shell tests, and all 20 Qt checks. The last native gate passed format, strict build, all 199 tidy inputs and 92 tests. Independent reviews found no remaining actionable findings. Evidence logs include `status-generation-final-gate.log`, `status-generation-final-test.log` and `inbox-generation-native-verified.log` under the ignored evidence directory above.
+
+This accepts post-PIN cancellation and fresh-request recovery for main-to-Legion with key 0407. Concurrent physical queue advancement, disconnect, expiry, a locked seat, other seats and the second key remain untested in this repaired runtime. The earlier missing-popup cause is not independently established.

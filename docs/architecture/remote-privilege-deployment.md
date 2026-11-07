@@ -21,7 +21,7 @@ The [protocol architecture](remote-privilege.md) owns command authority and oper
 | `basement` | `omarchy-basement`, SSH alias `office-tower-omarchy` | Yes | No | Main approved the normal CLI request; output `0`, exit zero. |
 | `asus` | `omarchy-asus-l203m` | Yes | Yes | Installed and startup-checked; live root approval remains untested. |
 
-All four root brokers use policy generation two. Enrollment contains twelve direct routes: four requester/target machines times three approval seats. Requester and target are the same machine within each route. Main can approve a basement command without becoming its original requester. This does not implement onward execution where requester and target differ.
+Main now uses policy generation three after verified maintenance recovery. Legion remains at generation two; basement and Asus retain their last-verified generation-two installations. Enrollment contains twelve direct routes: four requester/target machines times three approval seats. Requester and target are the same machine within each route. Main can approve a basement command without becoming its original requester. This does not implement onward execution where requester and target differ.
 
 Both owner keys, 0406 and 0407, are enrolled. These live root checks used key 0407 at main. Enrollment is not proof that all twelve routes or both physical keys have been exercised. Physical root approval from Legion and Asus remains open.
 
@@ -29,9 +29,21 @@ The root seat service runs on main, Legion and Asus. Its binary is installed but
 
 ## Current artifact identity
 
-All four user installations select release `20261107-ordinary-ssh-a754a36`, built from source `a754a366baf205a32f5b29ca245336c593006366`. Its manifest SHA-256 is `ea292d34c580fbd0642ae426b73238038f94188cf8d49828c5309e8641b979a1`. Complete manifests were verified on all four machines after activation.
+| Machine | User release | Release-manifest SHA-256 | Verification |
+| --- | --- | --- | --- |
+| Main | `29daf43` | `e31622b9f4a7680baec4bbc92cf45ec72ae9abd8cb96d20b080f416bd2977c92` | Activated and complete manifest verified; installed drift empty. |
+| Legion | `7d3bdba` | `8344b6abc471298a786154d5f5077da986cc9847bf00162ec81e9cdaaf8627ed` | Activated and complete manifest verified; installed drift empty. |
+| Basement and Asus | `20261107-ordinary-ssh-a754a36` | `ea292d34c580fbd0642ae426b73238038f94188cf8d49828c5309e8641b979a1` | Last verified before this repair; unchanged by it. |
+
+Main's native seat service is `1233757988b4af4ba88ac55509dd830dbd2cbf483946c169dbf07a052f37c984`. Its sealed inbox helper is `efe59b3d5635fd32d84832e952ec9dfeaad457ceecbfba3e5fbeff85232111fb`. Both are loaded from the reviewed generation-binding repair. The lifecycle helper installed during recovery is `00932544ff24039d89f5a7dcd4f47686ba7032935ac0d2109f1d1ef6347ab72d`. Recovery also updated the maintenance-settle, quiescer, policy-image-preparer and package-hook artifacts. The root broker retained its earlier binary. This is not a whole-host root rebuild from `29daf43`.
+
+Legion's unchanged native seat binary was rechecked as `b6c4ec6a2d99f8e1c3401dc830aa7cd3c0d17c3b763dfbff519b69cf11b84a83`, and its public enrollment reports generation two. Main's generation-three post-PIN cancellation and following approved request passed in one surviving ordinary SSH shell. See the [acceptance record](../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) for limits and terminal markers.
+
+Before this repair, all four user installations selected `20261107-ordinary-ssh-a754a36`, built from source `a754a366baf205a32f5b29ca245336c593006366`. Complete manifests were verified on all four machines after activation.
 
 The preceding diagnostics release was `20261106-request-diagnostics-02785aa`, with manifest SHA-256 `a52c51ff3299ea773866a40ec64f451f6fec02f679d189770f16907987946ace`. Its complete manifests and isolated CLI imports were verified on all four machines.
+
+The following artifact table is the pre-repair checkpoint, retained as history:
 
 | Artifact | SHA-256 |
 | --- | --- |

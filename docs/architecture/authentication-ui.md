@@ -14,6 +14,8 @@ Local Polkit, SSH askpass and remote root approval use one compact card. The can
 
 The title identifies the requesting process and operation, such as “Codex · pkexec” or “SSH ntw@Main”. It is not limited to installing software. The adapter receives the actual requested action or command. Optional agent-provided names do not choose the trusted process summary.
 
+Local Polkit cards also keep the requested action visible below the title. A missing process identity can leave a generic title, but it must not hide the action being authorized in Details.
+
 The compact card has no Cancel or Approve buttons. Escape cancels. Enter submits only when the current controller state accepts keyboard input. Key touch continues through the existing authentication controller. Touch and biometric states use the icon. Critical warnings and verified remote commands remain visible.
 
 Details is a button that expands the same window downward and may widen it. The top edge stays anchored within the screen. The summary and authentication control stay visible. Details can collapse again; long text supports keyboard scrolling. A new request clears secrets and collapses Details. Preview cards cannot submit credentials, and expired remote requests disable PIN input.
@@ -45,7 +47,7 @@ Ordinary SSH has its own accent. Delegated SSH uses the remote approval accent, 
 
 The shared UI ran on main and Legion after shell restarts. A plugin rescan alone can retain old QML in the engine cache and does not prove a new card is loaded. Later helpers can update without a UI reload when the card bytes are unchanged.
 
-The current card passed eighteen Qt behavior checks plus model and shell tests. The preview suite covered ordinary and delegated SSH, shared HTTPS questions, local methods and waits, remote phases, expiry, uncertain results, and narrow/short screens. Historical preview runs and sampled visual reviews are retained in the [delivery history](../_archive/context/2026-11-06-remote-privilege-state.md). Automated coverage is not a claim that every physical combination has been tested.
+The current card passed twenty Qt behavior checks plus model and shell tests. The preview suite covered ordinary and delegated SSH, shared HTTPS questions, local methods and waits, remote phases, expiry, uncertain results, and narrow/short screens. Historical preview runs and sampled visual reviews are retained in the [delivery history](../_archive/context/2026-11-06-remote-privilege-state.md). Automated coverage is not a claim that every physical combination has been tested.
 
 Main and Legion completed real SSH and local approval demonstrations. The later four-machine rollout installed the same UI bytes and enabled the three root approval panels. A full cached Polkit/SSH shell reload and visual acceptance on basement and Asus remains to be confirmed. The [deployment architecture](remote-privilege-deployment.md) records exact coverage.
 
