@@ -29,7 +29,8 @@ extend-include = ["bin/yk-has-cred", "bin/auth-turn", "bin/omarchy-ssh-askpass",
                   "bin/ssh-seat-session", "bin/auth-prompts-pin-off", "bin/privilege-seat",
                   "bin/privilege-broker-relay", "bin/privilege-scoped-relay-launch",
                   "bin/privilege-scoped-relay",
-                  "bin/privilege-popup-verify", "bin/privilege-connection"]
+                  "bin/privilege-popup-verify", "bin/privilege-connection",
+                  "bin/privilege-ssh", "bin/privilege-ssh-entry"]
 extend-exclude = [
     # Not in the gate, each for a reason (see README "Python and the gate"):
     "polkit-dialog/fido-wait-free.py",        # replaced by the PAM turn waiter in project C

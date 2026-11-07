@@ -98,6 +98,8 @@ RELEASE_FILES: list[str] = [
     "bin/privilege-seat",
     "bin/privilege-test-remote",
     "bin/privilege-connection",
+    "bin/privilege-ssh",
+    "bin/privilege-ssh-entry",
     "bin/privilege-scoped-relay",
     "bin/yk-has-cred",
     "bin/auth-turn",
@@ -126,6 +128,8 @@ PRIVILEGE_PLUGIN_SHARED: dict[str, str] = {
 }
 # ~/.local/bin/<name> -> the release program it runs.
 LAUNCHERS: dict[str, str] = {
+    "ssh": "bin/privilege-ssh",
+    "privilege-ssh-entry": "bin/privilege-ssh-entry",
     "privilege-connection": "bin/privilege-connection",
     "privilege-seat": "bin/privilege-seat",
     "pkexec-queued": "bin/pkexec-queued",

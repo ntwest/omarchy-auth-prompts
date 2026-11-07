@@ -1,0 +1,24 @@
+#!/usr/bin/python3 -I
+"""Target-local ordinary SSH session and transient root-request entry."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+
+def _main() -> int:
+    root = Path(__file__).resolve().parent.parent
+    sys.path[:0] = [str(root / name) for name in ("lib", "polkit-dialog")]
+    if sys.argv[1:] == ["--version"]:
+        from settings import release_version
+
+        print(release_version())
+        return 0
+    from privilege_ssh_entry import main
+
+    return main(sys.argv[1:])
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

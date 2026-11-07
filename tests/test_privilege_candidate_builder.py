@@ -100,7 +100,7 @@ def test_candidate_is_deterministic_inventory_with_only_local_roles_unavailable(
 def test_candidate_stages_fido_locks_for_isolated_cli_runtime_import(
     tmp_path: Path,
 ) -> None:
-    """Removing fido_locks from the catalogue must break the staged runtime import."""
+    """The staged CLI and SSH adapters import without access to the checkout."""
     candidate = _builder(tmp_path).build(tmp_path / "candidate")
     source_root = Path(__file__).resolve().parent.parent
     library = candidate.destination / "user/lib"
@@ -111,7 +111,9 @@ def test_candidate_stages_fido_locks_for_isolated_cli_runtime_import(
             "/usr/bin/python3",
             "-I",
             "-c",
-            "import sys; sys.path[:0] = sys.argv[1:3]; import privilege_cli_runtime; print('loaded')",
+            "import sys; sys.path[:0] = sys.argv[1:3]; "
+            "import privilege_cli_runtime, privilege_ssh_client, privilege_ssh_entry; "
+            "print('loaded')",
             str(library),
             str(dialog),
         ),

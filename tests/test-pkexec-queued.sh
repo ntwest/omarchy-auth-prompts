@@ -11,7 +11,7 @@ export HOME=$tmp/home; mkdir "$HOME"
 export OMARCHY_AUTH_PROMPTS_TEST=1 OMARCHY_AUTH_PROMPTS_RUNTIME=$tmp/run/omarchy-auth-prompts
 export OMARCHY_AUTH_PROMPTS_STATE=$tmp/state
 unset OMARCHY_AUTH_PROMPTS_NOTIFY OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN OMARCHY_AUTH_TURN_LOG
-unset OMARCHY_PRIVILEGE_TEST_ROUTER OMARCHY_PRIVILEGE_TEST_DISPATCHER
+unset OMARCHY_PRIVILEGE_TEST_ROUTER OMARCHY_PRIVILEGE_TEST_DISPATCHER OMARCHY_PRIVILEGE_TEST_SSH_DISPATCHER
 # Keep wrapper behavior tests independent of this machine's installed privilege state.
 # Lifecycle decisions are covered by tests/test_privilege_maintenance.py fixtures.
 printf '#!/bin/sh\nprintf "local\\n"\n' > "$tmp/local-router"
@@ -215,6 +215,25 @@ check "scoped remote dispatches" "$rc" 0
 grep -q '^classify ' "$ROUTE_LOG"; check "remote scope classified" "$?" 0
 grep -q "^scoped-remote" "$REMOTE_LOG"; check "remote scope reaches dispatcher" "$?" 0
 grep -q "^start scoped-remote" "$tmp/log"; check "remote scope never runs local pkexec" "$?" 1
+
+# A hinted ordinary SSH request uses its own on-demand adapter. Neither local polkit nor
+# the already-scoped dispatcher can replace that adapter when it fails.
+cat > "$tmp/ssh-dispatch" <<'F'
+#!/bin/bash
+set -u
+printf '%s\n' "$*" >> "$SSH_ENTRY_LOG"
+exit "${SSH_ENTRY_RC:-0}"
+F
+chmod +x "$tmp/ssh-dispatch"
+export SSH_ENTRY_LOG=$tmp/ssh-entry-log
+for expected in 0 69; do
+  : > "$tmp/log"; : > "$REMOTE_LOG"; : > "$SSH_ENTRY_LOG"
+  OMARCHY_PRIVILEGE_TEST_ROUTER=$tmp/privilege-router OMARCHY_PRIVILEGE_TEST_SSH_DISPATCHER=$tmp/ssh-dispatch OMARCHY_PRIVILEGE_TEST_DISPATCHER=$tmp/privilege-dispatch ROUTER_REPLY=ssh SSH_ENTRY_RC=$expected "$tool" ssh-on-demand "two words" 2>/dev/null; rc=$?
+  check "SSH entry preserves adapter exit $expected" "$rc" "$expected"
+  grep -q '^ssh-on-demand two words$' "$SSH_ENTRY_LOG"; check "SSH entry reaches its adapter" "$?" 0
+  check "SSH entry never runs local pkexec" "$(wc -c < "$tmp/log")" 0
+  check "SSH entry never uses scoped dispatcher" "$(wc -c < "$REMOTE_LOG")" 0
+done
 
 # Any enabled-but-unavailable, malformed, rollback, unknown scoped, or invalid classification
 # is refusal.  No case is allowed to fall through to the ordinary local wrapper.

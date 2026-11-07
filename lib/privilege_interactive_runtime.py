@@ -40,6 +40,8 @@ from privilege_target_client import TargetExchangeClient, TargetExchangeRoute
 from privilege_target_verifier import NativeTargetExchangeSignatureVerifier
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from privilege_cli import ParsedRequest
     from privilege_enrollment import PrivilegeEnrollment, SelectedRoute
     from privilege_route_client import RouteLease
@@ -199,13 +201,20 @@ class InteractiveInboxDispatchLoop:
 
 
 def interactive_launch_request(
-    request: ParsedRequest, selected: SelectedRoute
+    request: ParsedRequest,
+    selected: SelectedRoute,
+    *,
+    topology: InteractiveTopology | None = None,
 ) -> InteractiveLaunchRequest:
     """Derive only non-root-fixed request fields from UID1000's passwd entry."""
     account = pwd.getpwuid(1000)
     return InteractiveLaunchRequest(
         route_id=selected.route_id,
-        topology=InteractiveTopology.PTY if os.isatty(0) else InteractiveTopology.PIPES,
+        topology=(
+            InteractiveTopology.PTY if os.isatty(0) else InteractiveTopology.PIPES
+        )
+        if topology is None
+        else topology,
         argv=tuple(os.fsencode(argument) for argument in request.argv),
         cwd=os.fsencode(account.pw_dir),
         environment=tuple(os.fsencode(entry) for entry in ("LANG=C.UTF-8",)),
@@ -213,7 +222,14 @@ def interactive_launch_request(
 
 
 def enter(
-    request: ParsedRequest, enrollment: PrivilegeEnrollment
+    request: ParsedRequest,
+    enrollment: PrivilegeEnrollment,
+    *,
+    stdin_fd: int = 0,
+    stdout_fd: int = 1,
+    stderr_fd: int = 2,
+    topology: InteractiveTopology | None = None,
+    result_observer: Callable[[InteractiveProxyResult], None] | None = None,
 ) -> PrivilegeCLIResponse:
     """Enter exactly one existing local requester route using explicit seat and key."""
     if (
@@ -265,13 +281,15 @@ def enter(
             enrollment=enrollment,
             selected_route=selected,
             route_lease=lease,
-            request=interactive_launch_request(request, selected),
-            stdin_fd=0,
-            stdout_fd=1,
-            stderr_fd=2,
+            request=interactive_launch_request(request, selected, topology=topology),
+            stdin_fd=stdin_fd,
+            stdout_fd=stdout_fd,
+            stderr_fd=stderr_fd,
         )
     finally:
         loop.close()
+    if result_observer is not None:
+        result_observer(result)
     return interactive_response(
         result,
         dispatch_failed=loop.failed,

@@ -97,6 +97,28 @@ def test_install_builds_a_release_launchers_and_plugin_copies(home: Path) -> Non
     assert not list(lay.releases.glob(".stage-*"))
 
 
+def test_ssh_entry_launchers_restore_a_preexisting_user_ssh(home: Path) -> None:
+    assert install.LAUNCHERS["ssh"] == "bin/privilege-ssh"
+    assert install.LAUNCHERS["privilege-ssh-entry"] == "bin/privilege-ssh-entry"
+    lay = install.Layout(home)
+    lay.bin.mkdir(parents=True)
+    prior = b"#!/bin/sh\n# existing user SSH command\nexec /usr/bin/ssh \"$@\"\n"
+    (lay.bin / "ssh").write_bytes(prior)
+    (lay.bin / "ssh").chmod(0o700)
+
+    install.install("ssh-entry", home=home, out=Out())
+    release = lay.releases / "ssh-entry"
+    install.verify_release_hashes(release)
+    assert (release / "bin/privilege-ssh").is_file()
+    assert (release / "bin/privilege-ssh-entry").is_file()
+    assert "bin/privilege-ssh" in (lay.bin / "ssh").read_text()
+    assert "bin/privilege-ssh-entry" in (lay.bin / "privilege-ssh-entry").read_text()
+
+    assert install.uninstall(home=home, out=Out()) == []
+    assert (lay.bin / "ssh").read_bytes() == prior
+    assert (lay.bin / "ssh").stat().st_mode & 0o777 == 0o700
+
+
 def test_shared_auth_card_is_copied_to_each_release_and_installed_plugin(home: Path,
                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
     """A later shared-card install must not alter a release built before the card inventory."""

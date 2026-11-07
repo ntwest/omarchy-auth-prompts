@@ -55,6 +55,29 @@ def test_launch_leaves_root_fixed_environment_to_native_authority(
     assert all(b"attacker" not in entry for entry in launch.environment)
 
 
+def test_launch_can_force_pipes_for_a_transient_ssh_root_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A terminal-bearing SSH session must not merge the child's standard streams."""
+    enrollment = inbox_test_enrollment(tmp_path)
+    selected = enrollment.select_by_key_label(
+        requester="main", target="basement", seat="main", key_label="YubiKey 0406"
+    )
+
+    def isatty(_fd: int) -> bool:
+        return True
+
+    monkeypatch.setattr(os, "isatty", isatty)
+
+    launch = interactive_launch_request(
+        parse_request(("enter", "--seat", "main", "--key", "0406")),
+        selected,
+        topology=InteractiveTopology.PIPES,
+    )
+
+    assert launch.topology is InteractiveTopology.PIPES
+
+
 def test_enter_rejects_wrong_account_before_broker_io(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

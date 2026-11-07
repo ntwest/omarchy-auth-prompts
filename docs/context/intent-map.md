@@ -14,7 +14,7 @@ Normal SSH entry without manual route setup is next. The [roadmap](../../plans/R
 
 | Priority | Need | State |
 | --- | --- | --- |
-| 1 | Normal SSH followed by a root request approved at an enrolled seat. | Automatic entry is unbuilt. Explicit checked connection/open/run works. Define seat selection and scope lifetime before changing behavior. |
+| 1 | Normal SSH followed by a root request approved at an enrolled seat. | Automatic entry is unbuilt. Explicit checked connection/open/run works. The [draft ordinary-SSH design](../specs/2026-11-06-ordinary-ssh-root-approval-design.md) proposes per-request scopes while keeping the login shell ordinary; the behavior choice remains pending. |
 | 2 | Four-machine live acceptance. | Asus target, physical root approvals from Legion/Asus, key 0406, fresh Legion local password, and basement/Asus cached UI checks remain open. Twelve enrolled routes are not twelve verified routes. |
 | 3 | Clear failures and proven queue advancement. | Missing requester directory fixed on all four. Retain receipt IDs and distinguish pre-queue refusal, waiting, cancellation, expiry and unknown execution. Test two sequential approvals. |
 | 4 | Recovery and release acceptance. | Interactive descendants, replacement-process status, controller loss, concurrent lifecycle work, crash/reboot and integrated rollback remain incomplete. Freeze matching source/runtime manifests. |

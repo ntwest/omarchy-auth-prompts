@@ -331,10 +331,14 @@ def _installed_privilege_payload_paths(root: Path) -> set[str]:
     assert "bin/privilege-seat" in release_files
     assert "bin/privilege-test-remote" in release_files
     assert "bin/privilege-connection" in release_files
+    assert "bin/privilege-ssh" in release_files
+    assert "bin/privilege-ssh-entry" in release_files
     payload = {
         "bin/privilege-seat",
         "bin/privilege-test-remote",
         "bin/privilege-connection",
+        "bin/privilege-ssh",
+        "bin/privilege-ssh-entry",
     }
     pending = list((root / "lib").glob("privilege_*.py"))
     visited: set[Path] = set()
