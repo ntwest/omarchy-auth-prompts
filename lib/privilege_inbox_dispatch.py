@@ -7,7 +7,10 @@ from dataclasses import dataclass
 from secrets import token_bytes
 from typing import TYPE_CHECKING, Protocol, final
 
-from privilege_direct_queued_controller import DirectQueuedControllerEmptyQueue
+from privilege_direct_queued_controller import (
+    DirectQueuedControllerEmptyQueue,
+    DirectQueuedControllerUnknownOutcome,
+)
 from privilege_inbox_freshness_wire import (
     InboxApprovalEnvelope,
     InboxBinding,
@@ -22,6 +25,7 @@ from privilege_protocol_v2 import (
     decode_approval_record_v2,
 )
 from privilege_queued_requester_wire import QueuedCommandPhase
+from privilege_safe_diagnostic import QueuedDiagnostic
 from privilege_target_admission_probe import TargetAdmissionProbeRequest
 from privilege_target_client import TargetExchangeRefused
 from privilege_target_exchange import (
@@ -50,6 +54,7 @@ if TYPE_CHECKING:
     from privilege_direct_queued_controller import PreparedDirectQueuedCommand
     from privilege_inbox_wire import InboxRegistrationChallenge
     from privilege_queued_requester_wire import QueuedCommandReadiness
+    from privilege_safe_diagnostic import DiagnosticStage
     from privilege_seat_wire import (
         SeatFreshnessChallenge,
         SignedSeatBootProof,
@@ -64,6 +69,14 @@ class InboxApprovalDispatchError(ValueError):
 
 class InboxApprovalDispatchUnknownOutcome(InboxApprovalDispatchError):
     """The prepared command may still have a native outcome, so it must not replay."""
+
+    def __init__(
+        self, message: str, *, diagnostic: QueuedDiagnostic | None = None
+    ) -> None:
+        super().__init__(message)
+        self.diagnostic: QueuedDiagnostic = (
+            QueuedDiagnostic("notification") if diagnostic is None else diagnostic
+        )
 
 
 class PreparedInboxController(Protocol):
@@ -108,9 +121,26 @@ class InboxTargetExchange(Protocol):
         ...
 
 
-def _unknown(message: str) -> InboxApprovalDispatchUnknownOutcome:
+def _unknown(
+    message: str,
+    *,
+    stage: DiagnosticStage = "notification",
+    request_id: bytes | None = None,
+) -> InboxApprovalDispatchUnknownOutcome:
     return InboxApprovalDispatchUnknownOutcome(
-        f"inbox approval outcome is unknown; do not replay ({message})"
+        f"inbox approval outcome is unknown; do not replay ({message})",
+        diagnostic=QueuedDiagnostic(stage, request_id),
+    )
+
+
+def _with_request_id(
+    error: InboxApprovalDispatchUnknownOutcome, request_id: bytes
+) -> InboxApprovalDispatchUnknownOutcome:
+    if error.diagnostic.request_id is not None:
+        return error
+    return InboxApprovalDispatchUnknownOutcome(
+        str(error),
+        diagnostic=QueuedDiagnostic(error.diagnostic.stage, request_id),
     )
 
 
@@ -258,9 +288,12 @@ class InboxApprovalDispatchRunner:
                 self._target.cancel(prepared.request_id)
             except (OSError, TypeError, ValueError) as cancel_error:
                 raise _unknown(
-                    "notification endpoint and cancellation are unavailable"
+                    "notification endpoint and cancellation are unavailable",
+                    request_id=prepared.request_id,
                 ) from cancel_error
-            raise _unknown("notification endpoint could not open") from error
+            raise _unknown(
+                "notification endpoint could not open", request_id=prepared.request_id
+            ) from error
         notification = InboxNotificationClient(
             endpoint=endpoint,
             binding=envelope.binding,
@@ -281,7 +314,11 @@ class InboxApprovalDispatchRunner:
             or len(nonce) != 32
             or not any(nonce)
         ):
-            raise _unknown("inbox registration did not match prepared command")
+            raise _unknown(
+                "inbox registration did not match prepared command",
+                stage="prepare",
+                request_id=prepared.request_id,
+            )
         return InboxApprovalEnvelope(
             binding=InboxBinding(
                 route_id=registration.route_id,
@@ -303,39 +340,64 @@ class InboxApprovalDispatchRunner:
             return self._controller.prepare_next()
         except DirectQueuedControllerEmptyQueue:
             raise
+        except DirectQueuedControllerUnknownOutcome as error:
+            raise InboxApprovalDispatchUnknownOutcome(
+                "inbox preparation did not finish",
+                diagnostic=error.diagnostic,
+            ) from error
         except (OSError, TypeError, ValueError) as error:
-            raise _unknown("direct preparation failed") from error
+            raise _unknown("direct preparation failed", stage="prepare") from error
 
     def _wait_for_turn(self, prepared: PreparedDirectQueuedCommand) -> None:
         deadline = self._deadline_monotonic
         while True:
             now = self._clock()
             if now >= deadline:
-                raise _unknown("original owner did not confirm its authentication turn")
+                raise _unknown(
+                    "original owner did not confirm its authentication turn",
+                    stage="turn",
+                    request_id=prepared.request_id,
+                )
             try:
                 readiness = self._controller.readiness(prepared)
             except (OSError, TypeError, ValueError) as error:
-                raise _unknown("native turn readiness was unavailable") from error
+                raise _unknown(
+                    "native turn readiness was unavailable",
+                    stage="readiness",
+                    request_id=prepared.request_id,
+                ) from error
             if (
                 readiness.request_id != prepared.request_id
                 or readiness.route_id != prepared.route_id
                 or readiness.remaining_lifetime_ns <= 0
             ):
-                raise _unknown("native turn readiness changed the prepared command")
+                raise _unknown(
+                    "native turn readiness changed the prepared command",
+                    stage="readiness",
+                    request_id=prepared.request_id,
+                )
             deadline = min(
                 deadline, now + readiness.remaining_lifetime_ns / 1_000_000_000
             )
             if readiness.phase is QueuedCommandPhase.turn_confirmed:
                 return
             if readiness.phase is not QueuedCommandPhase.prepared:
-                raise _unknown("native turn readiness regressed before confirmation")
+                raise _unknown(
+                    "native turn readiness regressed before confirmation",
+                    stage="turn",
+                    request_id=prepared.request_id,
+                )
             wait_seconds = min(
                 0.025,
                 deadline - now,
                 readiness.remaining_lifetime_ns / 1_000_000_000,
             )
             if wait_seconds <= 0.0:
-                raise _unknown("native turn readiness expired")
+                raise _unknown(
+                    "native turn readiness expired",
+                    stage="turn",
+                    request_id=prepared.request_id,
+                )
             self._sleeper(wait_seconds)
 
 
@@ -385,9 +447,9 @@ class InboxApprovalDispatcher:
                     )
                     raise _unknown("seat cancelled the prepared command")
                 self._dispatch_target_request(frame, envelope.binding, prepared)
-        except InboxApprovalDispatchUnknownOutcome:
+        except InboxApprovalDispatchUnknownOutcome as error:
             self._cancel_after_failure(envelope.binding)
-            raise
+            raise _with_request_id(error, envelope.binding.request_id) from error
         except (
             InboxFreshnessProtocolError,
             InboxNotificationError,
@@ -395,7 +457,10 @@ class InboxApprovalDispatcher:
             ValueError,
         ) as error:
             self._cancel_after_failure(envelope.binding)
-            raise _unknown("inbox frame or target exchange was invalid") from error
+            raise _unknown(
+                "inbox frame or target exchange was invalid",
+                request_id=envelope.binding.request_id,
+            ) from error
 
     def _dispatch_target_request(
         self,

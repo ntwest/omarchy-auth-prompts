@@ -303,13 +303,15 @@ def test_runner_does_not_deposit_before_original_owner_confirms_turn() -> None:
             clock=lambda: next(ticks),
             sleeper=lambda _seconds: None,
         )
-        with pytest.raises(InboxApprovalDispatchUnknownOutcome):
+        with pytest.raises(InboxApprovalDispatchUnknownOutcome) as failure:
             runner.run_next(_registration())
         relay.settimeout(0.01)
         with pytest.raises(TimeoutError):
             relay.recv(65_536)
         assert controller.calls == 1
         assert not target.approvals
+        assert failure.value.diagnostic.stage == "turn"
+        assert failure.value.diagnostic.request_id == REQUEST_ID
     finally:
         frontend.close()
         relay.close()
@@ -380,10 +382,53 @@ def test_notification_open_failure_cancels_the_prepared_request(
         target=target,
         deadline_monotonic=time.monotonic() + 1,
     )
-    with pytest.raises(InboxApprovalDispatchUnknownOutcome, match="notification"):
+    with pytest.raises(
+        InboxApprovalDispatchUnknownOutcome, match="notification"
+    ) as failure:
         runner.run_next(_registration())
     assert target.cancellations == 1
     assert not target.approvals
+    assert failure.value.diagnostic.stage == "notification"
+    assert failure.value.diagnostic.request_id == REQUEST_ID
+
+
+def test_runner_keeps_the_prepared_id_when_readiness_reply_is_lost() -> None:
+    """A lost readiness reply must not hide the already verified request correlation."""
+    from privilege_inbox_dispatch import (
+        InboxApprovalDispatchRunner,
+        InboxApprovalDispatchUnknownOutcome,
+    )
+
+    @dataclass(slots=True)
+    class LostReadinessController:
+        prepared: PreparedDirectQueuedCommand
+
+        def prepare_next(self) -> PreparedDirectQueuedCommand:
+            return self.prepared
+
+        def readiness(
+            self, prepared: PreparedDirectQueuedCommand
+        ) -> QueuedCommandReadiness:
+            assert prepared == self.prepared
+            raise OSError("transport reply lost")
+
+    challenge = _challenge()
+
+    def unreachable_endpoint() -> socket.socket:
+        raise AssertionError("no endpoint")
+
+    runner = InboxApprovalDispatchRunner(
+        endpoint_factory=unreachable_endpoint,
+        controller=LostReadinessController(_prepared(challenge)),
+        target=_Target(challenge),
+        deadline_monotonic=time.monotonic() + 1,
+    )
+
+    with pytest.raises(InboxApprovalDispatchUnknownOutcome) as failure:
+        runner.run_next(_registration())
+
+    assert failure.value.diagnostic.stage == "readiness"
+    assert failure.value.diagnostic.request_id == REQUEST_ID
 
 
 def test_runner_builds_pifm_from_prepared_signed_target_tuple() -> None:

@@ -15,7 +15,10 @@ from privilege_direct_queued_controller import (
     DirectQueuedControllerEmptyQueue,
     DirectQueuedControllerRoute,
 )
-from privilege_inbox_dispatch import InboxApprovalDispatchFactory
+from privilege_inbox_dispatch import (
+    InboxApprovalDispatchFactory,
+    InboxApprovalDispatchUnknownOutcome,
+)
 from privilege_inbox_frontend import (
     InboxInteractiveTerminalProxy,
     InteractivePrivilegeEntry,
@@ -26,6 +29,7 @@ from privilege_local_channel import (
     open_verified_broker_socket,
 )
 from privilege_route_client import RouteClient
+from privilege_safe_diagnostic import QueuedDiagnostic
 from privilege_scope_client import InteractiveScopeClient
 from privilege_scope_launch import (
     InteractiveExitKind,
@@ -91,7 +95,7 @@ class InteractiveInboxDispatchLoop:
         self._stop = Event()
         self._thread: Thread | None = None
         self._notification: socket.socket | None = None
-        self._error: Exception | None = None
+        self._diagnostic: QueuedDiagnostic | None = None
 
     def start(self, session: InteractiveScopeSession) -> None:
         """Start only after PILR and PICV have established the native registration."""
@@ -108,6 +112,7 @@ class InteractiveInboxDispatchLoop:
             self._deadline,
             time.monotonic() + session.prepared.remaining_lifetime_ns / 1_000_000_000,
         )
+
         def dispatch() -> None:
             try:
                 while not self._stop.is_set() and time.monotonic() < self._deadline:
@@ -142,9 +147,12 @@ class InteractiveInboxDispatchLoop:
                         ).run_next(registration)
                     except DirectQueuedControllerEmptyQueue:
                         self._stop.wait(0.025)
-            except Exception as error:
+            except InboxApprovalDispatchUnknownOutcome as error:
                 if not self._stop.is_set():
-                    self._error = error
+                    self._diagnostic = error.diagnostic
+            except Exception:
+                if not self._stop.is_set():
+                    self._diagnostic = QueuedDiagnostic("notification")
 
         self._thread = Thread(target=dispatch, name="privilege-inbox-dispatch")
         self._thread.start()
@@ -182,7 +190,12 @@ class InteractiveInboxDispatchLoop:
     @property
     def failed(self) -> bool:
         """Report a non-retriable dispatch failure after the thread has joined."""
-        return self._error is not None
+        return self._diagnostic is not None
+
+    @property
+    def diagnostic(self) -> QueuedDiagnostic | None:
+        """Return only bounded dispatch context, never the caught exception."""
+        return self._diagnostic
 
 
 def interactive_launch_request(
@@ -259,11 +272,18 @@ def enter(
         )
     finally:
         loop.close()
-    return interactive_response(result, dispatch_failed=loop.failed)
+    return interactive_response(
+        result,
+        dispatch_failed=loop.failed,
+        dispatch_diagnostic=loop.diagnostic,
+    )
 
 
 def interactive_response(
-    result: InteractiveProxyResult, *, dispatch_failed: bool
+    result: InteractiveProxyResult,
+    *,
+    dispatch_failed: bool,
+    dispatch_diagnostic: QueuedDiagnostic | None = None,
 ) -> PrivilegeCLIResponse:
     """Preserve the native terminal status when inbox approval becomes uncertain."""
     if not dispatch_failed:
@@ -274,7 +294,13 @@ def interactive_response(
         InteractiveExitKind.EXITED,
         InteractiveExitKind.SIGNALED,
     )
+    diagnostic = (
+        QueuedDiagnostic("notification")
+        if dispatch_diagnostic is None
+        else dispatch_diagnostic
+    ).describe()
+    if result.diagnostic is not None:
+        diagnostic = f"{result.diagnostic}; {diagnostic}"
     return PrivilegeCLIResponse(
-        result.client_exit_status if known_terminal else 74,
-        diagnostic="interactive inbox approval outcome is unknown; do not replay",
+        result.client_exit_status if known_terminal else 74, diagnostic=diagnostic
     )

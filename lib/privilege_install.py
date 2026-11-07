@@ -228,6 +228,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_queued_entry": "user/lib/privilege_queued_entry.py",
     "privilege_queued_runtime": "user/lib/privilege_queued_runtime.py",
     "privilege_interactive_runtime": "user/lib/privilege_interactive_runtime.py",
+    "privilege_safe_diagnostic": "user/lib/privilege_safe_diagnostic.py",
     "privilege_status_runtime": "user/lib/privilege_status_runtime.py",
     "privilege_cli_runtime": "user/lib/privilege_cli_runtime.py",
     "privilege_target_exchange": "user/lib/privilege_target_exchange.py",

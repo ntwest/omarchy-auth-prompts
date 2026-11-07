@@ -878,6 +878,21 @@ def test_prepare_next_is_single_use_after_an_unknown_outcome() -> None:
     _assert_exchange_prefix(channel, 1)
 
 
+def test_prepare_failure_after_a_valid_dispatch_carries_its_request_diagnostic() -> (
+    None
+):
+    """A lost post-dispatch reply must retain only the verified request correlation."""
+    fixture = _fixture()
+    responses = _successful_responses(fixture)
+    responses[1] = b"malformed"
+
+    with pytest.raises(DirectQueuedControllerUnknownOutcome) as failure:
+        _controller(fixture, _Channel(responses)).prepare_next()
+
+    assert failure.value.diagnostic.stage == "prepare"
+    assert failure.value.diagnostic.request_id == fixture.dispatch.request_id
+
+
 def test_prepare_next_does_not_retry_after_keyboard_interrupt() -> None:
     fixture = _fixture()
     channel = _Channel([], interruption=KeyboardInterrupt())

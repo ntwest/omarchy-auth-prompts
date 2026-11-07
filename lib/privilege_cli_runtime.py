@@ -36,6 +36,19 @@ class _StatusRuntime(Protocol):
     def request(self, request: ParsedRequest) -> PrivilegeCLIResponse: ...
 
 
+def _validated_request_id(value: object) -> bytes | None:
+    if isinstance(value, bytes) and len(value) == 16 and any(value):
+        return value
+    return None
+
+
+def _interrupted_local_run_response(request_id: bytes | None) -> PrivilegeCLIResponse:
+    diagnostic = "command interrupted; outcome is unknown; do not resubmit"
+    if request_id is not None:
+        diagnostic = f"{diagnostic} (request ID {request_id.hex()})"
+    return PrivilegeCLIResponse(130, diagnostic=diagnostic)
+
+
 def _provider(selected: SelectedRoute) -> ManagedMasterProvider:
     askpass = settings.tool("seat-askpass")
     if askpass is None:
@@ -85,20 +98,32 @@ class ProductionPrivilegeRuntime:
                     raise TransportUnavailable(
                         "onward command requests are unavailable"
                     )
-                result = QueuedRequesterRuntime(
-                    inspector=InstalledLocalInvocationInspector(
-                        output_machine=enrollment.local_machine
-                    ),
-                    maximum_wait_seconds=float(request.approval_ttl_seconds or 120),
-                ).run(
-                    tuple(argument.encode("utf-8") for argument in request.argv),
-                    stdout_fd=1,
-                    stderr_fd=2,
-                    report_request_id=lambda _request_id: None,
-                )
+                receipt_id: bytes | None = None
+
+                def remember_receipt_id(value: bytes) -> None:
+                    nonlocal receipt_id
+                    validated = _validated_request_id(value)
+                    if validated is not None:
+                        receipt_id = validated
+
+                try:
+                    result = QueuedRequesterRuntime(
+                        inspector=InstalledLocalInvocationInspector(
+                            output_machine=enrollment.local_machine
+                        ),
+                        maximum_wait_seconds=float(request.approval_ttl_seconds or 120),
+                    ).run(
+                        tuple(argument.encode("utf-8") for argument in request.argv),
+                        stdout_fd=1,
+                        stderr_fd=2,
+                        report_request_id=remember_receipt_id,
+                    )
+                except KeyboardInterrupt:
+                    return _interrupted_local_run_response(receipt_id)
                 diagnostic = result.diagnostic
-                if diagnostic is not None and result.request_id is not None:
-                    diagnostic = f"request {result.request_id.hex()}: {diagnostic}"
+                request_id = _validated_request_id(result.request_id) or receipt_id
+                if diagnostic is not None and request_id is not None:
+                    diagnostic = f"request {request_id.hex()}: {diagnostic}"
                 return PrivilegeCLIResponse(
                     result.client_exit_status, diagnostic=diagnostic
                 )

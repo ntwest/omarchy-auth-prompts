@@ -10,10 +10,99 @@ import pytest
 from privilege_cli import PrivilegeCLIResponse, TransportUnavailable, parse_request
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from privilege_cli import ParsedRequest
     from privilege_enrollment import PrivilegeEnrollment
+
+
+def _local_enrollment(tmp_path: Path) -> PrivilegeEnrollment:
+    from privilege_enrollment import load_root_owned
+    from privilege_enrollment_builder import render_enrollment
+    from test_privilege_enrollment_builder import enrollment_request
+
+    path = tmp_path / "public.json"
+    path.write_bytes(
+        render_enrollment(
+            replace(enrollment_request(), local_machine="main")
+        ).public_enrollment.contents
+    )
+    return load_root_owned(path, owner_uid=os.getuid())
+
+
+@pytest.mark.parametrize("after_receipt", [False, True])
+def test_local_run_interrupt_reports_only_a_captured_receipt_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_receipt: bool
+) -> None:
+    import privilege_cli_runtime as runtime_module
+
+    request_id = b"q" * 16
+
+    class InterruptedRuntime:
+        def __init__(self, **kwargs: object) -> None:
+            del kwargs
+
+        def run(
+            self,
+            argv: tuple[bytes, ...],
+            *,
+            stdout_fd: int,
+            stderr_fd: int,
+            report_request_id: Callable[[bytes], None],
+        ) -> Never:
+            del argv, stdout_fd, stderr_fd
+            if after_receipt:
+                report_request_id(request_id)
+                report_request_id(b"")
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(runtime_module, "QueuedRequesterRuntime", InterruptedRuntime)
+    response = runtime_module.ProductionPrivilegeRuntime(
+        enrollment_loader=lambda: _local_enrollment(tmp_path)
+    ).request(parse_request(("run", "--on", "main", "--", "/usr/bin/true")))
+
+    assert response.exit_status == 130
+    assert response.diagnostic is not None
+    assert "outcome is unknown" in response.diagnostic
+    assert "do not resubmit" in response.diagnostic
+    if after_receipt:
+        assert request_id.hex() in response.diagnostic
+    else:
+        assert "request ID" not in response.diagnostic
+
+
+def test_local_run_keeps_success_silent_and_preserves_nonzero_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import privilege_cli_runtime as runtime_module
+    from privilege_queued_runtime import QueuedExecutionResult
+
+    class SuccessfulRuntime:
+        def __init__(self, **kwargs: object) -> None:
+            del kwargs
+
+        def run(
+            self,
+            argv: tuple[bytes, ...],
+            *,
+            stdout_fd: int,
+            stderr_fd: int,
+            report_request_id: Callable[[bytes], None],
+        ) -> QueuedExecutionResult:
+            del argv, stdout_fd, stderr_fd
+            report_request_id(b"q" * 16)
+            return QueuedExecutionResult(None, None, 9, 9, True, None)
+
+    monkeypatch.setattr(runtime_module, "QueuedRequesterRuntime", SuccessfulRuntime)
+    response = runtime_module.ProductionPrivilegeRuntime(
+        enrollment_loader=lambda: _local_enrollment(tmp_path)
+    ).request(parse_request(("run", "--on", "main", "--", "/usr/bin/false")))
+
+    assert response.exit_status == 9
+    assert response.diagnostic is None
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
 
 
 def test_status_uses_detached_recovery_without_loading_or_opening_routes() -> None:

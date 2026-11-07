@@ -35,6 +35,7 @@ from privilege_origin_wire import (
 from privilege_protocol_v2 import approval_record_v2_for_challenge
 from privilege_queued_requester_wire import QueryQueuedCommandRequest
 from privilege_route_client import BrokerErrorCode
+from privilege_safe_diagnostic import QueuedDiagnostic
 from privilege_target_client import (
     TargetExchangeClientError,
     TargetExchangeRefused,
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     )
     from privilege_protocol import PublicKey
     from privilege_queued_requester_wire import QueuedCommandReadiness
+    from privilege_safe_diagnostic import DiagnosticStage
     from privilege_target_client import TargetExchangeClient
     from privilege_target_exchange import SignedTargetChallenge
 
@@ -63,6 +65,14 @@ class DirectQueuedControllerEmptyQueue(DirectQueuedControllerError):
 
 class DirectQueuedControllerUnknownOutcome(DirectQueuedControllerError):
     """One command may remain queued or prepared, so this client must not retry it."""
+
+    def __init__(
+        self, message: str, *, diagnostic: QueuedDiagnostic | None = None
+    ) -> None:
+        super().__init__(message)
+        self.diagnostic: QueuedDiagnostic = (
+            QueuedDiagnostic("prepare") if diagnostic is None else diagnostic
+        )
 
 
 class PacketExchange(Protocol):
@@ -104,12 +114,6 @@ class PreparedDirectQueuedCommand:
     challenge: SignedTargetChallenge
 
 
-def _unknown(label: str) -> DirectQueuedControllerUnknownOutcome:
-    return DirectQueuedControllerUnknownOutcome(
-        f"direct queued {label} ended without a bound preparation result"
-    )
-
-
 @final
 class DirectQueuedControllerClient:
     """Perform one exact PIRN/PRAQ/PIRO/PTXQ/PIPB preparation sequence."""
@@ -131,6 +135,15 @@ class DirectQueuedControllerClient:
         self._consumed = False
         self._prepared: PreparedDirectQueuedCommand | None = None
         self._readiness_request: QueryQueuedCommandRequest | None = None
+        self._request_id: bytes | None = None
+
+    def _unknown(
+        self, label: str, *, stage: DiagnosticStage = "prepare"
+    ) -> DirectQueuedControllerUnknownOutcome:
+        return DirectQueuedControllerUnknownOutcome(
+            f"direct queued {label} ended without a bound preparation result",
+            diagnostic=QueuedDiagnostic(stage, self._request_id),
+        )
 
     @classmethod
     def for_test(
@@ -144,12 +157,11 @@ class DirectQueuedControllerClient:
     def prepare_next(self) -> PreparedDirectQueuedCommand:
         """Prepare and bind one delivered direct command without approving or retrying it."""
         if self._consumed:
-            raise DirectQueuedControllerUnknownOutcome(
-                "direct queued preparation was already consumed"
-            )
+            raise self._unknown("preparation was already consumed")
         self._consumed = True
         dispatch = self._read_dispatch()
         self._validate_dispatch(dispatch)
+        self._request_id = dispatch.request_id
         notice = self._preflight(dispatch)
         origin = self._claim_origin(dispatch, notice)
         self._validate_origin(dispatch, notice, origin)
@@ -189,8 +201,8 @@ class DirectQueuedControllerClient:
             or prepared.request_id != request.request_id
             or prepared.route_id != request.route_id
         ):
-            raise DirectQueuedControllerUnknownOutcome(
-                "direct queued readiness has no matching prepared command"
+            raise self._unknown(
+                "readiness has no matching prepared command", stage="readiness"
             )
         try:
             readiness = decode_queued_readiness_reply(
@@ -201,13 +213,13 @@ class DirectQueuedControllerClient:
         except DirectQueuedRefusal:
             raise
         except DirectQueuedProtocolError as error:
-            raise _unknown("turn readiness") from error
+            raise self._unknown("turn readiness", stage="readiness") from error
         if (
             readiness.request_id != prepared.request_id
             or readiness.route_id != prepared.route_id
         ):
-            raise DirectQueuedControllerUnknownOutcome(
-                "direct queued readiness changed prepared bindings"
+            raise self._unknown(
+                "readiness changed prepared bindings", stage="readiness"
             )
         return readiness
 
@@ -215,7 +227,7 @@ class DirectQueuedControllerClient:
         try:
             return self._channel.exchange(request)
         except (LocalBrokerChannelError, OSError, TypeError, ValueError) as error:
-            raise _unknown(label) from error
+            raise self._unknown(label) from error
 
     def _read_dispatch(self) -> QueuedCommandDispatch:
         request = encode_read_queued_dispatch_request(
@@ -230,7 +242,7 @@ class DirectQueuedControllerClient:
                 raise DirectQueuedControllerEmptyQueue("no queued command") from error
             raise
         except DirectQueuedProtocolError as error:
-            raise _unknown("dispatch") from error
+            raise self._unknown("dispatch") from error
 
     def _validate_dispatch(self, dispatch: QueuedCommandDispatch) -> None:
         if (
@@ -242,9 +254,7 @@ class DirectQueuedControllerClient:
             or hashlib.sha256(dispatch.canonical_invocation).digest()
             != dispatch.invocation_digest
         ):
-            raise DirectQueuedControllerUnknownOutcome(
-                "direct queued dispatch does not match its enrolled bindings"
-            )
+            raise self._unknown("dispatch does not match its enrolled bindings")
 
     def _preflight(
         self, dispatch: QueuedCommandDispatch
@@ -261,22 +271,18 @@ class DirectQueuedControllerClient:
             )
         except OriginRelayRefusal as error:
             if error.operation is not OriginRelayOperation.preflight:
-                raise _unknown("preflight") from error
+                raise self._unknown("preflight") from error
             raise OriginRelayRefused(error.code) from error
         except OriginRelayProtocolError as error:
-            raise _unknown("preflight") from error
+            raise self._unknown("preflight") from error
         if not isinstance(reply, OriginRelayPreflightSuccess):
-            raise DirectQueuedControllerUnknownOutcome(
-                "direct queued preflight returned the wrong operation"
-            )
+            raise self._unknown("preflight returned the wrong operation")
         if (
             reply.route_id != dispatch.route_id
             or reply.request_id != dispatch.request_id
             or reply.invocation_digest != dispatch.invocation_digest
         ):
-            raise DirectQueuedControllerUnknownOutcome(
-                "direct queued preflight changed its dispatch bindings"
-            )
+            raise self._unknown("preflight changed its dispatch bindings")
         return reply
 
     def _claim_origin(
@@ -299,7 +305,7 @@ class DirectQueuedControllerClient:
         except DirectQueuedRefusal:
             raise
         except DirectQueuedProtocolError as error:
-            raise _unknown("origin proof") from error
+            raise self._unknown("origin proof") from error
 
     def _validate_origin(
         self,
@@ -316,9 +322,7 @@ class DirectQueuedControllerClient:
             or origin.requester_broker != self._route.requester_broker_pin
             or proof.requester_broker != self._route.requester_broker_pin
         ):
-            raise DirectQueuedControllerUnknownOutcome(
-                "direct queued origin proof changed its bound request"
-            )
+            raise self._unknown("origin proof changed its bound request")
 
     def _prepare_target(
         self,
@@ -337,7 +341,7 @@ class DirectQueuedControllerClient:
         except TargetExchangeRefused:
             raise
         except TargetExchangeClientError as error:
-            raise _unknown("target prepare") from error
+            raise self._unknown("target prepare") from error
 
     def _validate_challenge(
         self,
@@ -353,9 +357,7 @@ class DirectQueuedControllerClient:
             or challenge.challenge.broker_boot_identity != notice.target_boot_identity
             or challenge.challenge.policy_generation != notice.policy_generation
         ):
-            raise DirectQueuedControllerUnknownOutcome(
-                "direct queued target challenge changed its prepared bindings"
-            )
+            raise self._unknown("target challenge changed its prepared bindings")
 
     def _bind_output(
         self,
@@ -375,7 +377,7 @@ class DirectQueuedControllerClient:
         except DirectQueuedRefusal:
             raise
         except DirectQueuedProtocolError as error:
-            raise _unknown("prepared output binding") from error
+            raise self._unknown("prepared output binding") from error
 
     def _validate_binding(
         self,
@@ -393,9 +395,7 @@ class DirectQueuedControllerClient:
             != challenge.challenge.target_preflight_nonce
             or binding.challenge_digest != expected_digest
         ):
-            raise DirectQueuedControllerUnknownOutcome(
-                "direct queued output binding changed its prepared challenge"
-            )
+            raise self._unknown("output binding changed its prepared challenge")
 
 
 @dataclass(frozen=True, slots=True)
