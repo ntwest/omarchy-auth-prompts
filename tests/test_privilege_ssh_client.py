@@ -7,6 +7,7 @@ import subprocess
 import threading
 from dataclasses import dataclass, replace
 from fcntl import LOCK_UN, flock
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,7 @@ import privilege_ssh_client as module
 from privilege_ssh_client import (
     ParsedSSHCommand,
     PrivateControlListener,
+    ResolvedSession,
     SourceRouteCoordinator,
     acquire_route_lock,
     carrier_argv,
@@ -80,11 +82,12 @@ def test_carrier_uses_its_own_master_and_only_its_private_reverse_forward() -> N
     argv = carrier_argv(
         parsed,
         hint=_hint(),
+        identity_file=Path("/home/ntw/.ssh/id_ed25519_sk_basement"),
         source_socket=Path("/run/user/1000/private/control.sock"),
         stdin_isatty=True,
     )
 
-    assert argv[:23] == (
+    assert argv[:27] == (
         "/usr/bin/ssh",
         "-o",
         "ControlMaster=no",
@@ -98,6 +101,10 @@ def test_carrier_uses_its_own_master_and_only_its_private_reverse_forward() -> N
         "ClearAllForwardings=no",
         "-o",
         "ExitOnForwardFailure=yes",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-i",
+        "/home/ntw/.ssh/id_ed25519_sk_basement",
         "-R",
         "/run/user/1000/omarchy-privilege-ssh-"
         + "02" * 32
@@ -111,7 +118,20 @@ def test_carrier_uses_its_own_master_and_only_its_private_reverse_forward() -> N
         "/home/ntw/.local/bin/privilege-ssh-entry",
         "login",
     )
-    assert argv[23:] == ("--session", encode_hint(_hint()))
+    assert argv[27:] == ("--session", encode_hint(_hint()))
+
+
+def test_carrier_pins_the_root_enrolled_identity_when_ssh_config_omits_it() -> None:
+    argv = carrier_argv(
+        ParsedSSHCommand("basement", None, (), "default"),
+        hint=_hint(),
+        identity_file=Path("/home/ntw/.ssh/id_ed25519_sk_basement"),
+        source_socket=Path("/run/user/1000/private/control.sock"),
+        stdin_isatty=False,
+    )
+
+    assert ("-o", "IdentitiesOnly=yes") in pairwise(argv)
+    assert ("-i", "/home/ntw/.ssh/id_ed25519_sk_basement") in pairwise(argv)
 
 
 def test_noninteractive_shell_does_not_gain_a_tty_from_the_fixed_helper() -> None:
@@ -125,6 +145,7 @@ def test_noninteractive_shell_does_not_gain_a_tty_from_the_fixed_helper() -> Non
     argv = carrier_argv(
         parsed,
         hint=_hint(),
+        identity_file=Path("/home/ntw/.ssh/id_ed25519_sk_basement"),
         source_socket=Path("/run/user/1000/private/control.sock"),
         stdin_isatty=True,
     )
@@ -238,16 +259,18 @@ def test_main_uses_the_enrolled_carrier_instead_of_the_raw_ssh_argv(
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 0)
 
-    def resolve(_parsed: ParsedSSHCommand) -> SessionHint:
-        return _hint()
+    def resolve(_parsed: ParsedSSHCommand) -> ResolvedSession:
+        return ResolvedSession(_hint(), Path("/home/ntw/.ssh/id_ed25519_sk_basement"))
 
-    monkeypatch.setattr(module, "_resolve_hint", resolve)
+    monkeypatch.setattr(module, "_resolve_session", resolve)
     monkeypatch.setattr(module.subprocess, "run", run)
 
     assert module.main(("basement",)) == 0
     assert len(calls) == 1
     assert calls[0][0] == "/usr/bin/ssh"
     assert "-R" in calls[0]
+    assert ("-o", "IdentitiesOnly=yes") in pairwise(calls[0])
+    assert ("-i", "/home/ntw/.ssh/id_ed25519_sk_basement") in pairwise(calls[0])
     assert "/home/ntw/.local/bin/privilege-ssh-entry" in calls[0]
 
 

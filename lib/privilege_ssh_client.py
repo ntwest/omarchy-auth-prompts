@@ -63,6 +63,14 @@ class ParsedSSHCommand:
     tty_mode: Literal["default", "force", "disable"]
 
 
+@dataclass(frozen=True, slots=True)
+class ResolvedSession:
+    """The advisory hint plus the root-enrolled key for this local carrier only."""
+
+    hint: SessionHint
+    identity_file: Path
+
+
 def parse_supported_ssh(argv: Sequence[str]) -> ParsedSSHCommand | None:
     """Parse only supported ordinary SSH forms; leave every other form untouched."""
     tokens = tuple(argv)
@@ -158,6 +166,7 @@ def carrier_argv(
     command: ParsedSSHCommand,
     *,
     hint: SessionHint,
+    identity_file: Path,
     source_socket: Path,
     stdin_isatty: bool,
 ) -> tuple[str, ...]:
@@ -165,6 +174,8 @@ def carrier_argv(
     if (
         not source_socket.is_absolute()
         or ".." in source_socket.parts
+        or not identity_file.is_absolute()
+        or ".." in identity_file.parts
         or hint.control_socket != target_control_socket(hint.session_nonce)
     ):
         raise SSHSessionError("ordinary SSH control endpoint is invalid")
@@ -186,6 +197,10 @@ def carrier_argv(
         "ClearAllForwardings=no",
         "-o",
         "ExitOnForwardFailure=yes",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-i",
+        str(identity_file),
         "-R",
         f"{hint.control_socket}:{source_socket}",
     ]
@@ -213,14 +228,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = tuple(sys.argv[1:] if argv is None else argv)
     parsed = parse_supported_ssh(arguments)
     if parsed is not None:
-        hint = _resolve_hint(parsed)
-        if hint is not None:
-            coordinator = SourceRouteCoordinator(hint)
-            with PrivateControlListener(hint, coordinator) as listener:
+        resolved = _resolve_session(parsed)
+        if resolved is not None:
+            coordinator = SourceRouteCoordinator(resolved.hint)
+            with PrivateControlListener(resolved.hint, coordinator) as listener:
                 completed = subprocess.run(
                     carrier_argv(
                         parsed,
-                        hint=hint,
+                        hint=resolved.hint,
+                        identity_file=resolved.identity_file,
                         source_socket=listener.path,
                         stdin_isatty=sys.stdin.isatty(),
                     ),
@@ -391,7 +407,7 @@ def _port(text: str) -> int | None:
     return value if 0 < value <= 65_535 else None
 
 
-def _resolve_hint(command: ParsedSSHCommand) -> SessionHint | None:
+def _resolve_session(command: ParsedSSHCommand) -> ResolvedSession | None:
     """Resolve only an enrolled alias through SSH config; never probe credentials."""
     from privilege_enrollment import EnrollmentError, load_production_enrollment
 
@@ -440,14 +456,17 @@ def _resolve_hint(command: ParsedSSHCommand) -> SessionHint | None:
             )
             if selected.host.address == hostname and selected.host.port == port:
                 session_nonce = os.urandom(32)
-                return SessionHint(
-                    seat=enrollment.local_machine,
-                    target=target,
-                    key_label=key_label,
-                    generation=enrollment.policy_generation,
-                    route_id=selected.route_id,
-                    session_nonce=session_nonce,
-                    control_socket=target_control_socket(session_nonce),
+                return ResolvedSession(
+                    hint=SessionHint(
+                        seat=enrollment.local_machine,
+                        target=target,
+                        key_label=key_label,
+                        generation=enrollment.policy_generation,
+                        route_id=selected.route_id,
+                        session_nonce=session_nonce,
+                        control_socket=target_control_socket(session_nonce),
+                    ),
+                    identity_file=selected.host.identity_file,
                 )
     except EnrollmentError, OSError, ValueError:
         return None
