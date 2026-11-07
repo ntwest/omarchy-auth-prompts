@@ -642,7 +642,7 @@ historical_release_transition_matches(const HistoricalRuntimeMaskTransition &ver
     struct stat metadata{};
     if (::fstat(file.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
         metadata.st_uid != 0U || metadata.st_nlink != 1U || (metadata.st_mode & 0777U) != 0600U ||
-        metadata.st_size != static_cast<off_t>(historical_release_bytes)) {
+        !std::cmp_equal(metadata.st_size, historical_release_bytes)) {
         return std::unexpected{Error::denied};
     }
     std::array<char, historical_release_bytes> contents{};
@@ -995,6 +995,31 @@ auto retire_idle_lifecycle_broker(const LifecycleSettlementStatus &status) -> Re
     return retire_pinned_modern_services(*services);
 }
 
+static auto emit_already_cold_runtime_diagnostics(const bool matching, const bool absent,
+                                                  const bool outcomes_are_terminal,
+                                                  const bool policy_digest_is_valid,
+                                                  const bool masks, const bool cgroups_empty)
+    -> void {
+    if (!matching) {
+        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=cold-fence\n");
+    }
+    if (!absent) {
+        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=cold-listener\n");
+    }
+    if (!outcomes_are_terminal) {
+        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=cold-outcomes\n");
+    }
+    if (!policy_digest_is_valid) {
+        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=cold-policy-digest\n");
+    }
+    if (policy_digest_is_valid && !masks) {
+        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=cold-masks\n");
+    }
+    if (!cgroups_empty) {
+        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=cold-cgroups\n");
+    }
+}
+
 auto prove_already_cold_modern_runtime() -> Result<void> {
     const auto policy = RootPolicy::load_root_owned(std::filesystem::path{policy_path});
     const auto epoch = current_profile_epoch();
@@ -1041,24 +1066,8 @@ auto prove_already_cold_modern_runtime() -> Result<void> {
                                                   policy->policy_generation(), *policy_sha256)
                            .has_value();
     const bool cgroups_empty = managed_cgroups_are_empty();
-    if (!matching) {
-        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=cold-fence\n");
-    }
-    if (!absent) {
-        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=cold-listener\n");
-    }
-    if (!outcomes_are_terminal) {
-        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=cold-outcomes\n");
-    }
-    if (!policy_digest_is_valid) {
-        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=cold-policy-digest\n");
-    }
-    if (policy_digest_is_valid && !masks) {
-        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=cold-masks\n");
-    }
-    if (!cgroups_empty) {
-        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=cold-cgroups\n");
-    }
+    emit_already_cold_runtime_diagnostics(matching, absent, outcomes_are_terminal,
+                                          policy_digest_is_valid, masks, cgroups_empty);
     return matching && absent && outcomes_are_terminal && masks && cgroups_empty
                ? Result<void>{}
                : Result<void>{std::unexpected{Error::denied}};
@@ -1235,9 +1244,13 @@ unlink_validated_runtime_masks(const int mask_directory, const int ownership_dir
     if (*action == HistoricalReleaseAction::complete) {
         return {};
     }
-    const auto record_digest = ownership_sha256(**ownership);
+    if (!ownership->has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const RuntimeMaskOwnership &owned{**ownership};
+    const auto record_digest = ownership_sha256(owned);
     if (!record_digest.has_value() || *record_digest != ownership_sha256_value ||
-        (*ownership)->unit != unit) {
+        owned.unit != unit) {
         return std::unexpected{Error::denied};
     }
     if (*action == HistoricalReleaseAction::remove_mask_then_record) {
@@ -1315,6 +1328,39 @@ auto verify_owned_runtime_masks(const BootIdentity &boot, const PolicyGeneration
     return {};
 }
 
+static auto write_historical_runtime_mask_transition(const int directory,
+                                                     const std::string_view contents)
+    -> Result<void> {
+    const int raw = ::openat(directory, historical_transition_name,
+                             O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600U);
+    if (raw < 0) {
+        if (errno != EEXIST) {
+            return std::unexpected{Error::unavailable};
+        }
+        const auto existing = read_historical_transition(directory);
+        return existing.has_value() && transition_contents(*existing) == contents
+                   ? Result<void>{}
+                   : Result<void>{
+                         std::unexpected{existing.has_value() ? Error::denied : existing.error()}};
+    }
+    const Descriptor file{raw};
+    std::size_t offset{};
+    while (offset < contents.size()) {
+        const ssize_t count =
+            ::write(file.get(), contents.data() + offset, contents.size() - offset);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+    return ::fsync(file.get()) == 0 && ::fsync(directory) == 0
+               ? Result<void>{}
+               : Result<void>{std::unexpected{Error::unavailable}};
+}
+
 auto publish_historical_runtime_mask_transition(
     const HistoricalRuntimeMaskTransitionBinding &binding,
     const HistoricalRuntimeMaskTransitionLock &lock) -> Result<void> {
@@ -1356,35 +1402,8 @@ auto publish_historical_runtime_mask_transition(
         .seat_mask_device = seat_mask->device,
         .seat_mask_inode = seat_mask->inode,
     };
-    const std::string contents = transition_contents(transition);
-    const int raw = ::openat(lock.descriptor_, historical_transition_name,
-                             O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600U);
-    if (raw < 0) {
-        if (errno != EEXIST) {
-            return std::unexpected{Error::unavailable};
-        }
-        const auto existing = read_historical_transition(lock.descriptor_);
-        return existing.has_value() && transition_contents(*existing) == contents
-                   ? Result<void>{}
-                   : Result<void>{
-                         std::unexpected{existing.has_value() ? Error::denied : existing.error()}};
-    }
-    const Descriptor file{raw};
-    std::size_t offset{};
-    while (offset < contents.size()) {
-        const ssize_t count =
-            ::write(file.get(), contents.data() + offset, contents.size() - offset);
-        if (count < 0 && errno == EINTR) {
-            continue;
-        }
-        if (count <= 0) {
-            return std::unexpected{Error::unavailable};
-        }
-        offset += static_cast<std::size_t>(count);
-    }
-    return ::fsync(file.get()) == 0 && ::fsync(lock.descriptor_) == 0
-               ? Result<void>{}
-               : Result<void>{std::unexpected{Error::unavailable}};
+    return write_historical_runtime_mask_transition(lock.descriptor_,
+                                                    transition_contents(transition));
 }
 
 auto publish_historical_runtime_mask_transition(
@@ -1394,31 +1413,86 @@ auto publish_historical_runtime_mask_transition(
                             : Result<void>{std::unexpected{lock.error()}};
 }
 
-auto prove_historical_runtime_mask_transition() -> Result<HistoricalRuntimeMaskTransition> {
-    const Descriptor directory{
-        ::open(runtime_mask_ownership_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
-    struct stat metadata{};
-    if (::geteuid() != 0U || directory.get() < 0 || ::fstat(directory.get(), &metadata) != 0 ||
-        !S_ISDIR(metadata.st_mode) || metadata.st_uid != 0U ||
-        (metadata.st_mode & 0777U) != 0700U) {
-        return std::unexpected{Error::denied};
-    }
-    const auto transition = read_historical_transition(directory.get());
-    const auto policy = RootPolicy::load_root_owned(std::filesystem::path{policy_path});
-    const auto epoch = current_profile_epoch();
-    const auto policy_sha256 = root_policy_sha256();
-    if (!transition.has_value()) {
+static auto historical_runtime_mask_records_match(const int directory,
+                                                  const HistoricalRuntimeMaskTransition &transition,
+                                                  const RootPolicy &policy,
+                                                  const PolicyGeneration epoch) -> bool {
+    const auto broker = read_runtime_mask_ownership(directory, "broker.ownership");
+    const auto seat = read_runtime_mask_ownership(directory, "seat.ownership");
+    const auto broker_mask = exact_runtime_mask(broker_unit);
+    const auto seat_mask = exact_runtime_mask(seat_unit);
+    const auto broker_record = broker.has_value() && broker->has_value()
+                                   ? ownership_sha256(**broker)
+                                   : Result<std::string>{std::unexpected{Error::denied}};
+    const auto seat_record = seat.has_value() && seat->has_value()
+                                 ? ownership_sha256(**seat)
+                                 : Result<std::string>{std::unexpected{Error::denied}};
+    const bool ownership_matches =
+        broker.has_value() && broker->has_value() && seat.has_value() && seat->has_value() &&
+        (*broker)->unit == broker_unit && (*seat)->unit == seat_unit &&
+        (*broker)->boot_sha256 == transition.binding.boot_sha256 &&
+        (*seat)->boot_sha256 == transition.binding.boot_sha256 &&
+        (*broker)->policy_sha256 == transition.binding.old_policy_sha256 &&
+        (*seat)->policy_sha256 == transition.binding.old_policy_sha256 &&
+        (*broker)->epoch <= epoch && (*seat)->epoch <= epoch &&
+        (*broker)->policy_generation <= policy.policy_generation() &&
+        (*seat)->policy_generation <= policy.policy_generation();
+    const bool records_match = broker_record.has_value() && seat_record.has_value() &&
+                               *broker_record == transition.broker_ownership_sha256 &&
+                               *seat_record == transition.seat_ownership_sha256;
+    const bool masks_match = broker_mask.has_value() && seat_mask.has_value() &&
+                             broker_mask->device == transition.broker_mask_device &&
+                             broker_mask->inode == transition.broker_mask_inode &&
+                             seat_mask->device == transition.seat_mask_device &&
+                             seat_mask->inode == transition.seat_mask_inode;
+    return ownership_matches && records_match && masks_match;
+}
+
+static auto make_lifecycle_settlement_fence(const RootPolicy &policy, const PolicyGeneration epoch)
+    -> LifecycleSettlementStatus {
+    LifecycleSettlementStatus fence{};
+    fence.boot = policy.boot_identity();
+    fence.profile_epoch = epoch;
+    fence.policy_generation = policy.policy_generation();
+    return fence;
+}
+
+static auto
+emit_historical_target_diagnostics(const bool transition_is_present, const bool policy_is_present,
+                                   const bool epoch_is_valid, const bool policy_sha256_is_present,
+                                   const bool target_boot_matches, const bool target_epoch_matches,
+                                   const bool target_generation_matches,
+                                   const bool target_policy_matches) -> void {
+    if (!transition_is_present) {
         emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=historical-transition\n");
     }
-    if (!policy.has_value()) {
+    if (!policy_is_present) {
         emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=historical-policy\n");
     }
-    if (!epoch.has_value() || (epoch.has_value() && *epoch == 0U)) {
+    if (!epoch_is_valid) {
         emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=historical-epoch\n");
     }
-    if (!policy_sha256.has_value()) {
+    if (!policy_sha256_is_present) {
         emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=historical-policy-digest\n");
     }
+    if (transition_is_present && !target_boot_matches) {
+        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=historical-target-boot\n");
+    }
+    if (transition_is_present && !target_epoch_matches) {
+        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=historical-target-epoch\n");
+    }
+    if (transition_is_present && !target_generation_matches) {
+        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=historical-target-generation\n");
+    }
+    if (transition_is_present && !target_policy_matches) {
+        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=historical-target-policy\n");
+    }
+}
+
+static auto historical_transition_matches_current_target(
+    const Result<HistoricalRuntimeMaskTransition> &transition, const Result<RootPolicy> &policy,
+    const Result<PolicyGeneration> &epoch, const Result<std::string> &policy_sha256) -> bool {
+    const bool epoch_is_valid = epoch.has_value() && *epoch != 0U;
     const bool target_boot_matches =
         transition.has_value() && policy.has_value() &&
         policy->boot_identity().value.size() == 32U &&
@@ -1430,21 +1504,29 @@ auto prove_historical_runtime_mask_transition() -> Result<HistoricalRuntimeMaskT
         policy->policy_generation() == transition->binding.target_policy_generation;
     const bool target_policy_matches = transition.has_value() && policy_sha256.has_value() &&
                                        *policy_sha256 == transition->binding.target_policy_sha256;
-    if (transition.has_value() && !target_boot_matches) {
-        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=historical-target-boot\n");
+    emit_historical_target_diagnostics(transition.has_value(), policy.has_value(), epoch_is_valid,
+                                       policy_sha256.has_value(), target_boot_matches,
+                                       target_epoch_matches, target_generation_matches,
+                                       target_policy_matches);
+    return transition.has_value() && policy.has_value() && epoch_is_valid &&
+           policy_sha256.has_value() && target_boot_matches && target_epoch_matches &&
+           target_generation_matches && target_policy_matches;
+}
+
+auto prove_historical_runtime_mask_transition() -> Result<HistoricalRuntimeMaskTransition> {
+    const Descriptor directory{
+        ::open(runtime_mask_ownership_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (::geteuid() != 0U || directory.get() < 0 || ::fstat(directory.get(), &metadata) != 0 ||
+        !S_ISDIR(metadata.st_mode) || metadata.st_uid != 0U ||
+        (metadata.st_mode & 0777U) != 0700U) {
+        return std::unexpected{Error::denied};
     }
-    if (transition.has_value() && !target_epoch_matches) {
-        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=historical-target-epoch\n");
-    }
-    if (transition.has_value() && !target_generation_matches) {
-        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=historical-target-generation\n");
-    }
-    if (transition.has_value() && !target_policy_matches) {
-        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=historical-target-policy\n");
-    }
-    if (!transition.has_value() || !policy.has_value() || !epoch.has_value() || *epoch == 0U ||
-        !policy_sha256.has_value() || !target_boot_matches || !target_epoch_matches ||
-        !target_generation_matches || !target_policy_matches) {
+    auto transition = read_historical_transition(directory.get());
+    const auto policy = RootPolicy::load_root_owned(std::filesystem::path{policy_path});
+    const auto epoch = current_profile_epoch();
+    const auto policy_sha256 = root_policy_sha256();
+    if (!historical_transition_matches_current_target(transition, policy, epoch, policy_sha256)) {
         return std::unexpected{Error::denied};
     }
     const auto prepared = load_prepared_instance();
@@ -1466,40 +1548,10 @@ auto prove_historical_runtime_mask_transition() -> Result<HistoricalRuntimeMaskT
     if (!authority_is_valid || !policy_generation_is_valid) {
         return std::unexpected{Error::denied};
     }
-    LifecycleSettlementStatus fence{
-        .boot = policy->boot_identity(),
-        .profile_epoch = *epoch,
-        .policy_generation = policy->policy_generation(),
-        .broker = {},
-    };
-    const auto broker = read_runtime_mask_ownership(directory.get(), "broker.ownership");
-    const auto seat = read_runtime_mask_ownership(directory.get(), "seat.ownership");
-    const auto broker_mask = exact_runtime_mask(broker_unit);
-    const auto seat_mask = exact_runtime_mask(seat_unit);
-    const auto broker_record = broker.has_value() && broker->has_value()
-                                   ? ownership_sha256(**broker)
-                                   : Result<std::string>{std::unexpected{Error::denied}};
-    const auto seat_record = seat.has_value() && seat->has_value()
-                                 ? ownership_sha256(**seat)
-                                 : Result<std::string>{std::unexpected{Error::denied}};
-    const auto outcomes = audited_terminal_outcomes();
+    const LifecycleSettlementStatus fence = make_lifecycle_settlement_fence(*policy, *epoch);
     const bool records_match =
-        broker.has_value() && broker->has_value() && seat.has_value() && seat->has_value() &&
-        broker_mask.has_value() && seat_mask.has_value() && broker_record.has_value() &&
-        seat_record.has_value() && (*broker)->unit == broker_unit && (*seat)->unit == seat_unit &&
-        (*broker)->boot_sha256 == transition->binding.boot_sha256 &&
-        (*seat)->boot_sha256 == transition->binding.boot_sha256 &&
-        (*broker)->policy_sha256 == transition->binding.old_policy_sha256 &&
-        (*seat)->policy_sha256 == transition->binding.old_policy_sha256 &&
-        (*broker)->epoch <= *epoch && (*seat)->epoch <= *epoch &&
-        (*broker)->policy_generation <= policy->policy_generation() &&
-        (*seat)->policy_generation <= policy->policy_generation() &&
-        *broker_record == transition->broker_ownership_sha256 &&
-        *seat_record == transition->seat_ownership_sha256 &&
-        broker_mask->device == transition->broker_mask_device &&
-        broker_mask->inode == transition->broker_mask_inode &&
-        seat_mask->device == transition->seat_mask_device &&
-        seat_mask->inode == transition->seat_mask_inode;
+        historical_runtime_mask_records_match(directory.get(), *transition, *policy, *epoch);
+    const auto outcomes = audited_terminal_outcomes();
     const bool matching = matching_modern_fence(fence).has_value();
     const bool listener_absent = listener_is_absent().has_value();
     const bool outcomes_are_terminal = outcomes.has_value();
@@ -1557,7 +1609,7 @@ auto prove_reactivation_cold_runtime() -> Result<std::optional<HistoricalRuntime
         return std::unexpected{transition_present.error()};
     }
     if (*transition_present) {
-        const auto transition = prove_historical_runtime_mask_transition();
+        auto transition = prove_historical_runtime_mask_transition();
         return transition.has_value()
                    ? Result<std::optional<HistoricalRuntimeMaskTransition>>{std::optional{
                          std::move(*transition)}}
@@ -1596,7 +1648,7 @@ auto prove_reactivation_release_runtime()
     if (!*transition_present) {
         return std::optional<HistoricalRuntimeMaskTransition>{};
     }
-    const auto transition = prove_historical_runtime_mask_transition_for_release();
+    auto transition = prove_historical_runtime_mask_transition_for_release();
     return transition.has_value()
                ? Result<std::optional<HistoricalRuntimeMaskTransition>>{std::optional{
                      std::move(*transition)}}
@@ -1614,7 +1666,7 @@ auto prove_historical_runtime_mask_transition_for_release()
         (metadata.st_mode & 0777U) != 0700U) {
         return std::unexpected{Error::denied};
     }
-    const auto transition = read_historical_transition(directory.get());
+    auto transition = read_historical_transition(directory.get());
     const auto fence = prepared_release_fence();
     if (!transition.has_value() || !fence.has_value() ||
         !transition_matches_current_target(*transition).has_value()) {
@@ -1635,6 +1687,74 @@ auto prove_historical_runtime_mask_transition_for_release()
                ? Result<HistoricalRuntimeMaskTransition>{std::move(*transition)}
                : Result<HistoricalRuntimeMaskTransition>{
                      std::unexpected{cold.has_value() ? Error::denied : cold.error()}};
+}
+
+static auto release_current_runtime_masks(const int mask_directory, const int ownership_directory,
+                                          const PreparedReleaseFence &fence) -> Result<void> {
+    const auto release = read_historical_release(ownership_directory);
+    if (!release.has_value()) {
+        return std::unexpected{release.error()};
+    }
+    if (release->has_value()) {
+        const auto orphaned = historical_release_is_orphaned(ownership_directory);
+        if (!orphaned.has_value()) {
+            return std::unexpected{orphaned.error()};
+        }
+        if (!*orphaned) {
+            return std::unexpected{Error::denied};
+        }
+        return ::unlinkat(ownership_directory, historical_release_name, 0) == 0 &&
+                       ::fsync(ownership_directory) == 0
+                   ? Result<void>{}
+                   : Result<void>{std::unexpected{Error::unavailable}};
+    }
+    const auto validated = validate_owned_runtime_masks(ownership_directory, fence);
+    const auto remained_absent = historical_transition_is_present(ownership_directory);
+    if (!validated.has_value() || !remained_absent.has_value() || *remained_absent) {
+        return std::unexpected{
+            !validated.has_value()
+                ? validated.error()
+                : (!remained_absent.has_value() ? remained_absent.error() : Error::denied)};
+    }
+    return unlink_validated_runtime_masks(mask_directory, ownership_directory, *validated);
+}
+
+static auto release_historical_runtime_masks_after_proof(
+    const int mask_directory, const int ownership_directory,
+    const HistoricalRuntimeMaskTransition &historical_transition) -> Result<void> {
+    const auto transition = prove_historical_runtime_mask_transition_for_release();
+    if (!transition.has_value()) {
+        return std::unexpected{transition.error()};
+    }
+    const auto verified = historical_release_transition_matches(historical_transition, *transition);
+    if (!verified.has_value()) {
+        return std::unexpected{verified.error()};
+    }
+    const auto current = read_historical_transition(ownership_directory);
+    if (!current.has_value()) {
+        return std::unexpected{current.error()};
+    }
+    const auto current_verified =
+        historical_release_transition_matches(historical_transition, *current);
+    if (!current_verified.has_value()) {
+        return std::unexpected{current_verified.error()};
+    }
+    const auto journal = record_historical_release(ownership_directory, *current);
+    if (!journal.has_value()) {
+        return std::unexpected{journal.error()};
+    }
+    const auto released =
+        release_historical_runtime_masks(mask_directory, ownership_directory, *current);
+    if (!released.has_value()) {
+        return std::unexpected{released.error()};
+    }
+    if (::unlinkat(ownership_directory, historical_transition_name, 0) != 0 ||
+        ::fsync(ownership_directory) != 0 ||
+        ::unlinkat(ownership_directory, historical_release_name, 0) != 0 ||
+        ::fsync(ownership_directory) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return {};
 }
 
 auto release_owned_runtime_masks(
@@ -1679,68 +1799,14 @@ auto release_owned_runtime_masks(
         return std::unexpected{Error::denied};
     }
     if (!*transition_present) {
-        const auto release = read_historical_release(ownership_directory.get());
-        if (!release.has_value()) {
-            return std::unexpected{release.error()};
-        }
-        if (release->has_value()) {
-            const auto orphaned = historical_release_is_orphaned(ownership_directory.get());
-            if (!orphaned.has_value()) {
-                return std::unexpected{orphaned.error()};
-            }
-            if (!*orphaned) {
-                return std::unexpected{Error::denied};
-            }
-            if (::unlinkat(ownership_directory.get(), historical_release_name, 0) != 0 ||
-                ::fsync(ownership_directory.get()) != 0) {
-                return std::unexpected{Error::unavailable};
-            }
-            return {};
-        }
-        const auto validated = validate_owned_runtime_masks(ownership_directory.get(), *fence);
-        const auto remained_absent = historical_transition_is_present(ownership_directory.get());
-        if (!validated.has_value() || !remained_absent.has_value() || *remained_absent) {
-            return std::unexpected{
-                !validated.has_value()
-                    ? validated.error()
-                    : (!remained_absent.has_value() ? remained_absent.error() : Error::denied)};
-        }
-        return unlink_validated_runtime_masks(mask_directory.get(), ownership_directory.get(),
-                                              *validated);
+        return release_current_runtime_masks(mask_directory.get(), ownership_directory.get(),
+                                             *fence);
     }
-    const auto transition = prove_historical_runtime_mask_transition_for_release();
-    if (!transition.has_value()) {
-        return std::unexpected{transition.error()};
+    if (!historical_transition.has_value()) {
+        return std::unexpected{Error::denied};
     }
-    const auto verified =
-        historical_release_transition_matches(*historical_transition, *transition);
-    if (!verified.has_value()) {
-        return std::unexpected{verified.error()};
-    }
-    const auto current = read_historical_transition(ownership_directory.get());
-    const auto current_verified =
-        current.has_value()
-            ? historical_release_transition_matches(*historical_transition, *current)
-            : Result<void>{std::unexpected{current.error()}};
-    if (!current_verified.has_value()) {
-        return std::unexpected{current_verified.error()};
-    }
-    const auto journal = record_historical_release(ownership_directory.get(), *current);
-    if (!journal.has_value()) {
-        return std::unexpected{journal.error()};
-    }
-    const auto released =
-        release_historical_runtime_masks(mask_directory.get(), ownership_directory.get(), *current);
-    if (!released.has_value()) {
-        return std::unexpected{released.error()};
-    }
-    if (::unlinkat(ownership_directory.get(), historical_transition_name, 0) != 0 ||
-        ::fsync(ownership_directory.get()) != 0 ||
-        ::unlinkat(ownership_directory.get(), historical_release_name, 0) != 0 ||
-        ::fsync(ownership_directory.get()) != 0) {
-        return std::unexpected{Error::unavailable};
-    }
-    return {};
+    return release_historical_runtime_masks_after_proof(
+        mask_directory.get(), ownership_directory.get(), *historical_transition);
 }
 
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_COLD_RUNTIME_TEST_HARNESS

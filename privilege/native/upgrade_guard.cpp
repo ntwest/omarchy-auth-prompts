@@ -1049,6 +1049,57 @@ struct TargetDocumentDigests final {
            policy_generation == close_policy_generation && old_documents;
 }
 
+auto emit_historical_mask_transition_binding_diagnostics(
+    const bool close_is_present, const bool chain_is_valid, const bool completed_is_present,
+    const bool evidence_is_present, const bool target_is_present, const bool encoded_is_present,
+    const bool completed_encoded_is_present, const bool close_proof_matches,
+    const bool completed_proof_matches, const bool receipt_selector_matches,
+    const bool evidence_digest_matches, const bool boot_matches, const bool epoch_matches,
+    const bool close_policy_generation_matches, const bool old_documents) -> void {
+    if (!close_is_present) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-close\n");
+    }
+    if (!chain_is_valid) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-chain\n");
+    }
+    if (!completed_is_present) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-completed\n");
+    }
+    if (!evidence_is_present) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-evidence\n");
+    }
+    if (!target_is_present) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-staged-target\n");
+    }
+    if (!encoded_is_present || !completed_encoded_is_present) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-receipt-encoding\n");
+    }
+    if (!close_proof_matches) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-close-proof\n");
+    }
+    if (!completed_proof_matches) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-completed-proof\n");
+    }
+    if (!receipt_selector_matches) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-receipt-selector\n");
+    }
+    if (!evidence_digest_matches) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-evidence-digest\n");
+    }
+    if (!boot_matches) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-boot\n");
+    }
+    if (!epoch_matches) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-epoch\n");
+    }
+    if (!close_policy_generation_matches) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-close-policy-generation\n");
+    }
+    if (!old_documents) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-old-documents\n");
+    }
+}
+
 [[nodiscard]] auto historical_mask_transition_binding(
     const UpgradeGuardRequest &request, const UpgradePlan &plan, const GuardContext &context,
     const HistoricalRuntimeMaskTransitionKind kind, const GuardReceipt &published)
@@ -1080,49 +1131,22 @@ struct TargetDocumentDigests final {
                              plan.old_public_sha256) &&
         immutable_image_matches("/var/lib/omarchy-privilege/policy/profile.squashfs",
                                 plan.old_profile_sha256);
-    if (!close.has_value()) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-close\n");
-    }
-    if (!chain.has_value()) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-chain\n");
-    }
-    if (!completed.has_value()) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-completed\n");
-    }
-    if (!evidence.has_value()) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-evidence\n");
-    }
-    if (!target.has_value()) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-staged-target\n");
-    }
-    if (!encoded.has_value() || !completed_encoded.has_value()) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-receipt-encoding\n");
-    }
-    if (close.has_value() && close->proof_kind != expected_close) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-close-proof\n");
-    }
-    if (completed.has_value() && completed->proof_kind != expected_completed) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-completed-proof\n");
-    }
-    if (completed_encoded.has_value() && encoded.has_value() && *completed_encoded != *encoded) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-receipt-selector\n");
-    }
-    if (completed.has_value() && evidence.has_value() &&
-        completed->evidence_sha256 != sha256_hex(*evidence)) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-evidence-digest\n");
-    }
-    if (context.boot_sha256 != plan.boot_sha256) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-boot\n");
-    }
-    if (context.epoch != plan.target_generation) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-epoch\n");
-    }
-    if (close.has_value() && context.policy.policy_generation() != close->policy_generation) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-close-policy-generation\n");
-    }
-    if (!old_documents) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=transition-old-documents\n");
-    }
+    const bool close_proof_matches = !close.has_value() || close->proof_kind == expected_close;
+    const bool completed_proof_matches =
+        !completed.has_value() || completed->proof_kind == expected_completed;
+    const bool receipt_selector_matches =
+        !completed_encoded.has_value() || !encoded.has_value() || *completed_encoded == *encoded;
+    const bool evidence_digest_matches = !completed.has_value() || !evidence.has_value() ||
+                                         completed->evidence_sha256 == sha256_hex(*evidence);
+    const bool boot_matches = context.boot_sha256 == plan.boot_sha256;
+    const bool epoch_matches = context.epoch == plan.target_generation;
+    const bool close_policy_generation_matches =
+        !close.has_value() || context.policy.policy_generation() == close->policy_generation;
+    emit_historical_mask_transition_binding_diagnostics(
+        close.has_value(), chain.has_value(), completed.has_value(), evidence.has_value(),
+        target.has_value(), encoded.has_value(), completed_encoded.has_value(), close_proof_matches,
+        completed_proof_matches, receipt_selector_matches, evidence_digest_matches, boot_matches,
+        epoch_matches, close_policy_generation_matches, old_documents);
     const bool phase_is_valid = historical_transition_producer_phase_matches(
         plan, context.boot_sha256, context.epoch, context.policy.policy_generation(),
         close.has_value() ? close->policy_generation : 0U, old_documents);
@@ -1311,7 +1335,7 @@ recover_historical_mask_transition(const UpgradeGuardRequest &request, const Upg
         context.boot_sha256 != plan.boot_sha256 || context.epoch != plan.target_generation) {
         return std::unexpected{Error::denied};
     }
-    const auto repaired = publisher(HistoricalRuntimeMaskTransitionBinding{
+    const auto repaired = std::forward<Publisher>(publisher)(HistoricalRuntimeMaskTransitionBinding{
         .kind = kind,
         .machine = std::string{machine_name(request.machine)},
         .candidate_sha256 = request.candidate_sha256,
@@ -1787,6 +1811,41 @@ verify_replacement_authority(const PolkitCgroupCapture &old_helpers,
                                : (current_masks_valid && current_cold_valid));
 }
 
+auto emit_retire_runtime_diagnostics(
+    const bool reconciliation_is_present, const bool reconciliation_is_old_closed,
+    const bool chain_is_valid, const bool transition_presence_is_valid,
+    const bool transition_is_present, const bool cold_transition_is_present,
+    const bool cold_transition_is_cold, const bool historical_is_valid,
+    const bool current_masks_are_valid, const bool current_cold_is_valid) -> void {
+    if (!reconciliation_is_present) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-reconciliation\n");
+    }
+    if (reconciliation_is_present && !reconciliation_is_old_closed) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-reconciliation-state\n");
+    }
+    if (!chain_is_valid) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-chain\n");
+    }
+    if (!transition_presence_is_valid) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-transition-presence\n");
+    }
+    if (!cold_transition_is_present) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-cold-transition\n");
+    }
+    if (cold_transition_is_present && !cold_transition_is_cold) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-cold-kind\n");
+    }
+    if (cold_transition_is_cold && !historical_is_valid) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-cold-verify\n");
+    }
+    if (transition_presence_is_valid && !transition_is_present && !current_masks_are_valid) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-current-masks\n");
+    }
+    if (transition_presence_is_valid && !transition_is_present && !current_cold_is_valid) {
+        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-current-cold\n");
+    }
+}
+
 [[nodiscard]] auto retire_runtime(const UpgradeGuardRequest &request, const UpgradePlan &plan,
                                   const GuardContext &context) -> Result<GuardReceipt> {
     const auto transition_lock = acquire_historical_runtime_mask_transition_lock();
@@ -1819,44 +1878,23 @@ verify_replacement_authority(const PolkitCgroupCapture &old_helpers,
         verify_owned_runtime_masks(context.policy.boot_identity(), context.epoch,
                                    context.policy.policy_generation(), plan.old_policy_sha256);
     const auto current_cold = prove_already_cold_modern_runtime();
+    const bool reconciliation_is_present = reconciliation.has_value();
     const bool reconciliation_is_old_closed =
         reconciliation.has_value() && *reconciliation == GuardReconciliation::old_closed;
+    const bool transition_presence_is_valid = transition_present.has_value();
+    const bool transition_is_present = transition_presence_is_valid && *transition_present;
+    const bool cold_transition_is_present = cold_transition.has_value();
     const bool fence_is_valid =
-        transition_present.has_value() &&
+        transition_presence_is_valid &&
         modern_retire_fence_is_valid(reconciliation_is_old_closed, chain.has_value(),
-                                     *transition_present, cold_transition_is_valid,
+                                     transition_is_present, cold_transition_is_valid,
                                      historical.has_value(), current_masks.has_value(),
                                      current_cold.has_value());
-    if (!reconciliation.has_value()) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-reconciliation\n");
-    }
-    if (reconciliation.has_value() && *reconciliation != GuardReconciliation::old_closed) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-reconciliation-state\n");
-    }
-    if (!chain.has_value()) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-chain\n");
-    }
-    if (!transition_present.has_value()) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-transition-presence\n");
-    }
-    if (!cold_transition.has_value()) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-cold-transition\n");
-    }
-    if (cold_transition.has_value() &&
-        cold_transition->binding.kind != HistoricalRuntimeMaskTransitionKind::cold) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-cold-kind\n");
-    }
-    if (cold_transition.has_value() &&
-        cold_transition->binding.kind == HistoricalRuntimeMaskTransitionKind::cold &&
-        !historical.has_value()) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-cold-verify\n");
-    }
-    if (transition_present.has_value() && !*transition_present && !current_masks.has_value()) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-current-masks\n");
-    }
-    if (transition_present.has_value() && !*transition_present && !current_cold.has_value()) {
-        emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-current-cold\n");
-    }
+    emit_retire_runtime_diagnostics(reconciliation_is_present, reconciliation_is_old_closed,
+                                    chain.has_value(), transition_presence_is_valid,
+                                    transition_is_present, cold_transition_is_present,
+                                    cold_transition_is_valid, historical.has_value(),
+                                    current_masks.has_value(), current_cold.has_value());
     if (!fence_is_valid) {
         emit_close_diagnostic("OMARCHY_UPGRADE_GUARD stage=retire-fence\n");
         return std::unexpected{Error::denied};

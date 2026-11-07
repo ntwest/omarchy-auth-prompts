@@ -1,13 +1,18 @@
+#include <sys/wait.h>
+
 #include "broker_server.hpp"
 #include "lifecycle_cold_runtime.hpp"
+#include "types.hpp"
 
 #include <cstddef>
+#include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
-#include <sys/wait.h>
+#include <sys/stat.h>
+#include <system_error>
 #include <unistd.h>
 
 namespace privilege = omarchy::privilege;
@@ -146,12 +151,13 @@ namespace {
 }
 
 [[nodiscard]] auto historical_transition_presence_distinguishes_absent_from_malformed() -> bool {
-    std::string template_path{"/tmp/omarchy-privilege-transition-test.XXXXXX"};
-    char *const directory_path = ::mkdtemp(template_path.data());
-    if (directory_path == nullptr) {
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() /
+        ("omarchy-privilege-transition-test-" + std::to_string(::getpid()));
+    std::error_code creation_error;
+    if (!std::filesystem::create_directory(directory, creation_error)) {
         return false;
     }
-    const std::filesystem::path directory{directory_path};
     const int descriptor =
         ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (descriptor < 0) {
@@ -212,12 +218,13 @@ namespace {
 }
 
 [[nodiscard]] auto historical_transition_lock_serializes_publisher_and_release() -> bool {
-    std::string template_path{"/tmp/omarchy-privilege-transition-lock-test.XXXXXX"};
-    char *const directory_path = ::mkdtemp(template_path.data());
-    if (directory_path == nullptr) {
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() /
+        ("omarchy-privilege-transition-lock-test-" + std::to_string(::getpid()));
+    std::error_code creation_error;
+    if (!std::filesystem::create_directory(directory, creation_error)) {
         return false;
     }
-    const std::filesystem::path directory{directory_path};
     {
         std::ofstream marker{directory / ".nobackup"};
         marker << '\n';
