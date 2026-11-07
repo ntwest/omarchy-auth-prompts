@@ -30,8 +30,9 @@ struct SeatInboxChildFixture final {
     -> Result<std::unique_ptr<SeatInboxProcessSupervisor>>;
 } // namespace detail
 
-[[nodiscard]] auto create_root_owned_seat_inbox_supervisor(std::vector<RouteEnrollment> routes,
-                                                           SeatInboxConfiguration configuration)
+[[nodiscard]] auto
+create_root_owned_seat_inbox_supervisor(const std::vector<RouteEnrollment> &routes,
+                                        SeatInboxConfiguration configuration)
     -> Result<std::unique_ptr<SeatInboxSupervisor>>;
 [[nodiscard]] auto seat_inbox_child_readiness(const SeatInboxMasterLease &master) -> Result<Bytes>;
 

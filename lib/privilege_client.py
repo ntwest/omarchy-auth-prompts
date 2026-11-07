@@ -12,7 +12,7 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, final
 
-from privilege_cli import ParsedRequest, TransportUnavailable
+from privilege_cli import ParsedRequest, PreRouteOpenRefusal, TransportUnavailable
 from privilege_enrollment import (
     EnrollmentError,
     MachineEnrollment,
@@ -416,7 +416,7 @@ class ProductionPrivilegeClient:
                     minimum_lifetime_seconds=lifetime_seconds,
                 )
             except (OSError, ValueError) as error:
-                raise TransportUnavailable(
+                raise PreRouteOpenRefusal(
                     "the dedicated SSH master could not be established"
                 ) from error
             _require_bound_master(lease, plan)

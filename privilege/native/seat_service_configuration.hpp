@@ -93,6 +93,12 @@ load_root_owned_seat_service_expiry_configuration(const std::filesystem::path &p
 [[nodiscard]] auto load_root_owned_seat_inbox_configuration(const std::filesystem::path &path)
     -> Result<SeatInboxConfiguration>;
 
+// Inbox leases bind the target's root-rendered generation, independently of the seat's epoch.
+// This returns an inbox-only copy; it never changes the local authorization policy.
+[[nodiscard]] auto bind_seat_inbox_target_generations(const std::vector<RouteEnrollment> &routes,
+                                                      const SeatInboxConfiguration &configuration)
+    -> Result<std::vector<RouteEnrollment>>;
+
 // Reduces the global root policy to the routes owned by the already verified local seat. An
 // unknown or empty seat identity is refused so a service cannot start for another machine.
 [[nodiscard]] auto filter_routes_for_local_seat(const std::vector<RouteEnrollment> &routes,

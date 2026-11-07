@@ -289,10 +289,58 @@ short_read_and_post_read_mutation_are_refused() -> bool {
            check(!reordered.has_value(), "reordered mapping fields refuse");
 }
 
+[[nodiscard]] auto inbox_target_generation_does_not_replace_the_local_policy() -> bool {
+    auto enrolled = route("seat-key", 1000U);
+    enrolled.route.id.value[0] = std::byte{1};
+    enrolled.route.selected_key.value = bytes("key");
+    enrolled.route.policy_generation = 3U;
+    enrolled.requester_broker.pinned_key = bytes("requester");
+    enrolled.target_broker.pinned_key = bytes("target");
+    privilege::SeatInboxMappedRoute mapping;
+    mapping.route_id = enrolled.route.id;
+    mapping.selected_key = enrolled.route.selected_key;
+    mapping.generation = 2U;
+    mapping.requester_broker = enrolled.requester_broker;
+    mapping.target_broker = enrolled.target_broker;
+    mapping.seat_broker = enrolled.seat_broker;
+    const std::vector routes{enrolled};
+    const privilege::SeatInboxConfiguration configuration{.runtime_base = {}, .routes = {mapping}};
+    const auto bound = privilege::bind_seat_inbox_target_generations(routes, configuration);
+    return check(bound.has_value() && bound->size() == 1U &&
+                     bound->front().route.policy_generation == 2U &&
+                     routes.front().route.policy_generation == 3U &&
+                     bound->front().route.id.value == enrolled.route.id.value &&
+                     bound->front().caller_uids == enrolled.caller_uids,
+                 "inbox uses target generation two while seat policy remains three");
+}
+
+[[nodiscard]] auto inbox_target_generation_rejects_changed_identity() -> bool {
+    auto enrolled = route("seat-key", 1000U);
+    enrolled.route.id.value[0] = std::byte{1};
+    enrolled.route.selected_key.value = bytes("key");
+    enrolled.route.policy_generation = 3U;
+    enrolled.requester_broker.pinned_key = bytes("requester");
+    enrolled.target_broker.pinned_key = bytes("target");
+    privilege::SeatInboxMappedRoute mapping;
+    mapping.route_id = enrolled.route.id;
+    mapping.selected_key = enrolled.route.selected_key;
+    mapping.generation = 2U;
+    mapping.requester_broker = enrolled.requester_broker;
+    mapping.target_broker.pinned_key = bytes("other-target");
+    mapping.seat_broker = enrolled.seat_broker;
+    const privilege::SeatInboxConfiguration configuration{.runtime_base = {}, .routes = {mapping}};
+    return check(
+        !privilege::bind_seat_inbox_target_generations({enrolled}, configuration).has_value(),
+        "root mapping cannot replace the enrolled target broker");
+}
+
 } // namespace
 
 auto main() -> int {
-    return explicit_bounded_expiry_is_accepted() && missing_or_out_of_bound_expiry_is_refused() &&
+    return inbox_target_generation_does_not_replace_the_local_policy() &&
+                   inbox_target_generation_rejects_changed_identity() &&
+                   explicit_bounded_expiry_is_accepted() &&
+                   missing_or_out_of_bound_expiry_is_refused() &&
                    short_read_and_post_read_mutation_are_refused() &&
                    local_seat_routes_exclude_foreign_seats() &&
                    startup_configuration_is_built_from_enrolled_seat() &&

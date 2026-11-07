@@ -26,6 +26,7 @@ assert.equal(local.iconOnly, true)
 const longAction='Authentication is needed to run `/usr/bin/true\' as the super user'
 const shortLocal=polkit.presentation({context:{action:longAction},mode:'key',messages:[]})
 assert.equal(shortLocal.title,'Authorize')
+assert.equal(shortLocal.subtitle,longAction)
 assert.ok(shortLocal.details.some(x=>x.text.includes(longAction)))
 assert.equal(ssh.presentation({mode:'touch',verified:true,label:'ntw@Main'}).iconOnly,true)
 assert.equal(polkit.presentation({context:{action:'Install software'},mode:'password',messages:[]}).iconOnly,false)

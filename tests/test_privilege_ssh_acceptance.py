@@ -11,7 +11,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, override
 
 import pytest
-from privilege_cli import PrivilegeCLIResponse
+from privilege_cli import (
+    PreRouteOpenRefusal,
+    PrivilegeCLIResponse,
+    TransportError,
+    TransportUnavailable,
+)
 from privilege_ssh_client import PrivateControlListener, SourceRouteCoordinator
 from privilege_ssh_session import (
     CompletionObservation,
@@ -61,6 +66,7 @@ class _Runtime:
     """The source runtime boundary, with an optional event-controlled cold open."""
 
     block_open: bool = False
+    open_transport_failures: list[TransportError] = field(default_factory=list)
     calls: list[tuple[str, ...]] = field(default_factory=list)
     open_started: threading.Event = field(default_factory=threading.Event)
     allow_open: threading.Event = field(default_factory=threading.Event)
@@ -72,6 +78,8 @@ class _Runtime:
             self.open_started.set()
             if self.block_open:
                 assert self.allow_open.wait(timeout=2.0)
+            if self.open_transport_failures:
+                raise self.open_transport_failures.pop(0)
         elif arguments[0] == "close":
             self.close_started.set()
         return PrivilegeCLIResponse(0)
@@ -228,6 +236,59 @@ def test_known_nonexecution_releases_before_the_next_request(hint: SessionHint) 
         ("close", "--on", "basement"),
         ("open", "--on", "basement", "--key", "0407", "--ttl", "300s"),
         ("close", "--on", "basement"),
+    ]
+
+
+def test_listener_survives_a_cold_route_transport_refusal(hint: SessionHint) -> None:
+    """One refused cold route must not kill the source listener for the next request."""
+    runtime = _Runtime(
+        open_transport_failures=[
+            PreRouteOpenRefusal("cold route transport is unavailable")
+        ]
+    )
+    status = _NativeStatus()
+    coordinator = SourceRouteCoordinator(
+        hint, runtime_request=runtime.request, status_matches=status.matches
+    )
+    refused_attempt = bytes.fromhex("11" * 16)
+    next_attempt = bytes.fromhex("12" * 16)
+    next_request = bytes.fromhex("13" * 16)
+
+    with PrivateControlListener(hint, coordinator) as listener:
+        with pytest.raises(SSHSessionError, match="session control failed"):
+            _client(listener).acquire(refused_attempt)
+
+        next_client = _client(listener)
+        next_client.acquire(next_attempt)
+        next_client.finish(_observation(next_attempt, next_request))
+
+    assert status.observations == [_observation(next_attempt, next_request)]
+    assert runtime.calls == [
+        ("open", "--on", "basement", "--key", "0407", "--ttl", "300s"),
+        ("open", "--on", "basement", "--key", "0407", "--ttl", "300s"),
+        ("close", "--on", "basement"),
+    ]
+
+
+def test_listener_does_not_replay_an_uncertain_route_open(hint: SessionHint) -> None:
+    """A generic transport failure may follow a partial open and must retain recovery."""
+    runtime = _Runtime(
+        open_transport_failures=[
+            TransportUnavailable("route open outcome is uncertain")
+        ]
+    )
+    coordinator = SourceRouteCoordinator(hint, runtime_request=runtime.request)
+    refused_attempt = bytes.fromhex("14" * 16)
+    retry_attempt = bytes.fromhex("15" * 16)
+
+    with PrivateControlListener(hint, coordinator) as listener:
+        with pytest.raises(SSHSessionError, match="session control failed"):
+            _client(listener).acquire(refused_attempt)
+        with pytest.raises(SSHSessionError, match="session control failed"):
+            _client(listener).acquire(retry_attempt)
+
+    assert runtime.calls == [
+        ("open", "--on", "basement", "--key", "0407", "--ttl", "300s"),
     ]
 
 

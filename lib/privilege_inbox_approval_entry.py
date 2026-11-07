@@ -65,8 +65,7 @@ def enrolled_inbox_route(
     except UnicodeDecodeError as error:
         raise SealedInboxHelperError("inbox route identity is invalid") from error
     if (
-        enrollment.policy_generation != challenge.policy_generation
-        or selected.seat.machine_id != enrollment.local_machine
+        selected.seat.machine_id != enrollment.local_machine
         or selected.route_id != context.route_id
         or selected.route_id != challenge.route_id
         or selected.target.broker_public_key.value != context.target_broker_pin

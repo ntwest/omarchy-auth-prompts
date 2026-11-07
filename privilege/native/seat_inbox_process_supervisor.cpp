@@ -305,9 +305,13 @@ auto create_root_owned_seat_inbox_process_supervisor(SeatInboxProcessConfigurati
     return std::make_unique<Processes>(std::move(configuration), std::move(backend->records),
                                        *digest, *helper);
 }
-auto create_root_owned_seat_inbox_supervisor(std::vector<RouteEnrollment> routes,
+auto create_root_owned_seat_inbox_supervisor(const std::vector<RouteEnrollment> &routes,
                                              SeatInboxConfiguration configuration)
     -> Result<std::unique_ptr<SeatInboxSupervisor>> {
+    auto inbox_routes = bind_seat_inbox_target_generations(routes, configuration);
+    if (!inbox_routes.has_value()) {
+        return std::unexpected{inbox_routes.error()};
+    }
     auto backend = create_root_owned_seat_inbox_master_backend(
         {.runtime_base = configuration.runtime_base, .mappings = configuration.routes});
     if (!backend) {
@@ -322,7 +326,7 @@ auto create_root_owned_seat_inbox_supervisor(std::vector<RouteEnrollment> routes
     if (!masters || !processes) {
         return std::unexpected{Error::unavailable};
     }
-    return SeatInboxSupervisor::create_for_testing(std::move(routes), std::move(*masters),
+    return SeatInboxSupervisor::create_for_testing(std::move(*inbox_routes), std::move(*masters),
                                                    std::move(*processes));
 }
 } // namespace omarchy::privilege

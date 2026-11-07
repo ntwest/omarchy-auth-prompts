@@ -48,6 +48,10 @@ class TransportUnavailable(TransportError):
     """The required enrolled transport is absent or deliberately inactive."""
 
 
+class PreRouteOpenRefusal(TransportUnavailable):
+    """A checked private master failed before any root route-open operation ran."""
+
+
 @dataclass(frozen=True, slots=True)
 class ParsedRequest:
     """One bounded request, with no inferred seat, target, or key state.

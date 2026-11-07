@@ -16,6 +16,7 @@ from fcntl import LOCK_EX, LOCK_NB, LOCK_UN, flock
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
+from privilege_cli import PreRouteOpenRefusal, TransportError
 from privilege_ssh_session import (
     CompletionObservation,
     ControlServer,
@@ -363,6 +364,7 @@ class SourceRouteCoordinator:
         default_factory=lambda: _completion_matches_status
     )
     _opened: bool = False
+    _acquiring: bool = False
     _ready: bool = False
     _cancelled: bool = False
     _closing: bool = False
@@ -374,21 +376,30 @@ class SourceRouteCoordinator:
             if self._opened or self._cancelled or self._closing:
                 raise SSHSessionError("privilege SSH session control failed")
             self._ready = False
-        response = self.runtime_request(
-            (
-                "open",
-                "--on",
-                self.hint.target,
-                "--key",
-                self.hint.key_label,
-                "--ttl",
-                "300s",
+            self._acquiring = True
+        try:
+            response = self.runtime_request(
+                (
+                    "open",
+                    "--on",
+                    self.hint.target,
+                    "--key",
+                    self.hint.key_label,
+                    "--ttl",
+                    "300s",
+                )
             )
-        )
+        except PreRouteOpenRefusal as error:
+            with self._state_lock:
+                self._acquiring = False
+            raise SSHSessionError("privilege SSH session control failed") from error
+        except TransportError as error:
+            raise SSHSessionError("privilege SSH session control failed") from error
         if response.exit_status != 0:
             raise SSHSessionError("privilege SSH session control failed")
         with self._state_lock:
             self._opened = True
+            self._acquiring = False
             close_claimed = self._cancelled and self._claim_close_locked()
         if close_claimed:
             self._close_claimed_route()
@@ -427,7 +438,10 @@ class SourceRouteCoordinator:
         return True
 
     def _close_claimed_route(self) -> bool:
-        response = self.runtime_request(("close", "--on", self.hint.target))
+        try:
+            response = self.runtime_request(("close", "--on", self.hint.target))
+        except TransportError:
+            return False
         if response.exit_status != 0:
             return False
         with self._state_lock:
@@ -439,6 +453,8 @@ class SourceRouteCoordinator:
     def abort(self) -> None:
         """Close a fresh owned route if its control peer or carrier disappears."""
         with self._state_lock:
+            if not self._opened and not self._acquiring:
+                return
             self._cancelled = True
             close_claimed = not self._ready and self._claim_close_locked()
         if close_claimed:

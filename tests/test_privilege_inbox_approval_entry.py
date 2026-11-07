@@ -182,15 +182,19 @@ def _challenge() -> ChallengeV2:
     )
 
 
-def test_route_authority_comes_from_root_enrollment(tmp_path: Path) -> None:
+def test_route_authority_uses_seat_bindings_not_target_policy_generation(
+    tmp_path: Path,
+) -> None:
+    """A signed target generation is independent from the root-owned seat generation."""
     document = _v2_document()
-    document.update(version=3, policy_generation=7)
+    document.update(version=3, policy_generation=3)
     path = tmp_path / "enrollment.json"
     path.write_text(json.dumps(document))
     path.chmod(0o600)
     enrollment = load_root_owned(path, owner_uid=os.getuid())
     challenge = replace(
         _challenge(),
+        policy_generation=2,
         requester=b"main",
         target=b"basement",
         seat=b"main",
@@ -218,9 +222,9 @@ def test_route_authority_comes_from_root_enrollment(tmp_path: Path) -> None:
         with pytest.raises(SealedInboxHelperError):
             enrolled_inbox_route(replace(context, **{field: b"wrong"}), enrollment)
     for changed in (
-        replace(challenge, policy_generation=8),
         replace(challenge, selected_key=b"SHA256:unknown"),
         replace(challenge, seat=b"laptop"),
+        replace(challenge, route_id=b"x" * 16),
     ):
         with pytest.raises((SealedInboxHelperError, EnrollmentError)):
             enrolled_inbox_route(

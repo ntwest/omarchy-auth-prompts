@@ -580,7 +580,7 @@ def test_production_open_refuses_before_the_broker_when_master_is_not_bound(
         route_client_factory=_RouteClientFactory(operations),
     )
 
-    with pytest.raises(cli.TransportUnavailable, match="dedicated SSH master"):
+    with pytest.raises(cli.PreRouteOpenRefusal, match="dedicated SSH master"):
         production.request(_open())
 
     assert events == ["broker:list", "master:main:600", "verify:main:600"]

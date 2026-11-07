@@ -522,6 +522,33 @@ auto load_root_owned_seat_inbox_configuration(const std::filesystem::path &path)
     });
 }
 
+auto bind_seat_inbox_target_generations(const std::vector<RouteEnrollment> &routes,
+                                        const SeatInboxConfiguration &configuration)
+    -> Result<std::vector<RouteEnrollment>> {
+    std::vector<RouteEnrollment> bound = routes;
+    for (RouteEnrollment &route : bound) {
+        const auto matches = [&route](const SeatInboxMappedRoute &mapping) {
+            return mapping.route_id.value == route.route.id.value &&
+                   mapping.selected_key.value == route.route.selected_key.value;
+        };
+        const auto mapping = std::ranges::find_if(configuration.routes, matches);
+        if (mapping == configuration.routes.end()) {
+            // An unconfigured route retains its original value; the master verifier refuses it.
+            continue;
+        }
+        if (mapping->generation == 0U ||
+            mapping->requester_broker.pinned_key != route.requester_broker.pinned_key ||
+            mapping->target_broker.pinned_key != route.target_broker.pinned_key ||
+            mapping->seat_broker.pinned_key != route.seat_broker.pinned_key ||
+            std::ranges::find_if(std::next(mapping), configuration.routes.end(), matches) !=
+                configuration.routes.end()) {
+            return std::unexpected{Error::denied};
+        }
+        route.route.policy_generation = mapping->generation;
+    }
+    return bound;
+}
+
 auto filter_routes_for_local_seat(const std::vector<RouteEnrollment> &routes,
                                   const MachineIdentity &local_seat_broker)
     -> Result<std::vector<RouteEnrollment>> {
