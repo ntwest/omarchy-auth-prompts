@@ -8,7 +8,7 @@ last_verified: 2026-11-06
 
 # Current authentication delivery state
 
-Remote root approval is installed on main, Legion, basement and Asus. Main has approved normal installed CLI root requests on Legion and basement with key 0407. Normal SSH still needs separate route setup to use remote root approval. Removing that extra step is the next product task.
+Remote root approval is installed on main, Legion, basement, and Asus. Main has approved normal installed CLI root requests on Legion and basement with key 0407. Ordinary-SSH support is built and staged on all four machines, but remains inactive pending live approval tests. The active workflow still needs separate route setup.
 
 ## Four-machine rollout
 
@@ -29,6 +29,10 @@ Main and Legion loaded the shared UI after shell restarts. Later releases retain
 ## Verification state
 
 The committed diagnostics checkpoint passed 4,440 Python tests with 171 skips, JavaScript and shell checks, eighteen Qt checks, the project gate and focused review. The full native source gate passed formatting, strict build, all 199 clang-tidy translation units and 92 tests. The native validation fixes remain uninstalled; root artifact identity is unchanged.
+
+The ordinary-SSH candidate `20261106-ordinary-ssh-679c7a2` passed 4,474 Python tests with 171 skips, JavaScript, shell, eighteen Qt checks, the project gate, and focused implementation reviews. All four staged manifests and isolated imports verified. A real software-key OpenSSH forwarding test passed with fake route callbacks.
+
+Physical approval remains unverified; main reported locked. The existing cold connection/key dialog can continue to its timeout after a carrier disconnect. The [deployment architecture](../architecture/remote-privilege-deployment.md) records this limit and the exact candidate identity.
 
 For uncertain direct/inbox dispatch, installed diagnostics retain safe stage labels and a validated request ID when available. Other CLI error paths retain their existing messages. Known native results stay intact, and uncertain commands are not replayed.
 

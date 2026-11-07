@@ -221,7 +221,10 @@ grep -q "^start scoped-remote" "$tmp/log"; check "remote scope never runs local 
 cat > "$tmp/ssh-dispatch" <<'F'
 #!/bin/bash
 set -u
-printf '%s\n' "$*" >> "$SSH_ENTRY_LOG"
+{
+  printf 'argc=%s\n' "$#"
+  printf 'arg=<%s>\n' "$@"
+} >> "$SSH_ENTRY_LOG"
 exit "${SSH_ENTRY_RC:-0}"
 F
 chmod +x "$tmp/ssh-dispatch"
@@ -230,7 +233,7 @@ for expected in 0 69; do
   : > "$tmp/log"; : > "$REMOTE_LOG"; : > "$SSH_ENTRY_LOG"
   OMARCHY_PRIVILEGE_TEST_ROUTER=$tmp/privilege-router OMARCHY_PRIVILEGE_TEST_SSH_DISPATCHER=$tmp/ssh-dispatch OMARCHY_PRIVILEGE_TEST_DISPATCHER=$tmp/privilege-dispatch ROUTER_REPLY=ssh SSH_ENTRY_RC=$expected "$tool" ssh-on-demand "two words" 2>/dev/null; rc=$?
   check "SSH entry preserves adapter exit $expected" "$rc" "$expected"
-  grep -q '^ssh-on-demand two words$' "$SSH_ENTRY_LOG"; check "SSH entry reaches its adapter" "$?" 0
+  check "SSH entry preserves separate arguments" "$(cat "$SSH_ENTRY_LOG")" $'argc=2\narg=<ssh-on-demand>\narg=<two words>'
   check "SSH entry never runs local pkexec" "$(wc -c < "$tmp/log")" 0
   check "SSH entry never uses scoped dispatcher" "$(wc -c < "$REMOTE_LOG")" 0
 done

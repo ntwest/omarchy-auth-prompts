@@ -33,6 +33,10 @@ Done means a fresh ordinary SSH session can request an approved command through 
 
 The reviewed executable/action policy still applies. Automatic session entry does not approve arbitrary root commands or widen that policy. Any needed policy extension must be explicit and separately reviewed.
 
+Source `679c7a2` implements this path. Its immutable candidate `20261106-ordinary-ssh-679c7a2` is verified but inactive on all four machines. Automated integration and real software-key reverse-forwarding checks passed.
+
+Physical elevation, repeated requests, cancellation, and shell survival still need live acceptance. The existing blocking cold connection/key dialog lacks a cancellation handle and can continue to its timeout after disconnect. See the [candidate evidence](../docs/architecture/remote-privilege-deployment.md#ordinary-ssh-candidate).
+
 ## 2. Finish the live machine and UI checks
 
 First prove Asus as a target through the current installed CLI. Then prove physical root approval from Legion and from Asus with the key at that seat. Verify a fresh ordinary local password request on Legion. Confirm cached local Polkit/SSH UI reload and appearance on basement and Asus while their queues are idle and screens available.

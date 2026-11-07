@@ -41,7 +41,31 @@ The preceding release was `20261106-turn-runtime-17c82a26ffc2`, with manifest SH
 
 The diagnostics release replaced six user modules and their bytecode, version, and digest metadata. It retained UI files, the native SEAT signer bundle, and root binaries.
 
-Source checkpoints are `5a6349a` for the four-host feature, `98aa0ad` for native validation fixes, and `02785aa` for request diagnostics. Normal-SSH integration remains separate work in progress. The rebuilt native validation fixes have not replaced the installed root binaries.
+Source checkpoints are `5a6349a` for the four-host feature, `98aa0ad` for native validation fixes, `02785aa` for request diagnostics and `679c7a2` for the ordinary-SSH candidate. The rebuilt native validation fixes have not replaced the installed root binaries.
+
+## Ordinary SSH candidate
+
+Release `20261106-ordinary-ssh-679c7a2` is staged and verified on all four machines, but remains inactive. It was built from committed source `679c7a25d20a6e41e59393fd41682e80637f077c`. Its manifest SHA-256 is `893ca6ad0237ab4b0b9eba1c7fd987e66fd1d1dbdf3f987fc2d22c8a95ac2f01`.
+
+Complete manifests and isolated SSH-module imports passed on every machine. The global SSH launcher has not switched. UI files, the SEAT signer, and root binaries retain their existing bytes.
+
+For supported enrolled calls, the source launcher supplies a private reverse Unix control socket. The target keeps the ordinary login shell outside the approval scope. Each `pkexec-queued` request acquires its own existing checked route and transient scope.
+
+Root-command stdin is closed; stdout and stderr remain separate. Terminal cleanup requires independently verified native status. Concurrent sessions wait for the same route rather than closing each other's scope.
+
+Unsupported SSH forms pass to ordinary SSH before selecting remote handling. A present session hint selects the remote adapter. Failure after that selection refuses instead of invoking local Polkit.
+
+This is a per-invocation convenience, not a mandatory policy for every SSH descendant. The [design](../specs/2026-11-06-ordinary-ssh-root-approval-design.md) and [implementation plan](../plans/2026-11-06-ordinary-ssh-entry-implementation.md) retain the supported forms and remaining acceptance cases.
+
+The candidate passed the project lint/type gate, 4,474 Python tests with 171 skips, JavaScript, shell, and eighteen Qt checks. Focused Python and Bash reviews passed after fixes.
+
+A real disposable OpenSSH server also passed reverse Unix forwarding and the bound control exchange with separate stdout/stderr. That test used software keys and fake route callbacks. It did not establish physical root approval.
+
+One limitation remains: an already-blocking cold checked-connection/key dialog has no cancellation handle. If the ordinary SSH carrier disappears, that operation can continue until completion or its existing timeout.
+
+If a cancelled cold open later succeeds, the frontend attempts to close only that fresh route. Failed cleanup remains unresolved. Once readiness may have reached the target, unresolved native work retains its bounded cleanup/status path. It is not eagerly closed or replayed.
+
+Physical normal-SSH elevation, repeated requests in a surviving shell, cancellation, and the wider seat/key matrix remain unverified. Main reported locked during this work. Activation and live acceptance are the next steps; staging does not establish a working physical route.
 
 ## Request failure diagnostics
 

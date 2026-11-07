@@ -73,7 +73,7 @@ last_verified: 2026-11-06
 ## Task 4: Acceptance and release
 
 - [x] Exercise real reverse Unix forwarding with disposable software SSH credentials where available; no hardware probes or host-root changes in fixture tests.
-- [ ] Package an immutable release from the committed source, retaining native SEAT and unrelated artifacts.
+- [x] Package an immutable release from the committed source, retaining native SEAT and unrelated artifacts.
 - [ ] On available screens, test actual normal SSH elevation, two separate requests, cancellation and return to a still-running ordinary shell.
 - [ ] Complete missing Asus target and Legion/Asus approval-seat/key cases. Record untested cells honestly.
-- [ ] Update architecture and context with source, artifact and runtime evidence. Keep broader crash/reboot and rollback acceptance separate until tested.
+- [x] Update architecture and context with source, artifact and runtime evidence. Keep broader crash/reboot and rollback acceptance separate until tested.
