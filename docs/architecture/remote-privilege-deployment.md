@@ -3,12 +3,12 @@ kind: architecture
 status: active
 owner: ntw
 created: 2026-11-06
-last_verified: 2026-11-06
+last_verified: 2026-11-07
 ---
 
 # Four-machine installation and verified behavior
 
-Remote root approval is installed on four machines. Main has approved root commands on Legion and basement through the normal installed `privilege-seat` CLI with key 0407. Plain SSH does not yet enter that approval path automatically.
+Remote root approval is installed on four machines. Main has approved root commands on Legion and basement through the normal installed `privilege-seat` CLI with key 0407. On November 7, ordinary SSH from main also completed a laptop root `/usr/bin/true` request with exit zero, without manual route opening.
 
 The [protocol architecture](remote-privilege.md) owns command authority and operating commands. The [UI architecture](authentication-ui.md) owns presentation. The [roadmap](../../plans/README.md) owns remaining delivery work.
 
@@ -29,7 +29,9 @@ The root seat service runs on main, Legion and Asus. Its binary is installed but
 
 ## Current artifact identity
 
-All four user installations select release `20261106-request-diagnostics-02785aa`. Its manifest SHA-256 is `a52c51ff3299ea773866a40ec64f451f6fec02f679d189770f16907987946ace`. Complete manifests and isolated CLI imports were verified on all four machines after activation.
+All four user installations select release `20261107-ordinary-ssh-a754a36`, built from source `a754a366baf205a32f5b29ca245336c593006366`. Its manifest SHA-256 is `ea292d34c580fbd0642ae426b73238038f94188cf8d49828c5309e8641b979a1`. Complete manifests were verified on all four machines after activation.
+
+The preceding diagnostics release was `20261106-request-diagnostics-02785aa`, with manifest SHA-256 `a52c51ff3299ea773866a40ec64f451f6fec02f679d189770f16907987946ace`. Its complete manifests and isolated CLI imports were verified on all four machines.
 
 | Artifact | SHA-256 |
 | --- | --- |
@@ -41,13 +43,19 @@ The preceding release was `20261106-turn-runtime-17c82a26ffc2`, with manifest SH
 
 The diagnostics release replaced six user modules and their bytecode, version, and digest metadata. It retained UI files, the native SEAT signer bundle, and root binaries.
 
-Source checkpoints are `5a6349a` for the four-host feature, `98aa0ad` for native validation fixes, `02785aa` for request diagnostics and `679c7a2` for the ordinary-SSH candidate. The rebuilt native validation fixes have not replaced the installed root binaries.
+Source checkpoints are `5a6349a` for the four-host feature, `98aa0ad` for native validation fixes, `02785aa` for request diagnostics and `679c7a2` for the ordinary-SSH candidate, and `a754a36` for the carrier identity fix. The rebuilt native validation fixes have not replaced the installed root binaries.
 
 ## Ordinary SSH candidate
 
-Release `20261106-ordinary-ssh-679c7a2` is staged and verified on all four machines, but remains inactive. It was built from committed source `679c7a25d20a6e41e59393fd41682e80637f077c`. Its manifest SHA-256 is `893ca6ad0237ab4b0b9eba1c7fd987e66fd1d1dbdf3f987fc2d22c8a95ac2f01`.
+Earlier release `20261106-ordinary-ssh-679c7a2` remains retained and inactive on all four machines. Its November 7 activation was rolled back after SSH login failed before any root request was submitted.
 
-Complete manifests and isolated SSH-module imports passed on every machine. The global SSH launcher has not switched. UI files, the SEAT signer, and root binaries retain their existing bytes.
+It was built from committed source `679c7a25d20a6e41e59393fd41682e80637f077c`. Its manifest SHA-256 is `893ca6ad0237ab4b0b9eba1c7fd987e66fd1d1dbdf3f987fc2d22c8a95ac2f01`.
+
+Complete manifests and isolated SSH-module imports for that earlier candidate passed on every machine. The corrected release now selects the global SSH launcher on all four machines. UI files, the SEAT signer, and root binaries retain their existing bytes; no shell restart was required.
+
+The first live failure came from host configuration that skips IdentityFile selection when an ordinary master already exists. The separate carrier could not reuse that master and offered no key.
+
+The fix passes the identity path already selected from root enrollment into the local carrier. It does not change the session hint, checked privilege connection, or root approval authority. The fix passed the project gate, 18 scoped source tests, 31 combined source/packaging tests, and focused review.
 
 For supported enrolled calls, the source launcher supplies a private reverse Unix control socket. The target keeps the ordinary login shell outside the approval scope. Each `pkexec-queued` request acquires its own existing checked route and transient scope.
 
@@ -65,7 +73,11 @@ One limitation remains: an already-blocking cold checked-connection/key dialog h
 
 If a cancelled cold open later succeeds, the frontend attempts to close only that fresh route. Failed cleanup remains unresolved. Once readiness may have reached the target, unresolved native work retains its bounded cleanup/status path. It is not eagerly closed or replayed.
 
-Physical normal-SSH elevation, repeated requests in a surviving shell, cancellation, and the wider seat/key matrix remain unverified. Main reported locked during this work. Activation and live acceptance are the next steps; staging does not establish a working physical route.
+On November 7, a separate explicit-CLI laptop `/usr/bin/true` demonstration first returned exit zero. After the carrier fix, ordinary `ssh ntw@omarchy-legion-laptop` with `pkexec-queued /usr/bin/true` also returned exit zero with approval on main and no manual route opening.
+
+One SSH signing attempt failed with an incorrect-passphrase error. The owner requested one retry, which succeeded. The temporary route then closed and the authentication queue was empty. These are distinct requests, not replay of an uncertain command.
+
+Repeated requests in a surviving shell, cancellation and the wider seat/key matrix remain unverified. Main had been locked during staging but was unlocked for these live tests.
 
 ## Request failure diagnostics
 

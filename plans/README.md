@@ -3,7 +3,7 @@ kind: plan
 status: active
 owner: ntw
 created: 2026-11-06
-last_verified: 2026-11-06
+last_verified: 2026-11-07
 ---
 
 # Authentication delivery roadmap
@@ -33,9 +33,11 @@ Done means a fresh ordinary SSH session can request an approved command through 
 
 The reviewed executable/action policy still applies. Automatic session entry does not approve arbitrary root commands or widen that policy. Any needed policy extension must be explicit and separately reviewed.
 
-Source `679c7a2` implements this path. Its immutable candidate `20261106-ordinary-ssh-679c7a2` is verified but inactive on all four machines. Automated integration and real software-key reverse-forwarding checks passed.
+Source `679c7a2` implements this path; `a754a36` fixes identity selection for the independent carrier when an ordinary SSH master already exists. Release `20261107-ordinary-ssh-a754a36` is active with verified manifests on all four machines.
 
-Physical elevation, repeated requests, cancellation, and shell survival still need live acceptance. The existing blocking cold connection/key dialog lacks a cancellation handle and can continue to its timeout after disconnect. See the [candidate evidence](../docs/architecture/remote-privilege-deployment.md#ordinary-ssh-candidate).
+Ordinary SSH from main completed a laptop root `/usr/bin/true` request with exit zero and no manual route opening. The route closed and queue emptied. Automated integration and real software-key reverse-forwarding checks passed.
+
+Repeated requests, cancellation, shell survival and the wider seat/key matrix still need live acceptance. The existing blocking cold connection/key dialog lacks a cancellation handle and can continue to its timeout after disconnect. See the [candidate evidence](../docs/architecture/remote-privilege-deployment.md#ordinary-ssh-candidate).
 
 ## 2. Finish the live machine and UI checks
 

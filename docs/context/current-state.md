@@ -3,22 +3,24 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-06
+last_verified: 2026-11-07
 ---
 
 # Current authentication delivery state
 
-Remote root approval is installed on main, Legion, basement, and Asus. Main has approved normal installed CLI root requests on Legion and basement with key 0407. Ordinary-SSH support is built and staged on all four machines, but remains inactive pending live approval tests. The active workflow still needs separate route setup.
+Remote root approval is installed on main, Legion, basement, and Asus. Main has approved normal installed CLI root requests on Legion and basement with key 0407. Ordinary-SSH support is active on all four machines.
+
+Main-to-laptop root `/usr/bin/true` completed with exit zero and no manual route opening. The temporary route closed and the queue emptied.
 
 ## Four-machine rollout
 
-All four machines select user release `20261106-request-diagnostics-02785aa` and have enabled generation-two root brokers. Main, Legion and Asus are approval seats; basement is a target only. Enrollment has twelve direct routes. The [deployment architecture](../architecture/remote-privilege-deployment.md) owns artifact hashes, retained history, startup fixes and the acceptance table.
+All four machines select user release `20261107-ordinary-ssh-a754a36` and have enabled generation-two root brokers. Main, Legion and Asus are approval seats; basement is a target only. Enrollment has twelve direct routes. The [deployment architecture](../architecture/remote-privilege-deployment.md) owns artifact hashes, retained history, startup fixes and the acceptance table.
 
 The final main-to-basement retry used ordinary installed `privilege-seat open` and `run`. `/usr/bin/id -u` returned `0` with exit zero after approval on main. The route was closed and main's queue was empty. This supersedes the earlier unresolved basement-test checkpoint. Earlier uncertain attempts were not replayed.
 
 The missing requester runtime directory caused the basement pre-queue failure. The installed fix creates only the missing final directory and preserves owner, mode and no-follow checks. Installed cold-directory checks and complete release-manifest verification passed on all four machines. These checks did not reboot the machines.
 
-Asus root-command acceptance and physical approval from Legion or Asus remain untested in this rollout. Main's local root check passed. A fresh ordinary local password dialog on Legion remains unchecked. The wider physical-key matrix, ordinary-SSH integration, onward execution and crash/reboot acceptance remain open.
+Asus root-command acceptance and physical approval from Legion or Asus remain untested in this rollout. Main's local root check passed. A fresh ordinary local password dialog on Legion remains unchecked. The wider physical-key matrix, repeated/cancelled ordinary-SSH requests, onward execution and crash/reboot acceptance remain open.
 
 ## Shared authentication UI
 
@@ -32,7 +34,11 @@ The committed diagnostics checkpoint passed 4,440 Python tests with 171 skips, J
 
 The ordinary-SSH candidate `20261106-ordinary-ssh-679c7a2` passed 4,474 Python tests with 171 skips, JavaScript, shell, eighteen Qt checks, the project gate, and focused implementation reviews. All four staged manifests and isolated imports verified. A real software-key OpenSSH forwarding test passed with fake route callbacks.
 
-Physical approval remains unverified; main reported locked. The existing cold connection/key dialog can continue to its timeout after a carrier disconnect. The [deployment architecture](../architecture/remote-privilege-deployment.md) records this limit and the exact candidate identity.
+The first candidate failed SSH login because existing-master configuration skipped key selection. It was rolled back on all four machines. The carrier identity fix passed the project gate, 18 source tests, 31 combined source/packaging tests, and focused review.
+
+Corrected release `20261107-ordinary-ssh-a754a36` has verified active manifests on all four machines and passed ordinary-SSH root approval from main to laptop. An owner-requested retry followed one failed SSH signing attempt; no root request was submitted by the failed attempt.
+
+The existing cold connection/key dialog can continue to its timeout after a carrier disconnect. The [deployment architecture](../architecture/remote-privilege-deployment.md) records this limit and the exact candidate identity.
 
 For uncertain direct/inbox dispatch, installed diagnostics retain safe stage labels and a validated request ID when available. Other CLI error paths retain their existing messages. Known native results stay intact, and uncertain commands are not replayed.
 
