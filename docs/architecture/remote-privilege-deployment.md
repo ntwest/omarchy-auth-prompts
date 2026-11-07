@@ -29,7 +29,7 @@ The root seat service runs on main, Legion and Asus. Its binary is installed but
 
 ## Current artifact identity
 
-All four user installations select release `20261106-turn-runtime-17c82a26ffc2`. Its manifest SHA-256 is `2e55cf937a216368292ca3cf183fe5736a0bc748ecadc096ef46c043345e7610`.
+All four user installations select release `20261106-request-diagnostics-02785aa`. Its manifest SHA-256 is `a52c51ff3299ea773866a40ec64f451f6fec02f679d189770f16907987946ace`. Complete manifests and isolated CLI imports were verified on all four machines after activation.
 
 | Artifact | SHA-256 |
 | --- | --- |
@@ -37,9 +37,21 @@ All four user installations select release `20261106-turn-runtime-17c82a26ffc2`.
 | Native seat approval service | `b6c4ec6a2d99f8e1c3401dc830aa7cd3c0d17c3b763dfbff519b69cf11b84a83` |
 | Root lifecycle helper | `6e033c6ff28d7159d48da395932f57904893317bac2578b11d7458c5ff0ac30d` |
 
-The preceding four-host user release was `20261106-four-host-34654e4de6c9`, manifest SHA-256 `67899d7854cf1bba05be6653f9bf8fd94ef493279bab28e4f7c6884d28f3fcd4`. The final user update changed only the lock-directory module, its bytecode, version and digest metadata. UI files and the native SEAT signer bundle were retained.
+The preceding release was `20261106-turn-runtime-17c82a26ffc2`, with manifest SHA-256 `2e55cf937a216368292ca3cf183fe5736a0bc748ecadc096ef46c043345e7610`. It added the safe missing-directory fix after `20261106-four-host-34654e4de6c9`, with manifest SHA-256 `67899d7854cf1bba05be6653f9bf8fd94ef493279bab28e4f7c6884d28f3fcd4`.
 
-The source worktree still contains uncommitted integration work. Installed digests identify the delivered bytes; they are not a claim that a clean release commit contains the entire feature.
+The diagnostics release replaced six user modules and their bytecode, version, and digest metadata. It retained UI files, the native SEAT signer bundle, and root binaries.
+
+Source checkpoints are `5a6349a` for the four-host feature, `98aa0ad` for native validation fixes, and `02785aa` for request diagnostics. Normal-SSH integration remains separate work in progress. The rebuilt native validation fixes have not replaced the installed root binaries.
+
+## Request failure diagnostics
+
+For uncertain direct/inbox dispatch, diagnostics retain a fixed stage label: `prepare`, `readiness`, `turn`, or `notification`. A validated request ID survives a later preparation failure when it was received. These diagnostics exclude raw exception text.
+
+Other CLI error paths still use their existing error messages. Known native exit status and existing output diagnostics remain authoritative.
+
+Interrupting the queued CLI returns exit 130 with a fixed warning that the outcome is unknown and the command must not be resubmitted. It includes the request ID only after receipt. Successful commands do not print receipt metadata into program output.
+
+A barriered unit test covers two successive successful requests with distinct IDs. It establishes controller composition, not physical queue advancement on the four machines.
 
 ## Manual enrollment preserved existing history
 
@@ -72,9 +84,9 @@ Creating the directory allowed a diagnostic root request to return `0`. The fina
 | Installed directory regression on all four machines | The selected release creates an absent test directory with the required owner and modes. Each complete release manifest verified. | Uses a disposable directory; machines were not rebooted for this check. |
 | Shared UI and delegated SSH | Main's requested local key-intended, password and fresh SSH `true` calls returned zero. Main-to-Legion and delegated Legion-to-main SSH `true` calls returned zero. | The first local call's authentication method was not separately confirmed. Remote Details fields were checked automatically, not captured in a final live expanded card. |
 
-The four-host integration suite passed 4,432 Python tests with 171 skips, plus JavaScript, shell and eighteen Qt checks. The later lock-directory fix passed its new regression, all 42 scoped relay tests, Ruff, basedpyright, the project gate and focused review. The installed fix also passed the host-independent lint/type backstop.
+The diagnostics checkpoint passed the project lint/type gate and 4,440 Python tests with 171 skips, plus JavaScript, shell and eighteen Qt checks. Its scoped tests, host-independent lint/type backstop and focused review passed. The earlier lock-directory fix also passed all 42 scoped relay tests and installed checks on all four machines.
 
-The native multi-seat change passed formatting, a targeted strict build, touched-file clang-tidy, the seat-configuration test and focused review. A full native-tree rerun after that change is not claimed. The older five-guest proof and upgrade matrices belong to their frozen candidates, not to these installed bytes.
+The full native source gate now passes formatting, strict build, all 199 clang-tidy translation units and 92 tests. Four older lifecycle/upgrade files needed behavior-preserving validation fixes; no suppression or gate weakening was added. These rebuilt bytes are not installed. The older five-guest proof and upgrade matrices belong to their frozen candidates, not to these installed bytes.
 
 ## Evidence
 

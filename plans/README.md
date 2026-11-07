@@ -27,7 +27,7 @@ The [protocol architecture](../docs/architecture/remote-privilege.md), [UI archi
 
 The desired flow is ordinary `ssh ntw@target`, a root request on that target, and approval on the owner's available enrolled seat. No manual `privilege-seat open` should be needed. SSH authentication remains separate from root authorization.
 
-Before implementation, settle how the target selects main, Legion or Asus, how that choice is authenticated, and what happens when the seat is locked, absent or busy. Reuse enrollment, broker, scope, inbox and command approval. Do not add a second authority service or another installation framework.
+The [implementation design](../docs/specs/2026-11-06-ordinary-ssh-root-approval-design.md) selects the enrolled source seat and opens approval only for a root request. The ordinary login shell stays outside the approval scope. The [implementation plan](../docs/plans/2026-11-06-ordinary-ssh-entry-implementation.md) tracks source and target work. Existing enrollment, broker, scope, inbox and command approval remain authoritative; no second authority service or installation framework is being added.
 
 Done means a fresh ordinary SSH session can request an approved command through `pkexec-queued`. At the selected seat, it shows the correct target and invocation, then returns output and exit status to the original SSH caller. Test repeated requests, cancellation, expiry, disconnect and a locked seat. SSH reuse grants no root permission. After remote routing is selected, failure must not silently fall back to local authentication or another seat.
 
@@ -45,6 +45,10 @@ Done means each claimed route has a real result and untested cells remain visibl
 
 Keep the missing-directory regression. Report the failing stage and request ID when available instead of reducing every failure to an unknown command outcome. Preserve confirmed nonexecution versus an unresolved result. Diagnostics must not expose passwords, PINs or secrets.
 
+The safe stage/request-ID diagnostics for uncertain direct/inbox dispatch are committed in `02785aa` and installed on all four machines. Other CLI error paths retain their existing messages.
+
+The two-request controller unit composition passes. Physical queue progression and the remaining failure cases below still need live acceptance.
+
 Verify two queued requests: the first completes or cancels, then the second appears and can finish. Also test SSH authentication followed by root approval, expiry and stale requester cleanup. Basement's earlier failure occurred before queue entry; it does not prove queue advancement itself is fixed or broken.
 
 Done means the user can tell whether a request is waiting, cancelled, expired, refused before execution, or awaiting status for a known request. Never replay an uncertain command automatically.
@@ -54,6 +58,8 @@ Done means the user can tell whether a request is waiting, cancelled, expired, r
 Freeze source and installed artifact identities. Exercise controller loss, original-requester loss, terminal/descendant cleanup, status from a replacement process, busy lifecycle refusal, concurrent requests and bounded crash/reboot recovery. Preserve committed jobs, original output, monotonic generations and durable outcomes.
 
 Verify integrated rollback without counter resets or fabricated settlement. Run a complete native-tree gate on the final candidate alongside appropriate Python, JavaScript, shell and Qt checks. Keep the older five-guest direct proof and thirteen-case upgrade matrix tied to their frozen sources.
+
+The current source checkpoint passes the full native gate: formatting, strict build, all 199 clang-tidy translation units and 92 tests. The diagnostics checkpoint passes 4,440 Python tests with 171 skips, JavaScript, shell and eighteen Qt checks. These results do not establish recovery or acceptance of the normal-SSH feature still under construction. The rebuilt native validation fixes are not installed.
 
 Done means checked-in source, packaged release and running versions agree, required live cases have results, and unresolved cases are excluded explicitly. A single successful root command does not close this stage.
 

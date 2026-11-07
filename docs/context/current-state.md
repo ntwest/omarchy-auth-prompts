@@ -12,7 +12,7 @@ Remote root approval is installed on main, Legion, basement and Asus. Main has a
 
 ## Four-machine rollout
 
-All four machines select user release `20261106-turn-runtime-17c82a26ffc2` and have enabled generation-two root brokers. Main, Legion and Asus are approval seats; basement is a target only. Enrollment has twelve direct routes. The [deployment architecture](../architecture/remote-privilege-deployment.md) owns artifact hashes, retained history, startup fixes and the acceptance table.
+All four machines select user release `20261106-request-diagnostics-02785aa` and have enabled generation-two root brokers. Main, Legion and Asus are approval seats; basement is a target only. Enrollment has twelve direct routes. The [deployment architecture](../architecture/remote-privilege-deployment.md) owns artifact hashes, retained history, startup fixes and the acceptance table.
 
 The final main-to-basement retry used ordinary installed `privilege-seat open` and `run`. `/usr/bin/id -u` returned `0` with exit zero after approval on main. The route was closed and main's queue was empty. This supersedes the earlier unresolved basement-test checkpoint. Earlier uncertain attempts were not replayed.
 
@@ -28,7 +28,11 @@ Main and Legion loaded the shared UI after shell restarts. Later releases retain
 
 ## Verification state
 
-The four-host integration checkpoint passed 4,432 Python tests with 171 skips, JavaScript and shell checks, and eighteen Qt checks. The later lock-directory fix passed 42 scoped relay tests, Ruff, basedpyright, the project gate and review. The native multi-seat fix passed targeted build, formatting, touched-file tidy, its scoped test and review. A complete native-tree rerun after that fix is not claimed.
+The committed diagnostics checkpoint passed 4,440 Python tests with 171 skips, JavaScript and shell checks, eighteen Qt checks, the project gate and focused review. The full native source gate passed formatting, strict build, all 199 clang-tidy translation units and 92 tests. The native validation fixes remain uninstalled; root artifact identity is unchanged.
+
+For uncertain direct/inbox dispatch, installed diagnostics retain safe stage labels and a validated request ID when available. Other CLI error paths retain their existing messages. Known native results stay intact, and uncertain commands are not replayed.
+
+A two-request unit composition test passed. Physical queue progression remains a separate live check.
 
 The five accepted software-seat guests belong to proof source `982306a7b43d096fc28d775c78c94888e4164117`. Their [proof report](../proof/2026-11-01-direct-queued-software-seat-proof.md) does not establish acceptance of every later installed change. The [historical checkpoint archive](../_archive/context/2026-11-06-remote-privilege-state.md) preserves earlier gate counts, upgrade matrices, candidate hashes and failed attempts.
 
