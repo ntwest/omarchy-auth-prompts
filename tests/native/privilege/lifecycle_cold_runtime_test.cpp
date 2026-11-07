@@ -40,6 +40,57 @@ namespace {
                  "positive committed work is never stopped");
 }
 
+[[nodiscard]] auto completed_maintenance_retires_the_old_runtime_without_authority_reuse() -> bool {
+    const privilege::LifecycleSettlementStatus status{
+        .boot = {.value = privilege::Bytes(32U, std::byte{1})},
+        .profile_epoch = 8U,
+        .policy_generation = 7U,
+        .active_committed_jobs = 0U,
+        .broker = {.uid = 0U, .pid = 10, .start_identity = 11U},
+    };
+    privilege::LifecycleColdRuntimeTestBackend backend;
+    const auto recovered =
+        privilege::LifecycleColdRuntimeTestAccess::recover_completed(status, backend);
+    return check(recovered.has_value() && backend.maintenance_status_calls == 1U &&
+                     backend.stop_calls == 2U && backend.outcome_checks == 1U &&
+                     backend.cold_proof_calls == 1U && backend.retirement_lock_checks == 1U &&
+                     backend.cold_lock_checks == 1U && !backend.recovery_lock_held,
+                 "completed maintenance retires an older broker and rechecks "
+                 "cold closure");
+}
+
+[[nodiscard]] auto incomplete_maintenance_never_retires_a_runtime() -> bool {
+    const privilege::LifecycleSettlementStatus status{
+        .boot = {.value = privilege::Bytes(32U, std::byte{1})},
+        .profile_epoch = 8U,
+        .policy_generation = 7U,
+        .active_committed_jobs = 0U,
+        .broker = {.uid = 0U, .pid = 10, .start_identity = 11U},
+    };
+    privilege::LifecycleColdRuntimeTestBackend authority;
+    authority.maintenance_authority_matches = false;
+    const auto unproven =
+        privilege::LifecycleColdRuntimeTestAccess::recover_completed(status, authority);
+    privilege::LifecycleColdRuntimeTestBackend pmnt;
+    pmnt.maintenance_status_matches = false;
+    const auto refused = privilege::LifecycleColdRuntimeTestAccess::recover_completed(status, pmnt);
+    privilege::LifecycleColdRuntimeTestBackend unresolved;
+    unresolved.fence_matches = false;
+    const auto unsettled =
+        privilege::LifecycleColdRuntimeTestAccess::recover_completed(status, unresolved);
+    privilege::LifecycleColdRuntimeTestBackend committed;
+    auto active = status;
+    active.active_committed_jobs = 1U;
+    const auto busy =
+        privilege::LifecycleColdRuntimeTestAccess::recover_completed(active, committed);
+    return check(!unproven.has_value() && authority.maintenance_status_calls == 0U &&
+                     !refused.has_value() && pmnt.mask_calls == 0U && pmnt.stop_calls == 0U &&
+                     pmnt.cold_proof_calls == 0U && !unsettled.has_value() &&
+                     unresolved.stop_calls == 0U && !busy.has_value() && committed.stop_calls == 0U,
+                 "incomplete authority, unsettled records and committed work "
+                 "refuse closure");
+}
+
 [[nodiscard]] auto complete_idle_retirement_requires_every_proof() -> bool {
     privilege::LifecycleColdRuntimeTestBackend backend;
     const privilege::LifecycleSettlementStatus status{
@@ -181,7 +232,8 @@ namespace {
     std::filesystem::remove_all(directory, cleanup_error);
     return check(absent.has_value() && !*absent && malformed.has_value() && *malformed &&
                      !cleanup_error,
-                 "an absent historical pointer may use current proof, but a malformed present "
+                 "an absent historical pointer may use current proof, but a "
+                 "malformed present "
                  "pointer must remain on the historical path");
 }
 
@@ -214,7 +266,8 @@ namespace {
     replacement.binding.nonce = std::string(64U, '4');
     return check(Access::historical_release_transition_matches(verified, verified) &&
                      !Access::historical_release_transition_matches(verified, replacement),
-                 "release rejects a different present transition after guard verification");
+                 "release rejects a different present transition after guard "
+                 "verification");
 }
 
 [[nodiscard]] auto historical_transition_lock_serializes_publisher_and_release() -> bool {
@@ -267,14 +320,18 @@ namespace {
     std::filesystem::remove_all(directory, cleanup_error);
     return check(locked.has_value() && child_rejected && partial_mutation_absent &&
                      !observation_error && !cleanup_error,
-                 "a raced publisher cannot partially mutate state after the retained selection "
+                 "a raced publisher cannot partially mutate state after the "
+                 "retained selection "
                  "lock rejects it");
 }
 
 } // namespace
 
 auto main() -> int {
-    return positive_work_is_never_stopped() && complete_idle_retirement_requires_every_proof() &&
+    return completed_maintenance_retires_the_old_runtime_without_authority_reuse() &&
+                   incomplete_maintenance_never_retires_a_runtime() &&
+                   positive_work_is_never_stopped() &&
+                   complete_idle_retirement_requires_every_proof() &&
                    failed_proof_restores_only_our_mask_and_refuses() &&
                    absent_or_unsettled_evidence_never_masks() &&
                    unverified_seat_never_reaches_broker_masking() &&

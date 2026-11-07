@@ -1,7 +1,9 @@
 #include "lifecycle_settlement_client.hpp"
 
+#include "broker.hpp"
 #include "broker_server.hpp"
 #include "lifecycle_settlement_wire.hpp"
+#include "maintenance_wire.hpp"
 #include "types.hpp"
 
 #include <array>
@@ -191,16 +193,10 @@ class Descriptor final {
     return false;
 }
 
-} // namespace
-
-auto request_lifecycle_settlement(const LifecycleSettlementOperation operation)
-    -> Result<LifecycleSettlementStatus> {
+[[nodiscard]] auto exchange_with_root_broker(const ByteView request)
+    -> Result<std::pair<ProcessIdentity, Bytes>> {
     if (::getuid() != 0U || ::geteuid() != 0U) {
         return std::unexpected{Error::denied};
-    }
-    const auto request = encode_lifecycle_settlement_wire_request(operation);
-    if (!request.has_value()) {
-        return std::unexpected{request.error()};
     }
     const Descriptor socket{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)};
     if (socket.get() < 0) {
@@ -233,8 +229,8 @@ auto request_lifecycle_settlement(const LifecycleSettlementOperation operation)
     };
     if (!start.has_value() || !peer_is_fixed_root_broker(peer, pidfd.get()) ||
         !wait_for(socket.get(), POLLOUT, deadline) ||
-        ::send(socket.get(), request->data(), request->size(), MSG_NOSIGNAL) !=
-            static_cast<ssize_t>(request->size()) ||
+        ::send(socket.get(), request.data(), request.size(), MSG_NOSIGNAL) !=
+            static_cast<ssize_t>(request.size()) ||
         !wait_for(socket.get(), POLLIN, deadline)) {
         return std::unexpected{Error::denied};
     }
@@ -252,8 +248,25 @@ auto request_lifecycle_settlement(const LifecycleSettlementOperation operation)
         !closes_received_descriptors(message)) {
         return std::unexpected{Error::denied};
     }
-    const auto reply = decode_lifecycle_settlement_wire_response(
-        ByteView{response.data(), static_cast<std::size_t>(count)}, {});
+    if (!peer_is_fixed_root_broker(peer, pidfd.get())) {
+        return std::unexpected{Error::denied};
+    }
+    return std::pair{peer, Bytes{response.begin(), response.begin() + count}};
+}
+
+} // namespace
+
+auto request_lifecycle_settlement(const LifecycleSettlementOperation operation)
+    -> Result<LifecycleSettlementStatus> {
+    const auto request = encode_lifecycle_settlement_wire_request(operation);
+    if (!request.has_value()) {
+        return std::unexpected{request.error()};
+    }
+    const auto exchanged = exchange_with_root_broker(*request);
+    if (!exchanged.has_value()) {
+        return std::unexpected{exchanged.error()};
+    }
+    const auto reply = decode_lifecycle_settlement_wire_response(exchanged->second, {});
     if (!reply.has_value()) {
         return std::unexpected{reply.error()};
     }
@@ -268,8 +281,29 @@ auto request_lifecycle_settlement(const LifecycleSettlementOperation operation)
         .profile_epoch = success->status.profile_epoch,
         .policy_generation = success->status.policy_generation,
         .active_committed_jobs = success->status.active_committed_jobs,
-        .broker = peer,
+        .broker = exchanged->first,
     };
+}
+
+auto request_root_maintenance_status()
+    -> Result<std::pair<ProcessIdentity, BrokerMaintenanceStatus>> {
+    const auto request = encode_maintenance_wire_request();
+    if (!request.has_value()) {
+        return std::unexpected{request.error()};
+    }
+    const auto exchanged = exchange_with_root_broker(*request);
+    if (!exchanged.has_value()) {
+        return std::unexpected{exchanged.error()};
+    }
+    const auto reply = decode_maintenance_wire_response(exchanged->second, {});
+    if (!reply.has_value()) {
+        return std::unexpected{reply.error()};
+    }
+    const auto *const status = std::get_if<BrokerMaintenanceStatus>(&*reply);
+    if (status == nullptr || !status->admission_closed || !status->scopes_closed) {
+        return std::unexpected{Error::denied};
+    }
+    return std::pair{exchanged->first, *status};
 }
 
 } // namespace omarchy::privilege

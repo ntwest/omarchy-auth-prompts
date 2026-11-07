@@ -4,6 +4,8 @@
 #include "authority_instance.hpp"
 #include "broker.hpp"
 #include "broker_server.hpp"
+#include "lifecycle_lock.hpp"
+#include "lifecycle_settlement_client.hpp"
 #include "outcomes.hpp"
 #include "policy_image.hpp"
 #include "stale_socket_retirement.hpp"
@@ -37,6 +39,47 @@
 
 namespace omarchy::privilege {
 namespace {
+
+class CompletedMaintenanceLease {
+  public:
+    virtual ~CompletedMaintenanceLease() = default;
+};
+
+struct CompletedMaintenanceCapture final {
+    LifecycleSettlementStatus status;
+    std::unique_ptr<CompletedMaintenanceLease> lease;
+};
+
+class CompletedMaintenanceOperations {
+  public:
+    virtual ~CompletedMaintenanceOperations() = default;
+    [[nodiscard]] virtual auto verify_authority() -> Result<void> = 0;
+    [[nodiscard]] virtual auto capture_status() -> Result<CompletedMaintenanceCapture> = 0;
+    [[nodiscard]] virtual auto retire(const LifecycleSettlementStatus &status) -> Result<void> = 0;
+    [[nodiscard]] virtual auto prove_cold() -> Result<void> = 0;
+};
+
+[[nodiscard]] auto recover_completed_maintenance(CompletedMaintenanceOperations &operations)
+    -> Result<void> {
+    const auto authority = operations.verify_authority();
+    if (!authority.has_value()) {
+        return std::unexpected{authority.error()};
+    }
+    auto status = operations.capture_status();
+    if (!status.has_value()) {
+        return std::unexpected{status.error()};
+    }
+    if (status->lease == nullptr || status->status.active_committed_jobs != 0U ||
+        status->status.policy_generation == 0U ||
+        status->status.profile_epoch <= status->status.policy_generation) {
+        return std::unexpected{Error::denied};
+    }
+    const auto retired = operations.retire(status->status);
+    if (!retired.has_value()) {
+        return std::unexpected{retired.error()};
+    }
+    return operations.prove_cold();
+}
 
 constexpr char policy_path[]{"/etc/omarchy-privilege/root-policy-v1.json"};
 constexpr char outcome_path[]{"/var/lib/omarchy-privilege/outcomes"};
@@ -1073,6 +1116,82 @@ auto prove_already_cold_modern_runtime() -> Result<void> {
                : Result<void>{std::unexpected{Error::denied}};
 }
 
+auto recover_completed_maintenance_runtime() -> Result<void> {
+    if (::getuid() != 0U || ::geteuid() != 0U || !observe_maintenance_authority().has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    if (listener_is_absent().has_value()) {
+        const auto lock = acquire_lifecycle_write_lock();
+        if (!lock.has_value() || !observe_maintenance_authority().has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        return prove_already_cold_modern_runtime();
+    }
+    class ProductionOperations final : public CompletedMaintenanceOperations {
+      public:
+        auto verify_authority() -> Result<void> override {
+            const auto observation = observe_maintenance_authority();
+            return observation.has_value() ? Result<void>{}
+                                           : Result<void>{std::unexpected{observation.error()}};
+        }
+        auto capture_status() -> Result<CompletedMaintenanceCapture> override {
+            // The Broker may need the lifecycle lock while closing its scopes.
+            // Capture closure first, then retain the lock through the final cold proof.
+            const auto maintenance = request_root_maintenance_status();
+            if (!maintenance.has_value()) {
+                return std::unexpected{maintenance.error()};
+            }
+            if (maintenance->second.active_committed_jobs != 0U) {
+                return std::unexpected{Error::denied};
+            }
+            auto lock = acquire_lifecycle_write_lock();
+            if (!lock.has_value()) {
+                return std::unexpected{lock.error()};
+            }
+            const auto policy = RootPolicy::load_root_owned(std::filesystem::path{policy_path});
+            const auto epoch = current_profile_epoch();
+            const auto boot = current_boot_identity();
+            if (!policy.has_value() || !epoch.has_value() || !boot.has_value() ||
+                policy->boot_identity().value != boot->value || policy->policy_generation() == 0U ||
+                *epoch <= policy->policy_generation() ||
+                !observe_maintenance_authority().has_value()) {
+                return std::unexpected{Error::denied};
+            }
+            // Retirement is limited to already-settled historical authentication records.
+            // Command outcomes remain under the original Broker's lock until pidfd retirement.
+            const auto historical = AuthenticationSettlementLedger::retire_historical_settled(
+                *lock, *boot, *epoch, policy->policy_generation());
+            if (!historical.has_value()) {
+                return std::unexpected{historical.error()};
+            }
+            const LifecycleSettlementStatus status{
+                .boot = *boot,
+                .profile_epoch = *epoch,
+                .policy_generation = policy->policy_generation(),
+                .active_committed_jobs = 0U,
+                .broker = maintenance->first,
+            };
+            class RetainedLifecycleLock final : public CompletedMaintenanceLease {
+              public:
+                explicit RetainedLifecycleLock(LifecycleWriteLock value)
+                    : lock_{std::move(value)} {}
+
+              private:
+                LifecycleWriteLock lock_;
+            };
+            return CompletedMaintenanceCapture{
+                status,
+                std::make_unique<RetainedLifecycleLock>(std::move(*lock)),
+            };
+        }
+        auto retire(const LifecycleSettlementStatus &status) -> Result<void> override {
+            return retire_idle_lifecycle_broker(status);
+        }
+        auto prove_cold() -> Result<void> override { return prove_already_cold_modern_runtime(); }
+    } operations;
+    return recover_completed_maintenance(operations);
+}
+
 auto record_runtime_mask_ownership(const std::string_view unit, const std::uint64_t device,
                                    const std::uint64_t inode, const BootIdentity &boot,
                                    const PolicyGeneration epoch,
@@ -1814,6 +1933,62 @@ auto LifecycleColdRuntimeTestAccess::retire(const LifecycleSettlementStatus &sta
                                             LifecycleColdRuntimeTestBackend &backend)
     -> Result<void> {
     return retire_with_backend(status, backend);
+}
+
+auto LifecycleColdRuntimeTestAccess::recover_completed(const LifecycleSettlementStatus &status,
+                                                       LifecycleColdRuntimeTestBackend &backend)
+    -> Result<void> {
+    class ScriptedOperations final : public CompletedMaintenanceOperations {
+      public:
+        ScriptedOperations(const LifecycleSettlementStatus &value,
+                           LifecycleColdRuntimeTestBackend &script)
+            : status_{value}, backend_{script} {}
+        auto verify_authority() -> Result<void> override {
+            return backend_.maintenance_authority_matches
+                       ? Result<void>{}
+                       : Result<void>{std::unexpected{Error::denied}};
+        }
+        auto capture_status() -> Result<CompletedMaintenanceCapture> override {
+            ++backend_.maintenance_status_calls;
+            if (!backend_.maintenance_status_matches) {
+                return std::unexpected{Error::denied};
+            }
+            class ScriptedLease final : public CompletedMaintenanceLease {
+              public:
+                explicit ScriptedLease(LifecycleColdRuntimeTestBackend &script) : backend_{script} {
+                    backend_.recovery_lock_held = true;
+                }
+                ~ScriptedLease() override { backend_.recovery_lock_held = false; }
+                ScriptedLease(const ScriptedLease &) = delete;
+                auto operator=(const ScriptedLease &) -> ScriptedLease & = delete;
+                ScriptedLease(ScriptedLease &&) = delete;
+                auto operator=(ScriptedLease &&) -> ScriptedLease & = delete;
+
+              private:
+                LifecycleColdRuntimeTestBackend &backend_;
+            };
+            return CompletedMaintenanceCapture{status_, std::make_unique<ScriptedLease>(backend_)};
+        }
+        auto retire(const LifecycleSettlementStatus &value) -> Result<void> override {
+            ++backend_.retirement_lock_checks;
+            if (!backend_.recovery_lock_held) {
+                return std::unexpected{Error::denied};
+            }
+            return retire_with_backend(value, backend_);
+        }
+        auto prove_cold() -> Result<void> override {
+            ++backend_.cold_proof_calls;
+            ++backend_.cold_lock_checks;
+            return backend_.recovery_lock_held && backend_.listener_absent && backend_.cgroups_empty
+                       ? Result<void>{}
+                       : Result<void>{std::unexpected{Error::denied}};
+        }
+
+      private:
+        const LifecycleSettlementStatus &status_;
+        LifecycleColdRuntimeTestBackend &backend_;
+    } operations{status, backend};
+    return recover_completed_maintenance(operations);
 }
 
 auto LifecycleColdRuntimeTestAccess::historical_release_state_is_safe(const bool ownership_present,

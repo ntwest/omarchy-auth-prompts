@@ -598,7 +598,7 @@ add_library(omarchy_privilege_lifecycle_settlement_client
 add_library(omarchy::privilege_lifecycle_settlement_client ALIAS
     omarchy_privilege_lifecycle_settlement_client)
 target_link_libraries(omarchy_privilege_lifecycle_settlement_client PUBLIC
-    omarchy::privilege_lifecycle_settlement_wire)
+    omarchy::privilege_lifecycle_settlement_wire omarchy::privilege_maintenance_wire)
 target_include_directories(omarchy_privilege_lifecycle_settlement_client PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_lifecycle_settlement_client PUBLIC cxx_std_23)
@@ -756,7 +756,7 @@ add_executable(omarchy_privilege_maintenance_settle
     "${CMAKE_CURRENT_SOURCE_DIR}/maintenance_settle_main.cpp"
 )
 target_link_libraries(omarchy_privilege_maintenance_settle PRIVATE
-    omarchy::privilege_lifecycle_settlement_client)
+    omarchy::privilege_lifecycle_cold_runtime)
 set_target_properties(omarchy_privilege_maintenance_settle PROPERTIES
     CXX_EXTENSIONS OFF
     OUTPUT_NAME privilege-maintenance-settle

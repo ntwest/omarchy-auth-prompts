@@ -7,6 +7,7 @@ import socket
 import stat
 import threading
 import time
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, final
 
@@ -38,6 +39,33 @@ def _session_hint() -> SessionHint:
             "/run/user/1000/omarchy-privilege-ssh-" + "73" * 32 + ".sock"
         ),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectedRoute:
+    """The one target-local route selected by a root-owned enrollment."""
+
+    route_id: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _TargetEnrollment:
+    """Minimal target enrollment for target-side hint validation tests."""
+
+    route_id: bytes
+    policy_generation: int
+    local_machine: str = "basement"
+
+    def select_by_key_label(
+        self, *, requester: str, target: str, seat: str, key_label: str
+    ) -> _SelectedRoute:
+        assert (requester, target, seat, key_label) == (
+            "basement",
+            "basement",
+            "main",
+            "0406",
+        )
+        return _SelectedRoute(self.route_id)
 
 
 def _short_result_socket_path(_attempt_nonce: bytes) -> Path:
@@ -96,6 +124,121 @@ def test_present_but_invalid_hint_refuses_without_entering_local_authentication(
 
     assert entry.run_ssh_root(("/usr/bin/id",)) == 69
     assert capsys.readouterr().err == "pkexec-queued: SSH root approval refused\n"
+
+
+def test_target_hint_uses_its_local_route_not_the_source_policy_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A target generation need not equal the source's carrier correlation value."""
+    import privilege_ssh_entry as entry
+
+    hint = replace(_session_hint(), generation=3)
+    enrollment = _TargetEnrollment(route_id=hint.route_id, policy_generation=2)
+
+    def decode(_encoded: str) -> SessionHint:
+        return hint
+
+    def load() -> _TargetEnrollment:
+        return enrollment
+
+    def validate_endpoint(_path: Path) -> None:
+        return None
+
+    monkeypatch.setattr(entry, "decode_hint", decode)
+    monkeypatch.setattr(entry, "load_production_enrollment", load)
+    monkeypatch.setattr(entry, "_validate_endpoint", validate_endpoint)
+    monkeypatch.setattr(os, "getuid", lambda: 1000)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+    assert entry.validate_login_hint(hint)
+
+
+def test_target_hint_still_refuses_a_route_not_enrolled_by_the_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Removing a cross-host generation comparison must not relax route authority."""
+    import privilege_ssh_entry as entry
+
+    hint = replace(_session_hint(), generation=3)
+    enrollment = _TargetEnrollment(route_id=b"x" * 16, policy_generation=2)
+
+    def decode(_encoded: str) -> SessionHint:
+        return hint
+
+    def load() -> _TargetEnrollment:
+        return enrollment
+
+    monkeypatch.setattr(entry, "decode_hint", decode)
+    monkeypatch.setattr(entry, "load_production_enrollment", load)
+    monkeypatch.setattr(os, "getuid", lambda: 1000)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+    assert not entry.validate_login_hint(hint)
+
+
+def test_target_enter_keeps_the_target_enrollment_after_source_generation_differs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The native entry receives the target's generation, never a carrier generation."""
+    import privilege_ssh_entry as entry
+
+    hint = replace(_session_hint(), generation=3)
+    enrollment = _TargetEnrollment(route_id=hint.route_id, policy_generation=2)
+    entered: list[object] = []
+
+    @final
+    class Endpoint:
+        path = Path("/tmp/omarchy-privilege-ssh-test-result.sock")
+
+        @classmethod
+        def open(cls, _attempt_nonce: bytes) -> Endpoint:
+            return cls()
+
+        def receive(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    @final
+    class Control:
+        def __init__(self, value: SessionHint, *, timeout: float = 600) -> None:
+            assert value is hint
+            assert timeout == 600
+
+        def acquire(self, _attempt_nonce: bytes) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    def target_enter(
+        _request: object, actual_enrollment: object, **_kwargs: object
+    ) -> PrivilegeCLIResponse:
+        entered.append(actual_enrollment)
+        return PrivilegeCLIResponse(0)
+
+    def decode(_encoded: str) -> SessionHint:
+        return hint
+
+    def load() -> _TargetEnrollment:
+        return enrollment
+
+    def validate_endpoint(_path: Path) -> None:
+        return None
+
+    monkeypatch.setenv(entry.SESSION_ENVIRONMENT, "encoded")
+    monkeypatch.setattr(entry, "decode_hint", decode)
+    monkeypatch.setattr(entry, "load_production_enrollment", load)
+    monkeypatch.setattr(entry, "_validate_endpoint", validate_endpoint)
+    monkeypatch.setattr(entry, "ResultEndpoint", Endpoint)
+    monkeypatch.setattr(entry, "ControlClient", Control)
+    monkeypatch.setattr(entry, "enter", target_enter)
+    monkeypatch.setattr(os, "getuid", lambda: 1000)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+    assert entry.run_ssh_root(("/usr/bin/true",)) == 0
+    assert entered == [enrollment]
 
 
 def test_login_uses_the_target_passwd_shell_and_preserves_ssh_environment(

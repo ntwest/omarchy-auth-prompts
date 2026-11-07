@@ -14,6 +14,8 @@ namespace omarchy::privilege {
 // committed count always refuses before any unit, pidfd, cgroup, listener, or outcome action.
 [[nodiscard]] auto retire_idle_lifecycle_broker(const LifecycleSettlementStatus &status)
     -> Result<void>;
+// Finish closure after native maintenance has removed the managed authority. No admission opens.
+[[nodiscard]] auto recover_completed_maintenance_runtime() -> Result<void>;
 // A missing Broker is not sufficient. This validates the closed modern fence, settled ledger,
 // empty managed state, absent listener, and the original OutcomeStore lock independently.
 [[nodiscard]] auto prove_already_cold_modern_runtime() -> Result<void>;
@@ -142,6 +144,13 @@ historical_runtime_mask_transition_is_present(const HistoricalRuntimeMaskTransit
 
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_COLD_RUNTIME_TEST_HARNESS
 struct LifecycleColdRuntimeTestBackend final {
+    bool maintenance_authority_matches{true};
+    bool maintenance_status_matches{true};
+    unsigned int maintenance_status_calls{};
+    unsigned int cold_proof_calls{};
+    bool recovery_lock_held{};
+    unsigned int retirement_lock_checks{};
+    unsigned int cold_lock_checks{};
     bool broker_matches{true};
     bool seat_matches{true};
     bool fence_matches{true};
@@ -167,6 +176,9 @@ struct LifecycleColdRuntimeTestBackend final {
 
 class LifecycleColdRuntimeTestAccess final {
   public:
+    [[nodiscard]] static auto recover_completed(const LifecycleSettlementStatus &status,
+                                                LifecycleColdRuntimeTestBackend &backend)
+        -> Result<void>;
     [[nodiscard]] static auto retire(const LifecycleSettlementStatus &status,
                                      LifecycleColdRuntimeTestBackend &backend) -> Result<void>;
     [[nodiscard]] static auto historical_release_state_is_safe(bool ownership_present,

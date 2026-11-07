@@ -176,6 +176,7 @@ class BrokerSettlement:
     authentication_settled: bool
     outcomes_settled: bool
     active_committed_jobs: int
+    native_maintenance_complete: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -950,11 +951,24 @@ class SystemBackend:
 
     def settle_broker(self) -> BrokerSettlement:
         output = self._run((_SETTLER,))
-        prefix = "settlement=complete active_committed_jobs="
-        if not output.startswith(prefix) or not output.endswith("\n"):
+        standard_prefix = "settlement=complete active_committed_jobs="
+        native_prefix = "settlement=maintenance-complete active_committed_jobs="
+        if not output.endswith("\n"):
+            raise LifecycleError("broker settlement output is invalid")
+        if output.startswith(standard_prefix):
+            prefix = standard_prefix
+            native_maintenance_complete = False
+        elif output.startswith(native_prefix):
+            prefix = native_prefix
+            native_maintenance_complete = True
+        else:
             raise LifecycleError("broker settlement output is invalid")
         jobs = _decimal(output.removeprefix(prefix)[:-1], label="broker settlement")
-        return BrokerSettlement(True, True, True, True, jobs)
+        if native_maintenance_complete and jobs != 0:
+            raise LifecycleError("broker settlement output is invalid")
+        return BrokerSettlement(
+            True, True, True, True, jobs, native_maintenance_complete
+        )
 
     def prepare_restart(self) -> ReactivationQuiescence:
         return self._parse_quiescence(self._run((_QUIESCER, "--prepare-restart")))
@@ -1133,7 +1147,8 @@ class Lifecycle:
         before = _epoch(self.backend.read(self.paths.epoch))
         settlement = self.backend.settle_broker()
         self._require_settlement(settlement)
-        self._enter_native_maintenance(before)
+        if not settlement.native_maintenance_complete:
+            self._enter_native_maintenance(before)
         return settlement.active_committed_jobs
 
     def disable(self) -> int:
@@ -1320,6 +1335,7 @@ class Lifecycle:
             or not settlement.authentication_settled
             or not settlement.outcomes_settled
             or settlement.active_committed_jobs < 0
+            or (settlement.native_maintenance_complete and settlement.active_committed_jobs != 0)
         ):
             raise LifecycleError("broker settlement is incomplete")
 

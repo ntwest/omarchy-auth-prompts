@@ -184,7 +184,6 @@ def _validate_session_hint(
         os.getuid() != 1000
         or os.geteuid() != 1000
         or hint.target != local_machine
-        or enrollment.policy_generation != hint.generation
         or selected.route_id != hint.route_id
         or hint.control_socket != target_control_socket(hint.session_nonce)
     ):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import fnmatch
 import hashlib
 import json
 import os
@@ -952,6 +953,131 @@ def test_maintenance_hook_covers_reviewed_sources_and_aborts_on_failure() -> Non
     ).read_text()
     assert "Requires=polkit.service" not in broker_unit
     assert "Wants=polkit.service" in broker_unit
+
+
+def _maintenance_hook_matches(hook: str, *, target_type: str, target: str) -> bool:
+    """Model pacman's OR matching across the hook's trigger sections."""
+    for block in hook.split("[Trigger]\n")[1:]:
+        lines = block.split("[Action]", maxsplit=1)[0].splitlines()
+        fields = {
+            key: value
+            for line in lines
+            if " = " in line
+            for key, value in [line.split(" = ", maxsplit=1)]
+        }
+        if fields.get("Type") != target_type:
+            continue
+        patterns = [
+            value
+            for line in lines
+            if line.startswith("Target = ")
+            for value in [line.removeprefix("Target = ")]
+        ]
+        if any(fnmatch.fnmatchcase(target, pattern) for pattern in patterns):
+            return True
+    return False
+
+
+def test_maintenance_hook_covers_the_exact_runtime_without_catching_aspell() -> None:
+    """A random shared library must not disable approval before a package transaction."""
+    root = Path(__file__).resolve().parent.parent
+    hook = (root / "privilege/packaging/privilege-policy-maintenance.hook").read_text()
+    packages = {
+        "audit",
+        "brotli",
+        "bzip2",
+        "duktape",
+        "e2fsprogs",
+        "expat",
+        "gdbm",
+        "glib2",
+        "glibc",
+        "keyutils",
+        "krb5",
+        "libcap-ng",
+        "libcbor",
+        "libedit",
+        "libffi",
+        "libfido2",
+        "libgcc",
+        "libmd",
+        "libnsl",
+        "libstdc++",
+        "libtirpc",
+        "libxcrypt",
+        "hidapi",
+        "mpdecimal",
+        "ncurses",
+        "openssl",
+        "openssh",
+        "pam",
+        "pam-u2f",
+        "pambase",
+        "pcre2",
+        "polkit",
+        "python",
+        "readline",
+        "sqlite",
+        "systemd",
+        "systemd-libs",
+        "util-linux-libs",
+        "xz",
+        "zlib",
+        "zstd",
+    }
+    fallback_libraries = {
+        "usr/lib/libaudit.so.1",
+        "usr/lib/libbrotlicommon.so.1",
+        "usr/lib/libbz2.so.1",
+        "usr/lib/libcom_err.so.2",
+        "usr/lib/libcrypt.so.2",
+        "usr/lib/libcrypto.so.3",
+        "usr/lib/libc.so.6",
+        "usr/lib/libduktape.so.207",
+        "usr/lib/libedit.so.0",
+        "usr/lib/libexpat.so.1",
+        "usr/lib/libffi.so.8",
+        "usr/lib/libfido2.so.1",
+        "usr/lib/libgcc_s.so.1",
+        "usr/lib/libgdbm.so.6",
+        "usr/lib/libgssapi_krb5.so.2",
+        "usr/lib/libglib-2.0.so.0",
+        "usr/lib/libgobject-2.0.so.0",
+        "usr/lib/libhidapi-hidraw.so.0",
+        "usr/lib/libk5crypto.so.3",
+        "usr/lib/libkeyutils.so.1",
+        "usr/lib/libkrb5.so.3",
+        "usr/lib/libkrb5support.so.0",
+        "usr/lib/liblzma.so.5",
+        "usr/lib/libm.so.6",
+        "usr/lib/libmd.so.0",
+        "usr/lib/libmpdec.so.4",
+        "usr/lib/libncursesw.so.6",
+        "usr/lib/libnsl.so.3",
+        "usr/lib/libpam.so.0",
+        "usr/lib/libpcre2-8.so.0",
+        "usr/lib/libpolkit-agent-1.so.0",
+        "usr/lib/libpolkit-gobject-1.so.0",
+        "usr/lib/libpython3.14.so.1.0",
+        "usr/lib/libreadline.so.8",
+        "usr/lib/libresolv.so.2",
+        "usr/lib/libssl.so.3",
+        "usr/lib/libstdc++.so.6",
+        "usr/lib/libsystemd.so.0",
+        "usr/lib/libtirpc.so.3",
+        "usr/lib/libudev.so.1",
+        "usr/lib/libuuid.so.1",
+        "usr/lib/libz.so.1",
+        "usr/lib/libzstd.so.1",
+    }
+
+    for package in packages:
+        assert _maintenance_hook_matches(hook, target_type="Package", target=package)
+    for library in fallback_libraries:
+        assert _maintenance_hook_matches(hook, target_type="Path", target=library)
+    assert _maintenance_hook_matches(hook, target_type="Path", target="usr/bin/pkexec")
+    assert not _maintenance_hook_matches(hook, target_type="Package", target="aspell")
+    assert not _maintenance_hook_matches(hook, target_type="Path", target="usr/lib/libaspell.so.15")
 
 
 @pytest.mark.parametrize(

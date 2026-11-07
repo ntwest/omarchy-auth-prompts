@@ -51,6 +51,7 @@ class _BrokerSettlement(Protocol):
     authentication_settled: bool
     outcomes_settled: bool
     active_committed_jobs: int
+    native_maintenance_complete: bool
 
 
 class _ReactivationQuiescence(Protocol):
@@ -102,6 +103,7 @@ class _BrokerSettlementFactory(Protocol):
         authentication_settled: bool,
         outcomes_settled: bool,
         active_committed_jobs: int,
+        native_maintenance_complete: bool = False,
     ) -> _BrokerSettlement: ...
 
 
@@ -152,6 +154,8 @@ class _SystemBackend(Protocol):
     def start(self, unit: str) -> None: ...
 
     def broker_status(self) -> _BrokerStatus | None: ...
+
+    def settle_broker(self) -> _BrokerSettlement: ...
 
     def prepare_restart(self) -> _ReactivationQuiescence: ...
 
@@ -232,6 +236,7 @@ class _Backend:
     runtime_absent: bool = True
     services_active: bool = True
     broker: _BrokerStatus | None = None
+    native_maintenance_complete: bool = False
     quiescence: _ReactivationQuiescence | None = None
     fail_quiesce: bool = False
     quiesce_failure_reason: str | None = None
@@ -379,6 +384,7 @@ class _Backend:
             authentication_settled=True,
             outcomes_settled=True,
             active_committed_jobs=status.active_committed_jobs,
+            native_maintenance_complete=self.native_maintenance_complete,
         )
 
     def remove_installed(self, _path: Path) -> None:
@@ -854,6 +860,29 @@ def test_disable_publishes_disabled_only_after_native_maintenance_advances_epoch
     assert "stop:omarchy-privilege-broker.service" not in backend.events
 
 
+def test_disable_uses_a_completed_native_maintenance_settlement_without_reentering_it() -> None:
+    """A fixed native recovery result already closed maintenance and must not advance again."""
+    module = _module()
+    backend = _Backend(
+        module,
+        runtime_absent=False,
+        broker=module.BrokerStatus(
+            admission_closed=True, scopes_closed=True, active_committed_jobs=0
+        ),
+        native_maintenance_complete=True,
+    )
+
+    result = _lifecycle(module, backend).disable()
+
+    assert result == 0
+    assert backend.mode == b"disabled\n"
+    assert "write-disabled" in backend.events
+    assert (
+        "run:/usr/libexec/omarchy-privilege/policy-image-preparer maintenance"
+        not in backend.events
+    )
+
+
 @pytest.mark.parametrize(
     "broker",
     [
@@ -934,6 +963,68 @@ def test_system_backend_rejects_an_arbitrary_systemctl_enable_unit() -> None:
         backend.run(
             ("/usr/bin/systemctl", "enable", "omarchy-privilege-broker.service")
         )
+
+
+def test_system_backend_decodes_only_zero_job_native_maintenance_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The recovery-only native receipt must not claim a completed committed job."""
+    module = _module()
+    backend = module.SystemBackend()
+
+    def run(_self: _SystemBackend, argv: Sequence[str]) -> str:
+        assert tuple(argv) == (
+            "/usr/libexec/omarchy-privilege/privilege-maintenance-settle",
+        )
+        return "settlement=maintenance-complete active_committed_jobs=0\n"
+
+    monkeypatch.setattr(module.SystemBackend, "_run", run)
+
+    settlement = backend.settle_broker()
+
+    assert settlement.native_maintenance_complete is True
+    assert settlement.active_committed_jobs == 0
+
+
+def test_system_backend_rejects_a_native_maintenance_completion_with_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A completed job cannot be hidden behind the recovery-only receipt."""
+    module = _module()
+    backend = module.SystemBackend()
+
+    def run(_self: _SystemBackend, _argv: Sequence[str]) -> str:
+        return "settlement=maintenance-complete active_committed_jobs=1\n"
+
+    monkeypatch.setattr(module.SystemBackend, "_run", run)
+
+    with pytest.raises(module.LifecycleError, match="broker settlement"):
+        backend.settle_broker()
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "settlement=complete active_committed_jobs=10",
+        "settlement=maintenance-complete active_committed_jobs=0",
+        "settlement=complete active_committed_jobs=0\nextra",
+        "settlement=maintenance-complete active_committed_jobs=0\nextra",
+    ],
+)
+def test_system_backend_rejects_unterminated_or_trailing_settlement_output(
+    monkeypatch: pytest.MonkeyPatch, output: str
+) -> None:
+    """A missing newline must not truncate a count into a different settlement."""
+    module = _module()
+    backend = module.SystemBackend()
+
+    def run(_self: _SystemBackend, _argv: Sequence[str]) -> str:
+        return output
+
+    monkeypatch.setattr(module.SystemBackend, "_run", run)
+
+    with pytest.raises(module.LifecycleError, match="broker settlement output"):
+        backend.settle_broker()
 
 
 def test_system_backend_waits_for_closed_broker_before_returning_from_start(

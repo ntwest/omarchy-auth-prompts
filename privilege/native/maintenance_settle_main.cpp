@@ -1,3 +1,4 @@
+#include "lifecycle_cold_runtime.hpp"
 #include "lifecycle_settlement_client.hpp"
 #include "lifecycle_settlement_wire.hpp"
 
@@ -46,7 +47,12 @@ auto main(const int argc, char *const *const argv) -> int {
     const auto status = omarchy::privilege::request_lifecycle_settlement(
         omarchy::privilege::LifecycleSettlementOperation::settle);
     if (!status.has_value()) {
-        return 1;
+        const auto completed = omarchy::privilege::recover_completed_maintenance_runtime();
+        if (!completed.has_value()) {
+            return 1;
+        }
+        std::cout << "settlement=maintenance-complete active_committed_jobs=0\n";
+        return std::cout.good() ? 0 : 1;
     }
     std::cout << "settlement=complete active_committed_jobs=" << status->active_committed_jobs
               << '\n';
