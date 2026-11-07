@@ -3,12 +3,12 @@ kind: architecture
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-06
+last_verified: 2026-11-07
 ---
 
 # Remote privilege approval and retained command ownership
 
-Main approves real root commands on Legion and basement through the installed CLI and physical key 0407. All four machines are enrolled as targets, with main, Legion and Asus as approval seats. Plain SSH does not yet enter remote root approval automatically. The [deployment architecture](remote-privilege-deployment.md) records installed versions, successful tests and limits; the [roadmap](../../plans/README.md) records remaining delivery work.
+Main approves real root commands on Legion and basement through the installed CLI and physical key 0407. All four machines are enrolled as targets, with main, Legion and Asus as approval seats. Ordinary enrolled SSH supports per-command remote approval; main-to-Legion `/usr/bin/true` passed without manual route opening. The [deployment architecture](remote-privilege-deployment.md) records installed versions, successful tests and limits; the [roadmap](../../plans/README.md) records remaining delivery work.
 
 ## Agent Index
 
@@ -191,8 +191,8 @@ Activation releases only recorded runtime masks after verified native preparatio
 
 Local Polkit, SSH askpass and remote root approval use the canonical shared card. The [UI architecture](authentication-ui.md) owns titles, keyboard controls, inline Details, color, process attribution and optional agent context. Adapters retain authentication authority. Sharing presentation does not merge the SSH and root protocols.
 
-## Ordinary SSH is not yet an automatic entry point
+## Ordinary SSH opens per-command approval scopes
 
-The current operating procedure requires a checked connection and explicit `privilege-seat open`. `privilege-seat enter` borrows an existing enrolled route; it does not make every ordinary SSH session a remote approval scope. In an enrolled scope, `pkexec-queued` dispatches through the broker. Outside it, ordinary local Polkit behavior applies when classification says local; uncertain classification refuses.
+The installed ordinary-SSH launcher supplies a private session hint and reverse control socket for supported enrolled calls. Each hinted `pkexec-queued` request opens a transient approval scope. The normal login shell stays outside it. Explicit checked connection and `privilege-seat open` remain available as separate operating commands.
 
-The remaining product requirement is ordinary SSH as `ntw`, followed by a root request on that target. An available enrolled seat must approve that action without a manual route-opening command. That entry and seat-selection behavior is not implemented or accepted. The [roadmap](../../plans/README.md) owns its proposed delivery order. A successful ordinary SSH login alone must never authorize root.
+The [ordinary-SSH architecture](ordinary-ssh.md) records selection, refusal, output and cleanup boundaries. Main-to-Legion root `/usr/bin/true` has a recorded live success without manual route opening. Repeated requests, cancellation and full physical coverage remain in the [roadmap](../../plans/README.md). A successful ordinary SSH login alone never authorizes root.

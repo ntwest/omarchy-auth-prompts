@@ -8,7 +8,7 @@ last_verified: 2026-11-07
 
 # Authentication delivery roadmap
 
-Make normal SSH work with remote root approval next. Main already approves direct root commands on Legion and basement, but the installed workflow needs explicit connection and route setup. Remove that setup from the normal flow, finish the missing live checks, and make failures clear.
+Complete acceptance of ordinary SSH remote root approval next. The feature is active on all four machines, and main-to-Legion `/usr/bin/true` passed without manual route setup. Repeated requests, cancellation, shell survival and the wider physical matrix remain open. Then finish recovery acceptance and remaining failure cases.
 
 The [protocol architecture](../docs/architecture/remote-privilege.md), [UI architecture](../docs/architecture/authentication-ui.md) and [deployment architecture](../docs/architecture/remote-privilege-deployment.md) own completed behavior. The [current-state digest](../docs/context/current-state.md) is the short operational entry point. Older checkbox plans are evidence for their scope, not a competing priority list.
 
@@ -23,9 +23,9 @@ The [protocol architecture](../docs/architecture/remote-privilege.md), [UI archi
 | Fresh requester startup | Missing lock directory now created safely on all four installations. | Boot and broader recovery acceptance remain open. |
 | Root upgrade source | Historical source and bounded guest evidence exist. | Superseded as a delivery prerequisite. No new upgrader/reinstall tool. |
 
-## 1. Make normal SSH the entry point
+## 1. Complete ordinary SSH acceptance
 
-The desired flow is ordinary `ssh ntw@target`, a root request on that target, and approval on the owner's available enrolled seat. No manual `privilege-seat open` should be needed. SSH authentication remains separate from root authorization.
+The implemented flow is ordinary `ssh ntw@target`, a root request on that target, and approval on the enrolled source seat. Supported enrolled calls need no manual `privilege-seat open`. SSH authentication remains separate from root authorization.
 
 The [implementation design](../docs/specs/2026-11-06-ordinary-ssh-root-approval-design.md) selects the enrolled source seat and opens approval only for a root request. The ordinary login shell stays outside the approval scope. The [implementation plan](../docs/plans/2026-11-06-ordinary-ssh-entry-implementation.md) tracks source and target work. Existing enrollment, broker, scope, inbox and command approval remain authoritative; no second authority service or installation framework is being added.
 
@@ -65,7 +65,7 @@ Freeze source and installed artifact identities. Exercise controller loss, origi
 
 Verify integrated rollback without counter resets or fabricated settlement. Run a complete native-tree gate on the final candidate alongside appropriate Python, JavaScript, shell and Qt checks. Keep the older five-guest direct proof and thirteen-case upgrade matrix tied to their frozen sources.
 
-The current source checkpoint passes the full native gate: formatting, strict build, all 199 clang-tidy translation units and 92 tests. The diagnostics checkpoint passes 4,440 Python tests with 171 skips, JavaScript, shell and eighteen Qt checks. These results do not establish recovery or acceptance of the normal-SSH feature still under construction. The rebuilt native validation fixes are not installed.
+The recorded native source checkpoint passes the full native gate: formatting, strict build, all 199 clang-tidy translation units and 92 tests. The diagnostics checkpoint passes 4,440 Python tests with 171 skips, JavaScript, shell and eighteen Qt checks. The ordinary-SSH candidate passed 4,474 Python tests with 171 skips, JavaScript, shell and eighteen Qt checks; the carrier fix passed its scoped tests. These results do not establish recovery or complete physical acceptance. The rebuilt native validation fixes are not installed.
 
 Done means checked-in source, packaged release and running versions agree, required live cases have results, and unresolved cases are excluded explicitly. A single successful root command does not close this stage.
 

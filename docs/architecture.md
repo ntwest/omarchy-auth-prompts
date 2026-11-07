@@ -1,18 +1,20 @@
 ---
 kind: architecture
 status: active
-last_verified: 2026-11-06
+last_verified: 2026-11-07
 ---
 
 # Authentication prompts and remote approval architecture
 
 The project now has three layers: local authentication turns, delegated SSH signing, and a separate remote-privilege build. Boot unlock remains a planned fourth layer. The [roadmap](../plans/README.md) records delivery status and the next gates.
 
-The remote sections now reflect the accepted proof at source `982306a` and the November 2 documentation reconciliation. Local prompt and boot sections retain the earlier comparison of master `363c859`, coordinator `eef71f7`, connection notices `dbf0d8d`, and dated machine records. No new hardware acceptance ran.
+The remote sections include the November 7 coordinator checkpoint `e8b9c37` and its recorded live results. Local prompt and boot sections retain the earlier comparison of master `363c859`, coordinator `eef71f7`, connection notices `dbf0d8d`, and dated machine records. This documentation review ran no new hardware acceptance.
 
 The [agent context](../CLAUDE.md) records the repository's development and authentication rules.
 
 ## Local prompts share an authentication turn
+
+The [local authentication architecture](architecture/local-authentication.md) records implemented admission, cancellation, PAM-shape and fallback behavior promoted from the C1/C2 plans.
 
 The user-side release owns the turn queue, SSH gate, watchdog, askpass and shell plugins. The SSH config hook admits eligible logins before key access. Connection reuse can avoid a new authentication. Askpass displays the request; the gate and watchdog own its turn and cleanup.
 
@@ -46,7 +48,7 @@ The [remote privilege architecture](architecture/remote-privilege.md) records co
 
 The production Broker remains the only OutcomeStore owner. The original requester retains its output streams; a separate checked frontend cannot replace it. Earlier failed Launcher/component guests remain historical evidence. They no longer describe the current direct path.
 
-The installed feature covers four targets and three approval seats at generation two. Main approved normal installed CLI root commands on Legion and basement with key 0407. The [deployment architecture](architecture/remote-privilege-deployment.md) records exact versions and acceptance limits. Plain SSH does not enter the remote root scope automatically; this is first in the [roadmap](../plans/README.md).
+The installed feature covers four targets and three approval seats at generation two. Main approved normal installed CLI root commands on Legion and basement with key 0407. Ordinary enrolled SSH now opens a transient scope for each hinted root request while leaving the login shell outside that scope. Main-to-Legion `/usr/bin/true` passed without manual route opening. The [deployment architecture](architecture/remote-privilege-deployment.md) records exact versions and acceptance limits. Repeated requests, cancellation and wider physical coverage remain first in the [roadmap](../plans/README.md).
 
 The [shared UI architecture](architecture/authentication-ui.md) owns the common card, short titles, inline Details, keyboard controls, process attribution and optional application context. Sharing UI does not merge SSH signing and privileged-command authority.
 

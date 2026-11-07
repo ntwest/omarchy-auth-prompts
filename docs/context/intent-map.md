@@ -3,18 +3,18 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-06
+last_verified: 2026-11-07
 ---
 
 # Remaining authentication work
 
-Normal SSH entry without manual route setup is next. The [roadmap](../../plans/README.md) owns delivery order and completion criteria. The [deployment architecture](../architecture/remote-privilege-deployment.md) owns installed state and accepted tests.
+Ordinary SSH entry is implemented and active on all four machines. Repeated-request and cancellation acceptance is next. The [roadmap](../../plans/README.md) owns delivery order and completion criteria. The [deployment architecture](../architecture/remote-privilege-deployment.md) owns installed state and accepted tests.
 
 ## Active work
 
 | Priority | Need | State |
 | --- | --- | --- |
-| 1 | Normal SSH followed by a root request approved at an enrolled seat. | Automatic entry is unbuilt. Explicit checked connection/open/run works. The [draft ordinary-SSH design](../specs/2026-11-06-ordinary-ssh-root-approval-design.md) proposes per-request scopes while keeping the login shell ordinary; the behavior choice remains pending. |
+| 1 | Complete ordinary SSH approval acceptance. | Release `20261107-ordinary-ssh-a754a36` is active on all four machines. Main-to-Legion root `/usr/bin/true` passed without manual route opening. Repeated requests, cancellation, expiry, disconnect, locked-seat behavior and shell survival need live results. The cold connection/key dialog can continue to timeout after disconnect. |
 | 2 | Four-machine live acceptance. | Asus target, physical root approvals from Legion/Asus, key 0406, fresh Legion local password, and basement/Asus cached UI checks remain open. Twelve enrolled routes are not twelve verified routes. |
 | 3 | Clear failures and proven queue advancement. | Missing requester directory fixed on all four. Retain receipt IDs and distinguish pre-queue refusal, waiting, cancellation, expiry and unknown execution. Test two sequential approvals. |
 | 4 | Recovery and release acceptance. | Interactive descendants, replacement-process status, controller loss, concurrent lifecycle work, crash/reboot and integrated rollback remain incomplete. Freeze matching source/runtime manifests. |
@@ -34,9 +34,20 @@ An upgrader or reinstall tool is not a delivery prerequisite. The owner chose ma
 
 Boot unlock, key-manager/PAM profiles, root-owned dialog distribution, upstream reporting and the herdr connection opener remain [separate product tracks](../../plans/README.md).
 
+The [local authentication architecture](../architecture/local-authentication.md) captures implemented C1/C2 behavior. Its remaining local product work is:
+
+| Track | Remaining work and evidence |
+| --- | --- |
+| Lock-screen authentication | Design and implement the key/PIN flow, password fallback, shared UI and queue participation. The [lock-screen request](../../plans/lock-screen.md) is still a proposal. |
+| Recovery and profiles | Resolve retry gating, two-key recovery, profile/PIN policy and key-manager requirements. The [key-only investigation](../../plans/key-only-failures.md) predates the implemented fallback notice. |
+| Manual USB reset | Verify physical voltage cutoff and recovery of an actively wedged applet. Existing restricted reset source alone does not establish either. |
+| Distribution and upstream | Decide whether to finish root-owned dialog packaging; recheck current upstream versions and report disposition. The [lock-asymmetry draft](../../plans/upstream-lock-asymmetry.md) is not evidence of submission. |
+
+Optional timeout explanations and second-key PIN wording need requirement confirmation before becoming delivery blockers. The [dialog history](../../plans/dialog.md) retains their earlier context.
+
 ## Needs owner decision
 
-For normal SSH entry, settle approval-seat selection and behavior when a seat is locked, unavailable or competing with another seat. Preserve per-command approval and the original requester's output. An SSH environment variable cannot establish root authority.
+The implemented ordinary-SSH default selects the root-enrolled source seat and configured enrolled key. A selected remote request refuses if setup fails; it never switches silently to local authentication or another seat. Different selection or fallback behavior would require an explicit policy decision. An SSH environment variable cannot establish root authority. The [ordinary-SSH architecture](../architecture/ordinary-ssh.md) records these boundaries.
 
 Older unresolved policy choices remain: disposition of the private lock-screen finding, remote-session PAM policy, final authentication profile/PIN policy, restoring `system-auth`, and the second-key PIN placeholder. This migration does not decide them.
 

@@ -154,3 +154,11 @@ The accepted live scope is main approving laptop requester/target commands with 
 - Decision: Owner manual-deployment decision supersedes this operating design. Actual scoped lifecycle review is recorded; retain historical design, source contracts and guest evidence.
 - Residual intent: No upgrader delivery prerequisite. General recovery acceptance is retained in plans/README.md.
 - Retained evidence: `docs/architecture/remote-privilege.md`
+
+### 2026-11-07 Promoted: local authentication and ordinary SSH behavior
+
+- Outcome: Present behavior promoted to `docs/architecture/local-authentication.md` and `docs/architecture/ordinary-ssh.md` on coordinator base `e8b9c37`.
+- Supersedes: The earlier checkpoint's claim that ordinary SSH entry and seat selection are unbuilt. Source entry is now installed; wider acceptance remains open. Its other authority and manual-deployment constraints still apply.
+- Rationale: C1/C2 source is implemented, and the November 7 ordinary-SSH release has bounded live acceptance. Stale roadmap and intent text must not recreate completed implementation work.
+- Retained evidence: Original C1/C2 designs, plans and reviews, ordinary-SSH design/plan, and deployment records. No new retirement or deletion occurred.
+- Remaining work: Physical and recovery acceptance remains in `plans/README.md` and `docs/context/intent-map.md`. Legacy metadata/review provenance and workflow coverage remain incomplete; see `docs/context/2026-11-07-documentation-review.md`.

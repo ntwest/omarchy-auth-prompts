@@ -1,7 +1,7 @@
 ---
 kind: process
 status: active
-last_verified: 2026-11-06
+last_verified: 2026-11-07
 ---
 
 # omarchy-auth-prompts
@@ -36,9 +36,9 @@ privilege-connection disconnect --on laptop --key 0407
 
 The default connection lifetime is one hour; the maximum is 24 hours. Calling Connect again reports the existing expiry without renewing it. Status may check the existing SSH control socket but never starts authentication. Disconnect closes only the checked connection and does not undo a committed command.
 
-Main has approved root `id -u` requests on Legion and basement through the normal installed CLI with physical key 0407. All four machines are installed at generation two. Plain SSH does not yet enter remote root approval automatically: the current workflow still needs `privilege-seat open` before `run`.
+Main has approved root `id -u` requests on Legion and basement through the normal installed CLI with physical key 0407. All four machines are installed at generation two. Release `20261107-ordinary-ssh-a754a36` also supports per-command approval from ordinary enrolled SSH sessions. Main-to-Legion `pkexec-queued /usr/bin/true` returned exit zero without manual route opening. Repeated requests, cancellation and the wider physical matrix remain open.
 
-Read the [protocol and operating commands](docs/architecture/remote-privilege.md), [shared UI](docs/architecture/authentication-ui.md), and [installed versions and acceptance](docs/architecture/remote-privilege-deployment.md). The [roadmap](plans/README.md) puts normal SSH entry first, then missing live cases, diagnostics and recovery acceptance. Upgrader/reinstall tooling is not a prerequisite.
+Read the [protocol and operating commands](docs/architecture/remote-privilege.md), [shared UI](docs/architecture/authentication-ui.md), and [installed versions and acceptance](docs/architecture/remote-privilege-deployment.md). The [roadmap](plans/README.md) puts ordinary-SSH acceptance first, then missing live cases, diagnostics and recovery acceptance. Upgrader/reinstall tooling is not a prerequisite.
 
 ## What is here
 
@@ -111,13 +111,18 @@ affected jobs. Cancellation prevents future signatures and stops owned processes
 revoke an already authenticated onward connection or guarantee that a detached destination
 command stops.
 
-Release `33dd196` and its rollback data remain installed. This source build does not authorize
-installation, plugin restart or physical tests. The running prompt plugin must report exact version
-3 with `completeContext`, `requestCleanup` and `combinedApproval` true after a future approved
-rollout. Follow the [live validation runbook](plans/ssh-seat-signing-live-validation.md) for the
-four routes, two successive jobs per destination, direct laptop baselines and transfer checks.
-Physical acceptance remains pending. The [reuse design](plans/ssh-seat-signing-reuse-design.md)
-describes the connection and PIN handoff boundaries.
+The current four-machine user release is `20261107-ordinary-ssh-a754a36`. The
+[deployment architecture](docs/architecture/remote-privilege-deployment.md) records exact artifacts and accepted cases.
+
+The earlier seat-signing checkpoint used release `33dd196`.
+
+The three approval panels reported exact version 3 with `completeContext`, `requestCleanup` and
+`combinedApproval` true. That capability does not establish a complete local UI reload or delegated-signing acceptance.
+
+Follow the [live validation runbook](plans/ssh-seat-signing-live-validation.md) for the four routes,
+two successive jobs per destination, direct laptop baselines and transfer checks. Full physical acceptance remains pending.
+
+The [reuse design](plans/ssh-seat-signing-reuse-design.md) describes the connection and PIN handoff boundaries.
 
 The source refuses `BatchMode=yes` SSH without a live ControlMaster only when the SSH process owns a controlling terminal and its own `SSH_ASKPASS_REQUIRE` is not `force`. This keeps terminal keystrokes out of a PIN prompt. Detached SSH and calls that force Askpass queue normally. For terminal-owned BatchMode SSH, open the ordinary connection with plain SSH first; the BatchMode client can then use the live master. Herdr’s controlling-terminal handling remains separate owner work, and this gate never retries a connection. This behavior still awaits rollout. Enabling herdr integration or adding its requested connection-opening hotkey also remains separate work.
 
@@ -130,9 +135,13 @@ Two prompts must never be live at once: a PIN typed into the wrong one costs a Y
 can approve the wrong request, and concurrent access wedges the FIDO applet for ~30 s.
 
 - **The turn list** is a queue in `$XDG_RUNTIME_DIR/auth-turn/`; `auth-turn list` shows it. One
-  entry is active; the others wait. `pkexec-queued` takes a turn for a polkit request and holds it
-  while the dialog is open (a waiting caller prints `waiting for another authentication to finish:
-  <what>`).
+  entry is active; the others wait.
+
+  For local routing, `pkexec-queued` takes a turn for a polkit request and holds it while the dialog
+  is open. A waiting caller prints `waiting for another authentication to finish: <what>`.
+
+  Selected remote and ordinary-SSH requests dispatch before this local turn. Their approval-seat
+  controller owns authentication coordination.
 - **ssh logins queue too.** `install.py install --ssh-config` adds one line at the top of
   `~/.ssh/config`: `Include ~/.ssh/omarchy-auth-prompts.conf`. That file holds a `Match ... exec`
   block that never matches; ssh runs `auth-turn ssh-gate` while it reads its config, before any key

@@ -48,8 +48,10 @@ The five accepted software-seat guests belong to proof source `982306a7b43d096fc
 
 ## Next work and boundaries
 
-Follow the [roadmap](../../plans/README.md): normal SSH entry, missing live machine/UI checks, precise failure and queue diagnostics, then recovery and release acceptance.
+Follow the [roadmap](../../plans/README.md): repeated/cancelled ordinary-SSH acceptance, missing live machine/UI checks, precise failure and queue diagnostics, then recovery and release acceptance.
 
 The owner rejected further upgrader and reinstall-tool development for normal operation. Existing source and historical evidence remain available. Manual installation, ordinary restart and policy replacement are separate operations. Never reset counters, fabricate settlement, replay an uncertain command, or fall back to local authentication after selecting remote routing.
 
 Work remains in `/mnt/work/worktrees/omarchy-auth-prompts/ssh-seat-signing-design`. Preserve unrelated dirty source and the user's `privilege/native/build/`. This documentation migration changes no live service or authentication policy.
+
+The [November 7 documentation review](2026-11-07-documentation-review.md) records the isolated review branch, architecture promotions and remaining lifecycle-governance debt.
