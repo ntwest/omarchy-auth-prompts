@@ -144,7 +144,7 @@ class ProductionStatusResolver:
                 "status request is not an enrolled recovery operation"
             )
         enrollment = self._enrollment_loader()
-        generation = enrollment.policy_generation
+        seat_generation = enrollment.policy_generation
         target, target_lease = self._existing(
             enrollment, requester=request.on, target=request.target
         )
@@ -155,6 +155,11 @@ class ProductionStatusResolver:
             raise EnrollmentError(
                 "status relays have different enrolled requester or seat"
             )
+        generation: int | None = seat_generation
+        if target.requester.machine_id == target.target.machine_id:
+            # The live native requester proof checks this target's current policy and
+            # durable submission. The seat's generation cannot fence a different machine.
+            generation = None
         constraints = StatusChallengeEnrollment(
             target_broker=target.target.broker_public_key,
             route_id=target.route_id,

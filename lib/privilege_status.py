@@ -96,13 +96,17 @@ class StatusChallengeEnrollment:
     not enrolled here because each signed challenge supplies its current value.
     A terminal outcome remains bound to that exact challenge. A committed result
     remains conservative and this verifier never retries an invocation.
+
+    A None generation is reserved for StatusRecoveryClient's self-requesting
+    route: its live native requester proof verifies the target's current fence.
+    It is not a mode for standalone signature verification.
     """
 
     target_broker: PublicKey
     route_id: bytes
     requester_broker: bytes
     requester_uid: int
-    policy_generation: int
+    policy_generation: int | None
     maximum_response_deadline_ns: int = _MAX_RESPONSE_DEADLINE_NS
     maximum_pending: int = _MAX_PENDING_CHALLENGES
 
@@ -112,7 +116,17 @@ class StatusChallengeEnrollment:
             or len(self.route_id) != 16
             or not self.requester_broker
             or self.requester_uid <= 0
-            or self.policy_generation < 0
+            or (
+                self.policy_generation is None
+                and self.requester_broker != self.target_broker.value
+            )
+            or (
+                self.policy_generation is not None
+                and (
+                    isinstance(self.policy_generation, bool)
+                    or self.policy_generation < 0
+                )
+            )
             or not 0 < self.maximum_response_deadline_ns <= _MAX_RESPONSE_DEADLINE_NS
             or not 0 < self.maximum_pending <= _MAX_PENDING_CHALLENGES
         ):
@@ -529,7 +543,11 @@ class StatusRecoveryVerifier:
             record.route_id == enrollment.route_id
             and len(record.target_boot_identity) == _BOOT_IDENTITY_BYTES
             and any(record.target_boot_identity)
-            and record.policy_generation == enrollment.policy_generation
+            and (
+                record.policy_generation > 0
+                if enrollment.policy_generation is None
+                else record.policy_generation == enrollment.policy_generation
+            )
             and record.target_broker == enrollment.target_broker.value
             and record.requester_broker == enrollment.requester_broker
             and record.requester_uid == enrollment.requester_uid

@@ -125,6 +125,40 @@ def test_verified_target_challenge_binds_the_recovery_request() -> None:
     ]
 
 
+def test_self_requesting_target_accepts_a_nonzero_target_generation() -> None:
+    """A native requester proof may fence a self-requesting target generation."""
+    enrollment = StatusChallengeEnrollment(
+        target_broker=_TARGET,
+        route_id=_ROUTE,
+        requester_broker=_TARGET.value,
+        requester_uid=1000,
+        policy_generation=None,
+    )
+    verifier = StatusRecoveryVerifier(
+        enrollment=enrollment, native_verify=_NativeVerifier()
+    )
+    record = _changed_challenge(policy_generation=2, requester_broker=_TARGET.value)
+
+    assert (
+        verifier.verify_challenge(
+            _challenge_envelope(record), broker_pin=_TARGET, request_id=_REQUEST
+        )
+        is not None
+    )
+
+
+def test_generation_delegation_requires_one_self_requesting_broker() -> None:
+    """A distinct requester cannot delegate policy generation to a target proof."""
+    with pytest.raises(ValueError, match="recovery-status enrollment"):
+        StatusChallengeEnrollment(
+            target_broker=_TARGET,
+            route_id=_ROUTE,
+            requester_broker=_REQUESTER,
+            requester_uid=1000,
+            policy_generation=None,
+        )
+
+
 def _changed_challenge(**changes: bytes | int) -> bytes:
     route_id = changes.get("route_id", _ROUTE)
     target_boot_identity = changes.get("target_boot_identity", _BOOT)
