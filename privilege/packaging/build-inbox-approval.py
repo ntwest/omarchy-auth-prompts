@@ -21,6 +21,7 @@ _ENTRYPOINT: Final = (
 )
 _ZIP_TIMESTAMP: Final = (1980, 1, 1, 0, 0, 0)
 INBOX_APPROVAL_MODULES: Final = (
+    "agent_context",
     "fido_locks",
     "pam_waiter",
     "privilege_approval_turns",

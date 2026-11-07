@@ -1,0 +1,184 @@
+#pragma once
+
+#include "broker_server.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+
+namespace omarchy::privilege {
+
+// Retires only the exact idle Broker captured by request_lifecycle_settlement(). A positive
+// committed count always refuses before any unit, pidfd, cgroup, listener, or outcome action.
+[[nodiscard]] auto retire_idle_lifecycle_broker(const LifecycleSettlementStatus &status)
+    -> Result<void>;
+// A missing Broker is not sufficient. This validates the closed modern fence, settled ledger,
+// empty managed state, absent listener, and the original OutcomeStore lock independently.
+[[nodiscard]] auto prove_already_cold_modern_runtime() -> Result<void>;
+// Records only a runtime mask created by native retirement at fixed /run paths.
+[[nodiscard]] auto record_runtime_mask_ownership(std::string_view unit, std::uint64_t device,
+                                                 std::uint64_t inode, const BootIdentity &boot,
+                                                 PolicyGeneration epoch,
+                                                 PolicyGeneration policy_generation,
+                                                 std::string_view policy_sha256) -> Result<void>;
+// Nonmutating proof for legacy closure. Both ownership records and the exact runtime mask
+// symlinks must bind the supplied current boot, epoch, policy generation, and policy bytes.
+[[nodiscard]] auto verify_owned_runtime_masks(const BootIdentity &boot, PolicyGeneration epoch,
+                                              PolicyGeneration policy_generation,
+                                              std::string_view policy_sha256) -> Result<void>;
+
+enum class HistoricalRuntimeMaskTransitionKind {
+    cold,
+    retire,
+};
+
+// Only the native upgrade guard constructs this binding after it has verified the immutable
+// upgrade plan and the published receipt chain. The lifecycle layer fills its mask-record fields
+// from the exact root-owned runtime files it opens itself.
+struct HistoricalRuntimeMaskTransitionBinding final {
+    HistoricalRuntimeMaskTransitionKind kind{HistoricalRuntimeMaskTransitionKind::cold};
+    std::string machine;
+    std::string candidate_sha256;
+    std::string plan_sha256;
+    std::string nonce;
+    std::string boot_sha256;
+    PolicyGeneration target_epoch{};
+    PolicyGeneration target_policy_generation{};
+    std::string old_policy_sha256;
+    std::string target_policy_sha256;
+    std::string completed_receipt_sha256;
+    std::string completed_evidence_sha256;
+};
+
+struct HistoricalRuntimeMaskTransition final {
+    HistoricalRuntimeMaskTransitionBinding binding;
+    std::string broker_ownership_sha256;
+    std::string seat_ownership_sha256;
+    std::uint64_t broker_mask_device{};
+    std::uint64_t broker_mask_inode{};
+    std::uint64_t seat_mask_device{};
+    std::uint64_t seat_mask_inode{};
+};
+
+// Owns the nonblocking exclusive lock on the fixed root-owned transition directory. Callers
+// retain this capability across a complete transition decision and its mutations so a publisher
+// cannot change pointer state between the fence proof and receipt publication.
+class HistoricalRuntimeMaskTransitionLock final {
+  public:
+    HistoricalRuntimeMaskTransitionLock(const HistoricalRuntimeMaskTransitionLock &) = delete;
+    auto operator=(const HistoricalRuntimeMaskTransitionLock &)
+        -> HistoricalRuntimeMaskTransitionLock & = delete;
+    HistoricalRuntimeMaskTransitionLock(HistoricalRuntimeMaskTransitionLock &&other) noexcept;
+    auto operator=(HistoricalRuntimeMaskTransitionLock &&other) noexcept
+        -> HistoricalRuntimeMaskTransitionLock &;
+    ~HistoricalRuntimeMaskTransitionLock();
+
+  private:
+    explicit HistoricalRuntimeMaskTransitionLock(int descriptor) noexcept;
+
+    friend auto acquire_historical_runtime_mask_transition_lock()
+        -> Result<HistoricalRuntimeMaskTransitionLock>;
+    friend auto
+    historical_runtime_mask_transition_is_present(const HistoricalRuntimeMaskTransitionLock &lock)
+        -> Result<bool>;
+    friend auto publish_historical_runtime_mask_transition(
+        const HistoricalRuntimeMaskTransitionBinding &binding,
+        const HistoricalRuntimeMaskTransitionLock &lock) -> Result<void>;
+
+    int descriptor_{-1};
+};
+
+// Opens and locks the fixed root-owned transition directory. The caller keeps the opaque
+// capability until every proof, state mutation, receipt write, and pointer write has completed.
+[[nodiscard]] auto acquire_historical_runtime_mask_transition_lock()
+    -> Result<HistoricalRuntimeMaskTransitionLock>;
+
+// Persists the fixed current transition only after checking both exact ownership records and both
+// live runtime mask inodes. A different existing transition refuses; an exact retry is harmless.
+[[nodiscard]] auto
+publish_historical_runtime_mask_transition(const HistoricalRuntimeMaskTransitionBinding &binding)
+    -> Result<void>;
+// Uses a caller-retained transition lock instead of reopening and reacquiring it. This prevents
+// a self-deadlock while retaining the same lock from pointer selection through publication.
+[[nodiscard]] auto
+publish_historical_runtime_mask_transition(const HistoricalRuntimeMaskTransitionBinding &binding,
+                                           const HistoricalRuntimeMaskTransitionLock &lock)
+    -> Result<void>;
+// Reopens only the fixed root-owned transition and reproves current cold state while retaining
+// the close-time mask policy binding. Receipt-chain authorization is verified separately by the
+// native guard before a caller can use this result to reprepare an authority.
+[[nodiscard]] auto prove_historical_runtime_mask_transition()
+    -> Result<HistoricalRuntimeMaskTransition>;
+// Reopens the fixed root-owned transition directory and reports only whether the transition leaf
+// exists. A present leaf is not trusted by this predicate; callers must prove its full contents.
+[[nodiscard]] auto historical_runtime_mask_transition_is_present() -> Result<bool>;
+// Reads the fixed transition leaf while retaining the lock that protects the later mutation.
+[[nodiscard]] auto
+historical_runtime_mask_transition_is_present(const HistoricalRuntimeMaskTransitionLock &lock)
+    -> Result<bool>;
+// Uses the historical bridge only while its fixed pointer exists. Once a successful replacement
+// released that pointer, ordinary modern retirement must instead prove the current policy's exact
+// masks, fence, ledger, outcomes, listener, and cgroups. A present but malformed pointer never
+// falls back to the ordinary proof.
+[[nodiscard]] auto prove_reactivation_cold_runtime()
+    -> Result<std::optional<HistoricalRuntimeMaskTransition>>;
+// Selects only the release proof that matches the fixed pointer state. The no-pointer route leaves
+// strict current prepared-release validation to release_owned_runtime_masks(); a present pointer
+// must be revalidated by the guard before the caller authorizes release.
+[[nodiscard]] auto prove_reactivation_release_runtime()
+    -> Result<std::optional<HistoricalRuntimeMaskTransition>>;
+// This is narrower than the cold proof: it is usable only by the release path after the
+// prepared-authority fence has been established. It accepts an interrupted release journal, but
+// never an unbound or changed transition.
+[[nodiscard]] auto prove_historical_runtime_mask_transition_for_release()
+    -> Result<HistoricalRuntimeMaskTransition>;
+// Removes only runtime masks which native retirement recorded against the current prepared
+// authority, boot, and non-regressed profile epoch. A present transition must be the exact object
+// the caller independently verified through the upgrade guard.
+[[nodiscard]] auto release_owned_runtime_masks(
+    const std::optional<HistoricalRuntimeMaskTransition> &historical_transition) -> Result<void>;
+
+#ifdef OMARCHY_PRIVILEGE_LIFECYCLE_COLD_RUNTIME_TEST_HARNESS
+struct LifecycleColdRuntimeTestBackend final {
+    bool broker_matches{true};
+    bool seat_matches{true};
+    bool fence_matches{true};
+    bool broker_mask_succeeds{true};
+    bool seat_mask_succeeds{true};
+    bool broker_stop_succeeds{true};
+    bool seat_stop_succeeds{true};
+    bool broker_pidfd_dead{true};
+    bool seat_pidfd_dead{true};
+    bool cgroups_empty{true};
+    bool listener_absent{true};
+    bool outcomes_terminal{true};
+    bool mask_ownership_recorded{true};
+    unsigned int mask_calls{};
+    unsigned int stop_calls{};
+    unsigned int pidfd_dead_checks{};
+    unsigned int cgroup_checks{};
+    unsigned int listener_checks{};
+    unsigned int outcome_checks{};
+    unsigned int unmask_calls{};
+    unsigned int ownership_records{};
+};
+
+class LifecycleColdRuntimeTestAccess final {
+  public:
+    [[nodiscard]] static auto retire(const LifecycleSettlementStatus &status,
+                                     LifecycleColdRuntimeTestBackend &backend) -> Result<void>;
+    [[nodiscard]] static auto historical_release_state_is_safe(bool ownership_present,
+                                                               bool mask_present) -> bool;
+    [[nodiscard]] static auto historical_transition_is_present(int directory) -> Result<bool>;
+    [[nodiscard]] static auto
+    historical_release_transition_matches(const HistoricalRuntimeMaskTransition &verified,
+                                          const HistoricalRuntimeMaskTransition &current) -> bool;
+    [[nodiscard]] static auto lock_historical_transition_directory(int directory,
+                                                                   const struct stat &expected)
+        -> Result<void>;
+};
+#endif
+
+} // namespace omarchy::privilege

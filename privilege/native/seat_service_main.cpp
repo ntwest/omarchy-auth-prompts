@@ -37,6 +37,7 @@ constexpr privilege::UserId managed_uid{1000U};
 constexpr char managed_account[]{"ntw"};
 constexpr char root_policy_path[]{"/etc/omarchy-privilege/root-policy-v1.json"};
 constexpr char expiry_configuration_path[]{"/etc/omarchy-privilege/seat-service-v1.conf"};
+constexpr char seat_private_key_path[]{"/var/lib/omarchy-privilege/identity/seat-broker-ed25519"};
 constexpr int loop_wait_milliseconds{25};
 constexpr char inbox_configuration_path[]{"/etc/omarchy-privilege/seat-inbox-v1.json"};
 
@@ -58,6 +59,66 @@ extern "C" auto request_stop(const int) -> void { stop_requested() = 1; }
 [[nodiscard]] auto install_signal_handlers() -> bool {
     return std::signal(SIGTERM, request_stop) != SIG_ERR &&
            std::signal(SIGINT, request_stop) != SIG_ERR;
+}
+
+[[nodiscard]] auto verified_local_seat_routes(const std::vector<privilege::RouteEnrollment> &routes)
+    -> privilege::Result<std::vector<privilege::RouteEnrollment>> {
+    std::vector<privilege::MachineIdentity> candidates;
+    for (const privilege::RouteEnrollment &route : routes) {
+        if (route.seat_broker.pinned_key.empty()) {
+            continue;
+        }
+        bool already_seen{};
+        for (const privilege::MachineIdentity &candidate : candidates) {
+            if (candidate.pinned_key == route.seat_broker.pinned_key) {
+                already_seen = true;
+                break;
+            }
+        }
+        if (!already_seen) {
+            candidates.push_back(route.seat_broker);
+        }
+    }
+    std::optional<privilege::MachineIdentity> local_seat;
+    for (const privilege::MachineIdentity &candidate : candidates) {
+        if (!privilege::verify_root_owned_seat_key_binding(seat_private_key_path, candidate)
+                 .has_value()) {
+            continue;
+        }
+        if (local_seat.has_value()) {
+            return std::unexpected{privilege::Error::denied};
+        }
+        local_seat = candidate;
+    }
+    if (!local_seat.has_value()) {
+        return std::unexpected{privilege::Error::denied};
+    }
+    return privilege::filter_routes_for_local_seat(routes, *local_seat);
+}
+
+struct LocalSeatStartupConfiguration final {
+    std::vector<privilege::RouteEnrollment> routes;
+    privilege::RootSeatAdmissionControllerConfiguration admission;
+};
+
+[[nodiscard]] auto
+local_seat_startup_configuration(const std::vector<privilege::RouteEnrollment> &routes,
+                                 const privilege::UserId popup_uid,
+                                 const privilege::SeatServiceExpiryConfiguration &expiry)
+    -> privilege::Result<LocalSeatStartupConfiguration> {
+    auto local_routes = verified_local_seat_routes(routes);
+    if (!local_routes.has_value()) {
+        return std::unexpected{local_routes.error()};
+    }
+    auto admission =
+        privilege::build_seat_service_startup_configuration(*local_routes, popup_uid, expiry);
+    if (!admission.has_value()) {
+        return std::unexpected{admission.error()};
+    }
+    return LocalSeatStartupConfiguration{
+        .routes = std::move(*local_routes),
+        .admission = std::move(*admission),
+    };
 }
 
 auto report_startup_failure(const char *const stage) -> void {
@@ -146,25 +207,26 @@ auto main() -> int {
         report_startup_input_failure(popup_uid.has_value(), policy.has_value());
         return 1;
     }
-    const auto configuration =
-        privilege::build_seat_service_startup_configuration(policy->routes(), *popup_uid, *expiry);
-    if (!configuration.has_value()) {
+    const auto local_startup =
+        local_seat_startup_configuration(policy->routes(), *popup_uid, *expiry);
+    if (!local_startup.has_value()) {
         report_startup_failure("seat-service-configuration");
         return 1;
     }
     const auto signing_configuration = privilege::build_seat_signing_startup_configuration(
-        policy->routes(), *configuration, *expiry);
+        local_startup->routes, local_startup->admission, *expiry);
     if (!signing_configuration.has_value()) {
         report_startup_failure("seat-signing-configuration");
         return 1;
     }
-    if (!privilege::verify_root_owned_seat_key_binding(configuration->issuer.private_key,
-                                                       configuration->issuer.issuer)
+    if (!privilege::verify_root_owned_seat_key_binding(local_startup->admission.issuer.private_key,
+                                                       local_startup->admission.issuer.issuer)
              .has_value()) {
         report_startup_failure("seat-key-binding");
         return 1;
     }
-    auto controller = privilege::RootSeatAdmissionController::create_root_owned(*configuration);
+    auto controller =
+        privilege::RootSeatAdmissionController::create_root_owned(local_startup->admission);
     auto signing_controller =
         privilege::RootSeatSigningController::create_root_owned(*signing_configuration);
     if (!controller.has_value()) {
@@ -175,8 +237,8 @@ auto main() -> int {
         report_startup_failure("signing-controller");
         return 1;
     }
-    auto inbox =
-        create_inbox_services(policy->routes(), configuration->issuer.private_key, *popup_uid);
+    auto inbox = create_inbox_services(local_startup->routes,
+                                       local_startup->admission.issuer.private_key, *popup_uid);
     if (!inbox) {
         return 1;
     }

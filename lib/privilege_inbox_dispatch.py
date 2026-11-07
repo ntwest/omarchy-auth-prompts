@@ -166,7 +166,7 @@ class InboxApprovalDispatchFactory:
 
     controller: PreparedInboxController
     target: InboxTargetExchange
-    endpoint: socket.socket
+    endpoint_factory: Callable[[], socket.socket]
     deadline_monotonic: float
     session_nonce_factory: Callable[[], bytes] = token_bytes
 
@@ -178,7 +178,7 @@ class InboxApprovalDispatchFactory:
     ) -> InboxApprovalDispatchRunner:
         """Build the F-local runner; no requester submission or turn attachment is exposed."""
         return InboxApprovalDispatchRunner(
-            endpoint=self.endpoint,
+            endpoint_factory=self.endpoint_factory,
             controller=self.controller,
             target=self.target,
             deadline_monotonic=self.deadline_monotonic,
@@ -201,7 +201,7 @@ class InboxApprovalDispatchRunner:
     def __init__(
         self,
         *,
-        endpoint: socket.socket,
+        endpoint_factory: Callable[[], socket.socket],
         controller: PreparedInboxController,
         target: InboxTargetExchange,
         deadline_monotonic: float,
@@ -209,7 +209,7 @@ class InboxApprovalDispatchRunner:
         sleeper: Callable[[float], None] = time.sleep,
         session_nonce_factory: Callable[[], bytes] = token_bytes,
     ) -> None:
-        self._endpoint = endpoint
+        self._endpoint_factory = endpoint_factory
         self._controller = controller
         self._target = target
         self._deadline_monotonic = deadline_monotonic
@@ -232,7 +232,7 @@ class InboxApprovalDispatchRunner:
     ) -> InboxApprovalDispatchRunner:
         """Build a socket-fixture runner without opening a production endpoint."""
         return cls(
-            endpoint=endpoint,
+            endpoint_factory=lambda: endpoint,
             controller=controller,
             target=target,
             deadline_monotonic=deadline_monotonic,
@@ -251,8 +251,18 @@ class InboxApprovalDispatchRunner:
         prepared = self._prepare()
         envelope = self._envelope(registration, prepared)
         self._wait_for_turn(prepared)
+        try:
+            endpoint = self._endpoint_factory()
+        except (OSError, TypeError, ValueError) as error:
+            try:
+                self._target.cancel(prepared.request_id)
+            except (OSError, TypeError, ValueError) as cancel_error:
+                raise _unknown(
+                    "notification endpoint and cancellation are unavailable"
+                ) from cancel_error
+            raise _unknown("notification endpoint could not open") from error
         notification = InboxNotificationClient(
-            endpoint=self._endpoint,
+            endpoint=endpoint,
             binding=envelope.binding,
             deadline_monotonic=self._deadline_monotonic,
         )

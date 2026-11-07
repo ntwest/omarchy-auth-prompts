@@ -20,6 +20,8 @@ def capability() -> str:
     digest = hashlib.sha256(PROTOCOL.encode())
     for name in (
         "seat_remote.py",
+        "seat_request_details.py",
+        "agent_context.py",
         "seat_agent_wire.py",
         "seat_job_runtime.py",
         "seat_session.py",
@@ -44,17 +46,44 @@ def session_frame(phase: str, token: str) -> bytes:
     """Bounded hello/ready/accept handshake used by the persistent helper."""
     import json
     import struct
-    raw = json.dumps({"v": 1, "capability": capability(), "phase": phase,
-                      "token": token}, separators=(",", ":")).encode()
+
+    raw = json.dumps(
+        {"v": 1, "capability": capability(), "phase": phase, "token": token},
+        separators=(",", ":"),
+    ).encode()
     return struct.pack(">I", len(raw)) + raw
 
 
 def mux_argv(ssh: str, control: Path, host: str) -> list[str]:
     """A passenger must never authenticate if its owned master disappears."""
-    return [ssh, "-F", str(control.parent / "config"), "-S", str(control),
-            "-o", "ControlMaster=no", "-o", "ControlPersist=no",
-            "-o", "ForwardAgent=no", "-o", "ProxyCommand=/usr/bin/false",
-            "-o", "ProxyJump=none", "-o", "BatchMode=yes",
-            "-o", "PubkeyAuthentication=no", "-o", "PasswordAuthentication=no",
-            "-o", "KbdInteractiveAuthentication=no", "-o", "HostbasedAuthentication=no",
-            "-o", "GSSAPIAuthentication=no", "-o", "IdentityAgent=none"]
+    return [
+        ssh,
+        "-F",
+        str(control.parent / "config"),
+        "-S",
+        str(control),
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPersist=no",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ProxyCommand=/usr/bin/false",
+        "-o",
+        "ProxyJump=none",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "PubkeyAuthentication=no",
+        "-o",
+        "PasswordAuthentication=no",
+        "-o",
+        "KbdInteractiveAuthentication=no",
+        "-o",
+        "HostbasedAuthentication=no",
+        "-o",
+        "GSSAPIAuthentication=no",
+        "-o",
+        "IdentityAgent=none",
+    ]

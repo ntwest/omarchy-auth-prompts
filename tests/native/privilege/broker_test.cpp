@@ -208,6 +208,11 @@ class BrokerTestAccess final {
         broker.leases_.erase(route_id.value);
     }
 
+    [[nodiscard]] static auto mutex_is_available(Broker &broker) -> bool {
+        const std::unique_lock guard{broker.mutex_, std::try_to_lock};
+        return guard.owns_lock();
+    }
+
     static auto close_queued_parent(Broker &broker, KernelPeer &owner, const RouteId &route_id)
         -> Result<Response> {
         {
@@ -2154,9 +2159,12 @@ auto wait_for_child(const int child) -> void {
     const auto opened = (*broker)->handle(peer->peer(), open);
     const std::span<const privilege::BrokerLauncherBinding> no_launchers;
     bool cleanup_called{};
+    bool cleanup_can_reenter{};
     const privilege::BrokerRouteCloseCleanup cleanup =
-        [&cleanup_called](const privilege::RouteId &) -> privilege::Result<void> {
+        [&cleanup_called, &cleanup_can_reenter,
+         &broker](const privilege::RouteId &) -> privilege::Result<void> {
         cleanup_called = true;
+        cleanup_can_reenter = privilege::BrokerTestAccess::mutex_is_available(**broker);
         return {};
     };
     const privilege::CloseRequest unmanaged_close{.route_id = route_id(std::byte{0x02})};
@@ -2170,9 +2178,28 @@ auto wait_for_child(const int child) -> void {
     const privilege::CloseRequest managed_close{.route_id = managed_route};
     const auto refused_cleanup =
         (*broker)->close_internal(peer->peer(), managed_close, no_launchers, refusing_cleanup);
+    const privilege::BrokerRouteCloseCleanup replacing_cleanup =
+        [&broker, &peer, &open](const privilege::RouteId &route) -> privilege::Result<void> {
+        if (!privilege::BrokerTestAccess::mutex_is_available(**broker)) {
+            return std::unexpected{privilege::Error::unavailable};
+        }
+        privilege::BrokerTestAccess::remove_route_lease(**broker, route);
+        auto replacement = std::get<privilege::OpenRequest>(open.payload);
+        replacement.selected_key = key("SHA256:fixture-0407");
+        const auto reopened = (*broker)->handle(
+            peer->peer(), {.operation = privilege::BrokerOperation::open, .payload = replacement});
+        return reopened.has_value() ? privilege::Result<void>{}
+                                    : privilege::Result<void>{std::unexpected{reopened.error()}};
+    };
+    const auto replaced_cleanup =
+        (*broker)->close_internal(peer->peer(), managed_close, no_launchers, replacing_cleanup);
     const auto closed =
         (*broker)->close_internal(peer->peer(), managed_close, no_launchers, cleanup);
     return check(opened.has_value(), "managed route opens before internal close") &&
+           check(cleanup_can_reenter, "controller cleanup can publish without the broker mutex") &&
+           check(!replaced_cleanup.has_value() &&
+                     replaced_cleanup.error() == privilege::Error::denied,
+                 "cleanup cannot remove a replacement lease") &&
            check(!unmanaged.has_value() && unmanaged.error() == privilege::Error::denied &&
                      !cleanup_called_for_unmanaged,
                  "unmanaged internal close never reaches controller cleanup") &&
@@ -2702,6 +2729,21 @@ queued_command_revocation_assertions(const QueuedCommandRevocationEvidence &evid
     return fixture_ready;
 }
 
+[[nodiscard]] auto dispatched_command_waits_for_target_preparation(
+    privilege::Broker &broker, privilege::KernelPeer &owner, const privilege::RequestId &request,
+    const privilege::QueueTicket &ticket, const privilege::RouteId &route) -> bool {
+    const auto readiness =
+        broker.query_queued_interactive_readiness_internal(owner, request, ticket, route, false);
+    const auto prepared =
+        broker.query_queued_interactive_readiness_internal(owner, request, ticket, route, true);
+    return check(readiness.has_value() &&
+                     readiness->phase == privilege::QueuedInteractiveReadinessPhase::waiting,
+                 "dispatch alone does not tell the original caller to attach its turn") &&
+           check(prepared.has_value() &&
+                     prepared->phase == privilege::QueuedInteractiveReadinessPhase::prepared,
+                 "a retained target controller permits original-owner turn attachment");
+}
+
 [[nodiscard]] auto queued_command_read_requires_the_saved_live_controller() -> bool {
     const auto policy = privilege::RootPolicy::create(configuration());
     auto broker = policy.has_value() ? privilege::Broker::create(*policy)
@@ -2797,6 +2839,8 @@ queued_command_revocation_assertions(const QueuedCommandRevocationEvidence &evid
         read_queued_command_or_denied(**broker, installed.has_value(), sibling->peer(), route);
     const auto second_read = read_queued_command_or_denied(**broker, second_installed.has_value(),
                                                            controller->peer(), route);
+    const bool readiness_waited = dispatched_command_waits_for_target_preparation(
+        **broker, sibling->peer(), queued_request, ticket, route);
     const privilege::OriginPreflightNotice origin_notice{
         .request_id = queued_request,
         .route_id = route,
@@ -2970,8 +3014,21 @@ queued_command_revocation_assertions(const QueuedCommandRevocationEvidence &evid
         .expired_scope_current = expired_scope_current,
         .child_expired_read = child_expired_read,
     };
-    return queued_command_delivery_assertions(delivery) &&
+    return readiness_waited && queued_command_delivery_assertions(delivery) &&
            queued_command_revocation_assertions(revocation);
+}
+
+[[nodiscard]] auto empty_queue_polling_requires_saved_controller(privilege::Broker &broker,
+                                                                 privilege::KernelPeer &controller,
+                                                                 privilege::KernelPeer &sibling,
+                                                                 const privilege::RouteId &route)
+    -> bool {
+    const auto empty_read = broker.read_queued_interactive_command_internal(controller, route);
+    const auto foreign_empty_read = broker.read_queued_interactive_command_internal(sibling, route);
+    return check(!empty_read && empty_read.error() == privilege::Error::unavailable,
+                 "authorized empty queue remains available for polling") &&
+           check(!foreign_empty_read && foreign_empty_read.error() == privilege::Error::denied,
+                 "empty queue still denies a foreign controller");
 }
 
 [[nodiscard]] auto queued_command_cancel_requires_the_delivered_live_controller() -> bool {
@@ -3045,6 +3102,10 @@ queued_command_revocation_assertions(const QueuedCommandRevocationEvidence &evid
         controller->peer(), request_id, ticket, route);
     const auto replay_cancel = (*broker)->cancel_queued_interactive_command_internal(
         controller->peer(), request_id, ticket, route);
+    if (!empty_queue_polling_requires_saved_controller(**broker, controller->peer(),
+                                                       sibling->peer(), route)) {
+        return false;
+    }
 
     privilege::RequestId committed_request;
     committed_request.value.front() = std::byte{0x66};
@@ -3253,9 +3314,65 @@ queued_command_revocation_assertions(const QueuedCommandRevocationEvidence &evid
                  "stale or reused wrapper identity cannot query retained result");
 }
 
+[[nodiscard]] auto already_closed_scope_revocation_preserves_a_replacement() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    std::ifstream boot_file{"/proc/sys/kernel/random/boot_id"};
+    std::string boot;
+    std::getline(boot_file, boot);
+    const std::filesystem::path directory{"/var/lib/omarchy-privilege/scopes"};
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    privilege::RequestId old_scope;
+    old_scope.value.fill(std::byte{0x71});
+    const auto route = route_id(std::byte{1});
+    const std::string scope_hex = "71717171717171717171717171717171";
+    const auto file = directory / ("s-" + scope_hex);
+    const std::string record = "OAPR-S1\n" + scope_hex + "\n01" + std::string(30U, '0') +
+                               "\n1\n0\n1\n1\n1\n" + boot + "\n" + std::string(32U, 'a') +
+                               "\n1000\n1\n1\n2\n";
+    if (!broker.has_value() || error || boot.size() != 36U || !write_text_file(file, record) ||
+        ::chmod(file.c_str(), 0600U) != 0) {
+        return check(false, "closed-scope revocation fixture creates");
+    }
+    const auto repeated = (*broker)->revoke_interactive_internal(route, old_scope);
+    const auto wrong_route =
+        (*broker)->revoke_interactive_internal(route_id(std::byte{2}), old_scope);
+    privilege::RequestId new_scope;
+    new_scope.value.fill(std::byte{0x72});
+    const privilege::ProcessIdentity launcher{.uid = 1000U, .pid = 42, .start_identity = 43U};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    privilege::RouteLease replacement{
+        .route = policy->routes().front().route,
+        .owner = launcher,
+        .deadline = deadline,
+        .scope =
+            privilege::Scope{
+                .route_id = route,
+                .request_id = new_scope,
+                .launcher = launcher,
+                .deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    deadline.time_since_epoch()),
+            },
+    };
+    privilege::BrokerTestAccess::install_route_lease(**broker, std::move(replacement));
+    const auto old_disconnect = (*broker)->revoke_interactive_internal(route, old_scope);
+    const auto current =
+        (*broker)->interactive_scope_is_current_internal(route, new_scope, launcher);
+    std::filesystem::remove(file, error);
+    return check(repeated.has_value(), "already closed scope revocation is idempotent") &&
+           check(!wrong_route.has_value(),
+                 "scope revocation remains bound to its recorded route") &&
+           check(old_disconnect.has_value() && current.has_value(),
+                 "old frontend disconnect cannot revoke the replacement scope");
+}
+
 [[nodiscard]] auto broker_operations_in_disabled_runtime() -> bool {
     return broker_route_lifecycle_allows_later_enrolled_process() &&
            broker_internal_close_authenticates_before_controller_cleanup() &&
+           already_closed_scope_revocation_preserves_a_replacement() &&
            broker_route_lifecycle_is_fail_closed() &&
            broker_accepts_each_enrolled_key_for_each_route() &&
            broker_reclaims_routes_and_refuses_privileged_operations() &&

@@ -116,3 +116,85 @@ def test_hidden_entry_rechecks_route_and_key_before_scope_launch(
         "--",
         "/usr/bin/false",
     )
+
+
+@pytest.mark.parametrize("inbox_refuses", [False, True])
+def test_each_remote_command_requires_a_ready_scope_controller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inbox_refuses: bool
+) -> None:
+    import privilege_cli_runtime as runtime_module
+    from privilege_connection import ConnectionStatus
+    from privilege_enrollment import load_root_owned
+    from privilege_enrollment_builder import render_enrollment
+    from privilege_inbox_management import InboxManagementError, InboxState
+    from privilege_route_client import RouteLease
+    from privilege_ssh import PrivilegeSshLease, PrivilegeSshPaths
+    from test_privilege_enrollment_builder import enrollment_request
+
+    path = tmp_path / "public.json"
+    path.write_bytes(
+        render_enrollment(
+            replace(enrollment_request(), local_machine="laptop")
+        ).public_enrollment.contents
+    )
+    enrollment = load_root_owned(path, owner_uid=os.getuid())
+    selected = enrollment.select_by_key_label(
+        requester="main", target="main", seat="laptop", key_label="0406"
+    )
+    lease = PrivilegeSshLease.open(
+        paths=PrivilegeSshPaths.for_runtime(tmp_path / "runtime"),
+        host=selected.host,
+        now=10.0,
+        lifetime_seconds=120,
+    )
+    events: list[str] = []
+
+    class Routes:
+        def list_routes(self) -> list[RouteLease]:
+            return [
+                RouteLease(
+                    selected.route_id, 60_000_000_000, selected.key.fingerprint.encode()
+                )
+            ]
+
+    class Provider:
+        def status(self) -> ConnectionStatus:
+            return ConnectionStatus("connected", 60, lease)
+
+    class Inbox:
+        def open(self, route_id: bytes, selected_key: bytes) -> InboxState:
+            assert route_id == selected.route_id
+            assert selected_key == selected.key.fingerprint.encode()
+            events.append("controller")
+            if inbox_refuses:
+                raise InboxManagementError("controller unavailable")
+            return InboxState.ready
+
+    def routes() -> Routes:
+        return Routes()
+
+    def provider(_selected: object) -> Provider:
+        return Provider()
+
+    def remote_entry(*_args: object) -> PrivilegeCLIResponse:
+        events.append("command")
+        return PrivilegeCLIResponse(0)
+
+    monkeypatch.setattr(
+        runtime_module.ProductionPrivilegeRuntime, "_routes", staticmethod(routes)
+    )
+    monkeypatch.setattr(runtime_module, "_provider", provider)
+    monkeypatch.setattr(runtime_module, "InboxManagementClient", Inbox)
+    monkeypatch.setattr(runtime_module, "run_remote_entry", remote_entry)
+    runtime = runtime_module.ProductionPrivilegeRuntime(
+        enrollment_loader=lambda: enrollment
+    )
+    request = parse_request(("run", "--on", "main", "--", "/usr/bin/true"))
+    if inbox_refuses:
+        with pytest.raises(TransportUnavailable, match="controller unavailable"):
+            runtime.request(request)
+        assert events == ["controller"]
+    else:
+        assert runtime.request(request).exit_status == 0
+        assert runtime.request(request).exit_status == 0
+        assert events == ["controller", "command", "controller", "command"]

@@ -190,6 +190,9 @@ class ProductionPrivilegeRuntime:
             raise TransportUnavailable(
                 "command requires its existing private SSH connection"
             )
+        InboxManagementClient().open(
+            selected.route_id, selected.key.fingerprint.encode("ascii")
+        )
         return run_remote_entry(request, selected, status.lease)
 
     @staticmethod

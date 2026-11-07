@@ -15,6 +15,7 @@
 #include "interactive_launch_wire.hpp"
 #include "launcher.hpp"
 #include "lifecycle_lock.hpp"
+#include "lifecycle_settlement_wire.hpp"
 #include "maintenance_wire.hpp"
 #include "origin_preflight.hpp"
 #include "outcomes.hpp"
@@ -170,6 +171,11 @@ class RootOwnedInteractivePolicySnapshotSource final : public InteractivePolicyS
 
 auto report_target_approve_stage(const std::string_view stage, const Error error) -> void {
     std::cerr << "broker target-approve stage=" << stage << " error=" << static_cast<int>(error)
+              << '\n';
+}
+
+auto report_admission_handoff_stage(const std::string_view stage, const Error error) -> void {
+    std::cerr << "broker admission-handoff stage=" << stage << " error=" << static_cast<int>(error)
               << '\n';
 }
 
@@ -703,6 +709,7 @@ struct BrokerStatusServer::Impl final {
         for (std::size_t index{}; index < fair_clients.size(); ++index) {
             const ClientSlot &slot = fair_clients[index];
             if (!slot.socket.valid() || slot.interactive_controller.has_value() ||
+                inbox_registration_uses_socket(slot.socket.get()) ||
                 current - slot.accepted < maximum_unregistered_client_idle) {
                 continue;
             }
@@ -726,6 +733,7 @@ struct BrokerStatusServer::Impl final {
         for (std::size_t index{}; index < fair_clients.size(); ++index) {
             const ClientSlot &slot = fair_clients[index];
             if (!slot.socket.valid() || slot.interactive_controller.has_value() ||
+                inbox_registration_uses_socket(slot.socket.get()) ||
                 current - slot.accepted < maximum_unregistered_client_idle) {
                 continue;
             }
@@ -1423,6 +1431,28 @@ struct BrokerStatusServer::Impl final {
         };
     }
 
+    [[nodiscard]] auto prepare_restart_for_lifecycle() -> Result<LifecycleSettlementStatus> {
+        if (authority == nullptr || policy == nullptr || !verify_instance(*authority).has_value() ||
+            !policy_matches_authority(*policy, *authority)) {
+            return std::unexpected{Error::denied};
+        }
+        const auto current_policy = RootPolicy::load_root_owned(policy_path);
+        if (!current_policy.has_value() || !root_policies_equal(*policy, *current_policy)) {
+            return std::unexpected{Error::denied};
+        }
+        const auto status = maintenance_status();
+        if (status.active_committed_jobs == 0U) {
+            // The same event loop gates every later approval before it can commit.
+            admission_closed = true;
+        }
+        LifecycleSettlementStatus result{};
+        result.boot = authority->broker_boot_identity;
+        result.profile_epoch = authority->policy_generation;
+        result.policy_generation = policy->policy_generation();
+        result.active_committed_jobs = status.active_committed_jobs;
+        return result;
+    }
+
     [[nodiscard]] auto quiesce_for_maintenance() -> Result<BrokerMaintenanceStatus> {
         admission_closed = true;
         scopes_closed = false;
@@ -1668,11 +1698,15 @@ struct BrokerStatusServer::Impl final {
     }
 
     [[nodiscard]] auto cancel_interactive_controller() -> Result<void> {
-        revoke_inbox_registration();
         if (!interactive_controller.has_value()) {
             return {};
         }
         InteractiveController &controller = *interactive_controller;
+        if (inbox_registration.has_value() &&
+            inbox_registration->challenge.route_id.value == controller.route_id.value &&
+            inbox_registration->challenge.scope_id.value == controller.scope_id.value) {
+            revoke_inbox_registration();
+        }
         if (controller.role_witness != nullptr) {
             controller.role_witness->revoke();
         }
@@ -2173,6 +2207,10 @@ struct BrokerStatusServer::Impl final {
                                                                        decoded->binding.route_id)
                 .has_value();
         if (!permitted) {
+            std::cerr << "broker inbox-envelope refused decoded=" << decoded.has_value()
+                      << " challenge=" << inbox_challenge.has_value()
+                      << " pending=" << (pending != nullptr) << " relay=" << (relay != nullptr)
+                      << " released=" << released.has_value() << '\n';
             if (duplicated_pidfd >= 0) {
                 (void)::close(duplicated_pidfd);
             }
@@ -3522,6 +3560,9 @@ struct BrokerStatusServer::Impl final {
     [[nodiscard]] auto dispatch_packet(BrokerStatusServer &server, KernelPeer &peer,
                                        const ByteView input, bool &close_after_response)
         -> Result<Bytes> {
+        if (is_lifecycle_settlement_wire_candidate(input)) {
+            return serve_lifecycle_settlement_wire(server, peer, input);
+        }
         if (is_admission_handoff_wire_candidate(input)) {
             return serve_admission_handoff_wire(server, peer, input);
         }
@@ -3725,7 +3766,8 @@ struct BrokerStatusServer::Impl final {
         const auto readiness =
             request.has_value() && broker != nullptr
                 ? broker->query_queued_interactive_readiness_internal(
-                      peer, request->request_id, request->ticket, request->route_id)
+                      peer, request->request_id, request->ticket, request->route_id,
+                      controllers.contains(request->request_id.value))
                 : Result<QueuedInteractiveCommandReadiness>{std::unexpected{
                       request.has_value() ? Error::unsupported_operation : request.error()}};
         return encode_query_queued_interactive_readiness_reply(
@@ -3867,15 +3909,48 @@ struct BrokerStatusServer::Impl final {
                                           MaintenanceWireRefusal{.error = response.error()});
     }
 
+    [[nodiscard]] auto serve_lifecycle_settlement_wire(BrokerStatusServer &server, KernelPeer &peer,
+                                                       const ByteView input) -> Result<Bytes> {
+        const LifecycleSettlementPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto operation = decode_lifecycle_settlement_wire_request(input, metadata);
+        if (!operation.has_value()) {
+            return std::unexpected{operation.error()};
+        }
+        if (peer.process().uid != 0U) {
+            return encode_lifecycle_settlement_wire_response(LifecycleSettlementWireRefusal{
+                .operation = *operation,
+                .error = Error::denied,
+            });
+        }
+        const auto settled = server.settle_for_lifecycle_internal(*operation);
+        if (!settled.has_value()) {
+            return encode_lifecycle_settlement_wire_response(LifecycleSettlementWireRefusal{
+                .operation = *operation,
+                .error = settled.error(),
+            });
+        }
+        return encode_lifecycle_settlement_wire_response(
+            *operation, {
+                            .boot = settled->boot,
+                            .profile_epoch = settled->profile_epoch,
+                            .policy_generation = settled->policy_generation,
+                            .active_committed_jobs = settled->active_committed_jobs,
+                        });
+    }
+
     [[nodiscard]] auto serves_prepared_closed_runtime() const noexcept -> bool {
         return admission_closed && broker == nullptr && policy != nullptr && authority == nullptr &&
                prepared_authority != nullptr && eligibility == nullptr &&
                requester_submissions == nullptr && requester_policy_source == nullptr &&
                requester_signer == nullptr && requester_origin_proof == nullptr &&
                requester_status_crypto == nullptr && requester_status_proof == nullptr &&
-               outcomes == nullptr && target_result_crypto == nullptr &&
-               status_runtime == nullptr && launchers.empty() && controllers.empty() &&
-               !interactive_controller.has_value() && !inbox_registration.has_value();
+               target_result_crypto == nullptr && status_runtime == nullptr && launchers.empty() &&
+               controllers.empty() && !interactive_controller.has_value() &&
+               !inbox_registration.has_value();
     }
 
     [[nodiscard]] auto serve_admission_handoff_wire(BrokerStatusServer &server, KernelPeer &peer,
@@ -4077,24 +4152,38 @@ struct BrokerStatusServer::Impl final {
         if (policy == nullptr || paths.policy.empty() || paths.outcomes.empty() ||
             paths.administrator_enrollment.empty() || !policy_matches_authority(*policy, active) ||
             !verify_instance(active).has_value()) {
+            report_admission_handoff_stage("dependency-policy-authority", Error::denied);
             return std::unexpected{Error::denied};
         }
         auto eligibility_candidate = VerifiedRuntimeEligibility::capture_active(active);
-        auto outcomes_candidate = OutcomeStore::open(paths.outcomes);
+        std::unique_ptr<OutcomeStore> opened_outcomes;
+        OutcomeStore *selected_outcomes = outcomes.get();
+        if (selected_outcomes == nullptr) {
+            auto outcomes_candidate = OutcomeStore::open(paths.outcomes);
+            if (!outcomes_candidate.has_value()) {
+                report_admission_handoff_stage("dependency-outcomes-open",
+                                               outcomes_candidate.error());
+                return std::unexpected{outcomes_candidate.error()};
+            }
+            opened_outcomes = std::move(*outcomes_candidate);
+            selected_outcomes = opened_outcomes.get();
+        }
         auto broker_candidate = Broker::create(*policy);
-        if (!eligibility_candidate.has_value() || !outcomes_candidate.has_value() ||
-            !broker_candidate.has_value()) {
-            return std::unexpected{!eligibility_candidate.has_value()
-                                       ? eligibility_candidate.error()
-                                   : !outcomes_candidate.has_value() ? outcomes_candidate.error()
-                                                                     : broker_candidate.error()};
+        if (!eligibility_candidate.has_value()) {
+            report_admission_handoff_stage("dependency-eligibility", eligibility_candidate.error());
+            return std::unexpected{eligibility_candidate.error()};
+        }
+        if (!broker_candidate.has_value()) {
+            report_admission_handoff_stage("dependency-broker", broker_candidate.error());
+            return std::unexpected{broker_candidate.error()};
         }
         std::vector<std::unique_ptr<Launcher>> launcher_candidates;
         launcher_candidates.reserve(policy->routes().size());
         for (const RouteEnrollment &enrollment : policy->routes()) {
             auto launcher = Launcher::create(active, enrollment.route, enrollment.requester_broker,
-                                             **outcomes_candidate, paths.administrator_enrollment);
+                                             *selected_outcomes, paths.administrator_enrollment);
             if (!launcher.has_value()) {
+                report_admission_handoff_stage("dependency-launcher", launcher.error());
                 return std::unexpected{launcher.error()};
             }
             launcher_candidates.push_back(std::move(*launcher));
@@ -4102,9 +4191,10 @@ struct BrokerStatusServer::Impl final {
         std::unique_ptr<StatusRuntime> status_candidate;
         if (!paths.status_signing_key.empty()) {
             auto runtime = StatusRuntime::create(
-                *policy, active, **outcomes_candidate,
+                *policy, active, *selected_outcomes,
                 {.policy_path = paths.policy, .signing_key = paths.status_signing_key});
             if (!runtime.has_value()) {
+                report_admission_handoff_stage("dependency-status-runtime", runtime.error());
                 return std::unexpected{runtime.error()};
             }
             status_candidate = std::move(*runtime);
@@ -4114,6 +4204,7 @@ struct BrokerStatusServer::Impl final {
             auto crypto =
                 StatusHelperCrypto::create({.signing_key = paths.target_challenge_signing_key});
             if (!crypto.has_value()) {
+                report_admission_handoff_stage("dependency-target-crypto", crypto.error());
                 return std::unexpected{crypto.error()};
             }
             target_crypto_candidate = std::move(*crypto);
@@ -4122,7 +4213,9 @@ struct BrokerStatusServer::Impl final {
         authority = std::make_unique<AuthorityInstance>(std::move(active));
         eligibility =
             std::make_unique<VerifiedRuntimeEligibility>(std::move(*eligibility_candidate));
-        outcomes = std::move(*outcomes_candidate);
+        if (outcomes == nullptr) {
+            outcomes = std::move(opened_outcomes);
+        }
         launchers = std::move(launcher_candidates);
         status_runtime = std::move(status_candidate);
         target_result_crypto = std::move(target_crypto_candidate);
@@ -4136,6 +4229,10 @@ struct BrokerStatusServer::Impl final {
         if (!origin_configured.has_value() || !status_configured.has_value()) {
             const Error error = origin_configured.has_value() ? status_configured.error()
                                                               : origin_configured.error();
+            report_admission_handoff_stage(origin_configured.has_value()
+                                               ? "dependency-requester-status"
+                                               : "dependency-requester-origin",
+                                           error);
             return clear_active_dependencies_after(error);
         }
         return {};
@@ -4493,6 +4590,14 @@ auto BrokerStatusServer::create_closed(const BrokerSocketEndpoint &endpoint, Roo
                                                  prepared.authority_record_digest(), *witness)) {
         return std::unexpected{Error::denied};
     }
+    std::unique_ptr<OutcomeStore> outcomes;
+    if (!runtime_paths.outcomes.empty()) {
+        auto retained_outcomes = OutcomeStore::open_audit_for_lifecycle(runtime_paths.outcomes);
+        if (!retained_outcomes.has_value()) {
+            return std::unexpected{retained_outcomes.error()};
+        }
+        outcomes = std::move(*retained_outcomes);
+    }
     auto server = create(endpoint);
     if (!server.has_value()) {
         return std::unexpected{server.error()};
@@ -4500,6 +4605,7 @@ auto BrokerStatusServer::create_closed(const BrokerSocketEndpoint &endpoint, Roo
     (*server)->impl_->policy = std::make_unique<RootPolicy>(std::move(policy));
     (*server)->impl_->prepared_authority =
         std::make_unique<PreparedAuthorityInstance>(std::move(prepared));
+    (*server)->impl_->outcomes = std::move(outcomes);
     (*server)->impl_->admission_closed = true;
     (*server)->impl_->durable_admission_ack_required = true;
     (*server)->impl_->policy_path = std::filesystem::path{root_policy_path};
@@ -4563,7 +4669,21 @@ auto BrokerStatusServer::cancel_retained_inbox_for_test() -> Result<void> {
         .claim_verified = false,
     });
     impl_->inbox_registration.emplace(std::move(pending));
-    return impl_->cancel_interactive_controller();
+    auto &slot = impl_->fair_clients.front();
+    slot.socket = std::move(impl_->client);
+    slot.accepted = std::chrono::steady_clock::now() - maximum_unregistered_client_idle;
+    impl_->expire_idle_unregistered_clients();
+    if (!slot.socket.valid() || impl_->evict_oldest_idle_unregistered_client().has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    impl_->client = std::move(slot.socket);
+    slot.accepted = {};
+    const auto unrelated = impl_->cancel_interactive_controller();
+    if (!unrelated.has_value() || !impl_->inbox_registration.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    impl_->revoke_inbox_registration();
+    return {};
 }
 
 auto BrokerStatusServer::held_pila_expired_for_test(
@@ -4796,14 +4916,104 @@ auto BrokerStatusServer::maintenance_status_internal() const noexcept -> BrokerM
     return impl_->maintenance_status();
 }
 
+auto BrokerStatusServer::settle_for_lifecycle_internal(const LifecycleSettlementOperation operation)
+    -> Result<LifecycleSettlementStatus> {
+    if (operation == LifecycleSettlementOperation::prepare_restart) {
+        return impl_->prepare_restart_for_lifecycle();
+    }
+    if (operation != LifecycleSettlementOperation::settle &&
+        operation != LifecycleSettlementOperation::quiesce) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto quiesced = impl_->quiesce_for_maintenance();
+    if (!quiesced.has_value()) {
+        return std::unexpected{quiesced.error()};
+    }
+    if (!quiesced->admission_closed || !quiesced->scopes_closed || impl_->policy == nullptr ||
+        impl_->outcomes == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    if (impl_->authority == nullptr && impl_->prepared_authority != nullptr) {
+        const auto current_policy = RootPolicy::load_root_owned(impl_->runtime_paths.policy);
+        const auto witness = capture_current_policy_witness();
+        const auto fresh_prepared = load_prepared_instance();
+        if (!current_policy.has_value() || !witness.has_value() || !fresh_prepared.has_value() ||
+            !verify_prepared_instance(*impl_->prepared_authority).has_value() ||
+            !verify_prepared_instance(*fresh_prepared).has_value() ||
+            !root_policies_equal(*impl_->policy, *current_policy) ||
+            !closed_runtime_factory_evidence_matches(
+                *impl_->policy, *current_policy, impl_->prepared_authority->profile(),
+                impl_->prepared_authority->policy_generation(),
+                impl_->prepared_authority->authority_record_digest(), *witness) ||
+            impl_->prepared_authority->profile().value != fresh_prepared->profile().value ||
+            impl_->prepared_authority->policy_generation() != fresh_prepared->policy_generation() ||
+            impl_->prepared_authority->broker_boot_identity().value !=
+                fresh_prepared->broker_boot_identity().value ||
+            impl_->prepared_authority->authority_record_digest() !=
+                fresh_prepared->authority_record_digest() ||
+            current_policy->profile().value != fresh_prepared->profile().value ||
+            current_policy->policy_generation() != fresh_prepared->policy_generation() ||
+            current_policy->boot_identity().value != fresh_prepared->broker_boot_identity().value) {
+            return std::unexpected{Error::denied};
+        }
+        const auto authentication = AuthenticationSettlementLedger::verify_settled(
+            fresh_prepared->broker_boot_identity(), fresh_prepared->policy_generation(),
+            current_policy->policy_generation());
+        if (!authentication.has_value()) {
+            return std::unexpected{authentication.error()};
+        }
+        const auto outcomes = impl_->outcomes->settle_for_lifecycle();
+        if (!outcomes.has_value()) {
+            return std::unexpected{outcomes.error()};
+        }
+        LifecycleSettlementStatus status{};
+        status.boot = fresh_prepared->broker_boot_identity();
+        status.profile_epoch = fresh_prepared->policy_generation();
+        status.policy_generation = current_policy->policy_generation();
+        status.active_committed_jobs = outcomes->active_committed_jobs;
+        return status;
+    }
+    if (impl_->authority == nullptr || !verify_closing_instance(*impl_->authority).has_value() ||
+        !policy_matches_authority(*impl_->policy, *impl_->authority)) {
+        return std::unexpected{Error::denied};
+    }
+    // Reopen every durable binding after closing admission. The retained instance only proves
+    // what this process saw at startup; settlement must not authorize a replaced policy,
+    // authority record, boot, or profile epoch.
+    const auto current_policy = RootPolicy::load_root_owned(impl_->runtime_paths.policy);
+    if (!current_policy.has_value() || !verify_closing_instance(*impl_->authority).has_value() ||
+        !root_policies_equal(*impl_->policy, *current_policy) ||
+        !policy_matches_authority(*current_policy, *impl_->authority)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto authentication = AuthenticationSettlementLedger::verify_settled(
+        impl_->authority->broker_boot_identity, impl_->authority->policy_generation,
+        current_policy->policy_generation());
+    if (!authentication.has_value()) {
+        return std::unexpected{authentication.error()};
+    }
+    const auto outcomes = impl_->outcomes->settle_for_lifecycle();
+    if (!outcomes.has_value()) {
+        return std::unexpected{outcomes.error()};
+    }
+    LifecycleSettlementStatus status{};
+    status.boot = impl_->authority->broker_boot_identity;
+    status.profile_epoch = impl_->authority->policy_generation;
+    status.policy_generation = current_policy->policy_generation();
+    status.active_committed_jobs = outcomes->active_committed_jobs;
+    return status;
+}
+
 auto BrokerStatusServer::admission_handoff_internal() -> Result<void> {
     if (!impl_->serves_prepared_closed_runtime() || impl_->runtime_paths.policy.empty() ||
         impl_->runtime_paths.outcomes.empty() ||
         impl_->runtime_paths.administrator_enrollment.empty()) {
+        report_admission_handoff_stage("prepared-runtime", Error::denied);
         return std::unexpected{Error::denied};
     }
     const auto lock = acquire_lifecycle_write_lock();
     if (!lock.has_value()) {
+        report_admission_handoff_stage("lifecycle-lock", lock.error());
         return std::unexpected{lock.error()};
     }
     const auto witness = verify_published_witness_for_active_handoff_with_lock(*lock);
@@ -4821,22 +5031,30 @@ auto BrokerStatusServer::admission_handoff_internal() -> Result<void> {
             impl_->prepared_authority->authority_record_digest(), *witness) ||
         !policy_matches_authority(*current_policy, *active) ||
         !verify_instance(*active).has_value()) {
+        report_admission_handoff_stage("active-bindings", Error::denied);
         return std::unexpected{Error::denied};
     }
     const auto authentication_settlement = AuthenticationSettlementLedger::verify_settled(
         witness->boot, witness->profile_epoch, witness->root_policy_generation);
     if (!authentication_settlement.has_value()) {
+        report_admission_handoff_stage("authentication-settlement",
+                                       authentication_settlement.error());
         return std::unexpected{authentication_settlement.error()};
     }
     const auto installed = impl_->install_active_dependencies(*active, impl_->runtime_paths);
     if (!installed.has_value()) {
+        report_admission_handoff_stage("active-dependencies", installed.error());
         return impl_->clear_active_dependencies_after(installed.error());
     }
     if (impl_->outcomes == nullptr) {
+        report_admission_handoff_stage("outcomes", Error::denied);
         return impl_->clear_active_dependencies_after(Error::denied);
     }
     const auto outcome_settlement = impl_->outcomes->settle_for_lifecycle();
     if (!outcome_settlement.has_value() || outcome_settlement->active_committed_jobs != 0U) {
+        report_admission_handoff_stage("outcome-settlement", outcome_settlement.has_value()
+                                                                 ? Error::denied
+                                                                 : outcome_settlement.error());
         return impl_->clear_active_dependencies_after(
             outcome_settlement.has_value() ? Error::denied : outcome_settlement.error());
     }
@@ -4846,12 +5064,14 @@ auto BrokerStatusServer::admission_handoff_internal() -> Result<void> {
     };
     const auto written = write_activation_transaction(acknowledged);
     if (!written.has_value()) {
+        report_admission_handoff_stage("acknowledgement-write", written.error());
         return impl_->clear_active_dependencies_after(written.error());
     }
     const auto reread = read_activation_transaction();
     if (!reread.has_value() || reread->state != ActivationTransactionState::acknowledged ||
         !current_policy_witnesses_match(reread->witness, *witness)) {
         const Error failure = reread.has_value() ? Error::denied : reread.error();
+        report_admission_handoff_stage("acknowledgement-reread", failure);
         const auto recovered = impl_->recover_after_admission_handoff_failure_with_lock(*lock);
         return impl_->clear_active_dependencies_after(recovered.has_value() ? failure
                                                                             : recovered.error());
@@ -4861,6 +5081,7 @@ auto BrokerStatusServer::admission_handoff_internal() -> Result<void> {
     const auto interactive_witness = RootInteractivePolicyWitness::install(
         RootInteractivePolicyWitness{std::move(interactive_source)});
     if (!interactive_witness.has_value()) {
+        report_admission_handoff_stage("interactive-witness", interactive_witness.error());
         const auto recovered = impl_->recover_after_admission_handoff_failure_with_lock(*lock);
         return impl_->clear_active_dependencies_after(
             recovered.has_value() ? interactive_witness.error() : recovered.error());

@@ -86,7 +86,9 @@ def parse_connection_request(argv: Sequence[str]) -> ConnectionRequest:
     operations = parser.add_subparsers(dest="operation", required=True)
     for operation in ("connect", "status", "disconnect"):
         control = operations.add_parser(operation)
-        control.add_argument("--on", choices=("main", "laptop"), required=True)
+        control.add_argument(
+            "--on", choices=("main", "laptop", "basement", "asus"), required=True
+        )
         control.add_argument("--key", choices=("0406", "0407"), required=True)
         if operation == "connect":
             control.add_argument(

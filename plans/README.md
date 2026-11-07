@@ -1,83 +1,74 @@
 ---
 kind: plan
 status: active
-last_verified: 2026-11-02
+owner: ntw
+created: 2026-11-06
+last_verified: 2026-11-06
 ---
 
-# Authentication roadmap
+# Authentication delivery roadmap
 
-Local prompt serialization and delegated SSH signing are implemented. The largest remaining work is integrating the separate remote-privilege build, completing its acceptance, and building boot unlock. The old September roadmap understated C2 and omitted the privilege work.
+Make normal SSH work with remote root approval next. Main already approves direct root commands on Legion and basement, but the installed workflow needs explicit connection and route setup. Remove that setup from the normal flow, finish the missing live checks, and make failures clear.
 
-The remote sections now include proof source `982306a` and the November 2 documentation reconciliation. The earlier local audit covered master `363c859`, coordinator `eef71f7`, connection notices `dbf0d8d`, and the dated machine-config records below. Read the [architecture](../docs/architecture.md) for component boundaries. Existing checkbox plans preserve their original task detail; unchecked boxes alone are not evidence that code is missing.
+The [protocol architecture](../docs/architecture/remote-privilege.md), [UI architecture](../docs/architecture/authentication-ui.md) and [deployment architecture](../docs/architecture/remote-privilege-deployment.md) own completed behavior. The [current-state digest](../docs/context/current-state.md) is the short operational entry point. Older checkbox plans are evidence for their scope, not a competing priority list.
 
-## Delivery status on 2026-11-02
+## What is built and installed
 
-| Work | Evidence and status | Remaining gate |
+| Area | Current state | Remaining limit |
 | --- | --- | --- |
-| M1: polkit key/PIN dialog | Implemented and used through release-installed user plugins. [Dialog history](dialog.md). | Root-owned dialog patch/pacman hook and upstream distribution remain undelivered. |
-| C1: shared queue and SSH gate | Implemented on master. [Plan](../docs/superpowers/plans/2026-10-05-c1-ssh-turns.md). | Preserve login, reuse and cleanup behavior through later integration. |
-| C2: polkit/key contention coordination | Implemented, including PAM waiter, companion and system installer. Legion's machine note records live C2 installation. [Plan](../docs/superpowers/plans/2026-10-06-c2-key-busy-turns.md), [fingerprint addendum](../docs/superpowers/plans/2026-10-07-c2-fingerprint-addendum.md). | Reconcile per-machine versions and outstanding physical cases; do not repeat the old claim that C2 is unbuilt. |
-| Delegated seat signing | Production implementation and simulated evidence on master. [Implementation](../docs/architecture/seat-signing.md), [acceptance](ssh-seat-signing-live-validation.md). | Reconcile later branch rollout records with the full seat/key/target acceptance matrix. |
-| SSH connection-pending notices | Built on `fix/ssh-connection-notices`, `dbf0d8d`; machine-config records approved activation on Oct 24. | Coordinator `748c542` already carries the same three runtime modules; retain them during integration. Ordinary requester/purpose prompt text remains a proposal. |
-| Remote privilege approval | Inbox/PICV, ordinary CLI and shell/status source integration now exists and passes native gates. Five older same-source Broker-owned software-seat guests prove bounded approval, execution, original-requester output, and durable settlement. [Architecture](../docs/architecture/remote-privilege.md), [accepted proof](../docs/proof/2026-11-01-direct-queued-software-seat-proof.md). | Fresh inbox/CLI runtime acceptance, real SSH/onward, fault/reboot and physical acceptance, candidate freeze, and supervised release. |
-| M2: key manager and authentication profiles | [Key manager](key-manager.md), [key-only failures](key-only-failures.md), [PAM proposal](../docs/proposals/omarchy-pam-profiles.md). No complete key-management product established by this review. | Profile decisions, recovery and two-key testing, management UI/CLI and acceptance. |
-| M3: distribution and upstream | Draft investigations and reports exist. [pam-u2f](pam-u2f.md), [lock asymmetry](upstream-lock-asymmetry.md), [Quickshell handoff](../handoffs/2026-10-05-quickshell-polkit-queue-patch.md). | Verify present upstream/package state and report disposition before treating drafts as sent or patches as upstreamed. |
-| M4: boot unlock | Design and phase-1 tasks exist; no `boot/` implementation in the reviewed master or coordinator. [LUKS overview](luks.md), [build plan](../docs/superpowers/plans/2026-10-10-m4-boot-unlock.md). | Helper implementation and scratch-LUKS proof, then boot service, remote client, rehearsal and machine rollout. |
+| Local queue and Polkit integration | Shared turns, SSH gate, PAM waiter and companion are implemented. | Arbitrary FIDO clients do not automatically cooperate. |
+| Shared authentication card | Polkit, SSH and remote root share short titles, keyboard controls and inline Details. | Confirm cached local UI reload and appearance on basement/Asus. |
+| Delegated SSH signing | Implemented; main-to-Legion and delegated Legion-to-main demonstrations passed. | Complete its [physical runbook](ssh-seat-signing-live-validation.md). |
+| Direct remote root | Four targets, three seats, twelve enrolled direct routes, generation two. Main approved Legion and basement `id -u` through the normal CLI. | Other physical seat/key/target combinations remain unverified. |
+| Fresh requester startup | Missing lock directory now created safely on all four installations. | Boot and broader recovery acceptance remain open. |
+| Root upgrade source | Historical source and bounded guest evidence exist. | Superseded as a delivery prerequisite. No new upgrader/reinstall tool. |
 
-## Work elsewhere that must fold in
+## 1. Make normal SSH the entry point
 
-The initial audit found the privilege coordinator 765 commits ahead of master and one master commit behind, with common ancestor `33dd196`. This is a substantial integration project. Master's `363c859` process-group cleanup test correction has now been ported into the coordinator candidate. Preserve that correction without applying it twice.
+The desired flow is ordinary `ssh ntw@target`, a root request on that target, and approval on the owner's available enrolled seat. No manual `privilege-seat open` should be needed. SSH authentication remains separate from root authorization.
 
-The archived October 29 privilege handoff (`/mnt/work/worktrees/omarchy-auth-prompts/ssh-seat-signing-design/docs/_archive/handoff/2026-10-29-190237-parallel-build-paused.md`) records the earlier checkpoint. PAHT source from `a85c039`, `0e12a45` and `cf51f79` is now ported and reviewed in the coordinator candidate. Most other listed worker outputs were already integrated. Source ports do not merge worker ancestry; inspect current diffs before selecting further commits.
+Before implementation, settle how the target selects main, Legion or Asus, how that choice is authenticated, and what happens when the seat is locked, absent or busy. Reuse enrollment, broker, scope, inbox and command approval. Do not add a second authority service or another installation framework.
 
-The resumed checkpoint is recorded in `/mnt/work/worktrees/omarchy-auth-prompts/ssh-seat-signing-design/docs/handoff/2026-11-01-100130-native-direct-execution-next.md`. Its proof limits and resume steps take precedence over the archived pause instructions.
+Done means a fresh ordinary SSH session can request an approved command through `pkexec-queued`. At the selected seat, it shows the correct target and invocation, then returns output and exit status to the original SSH caller. Test repeated requests, cancellation, expiry, disconnect and a locked seat. SSH reuse grants no root permission. After remote routing is selected, failure must not silently fall back to local authentication or another seat.
 
-Three dirty worktrees contain additional authored tracks:
+The reviewed executable/action policy still applies. Automatic session entry does not approve arbitrary root commands or widen that policy. Any needed policy extension must be explicit and separately reviewed.
 
-- `auth-plugin-spec` proposes companion packaging. Reconcile its older research-only privilege claims with the current architecture before importing its text. The inputs are `docs/authentication-workflows.md` and `docs/superpowers/specs/2026-10-23-companion-authentication-design.md` in that worktree.
-- `remote-auth-bridge` holds an older Python remote-approval implementation with overlapping protocols, installer and UI. Preserve it separately rather than merging it wholesale. Its `remote-auth/README.md` describes that alternative.
-- `plan/unlock-ux-20261025` adds USB-first boot and screen-unlock policy proposals, including a ten-second USB-first bound. Its `docs/superpowers/plans/2026-10-25-screen-and-boot-unlock.md` leaves PIN decisions unresolved and contains no boot implementation.
+## 2. Finish the live machine and UI checks
 
-The initial audit found 88 local branches, 88 worktrees and no stashes. On the owner's later cleanup request, the guarded tool removed four master-merged worktrees and their branches: `c1-ssh-turns`, `c2-key-busy-turns`, `c2-live-fixes` and `m4-boot-unlock`. No live herdr pane used those paths. The remaining count is 84 branches and 84 worktrees, with no stashes. Dirty worktrees remain, including the primary checkout and the earlier roadmap-reconciliation checkout.
+First prove Asus as a target through the current installed CLI. Then prove physical root approval from Legion and from Asus with the key at that seat. Verify a fresh ordinary local password request on Legion. Confirm cached local Polkit/SSH UI reload and appearance on basement and Asus while their queues are idle and screens available.
 
-C1 and C2 contained authored ignored review records. Their verified archives are committed in the coordinator at `7d48cb4`, under `docs/_archive/worktree-records/`, with a SHA-256 inventory. C2 live fixes contained only identified tooling caches; the old M4 worktree had no reported ignored files. No dirty or unmerged worktree was removed.
+Record seat, target, physical key, command, output, exit status and cancellation in a coverage table. Expand to key 0406 and remaining route combinations before claiming full physical acceptance. Keep delegated SSH and root tests separate.
 
-The SSH incident plan (`/mnt/work/projects/machine-configuration-omarchy-main/docs/plans/2026-10-24-basement-down-notifications.md`) records the connection-notice fix and deployment evidence. Its monitor, herdr retry, dashboard and caller-purpose proposals have separate owners and approval boundaries.
+Done means each claimed route has a real result and untested cells remain visible. Administrative root SSH, software-key guests and diagnostic wrappers do not substitute for normal user-path acceptance.
 
-The machine boot plan (`/mnt/work/projects/machine-configuration-omarchy-main/docs/plans/2026-10-09-systemd-boot-unlock.md`) owns boot behavior and rollout. Update rollout plan 4 (`/mnt/work/projects/machine-configuration-omarchy-main/docs/plans/2026-10-29-update-rollout-plan-4-design.md`) adds follower deployment and shell-restart handling. It requires the root auth helper before PAM files that reference it. Main's unattended reboot waits on boot unlock.
+## 3. Make failures and queue behavior clear
 
-## What to do next
+Keep the missing-directory regression. Report the failing stage and request ID when available instead of reducing every failure to an unknown command outcome. Preserve confirmed nonexecution versus an unresolved result. Diagnostics must not expose passwords, PINs or secrets.
 
-1. Continue final verification and fresh runtime acceptance for the [inbox and CLI build](../docs/plans/2026-11-02-inbox-cli-integration.md). Its source now composes registration, freshness, ordinary dispatch, interactive entry, and detached status. The older Broker-owned original-requester execution/output/settlement proof remains bounded to its frozen source. Complete installed prompt acceptance against the [remaining-work list](../docs/context/intent-map.md). Preserve the integrated master cleanup correction, connection notices, unrelated dirty files, and retained evidence.
-2. Complete the remaining lifecycle acceptance: concurrent handoffs, internal reply/dispatch ordering, crash/reboot recovery and live committed-job conservation. Automate the fresh-onboarding prerequisite order. Finish onward role/grant/output barriers separately. Do not add a Main → Basement SSH shortcut.
-3. Freeze the complete candidate and refresh its source, generation and release pins. Run Python, JavaScript, shell and native gates; then complete approved physical acceptance across seats, keys and targets. Keep unknown execution outcomes unknown and never replay completed requests.
-4. Reconcile machine records and release contents before another rollout. Preserve the primary checkout's unrelated work during source integration.
-5. Separately schedule M4's key-helper and scratch-LUKS proof. Reconcile its USB-first/PIN proposals, then finish the key-manager/profile and upstream tracks against explicit requirements.
+Verify two queued requests: the first completes or cancels, then the second appears and can finish. Also test SSH authentication followed by root approval, expiry and stale requester cleanup. Basement's earlier failure occurred before queue entry; it does not prove queue advancement itself is fixed or broken.
 
-The owner authorized resumed source builds and subagents on October 31. Work remains isolated from live installation, shell restarts and physical authentication. Disposable VM evidence does not establish hardware acceptance or complete fresh-machine onboarding.
+Done means the user can tell whether a request is waiting, cancelled, expired, refused before execution, or awaiting status for a known request. Never replay an uncertain command automatically.
 
-## Evidence limits
+## 4. Close recovery and release acceptance
 
-The bounded lifecycle proof passed five fresh guests on runtime source `001b200be6e988821da8af26833905c3a50b963493c62664125777bcc9742e14` and candidate `0d29c5f27c3f5003078c24e063b0a4ddb2842eed6407c3a9d02dd0e87f905b9c`. It covers real producers, preparation, closed witness/pending state, enabled-only refusal, root-peer acknowledgement, sequential duplicate refusal, three artifact-drift refusals and actual `PAHA` reply `EPIPE` recovery. Native epoch and acknowledgement remain intact; only the validated empty outcome-store lock is added. No committed job existed.
+Freeze source and installed artifact identities. Exercise controller loss, original-requester loss, terminal/descendant cleanup, status from a replacement process, busy lifecycle refusal, concurrent requests and bounded crash/reboot recovery. Preserve committed jobs, original output, monotonic generations and durable outcomes.
 
-That proof does not cover concurrent handoffs, internal success-reply ordering, crash/reboot or live-job outcomes. The fixture stages the approved recovery-policy artifact before capture; fresh production onboarding must still automate that order. Its native gate passed strict lint across 155 files and all 74 tests. Exact reports and raw evidence are retained under the coordinator's `.privilege-build/resume-20261031/activation-final-five/`.
+Verify integrated rollback without counter resets or fabricated settlement. Run a complete native-tree gate on the final candidate alongside appropriate Python, JavaScript, shell and Qt checks. Keep the older five-guest direct proof and thirteen-case upgrade matrix tied to their frozen sources.
 
-The later direct queued proof supersedes the failed Launcher/component output experiment as the current execution checkpoint. Five fresh guests at source `982306a7b43d096fc28d775c78c94888e4164117` proved true exit 0, exact nonempty stdout/stderr with expected ls exit 2, two precommit loss refusals, and postcommit frontend death with the same root child surviving to truthful settlement. The installed Broker remained the sole OutcomeStore owner.
+Done means checked-in source, packaged release and running versions agree, required live cases have results, and unresolved cases are excluded explicitly. A single successful root command does not close this stage.
 
-The [proof report](../docs/proof/2026-11-01-direct-queued-software-seat-proof.md) owns the A–K decision. Its committed manifest pins 5,440 files across 25 retained attempts plus final gate records. Every collection still says `accepted:false`. The source gate passed 3,745 Python tests with 171 skips, JavaScript and shell checks, and zero Ruff/basedpyright findings; each final guest passed 75 native tests. Earlier failed attempts remain failed evidence.
+## Separate product tracks
 
-This bounded software-seat proof establishes neither complete inbox/CLI composition nor real SSH, physical keys, onward, crash/reboot, or deployment acceptance. The manifest detects later changes but cannot detect malicious same-UID host tampering before sealing. No new runtime or hardware test ran during the docs migration.
+These do not block the next normal-SSH task:
 
-The earlier audit recorded installed-release marker `df471d8`; this documentation pass did not recheck it. The privilege handoff records that baseline with a narrow live laptop path, while master still contains older pre-rollout seat documentation. This review did not run a full installed drift check or inspect root-only state on every machine. Treat dated rollout reports as evidence for their exact tests, not blanket production acceptance.
+- Complete delegated SSH physical cases in its [live runbook](ssh-seat-signing-live-validation.md), including lock, expiry, cancellation and rollback.
+- Reconcile authentication profiles, two-key recovery and management in the [key-manager plan](key-manager.md), [key-only investigation](key-only-failures.md) and [PAM proposal](../docs/proposals/omarchy-pam-profiles.md).
+- Build M4 after USB-first/PIN decisions and the key-helper scratch-LUKS proof. The [LUKS overview](luks.md) and [boot plan](../docs/superpowers/plans/2026-10-10-m4-boot-unlock.md) do not establish installed boot behavior.
+- Verify upstream report and distribution status before treating drafts or root-owned-dialog proposals as delivered. See [pam-u2f](pam-u2f.md) and [lock asymmetry](upstream-lock-asymmetry.md).
+- Keep caller reconnect purpose, herdr openers, monitoring and unattended reboot policy in their owning projects. Preserve unrelated dirty worktrees and reconcile overlapping authority proposals selectively.
 
-The initial docgraph check reported nine dangling directory references. Replacing those directory links with inline paths cleared the dangling-reference gate; six orphan advisories remained at that check. Existing uncommitted handoffs, the Legion note and SSH mesh edits were read as working evidence and left untouched.
+## Evidence and scope
 
-## Older decisions still need a disposition
+The [deployment architecture](../docs/architecture/remote-privilege-deployment.md) records exact releases, hashes, repairs and acceptance. The [checkpoint archive](../docs/_archive/context/2026-11-06-remote-privilege-state.md) preserves earlier guest evidence. The [previous roadmap](../docs/_archive/roadmap/2026-11-06-authentication-roadmap.md) preserves branch/worktree integration history and older evidence limits. The [decision log](../docs/context/decisions.md) records why upgrader/reinstall tooling left normal delivery.
 
-The September roadmap left several decisions open. This review found no basis to close them:
-
-- Confirm the disposition of the private lock-screen finding. Stock-dialog reproduction was completed; the old record says the report was not sent. Confirm current-version behavior before reporting; see [locked and remote sessions](security-locked-and-remote.md).
-- Reconcile remote-session PAM handling with the newer seat and privilege designs. The earlier alternatives were on hold; see [remote authentication](remote-ssh-auth.md).
-- Decide whether and how to restore `system-auth` in polkit, choose the final authentication profile and PIN policy, and close the proposed second-key PIN placeholder. The [PAM profiles proposal](../docs/proposals/omarchy-pam-profiles.md) and [dialog plan](dialog.md) supply the earlier context.
-
-These are recorded decisions to resolve, not authorization to change live PAM or send a report.
+This roadmap is delivery order, not a detailed implementation plan for ordinary SSH. This documentation update changes no authentication policy, service or live installation.

@@ -241,6 +241,45 @@ def test_renderer_derives_unique_ids_for_distinct_approved_topologies() -> None:
     assert len(set(route_ids)) == 2
 
 
+def test_renderer_accepts_all_four_requesters_for_each_available_seat() -> None:
+    request = enrollment_request()
+    machines = (
+        *request.machines,
+        MachinePublicFacts("basement", "omarchy-basement", _ed25519_wire(3)),
+        MachinePublicFacts("asus", "omarchy-asus-l203m", _ed25519_wire(4)),
+    )
+    routes = tuple(
+        RouteDefinition(
+            requester=requester,
+            target=requester,
+            seat=seat,
+            address=f"100.78.6.{index + 60}",
+            port=22,
+            server_host_public_key=_ed25519_public(index + 90),
+            identity_file_0406="/home/ntw/.ssh/id_ed25519_sk_ntw_0406",
+            identity_file_0407="/home/ntw/.ssh/id_ed25519_sk_ntw_0407",
+        )
+        for index, (requester, seat) in enumerate(
+            (requester, seat)
+            for requester in ("main", "laptop", "basement", "asus")
+            for seat in ("main", "laptop", "asus")
+        )
+    )
+
+    bundle = render_enrollment(replace(request, machines=machines, routes=routes))
+    policy = json.loads(bundle.root_policy.contents)
+
+    assert len(policy["routes"]) == 12
+    assert {
+        (route["requester"], route["target"], route["seat"])
+        for route in policy["routes"]
+    } == {
+        (machine, machine, seat)
+        for machine in ("main", "laptop", "basement", "asus")
+        for seat in ("main", "laptop", "asus")
+    }
+
+
 @pytest.mark.parametrize(
     "render_request",
     [
@@ -253,7 +292,7 @@ def test_renderer_derives_unique_ids_for_distinct_approved_topologies() -> None:
         ),
         replace(
             enrollment_request(),
-            routes=(replace(enrollment_request().routes[0], seat="main"),),
+            routes=(replace(enrollment_request().routes[0], seat="basement"),),
         ),
         replace(
             enrollment_request(),

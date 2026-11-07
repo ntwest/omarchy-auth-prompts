@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
+import shlex
 import stat
+import subprocess
 import sys
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeGuard
+from unittest.mock import patch
 
 import pytest
 
@@ -30,8 +34,24 @@ class _Module(Protocol):
         required_uid: int,
         hostname: str,
         sources: Sequence[Path],
-        measurer: Callable[[bool], str],
+        measurer: Callable[[bool], str] | None = None,
     ) -> Path: ...
+
+    def collect_preview(
+        self,
+        candidate_sha256: str,
+        machine: str,
+        *,
+        root_path: Path,
+        required_uid: int,
+        hostname: str,
+        sources: Sequence[Path],
+        live_measurer: Callable[[bool], str] | None = None,
+        staged_measurer: Callable[[str, str, str], str] | None = None,
+        snapshot_id: str | None = None,
+    ) -> Path: ...
+
+    def main(self, arguments: Sequence[str] | None = None) -> int: ...
 
 
 def _is_module(value: ModuleType) -> TypeGuard[_Module]:
@@ -80,6 +100,361 @@ def _collect(module: _Module, root: Path, sources: Sequence[Path]) -> Path:
         sources=sources,
         measurer=_measurer,
     )
+
+
+def _measurer_script_prefix(value: str, *, sentinel: Path | None = None) -> bytes:
+    if len(value) != 1 or value not in "abcdef":
+        raise ValueError("test measurer output is invalid")
+    sentinel_write = (
+        b"" if sentinel is None else f": > {shlex.quote(str(sentinel))}\n".encode()
+    )
+    return (
+        b"#!/bin/sh\n"
+        + sentinel_write
+        + b"printf 'source_tree_sha256=%s\\n' "
+        + b"'"
+        + value.encode() * 64
+        + b"'\nexit 0\n#"
+    )
+
+
+def _measurer_script_digest(
+    size: int, *, value: str = "d", sentinel: Path | None = None
+) -> str:
+    prefix = _measurer_script_prefix(value, sentinel=sentinel)
+    if size < len(prefix):
+        raise ValueError("test native measurer is too small")
+    digest = hashlib.sha256(prefix)
+    remaining = size - len(prefix)
+    while remaining:
+        chunk_size = min(remaining, 65_536)
+        digest.update(b"x" * chunk_size)
+        remaining -= chunk_size
+    return digest.hexdigest()
+
+
+def _write_measurer_script(
+    path: Path,
+    size: int,
+    *,
+    sparse: bool,
+    value: str = "d",
+    sentinel: Path | None = None,
+) -> None:
+    prefix = _measurer_script_prefix(value, sentinel=sentinel)
+    with path.open("wb") as output:
+        output.write(prefix)
+        if sparse:
+            output.truncate(size)
+        else:
+            remaining = size - len(prefix)
+            while remaining:
+                chunk_size = min(remaining, 65_536)
+                output.write(b"x" * chunk_size)
+                remaining -= chunk_size
+
+
+def _candidate(
+    root: Path,
+    *,
+    measurer_size: int | None = None,
+    sparse_measurer: bool = False,
+    measurer_value: str = "d",
+    measurer_sentinel: Path | None = None,
+) -> str:
+    recovery = b"<policyconfig>recovery</policyconfig>\n"
+    manifest = {
+        "artifacts": {
+            "root_recovery_policy": {
+                "path": "packaging/org.omarchy.privilege.recovery.policy",
+                "sha256": hashlib.sha256(recovery).hexdigest(),
+            }
+        }
+    }
+    if measurer_size is not None:
+        manifest["artifacts"]["policy_image_preparer"] = {
+            "path": "native/policy-image-preparer",
+            "sha256": (
+                "a" * 64
+                if sparse_measurer
+                else _measurer_script_digest(
+                    measurer_size,
+                    value=measurer_value,
+                    sentinel=measurer_sentinel,
+                )
+            ),
+        }
+    contents = (
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode()
+    digest = hashlib.sha256(contents).hexdigest()
+    candidate = root / digest
+    candidate.mkdir(mode=0o700)
+    destination = candidate / "packaging"
+    destination.mkdir(mode=0o700)
+    (destination / "org.omarchy.privilege.recovery.policy").write_bytes(recovery)
+    (destination / "org.omarchy.privilege.recovery.policy").chmod(0o600)
+    if measurer_size is not None:
+        binary = candidate / "native/policy-image-preparer"
+        binary.parent.mkdir(mode=0o700)
+        _write_measurer_script(
+            binary,
+            measurer_size,
+            sparse=sparse_measurer,
+            value=measurer_value,
+            sentinel=measurer_sentinel,
+        )
+        binary.chmod(0o700)
+    (candidate / "manifest.json").write_bytes(contents)
+    (candidate / "manifest.json").chmod(0o600)
+    return digest
+
+
+def test_candidate_policy_measurer_accepts_a_native_binary_above_report_bound(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    root = tmp_path / "stage"
+    root.mkdir(mode=0o700)
+    candidate = _candidate(root, measurer_size=4 * 1024 * 1024 + 1)
+
+    output = module.collect_preview(
+        candidate,
+        "main",
+        root_path=root,
+        required_uid=os.getuid(),
+        hostname="omarchy-main",
+        sources=_sources(tmp_path),
+        snapshot_id="c" * 64,
+    )
+
+    assert output.is_file()
+
+
+def test_preview_measurer_executes_the_verified_descriptor_after_replacement(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    root = tmp_path / "stage"
+    root.mkdir(mode=0o700)
+    candidate = _candidate(root, measurer_size=4 * 1024 * 1024 + 1)
+    binary = root / candidate / "native/policy-image-preparer"
+    substitute = tmp_path / "substitute"
+    _write_measurer_script(
+        substitute,
+        4 * 1024 * 1024 + 1,
+        sparse=False,
+        value="e",
+    )
+    substitute.chmod(0o700)
+    original_run = subprocess.run
+    replaced = False
+
+    def replace_before_preview_execution(
+        arguments: tuple[str, ...],
+        *,
+        check: bool,
+        env: dict[str, str],
+        stdin: int,
+        stdout: int,
+        stderr: int,
+        timeout: int,
+        pass_fds: tuple[int, ...],
+    ) -> subprocess.CompletedProcess[bytes]:
+        nonlocal replaced
+        if arguments[1] == "measure-staged-sources":
+            substitute.replace(binary)
+            replaced = True
+        return original_run(
+            arguments,
+            check=check,
+            env=env,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            timeout=timeout,
+            pass_fds=pass_fds,
+        )
+
+    with patch.object(subprocess, "run", side_effect=replace_before_preview_execution):
+        output = module.collect_preview(
+            candidate,
+            "main",
+            root_path=root,
+            required_uid=os.getuid(),
+            hostname="omarchy-main",
+            sources=_sources(tmp_path),
+            snapshot_id="c" * 64,
+        )
+
+    assert replaced
+    assert output.parent.name == "d" * 64
+
+
+def test_candidate_policy_measurer_refuses_a_binary_above_native_bound(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    root = tmp_path / "stage"
+    root.mkdir(mode=0o700)
+    sentinel = tmp_path / "staged-executed"
+    candidate = _candidate(
+        root,
+        measurer_size=64 * 1024 * 1024 + 1,
+        sparse_measurer=True,
+        measurer_sentinel=sentinel,
+    )
+
+    with pytest.raises(module.PolicyPreparationError, match="unsafe"):
+        module.collect_preview(
+            candidate,
+            "main",
+            root_path=root,
+            required_uid=os.getuid(),
+            hostname="omarchy-main",
+            sources=_sources(tmp_path),
+            live_measurer=lambda _before: "a" * 64,
+            snapshot_id="c" * 64,
+        )
+
+    assert not sentinel.exists()
+
+
+def test_collect_refuses_an_oversized_native_measurer_before_execution(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    root = tmp_path / "stage"
+    root.mkdir(mode=0o700)
+    sentinel = tmp_path / "live-executed"
+    candidate = _candidate(
+        root,
+        measurer_size=64 * 1024 * 1024 + 1,
+        sparse_measurer=True,
+        measurer_sentinel=sentinel,
+    )
+
+    with pytest.raises(module.PolicyPreparationError, match="unsafe"):
+        module.collect(
+            candidate,
+            "main",
+            root_path=root,
+            required_uid=os.getuid(),
+            hostname="omarchy-main",
+            sources=_sources(tmp_path),
+            measurer=None,
+        )
+
+    assert not sentinel.exists()
+
+
+def test_collect_preview_injects_only_the_candidate_recovery_mapping(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    root = tmp_path / "stage"
+    root.mkdir(mode=0o700)
+    sources = _sources(tmp_path)
+    sources[6].chmod(0o755)
+    (sources[7] / "policy.rules").unlink()
+    sources[7].rmdir()
+    candidate = _candidate(root)
+    original = (sources[6] / "policy.rules").read_bytes()
+    observed: list[Path] = []
+
+    def staged(_candidate: str, _machine: str, snapshot: str) -> str:
+        tree = root / "policy-previews/main" / snapshot / "tree"
+        observed.append(tree)
+        assert (tree / "6/org.omarchy.privilege.recovery.policy").read_bytes() == (
+            b"<policyconfig>recovery</policyconfig>\n"
+        )
+        assert (tree / "6/policy.rules").read_bytes() == original
+        assert stat.S_IMODE((tree / "6").stat().st_mode) == 0o755
+        assert (tree / "6").stat().st_gid == sources[6].stat().st_gid
+        assert not (tree / "7").exists()
+        return "d" * 64
+
+    output = module.collect_preview(
+        candidate,
+        "main",
+        root_path=root,
+        required_uid=os.getuid(),
+        hostname="omarchy-main",
+        sources=sources,
+        live_measurer=lambda _before: "a" * 64,
+        staged_measurer=staged,
+        snapshot_id="c" * 64,
+    )
+
+    assert output == root / "policy/main" / ("d" * 64) / "inventory.json"
+    assert observed == [root / "policy-previews/main" / ("c" * 64) / "tree"]
+    assert (sources[6] / "policy.rules").read_bytes() == original
+    assert not (root / "policy-previews/main" / ("c" * 64)).exists()
+
+
+def test_collect_preview_refuses_a_substituted_candidate_policy(tmp_path: Path) -> None:
+    module = _module()
+    root = tmp_path / "stage"
+    root.mkdir(mode=0o700)
+    candidate = _candidate(root)
+    artifact = root / candidate / "packaging/org.omarchy.privilege.recovery.policy"
+    artifact.write_bytes(b"substituted\n")
+
+    with pytest.raises(module.PolicyPreparationError, match="SHA-256"):
+        module.collect_preview(
+            candidate,
+            "main",
+            root_path=root,
+            required_uid=os.getuid(),
+            hostname="omarchy-main",
+            sources=_sources(tmp_path),
+            live_measurer=lambda _before: "a" * 64,
+            staged_measurer=lambda _candidate, _machine, _snapshot: "d" * 64,
+            snapshot_id="c" * 64,
+        )
+
+    assert not (root / "policy-previews").exists()
+
+
+def test_collect_preview_refuses_live_measurement_drift_before_publication(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    root = tmp_path / "stage"
+    root.mkdir(mode=0o700)
+    calls = 0
+
+    def live(_before: bool) -> str:
+        nonlocal calls
+        calls += 1
+        return ("a" if calls == 1 else "b") * 64
+
+    with pytest.raises(module.PolicyPreparationError, match="changed"):
+        module.collect_preview(
+            _candidate(root),
+            "main",
+            root_path=root,
+            required_uid=os.getuid(),
+            hostname="omarchy-main",
+            sources=_sources(tmp_path),
+            live_measurer=live,
+            staged_measurer=lambda _candidate, _machine, _snapshot: "d" * 64,
+            snapshot_id="c" * 64,
+        )
+
+    assert not (root / "policy/main" / ("d" * 64)).exists()
+
+
+def test_collect_preview_cli_requires_only_fixed_identifiers(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module = _module()
+
+    with pytest.raises(SystemExit) as raised:
+        module.main(["collect-preview", "--candidate-sha256", "a" * 64])
+
+    assert raised.value.code == 2
+    assert "--machine" in capsys.readouterr().err
 
 
 def test_collect_freezes_regular_sources_for_pending_review(tmp_path: Path) -> None:

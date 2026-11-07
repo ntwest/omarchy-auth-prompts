@@ -21,8 +21,9 @@ if TYPE_CHECKING:
 
 Operation = Literal["open", "enter", "run", "launch", "list", "status", "close"]
 
-_MACHINE_NAMES = frozenset(("main", "laptop", "basement"))
-_REQUESTER_NAMES = frozenset(("main", "laptop"))
+_MACHINE_NAMES = frozenset(("main", "laptop", "basement", "asus"))
+_REQUESTER_NAMES = _MACHINE_NAMES
+_SEAT_NAMES = frozenset(("main", "laptop", "asus"))
 _KEY_LABELS = frozenset(("0406", "0407"))
 _DEFAULT_ROUTE_TTL_SECONDS = 600
 _MAX_ROUTE_TTL_SECONDS = 86_400
@@ -103,7 +104,7 @@ def _value(tokens: tuple[str, ...], index: int, option: str) -> tuple[str, int]:
 def _machine(value: str, option: str) -> str:
     if value not in _MACHINE_NAMES:
         raise CLIError(
-            f"{option} must name exactly one enrolled machine: main, laptop, or basement"
+            f"{option} must name exactly one enrolled machine: main, laptop, basement, or asus"
         )
     return value
 
@@ -111,7 +112,15 @@ def _machine(value: str, option: str) -> str:
 def _requester(value: str, option: str) -> str:
     if value not in _REQUESTER_NAMES:
         raise CLIError(
-            f"{option} must name exactly one requester machine: main or laptop"
+            f"{option} must name exactly one requester machine: main, laptop, basement, or asus"
+        )
+    return value
+
+
+def _seat(value: str, option: str) -> str:
+    if value not in _SEAT_NAMES:
+        raise CLIError(
+            f"{option} must name exactly one approval seat: main, laptop, or asus"
         )
     return value
 
@@ -320,7 +329,7 @@ def _parse_enter(tokens: tuple[str, ...]) -> ParsedRequest:
         value, index = _value(options, index, option)
         seen.add(option)
         if option == "--seat":
-            seat = _requester(value, option)
+            seat = _seat(value, option)
         else:
             key = _key(value)
     return ParsedRequest(

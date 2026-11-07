@@ -4,7 +4,7 @@
 function pinNote(retries, keyCount) {
   var n = Number(retries)
   if (!isFinite(n) || n < 0 || keyCount !== 1) return {text: "", level: "none"}
-  if (n <= 1) return {text: "Last try: wrong PIN erases key's logins", level: "critical"}
+  if (n <= 1) return {text: "Last PIN attempt — another mistake blocks the key", level: "critical"}
   if (n <= 3) return {text: "Only " + n + " PIN tries left", level: "warn"}
   return {text: n + " PIN tries left", level: "muted"}
 }
@@ -242,3 +242,43 @@ if (typeof module !== "undefined" && module.exports) {
     replyPathOk: replyPathOk
   }
 }
+
+// Compact, presentation-only adapter. Request validation and replies remain in shell.qml.
+function presentation(options) {
+  var o = options || {}
+  var mode = o.waiting ? "wait" : String(o.mode || "pin")
+  var git = o.kind === "git"
+  var hostQuestion = !git && !o.serverPrompt && mode === "text" && String(o.prompt || "").indexOf("(yes/no") !== -1
+  var title = git ? (o.label || "Git") : hostQuestion ? "Trust host?" : (o.verified && o.label ? o.label : "SSH")
+  var warnings = []
+  if (warnUnverified(o.verified === true, o.kind)) warnings.push("UNVERIFIED SSH PROMPT — the requesting SSH process could not be identified.")
+  else if (!git && /^root@/.test(String(o.label || ""))) warnings.push("Root SSH login — this grants administrator access.")
+  var pin = pinNote(o.pinRetries, o.keyCount)
+  if ((mode === "pin" || mode === "approve-pin") && (pin.level === "warn" || pin.level === "critical")) warnings.push(pin.text)
+  var details = []
+  if (o.requestingMachine) details.push({text:"Requesting machine: " + o.requestingMachine})
+  if (o.seatDetails) details.push({text:"SSH approval context: " + o.seatDetails})
+  if (o.prompt) details.push({text:"Original prompt: " + o.prompt})
+  if (pin.text) details.push({text:pin.text})
+  if (o.queueText) details.push({text:o.queueText})
+  var description = ""
+  var subtitle = ""
+  var status = mode === "touch" ? keyHint(false, o.keyCount, o.bio) : mode === "wait" ? "Waiting for SSH login" : ""
+  if (mode === "touch" && o.bio) {
+    var finger = fingerNote(o.uvRetries, o.keyCount)
+    if (finger.level === "warn") warnings.push(finger.text)
+  }
+  var promptLabel = mode === "pin" || mode === "approve-pin" ? "Security-key PIN" : git ? (o.clear ? "Username" : "Password or access token") : o.serverPrompt ? "Server response" : placeholder(mode, o.prompt, false)
+  if (mode === "text") {
+    if (hostQuestion) description = String(o.prompt || "")
+    else if (o.serverPrompt) description = "Server asks: " + String(o.prompt || "")
+    else if (!git) description = promptDetail(mode, o.prompt, false)
+  }
+  return {title:title, subtitle:subtitle, description:description, status:status, iconOnly:mode === "touch",
+    warning:warnings.join("\n"), details:details, promptLabel:promptLabel,
+    showInput:["touch","wait","confirm"].indexOf(mode) === -1 && !hostQuestion,
+    showSubmit:["touch","wait"].indexOf(mode) === -1,
+    submitLabel:hostQuestion ? "Trust host" : mode === "confirm" || mode === "approve-pin" ? "Approve SSH" : git ? "Sign in" : "Continue",
+    hostQuestion:hostQuestion}
+}
+if (typeof module !== "undefined" && module.exports) module.exports.presentation = presentation

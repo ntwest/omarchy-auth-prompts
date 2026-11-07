@@ -79,7 +79,7 @@ class TargetExchangeCommitVerified(TargetExchangeClientError):
 class TargetExchangeChannel(Protocol):
     """An already authenticated, one-request target-exchange transport."""
 
-    def exchange(self, request: bytes) -> bytes:
+    def exchange(self, request: bytes, /) -> bytes:
         """Return one target response without reconnecting or retrying."""
         ...
 

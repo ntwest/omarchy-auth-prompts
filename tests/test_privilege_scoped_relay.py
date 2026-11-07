@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import os
 import socket
+import stat
 import struct
 import threading
 from dataclasses import dataclass, field
@@ -237,6 +238,27 @@ def _local_endpoint(tmp_path: Path) -> BrokerSocketEndpoint:
         owner_uid=os.getuid(),
         group_gid=os.getgid(),
     )
+
+
+def test_turn_lock_creates_a_missing_final_runtime_directory(tmp_path: Path) -> None:
+    module = _module()
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    runtime.chmod(0o700)
+    lock_path = runtime / "omarchy-auth-prompts" / "pkexec.lock"
+
+    lock = module.acquire_authentication_turn_lock(lock_path, owner_uid=os.getuid())
+    try:
+        parent_details = os.lstat(lock_path.parent)
+        lock_details = os.lstat(lock_path)
+        assert stat.S_ISDIR(parent_details.st_mode)
+        assert parent_details.st_uid == os.getuid()
+        assert stat.S_IMODE(parent_details.st_mode) == 0o700
+        assert stat.S_ISREG(lock_details.st_mode)
+        assert lock_details.st_uid == os.getuid()
+        assert stat.S_IMODE(lock_details.st_mode) == 0o600
+    finally:
+        lock.close()
 
 
 def test_relay_does_not_open_a_broker_connection_for_clean_ssh_eof() -> None:

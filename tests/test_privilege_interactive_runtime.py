@@ -11,15 +11,13 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from privilege_local_channel import BrokerSocketEndpoint
-
 import pytest
 from privilege_cli import TransportUnavailable, parse_request
 from privilege_interactive_runtime import (
-    InboxOperationChannel,
     enter,
     interactive_launch_request,
 )
+from privilege_local_channel import BrokerSocketEndpoint, LocalBrokerChannel
 from privilege_scope_launch import InteractiveTopology
 from test_privilege_inbox_approval_entry import inbox_test_enrollment
 
@@ -55,48 +53,6 @@ def test_launch_leaves_root_fixed_environment_to_native_authority(
         for entry in launch.environment
     )
     assert all(b"attacker" not in entry for entry in launch.environment)
-
-
-def test_operation_channel_reuses_socket_for_distinct_packets() -> None:
-    client, broker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    seen: list[bytes] = []
-
-    def serve() -> None:
-        for _ in range(2):
-            frame = broker.recv(65536)
-            seen.append(frame)
-            broker.sendall(b"reply:" + frame)
-
-    thread = threading.Thread(target=serve)
-    thread.start()
-    try:
-        channel = InboxOperationChannel(client)
-        assert channel.exchange(b"first") == b"reply:first"
-        assert channel.exchange(b"second") == b"reply:second"
-    finally:
-        client.close()
-        broker.close()
-    thread.join(timeout=1)
-    assert not thread.is_alive()
-    assert seen == [b"first", b"second"]
-
-
-def test_operation_channel_rejects_control_metadata() -> None:
-    client, broker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    descriptor = os.open("/dev/null", os.O_RDONLY)
-    try:
-        import struct
-
-        broker.sendmsg(
-            [b"reply"],
-            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", descriptor))],
-        )
-        with pytest.raises(TransportUnavailable, match="invalid inbox"):
-            InboxOperationChannel(client).exchange(b"request")
-    finally:
-        os.close(descriptor)
-        client.close()
-        broker.close()
 
 
 def test_enter_rejects_wrong_account_before_broker_io(
@@ -170,6 +126,13 @@ def test_background_loop_only_polls_explicit_empty_and_closes_owned_sockets(
     done = threading.Event()
     controllers: list[object] = []
     targets: list[object] = []
+    channels: list[object] = []
+
+    def target_factory(**kwargs: object) -> object:
+        channels.append(kwargs["channel"])
+        return object()
+
+    monkeypatch.setattr(runtime, "TargetExchangeClient", target_factory)
 
     def dispatch(
         self: InboxApprovalDispatchFactory, _registration: InboxRegistrationChallenge
@@ -199,6 +162,8 @@ def test_background_loop_only_polls_explicit_empty_and_closes_owned_sockets(
         pause = threading.Event()
         while not loop.failed and time.monotonic() < deadline:
             pause.wait(0.001)
+        assert len(sockets) == 2, "operation sockets open only when an operation is sent"
+        assert all(isinstance(channel, LocalBrokerChannel) for channel in channels)
     finally:
         loop.close()
         session.close()

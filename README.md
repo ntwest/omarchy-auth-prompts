@@ -1,7 +1,7 @@
 ---
 kind: process
 status: active
-last_verified: 2026-10-31
+last_verified: 2026-11-06
 ---
 
 # omarchy-auth-prompts
@@ -11,15 +11,17 @@ Current delivery status and remaining work are in the [roadmap](plans/README.md)
 approval and planned boot unlock. This coordinator carries the remote-privilege integration;
 consult those documents before preparing a release.
 
-The YubiKey and authentication-prompt work for the user's two Omarchy towers: the custom polkit
-dialog, the SSH askpass dialog, the guards that keep two programs off the key at once, and the
-notes on how all of it fits together. **Single source for both machines** since 2026-10-05; each
-machine's config repo records only what is installed there and points here.
+Authentication prompts and root approval for main, Legion, basement and Asus: the shared polkit
+and SSH cards, hardware-key turns, and command-specific remote approval. The two towers have
+shared this source since 2026-10-05; it now supplies both laptops as well. Each machine's config
+repo records its installed state and points here.
 
 | Machine | Role | Notes |
 |---|---|---|
-| `omarchy-main` | New main desktop | [`machines/omarchy-main.md`](machines/omarchy-main.md) |
-| `office-tower-omarchy` | Basement server (Jellyfin, Immich) | [`machines/office-tower-omarchy.md`](machines/office-tower-omarchy.md) |
+| `omarchy-main` | Main desktop, approval seat and target | [`machines/omarchy-main.md`](machines/omarchy-main.md) |
+| `omarchy-legion-laptop` | Approval seat and target | [`machines/omarchy-legion-laptop.md`](machines/omarchy-legion-laptop.md) |
+| `omarchy-basement` | Basement server (Jellyfin, Immich) and command target | [`machines/office-tower-omarchy.md`](machines/office-tower-omarchy.md) |
+| `omarchy-asus-l203m` | Approval seat and target | [`machines/omarchy-asus-l203m.md`](machines/omarchy-asus-l203m.md) |
 
 ## Reuse SSH for separate command approvals
 
@@ -34,9 +36,9 @@ privilege-connection disconnect --on laptop --key 0407
 
 The default connection lifetime is one hour; the maximum is 24 hours. Calling Connect again reports the existing expiry without renewing it. Status may check the existing SSH control socket but never starts authentication. Disconnect closes only the checked connection and does not undo a committed command.
 
-The direct remote `true` test reuses this connection and still opens fresh approval routes for every request. The [remote privilege architecture](docs/architecture/remote-privilege.md) records the completed connection, direct queued components, and new inbox/CLI source. Five isolated software-seat guests prove Broker-owned original-requester approval, execution, output, and settlement on their older frozen source. Normal `privilege-seat` and `pkexec-queued` dispatch now has source integration and component tests; fresh runtime acceptance remains in progress.
+Main has approved root `id -u` requests on Legion and basement through the normal installed CLI with physical key 0407. All four machines are installed at generation two. Plain SSH does not yet enter remote root approval automatically: the current workflow still needs `privilege-seat open` before `run`.
 
-The [remaining-work list](docs/context/intent-map.md) orders inbox/PICV, CLI, shell/status, real SSH/onward, recovery, physical acceptance, and release work. The [parallel delivery plan](docs/plans/2026-10-29-remote-privilege-parallel-delivery.md) retains exact requirements.
+Read the [protocol and operating commands](docs/architecture/remote-privilege.md), [shared UI](docs/architecture/authentication-ui.md), and [installed versions and acceptance](docs/architecture/remote-privilege-deployment.md). The [roadmap](plans/README.md) puts normal SSH entry first, then missing live cases, diagnostics and recovery acceptance. Upgrader/reinstall tooling is not a prerequisite.
 
 ## What is here
 

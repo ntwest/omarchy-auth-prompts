@@ -8,7 +8,7 @@ check(m.pinNote(8, 1), {text: "8 PIN tries left", level: "muted"}, "plenty")
 check(m.pinNote(4, 1), {text: "4 PIN tries left", level: "muted"}, "four")
 check(m.pinNote(3, 1), {text: "Only 3 PIN tries left", level: "warn"}, "three")
 check(m.pinNote(2, 1), {text: "Only 2 PIN tries left", level: "warn"}, "two")
-check(m.pinNote(1, 1), {text: "Last try: wrong PIN erases key's logins", level: "critical"}, "last")
+check(m.pinNote(1, 1), {text: "Last PIN attempt — another mistake blocks the key", level: "critical"}, "last")
 check(m.pinNote(-1, 1), {text: "", level: "none"}, "unknown")
 check(m.pinNote(8, 2), {text: "", level: "none"}, "two keys: no line")
 check(m.pinNote(8, 0), {text: "", level: "none"}, "no key: no line")
@@ -110,8 +110,8 @@ check(m.cardMessages({keyView: false, hint: "Touch", pin: {text: "Only 3 PIN tri
       [{text: "Key file: 'k'", level: "text"}, {text: "Only 3 PIN tries left", level: "warn"}], "input card: detail before state")
 check(m.cardMessages({keyView: true, detail: "Full original detail", action: "Waiting for SSH login"}),
       [{text: "Full original detail", level: "text"}, {text: "Waiting for SSH login", level: "text"}], "wait preserves detail before SSH action")
-check(m.cardMessages({pin: {text: "Last try: wrong PIN erases key's logins", level: "critical"}}),
-      [{text: "Last try: wrong PIN erases key's logins", level: "error"}], "last try is an error")
+check(m.cardMessages({pin: {text: "Last PIN attempt — another mistake blocks the key", level: "critical"}}),
+      [{text: "Last PIN attempt — another mistake blocks the key", level: "error"}], "last try is an error")
 check(m.cardMessages({pin: {text: "", level: "none"}, detail: "", queue: ""}), [], "nothing to say")
 check(m.placeholder("confirm", "", false), "Enter to approve · Escape to cancel", "explicit delegated confirmation")
 ;["confirm", "pin", "touch", "retry", "wait"].forEach(function(phase) {

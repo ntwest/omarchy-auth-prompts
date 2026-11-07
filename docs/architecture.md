@@ -1,7 +1,7 @@
 ---
 kind: architecture
 status: active
-last_verified: 2026-11-02
+last_verified: 2026-11-06
 ---
 
 # Authentication prompts and remote approval architecture
@@ -46,9 +46,11 @@ The [remote privilege architecture](architecture/remote-privilege.md) records co
 
 The production Broker remains the only OutcomeStore owner. The original requester retains its output streams; a separate checked frontend cannot replace it. Earlier failed Launcher/component guests remain historical evidence. They no longer describe the current direct path.
 
-The [intent map](context/intent-map.md) separates implemented inbox/PICV and ordinary CLI source from pending fresh runtime acceptance. The CLI now defaults to the enrolled runtime. Real SSH, onward, lifecycle crash/reboot, physical acceptance, and release work remain open. The newer integration has no complete live product acceptance.
+The installed feature covers four targets and three approval seats at generation two. Main approved normal installed CLI root commands on Legion and basement with key 0407. The [deployment architecture](architecture/remote-privilege-deployment.md) records exact versions and acceptance limits. Plain SSH does not enter the remote root scope automatically; this is first in the [roadmap](../plans/README.md).
 
-The older dirty `remote-auth-bridge` and `auth-plugin-spec` worktrees remain separate inputs. Their overlapping protocols and packaging proposals require selective reconciliation. No live installation changed during this documentation update.
+The [shared UI architecture](architecture/authentication-ui.md) owns the common card, short titles, inline Details, keyboard controls, process attribution and optional application context. Sharing UI does not merge SSH signing and privileged-command authority.
+
+The [intent map](context/intent-map.md) retains missing physical routes, local password/UI checks, interactive/status behavior and crash/reboot acceptance. Historical proof results do not establish complete product acceptance. Older dirty alternative worktrees remain separate inputs.
 
 ## Boot unlock cannot depend on the desktop service
 

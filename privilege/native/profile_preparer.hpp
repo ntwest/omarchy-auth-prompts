@@ -4,15 +4,19 @@
 #include "types.hpp"
 
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace omarchy::privilege {
 
 enum class ProfilePreparerOperation {
     measure_sources,
+    measure_staged_sources,
     inspect,
+    inspect_image,
     activate,
     prepare,
+    prepare_reactivation,
     status,
     maintenance,
 };
@@ -20,6 +24,8 @@ enum class ProfilePreparerOperation {
 struct ProfilePreparerCommand final {
     ProfilePreparerOperation operation;
     ProfileSources sources;
+    std::string candidate_sha256;
+    std::string snapshot_id;
 };
 
 // This only decides whether an administrative operation may be attempted.

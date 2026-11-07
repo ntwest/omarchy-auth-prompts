@@ -337,10 +337,9 @@ class Broker final {
     query_queued_interactive_terminal_internal(KernelPeer &peer, const RequestId &request_id,
                                                const QueueTicket &ticket, const RouteId &route_id)
         -> Result<QueuedInteractiveCommandTerminal>;
-    [[nodiscard]] auto
-    query_queued_interactive_readiness_internal(KernelPeer &peer, const RequestId &request_id,
-                                                const QueueTicket &ticket, const RouteId &route_id)
-        -> Result<QueuedInteractiveCommandReadiness>;
+    [[nodiscard]] auto query_queued_interactive_readiness_internal(
+        KernelPeer &peer, const RequestId &request_id, const QueueTicket &ticket,
+        const RouteId &route_id, bool target_prepared) -> Result<QueuedInteractiveCommandReadiness>;
     [[nodiscard]] auto
     confirm_queued_interactive_turn_internal(KernelPeer &peer, const RequestId &request_id,
                                              const QueueTicket &ticket, const RouteId &route_id)

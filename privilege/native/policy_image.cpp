@@ -730,7 +730,7 @@ auto parse_runtime_profile_metadata(const Bytes &contents) -> Result<RuntimeProf
     if (state == nullptr || inventory == nullptr || source == nullptr || review == nullptr ||
         status == nullptr || identifier == nullptr || profile_source == nullptr ||
         image == nullptr || verity == nullptr || *state != "pending-activation" ||
-        *status != "verified" || *source != *profile_source) {
+        (*status != "verified" && *status != "inspected") || *source != *profile_source) {
         return std::unexpected{Error::invalid_input};
     }
     auto inventory_digest = decode_digest(*inventory);
@@ -1015,6 +1015,55 @@ auto source_tree_digest(const ProfileSources &sources) -> Result<Bytes> {
     return digest.finish();
 }
 
+[[nodiscard]] auto root_owned_source_entry(const std::filesystem::path &path,
+                                           const bool source_directory) -> Result<void> {
+    struct stat metadata{};
+    if (::lstat(path.c_str(), &metadata) != 0) {
+        return errno == ENOENT && source_directory
+                   ? Result<void>{}
+                   : Result<void>{std::unexpected{Error::unavailable}};
+    }
+    const auto mode = static_cast<unsigned int>(metadata.st_mode);
+    const auto unsafe_write_bits =
+        static_cast<unsigned int>(S_IWGRP) | static_cast<unsigned int>(S_IWOTH);
+    if (metadata.st_uid != 0U || (mode & unsafe_write_bits) != 0U || S_ISLNK(metadata.st_mode) ||
+        (!S_ISDIR(metadata.st_mode) && (!S_ISREG(metadata.st_mode) || metadata.st_nlink != 1U))) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
+[[nodiscard]] auto root_owned_source_tree(const std::filesystem::path &source) -> Result<void> {
+    if (!source.is_absolute() || source.empty() || source != source.lexically_normal() ||
+        !secure_root_ancestors(source)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto source_checked = root_owned_source_entry(source, true);
+    if (!source_checked.has_value()) {
+        return source_checked;
+    }
+    std::error_code status_error;
+    const auto status = std::filesystem::symlink_status(source, status_error);
+    if (status_error == std::errc::no_such_file_or_directory ||
+        status.type() == std::filesystem::file_type::not_found) {
+        return {};
+    }
+    if (status_error || !std::filesystem::is_directory(status)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto entries = collect_entries(source);
+    if (!entries.has_value()) {
+        return std::unexpected{entries.error()};
+    }
+    for (const std::filesystem::path &entry : *entries) {
+        const auto checked = root_owned_source_entry(entry, false);
+        if (!checked.has_value()) {
+            return checked;
+        }
+    }
+    return {};
+}
+
 auto measured_image(const std::filesystem::path &image) -> Result<ImageMeasurement> {
     struct stat expected_metadata{};
     if (::lstat(image.c_str(), &expected_metadata) != 0 || !S_ISREG(expected_metadata.st_mode) ||
@@ -1092,6 +1141,58 @@ auto profile_id(const Bytes &image, const Bytes &verity) -> ProfileId {
     return ProfileId{.value = std::move(value)};
 }
 
+[[nodiscard]] auto offline_review_metadata(const Bytes &review, const Enrollment &enrollment,
+                                           const ImageMeasurement &image)
+    -> Result<RuntimeProfileMetadata> {
+    const auto parsed = RuntimeJsonParser{review}.parse();
+    const RuntimeJsonObject *const root = parsed.has_value() ? runtime_object(*parsed) : nullptr;
+    const std::string *const inventory =
+        root == nullptr ? nullptr : runtime_required_string(*root, "inventory_sha256");
+    auto inventory_digest = inventory == nullptr
+                                ? Result<Bytes>{std::unexpected{Error::invalid_input}}
+                                : decode_digest(*inventory);
+    Sha256 hasher;
+    hasher.update(review);
+    const Bytes review_digest = hasher.finish();
+    if (!inventory_digest.has_value() || review_digest != enrollment.review_evidence_digest) {
+        return std::unexpected{Error::denied};
+    }
+    return RuntimeProfileMetadata{
+        .profile = profile_id(image.digest, image.verity_digest),
+        .inventory_digest = std::move(*inventory_digest),
+        .source_digest = enrollment.source_tree_digest,
+        .review_digest = review_digest,
+        .image_digest = image.digest,
+        .verity_digest = image.verity_digest,
+    };
+}
+
+[[nodiscard]] auto offline_inspection_from_documents(const Bytes &enrollment_contents,
+                                                     const Bytes &review,
+                                                     const ImageMeasurement &image)
+    -> Result<OfflineProfileInspection> {
+    const auto enrollment = parse_enrollment(enrollment_contents);
+    if (!enrollment.has_value() || image.digest.size() != 32U ||
+        image.verity_digest.size() != 32U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto metadata = offline_review_metadata(review, *enrollment, image);
+    const auto reviewed =
+        metadata.has_value()
+            ? parse_runtime_review(review, *metadata)
+            : Result<std::vector<ExecutableActionMapping>>{std::unexpected{metadata.error()}};
+    if (!reviewed.has_value() || enrollment->mappings != *reviewed) {
+        return std::unexpected{Error::denied};
+    }
+    return OfflineProfileInspection{
+        .profile = metadata->profile,
+        .source_tree_digest = enrollment->source_tree_digest,
+        .image_digest = image.digest,
+        .verity_digest = image.verity_digest,
+        .review_evidence_digest = metadata->review_digest,
+    };
+}
+
 } // namespace
 
 auto capture_profile(const ProfileSources &sources) -> Result<ProfileManifest> {
@@ -1146,12 +1247,75 @@ auto measure_profile_sources(const ProfileSources &sources) -> Result<Bytes> {
     return source_tree_digest(sources);
 }
 
+auto measure_root_owned_profile_sources(
+    const std::array<std::filesystem::path, policy_source_directory_count> &source_directories)
+    -> Result<Bytes> {
+    if (::geteuid() != 0) {
+        return std::unexpected{Error::denied};
+    }
+    for (const std::filesystem::path &source : source_directories) {
+        const auto checked = root_owned_source_tree(source);
+        if (!checked.has_value()) {
+            return std::unexpected{checked.error()};
+        }
+    }
+    const ProfileSources sources{
+        .source_directories = source_directories,
+        .compiled_action_directory = {},
+        .compiled_rules_directory = {},
+        .source_build_path = {},
+        .image_path = {},
+        .enrollment_path = {},
+        .review_evidence_path = {},
+    };
+    return source_tree_digest(sources);
+}
+
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+auto measure_profile_source_directories_for_test(
+    const std::array<std::filesystem::path, policy_source_directory_count> &source_directories)
+    -> Result<Bytes> {
+    const ProfileSources sources{
+        .source_directories = source_directories,
+        .compiled_action_directory = {},
+        .compiled_rules_directory = {},
+        .source_build_path = {},
+        .image_path = {},
+        .enrollment_path = {},
+        .review_evidence_path = {},
+    };
+    return source_tree_digest(sources);
+}
+#endif
+
 auto measure_profile_image(const std::filesystem::path &image) -> Result<ImageMeasurement> {
     if (::geteuid() != 0 || !valid_path(image)) {
         return std::unexpected{Error::denied};
     }
     return measured_image(image);
 }
+
+auto inspect_profile_image(const ProfileSources &sources) -> Result<OfflineProfileInspection> {
+    if (::geteuid() != 0 || !valid_path(sources.image_path) ||
+        !valid_path(sources.enrollment_path) || !valid_path(sources.review_evidence_path)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto enrollment = read_regular_file(sources.enrollment_path, true);
+    const auto review = read_regular_file(sources.review_evidence_path, true);
+    const auto image = measured_image(sources.image_path);
+    if (!enrollment.has_value() || !review.has_value() || !image.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return offline_inspection_from_documents(*enrollment, *review, *image);
+}
+
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+auto inspect_profile_image_documents_for_test(const Bytes &enrollment, const Bytes &review,
+                                              const ImageMeasurement &image)
+    -> Result<OfflineProfileInspection> {
+    return offline_inspection_from_documents(enrollment, review, image);
+}
+#endif
 
 auto authority_record_digest(const std::string_view contents) -> Result<Bytes> {
     constexpr std::size_t maximum_authority_record_bytes{1'048'576U};

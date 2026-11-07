@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 QML = (Path(__file__).resolve().parent.parent / "polkit-dialog/PolkitAgent.qml").read_text()
+SHARED_QML = (Path(__file__).resolve().parent.parent / "auth-ui/AuthCard.qml").read_text()
 
 
 def body(name: str) -> str:
@@ -66,8 +67,10 @@ def test_hidden_means_no_window_and_the_lock_check_runs_while_active() -> None:
 
 def test_the_input_guard_blocks_keys_and_submit() -> None:
     assert "if (previewing || inputGuard) return" in body("submitResponse")
-    assert QML.count("if (root.inputGuard) {") == 2
-    assert "readOnly: root.submitted || root.errorFlash || root.inputGuard" in QML
+    assert "inputGuard: root.inputGuard" in QML
+    assert "if (root.inputGuard) {" in SHARED_QML
+    assert "readOnly: root.inputReadOnly || root.inputGuard || root.preview" in SHARED_QML
+    assert "!preview && !inputGuard && submitEnabled" in SHARED_QML
 
 
 def test_a_wrong_password_tells_the_companion() -> None:
@@ -78,7 +81,8 @@ def test_every_appearance_of_a_requests_card_is_guarded() -> None:
     """Rereview N3: the first show (and the brief show before a hide) takes the keyboard too."""
     assert "armInputGuard()" in body("beginFlow")
     assert "armInputGuard()" in body("onDialogVisibleChanged")
-    assert "Keys.priority: Keys.BeforeItem" in QML
+    assert "inputGuard: root.inputGuard" in QML
+    assert "Keys.priority: Keys.BeforeItem" in SHARED_QML
 
 
 def test_the_companion_hears_cancel_before_the_flow_is_cancelled() -> None:

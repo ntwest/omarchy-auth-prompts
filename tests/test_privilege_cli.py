@@ -165,6 +165,22 @@ def test_run_defaults_to_its_requester_and_a_finite_approval_deadline() -> None:
     assert request.approval_ttl_seconds == 120
 
 
+@pytest.mark.parametrize("machine", ["basement", "asus"])
+def test_all_enrolled_requesters_are_accepted(machine: str) -> None:
+    request = _parse(("run", "--on", machine, "--", "/usr/bin/id", "-u"))
+
+    assert request.on == machine
+    assert request.target == machine
+
+
+def test_asus_is_an_approval_seat_but_basement_is_not() -> None:
+    request = _parse(("enter", "--seat", "asus", "--key", "0407"))
+
+    assert request.approval_seat == "asus"
+    with pytest.raises(_module().CLIError):
+        _parse(("enter", "--seat", "basement", "--key", "0407"))
+
+
 def test_launch_starts_a_new_requester_scope_without_attaching_existing_processes() -> (
     None
 ):
@@ -214,8 +230,7 @@ def test_list_status_and_close_remain_separate_operations() -> None:
         ("status", "--on", "main", "--request", "g" * 32),
         ("close", "--on", "main", "--ttl", "60s"),
         ("list", "--on", "main"),
-        ("open", "--on", "basement", "--key", "0406"),
-        ("run", "--on", "basement", "--", "/usr/bin/id"),
+        ("open", "--on", "asus", "--key", "0406", "--allow", "asus"),
         ("run", "--on", "unknown", "--", "/usr/bin/id"),
     ],
 )

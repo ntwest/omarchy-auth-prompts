@@ -7,6 +7,7 @@ import qs.Commons
 import qs.Ui
 import "PolkitModel.js" as PolkitModel
 import "InstallPaths.js" as InstallPaths
+import "AuthUi" as SharedAuth
 
 Item {
   id: root
@@ -33,6 +34,14 @@ Item {
   property bool closing: false
   property bool submitted: false
   property string currentMessage: ""
+  property alias passwordInput: authCard.input
+  property alias keyCatcher: authCard.focusTarget
+  property var requestingProcess: null
+  readonly property string requestIdentity: polkitAgent.flow ? String(polkitAgent.flow.cookie || "") : ""
+  readonly property var presentation: PolkitModel.presentation({context: localContext,
+    mode: pinRequested ? "pin" : showSecurityKeyGlyph ? "key" : fingerprintMode ? "fingerprint" : waitingMode ? "waiting" : "password",
+    bio: companionBio, messages: messages, submitted: submitted, failed: errorFlash || failed,
+    actionId: polkitAgent.flow ? String(polkitAgent.flow.actionId || "") : ""})
   property string currentPrompt: ""
   property string currentSupplementary: ""
   property bool responseRequired: false
@@ -225,6 +234,7 @@ Item {
     dismissAgain = false
     shownTold = false
     companionBio = false
+    requestingProcess = null
     companionPinRetries = -1
     pamSeen = false
     currentMessage = ""
@@ -317,6 +327,7 @@ Item {
     closeTimer.stop()
     closing = false
     resetSnapshot()
+    authCard.detailsExpanded = false
     previewOpts = PolkitModel.previewOptions(p)
     fingerprintConfigured = st.fingerprint
     laptopClosed = false
@@ -370,6 +381,7 @@ Item {
     closeTimer.stop()
     closing = false
     submitted = false
+    requestingProcess = null
     pinSubmitted = false
     // A queued request can start while the previous one was flashing "Wrong",
     // and the previous request's device count must not drive the hint or pulse.
@@ -443,6 +455,7 @@ Item {
     var flow = polkitAgent.flow
     if (!flow || String(flow.cookie || "") !== cookie) return
     companionBio = msg.bio
+    requestingProcess = msg.requestingProcess || null
     companionPinRetries = msg.pinRetries
     if (msg.state === "cancelled") cancelFromCompanion(msg.reason)
     else companionState = PolkitModel.companionStateAfter(companionState, msg.state, cardAppeared)
@@ -640,8 +653,7 @@ Item {
     if (!dialogVisible) return
     // In fingerprint mode there is no field to type into — park focus on the
     // key catcher so Escape still cancels; otherwise focus the password field.
-    if (waitingMode) keyCatcher.forceActiveFocus()
-    else passwordInput.forceActiveFocus()
+    authCard.focusInput()
   }
 
   function submitResponse() {
@@ -1164,319 +1176,55 @@ Item {
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
     exclusionMode: ExclusionMode.Ignore
-
-    Rectangle {
-      anchors.fill: parent
-      color: root.scrim
-    }
-
-    // Preview backdrop: an empty theme-coloured window with the theme's window border, so a
-    // screenshot shows the card alone.
+    Rectangle { anchors.fill: parent; color: root.scrim }
     Rectangle {
       visible: root.previewing && root.previewOpts.backdrop
+      anchors.horizontalCenter: parent.horizontalCenter
+      y: Math.max(Style.space(16), (panel.height - authCard.anchorHeight) / 2)
       width: PolkitModel.PREVIEW_BACKDROP.width
       height: PolkitModel.PREVIEW_BACKDROP.height
-      anchors.centerIn: parent
       color: root.background
       border.color: root.previewOpts.border || root.accent
       border.width: root.previewOpts.borderWidth
     }
-
-    MouseArea {
-      anchors.fill: parent
-      onClicked: root.refocus()
-    }
-
-    Flickable {
-      id: promptScroll
-      anchors.fill: parent
-      contentWidth: width
-      contentHeight: promptStack.height
-      clip: true
-      boundsBehavior: Flickable.StopAtBounds
-      Item {
-        id: promptStack
-        width: promptScroll.width
-        height: Math.max(promptScroll.height, root.cardHeight + contextCard.height + Style.space(8) + contextHeading.height + Style.space(10) + Style.space(32))
-        BorderSurface {
-          id: card
-          width: root.cardWidth
-          height: root.cardHeight
-          opacity: root.cardShown ? 1 : 0
-          radius: root.cornerRadius
-          anchors.centerIn: parent
-          anchors.horizontalCenterOffset: root.shakeOffset
-          anchors.verticalCenterOffset: (contextCard.height + Style.space(8) + contextHeading.height + Style.space(10)) / 2
-          color: root.background
-          borderSpec: root.borderSpec
-          padding: root.contentMargin
-
-          MouseArea { anchors.fill: parent; onClicked: root.refocus() }
-
-          Item {
-            id: keyCatcher
-            anchors.fill: parent
-            focus: true
-
-            Keys.priority: Keys.BeforeItem
-            Keys.onPressed: function(event) {
-              if (root.inputGuard) {
-                event.accepted = true
-                return
-              }
-              if (event.key === Qt.Key_Escape) {
-                root.cancelRequest()
-                event.accepted = true
-              } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                if (root.responseRequired) root.submitResponse()
-                event.accepted = true
-              }
-            }
-          }
-
-          // Fingerprint mode shows just the sensor icon, centered and alone \u2014 no
-          // padlock, no field, no prompt text.
-          OpticalGlyph {
-            id: waitingGlyph
-            anchors.centerIn: parent
-            width: Math.round(root.fieldHeight * 0.7)
-            height: width
-            // Bright in key mode; dimmed while a plugged-in key is busy or slow to be reached.
-            visible: root.fingerprintMode || root.securityKeyMode || root.securityKeyWaitingGlyph
-            // The configured security key glyph, or nf-md-fingerprint.
-            text: (root.showSecurityKeyGlyph || root.securityKeyWaitingGlyph) ? root.securityKeyGlyph : "\udb80\ude37"
-
-            // Pulse the icon to echo the key's own blinking, so with several keys
-            // plugged in the eye goes to the one that is flashing.
-            SequentialAnimation {
-              running: root.blinkSecurityKeyIcon
-              loops: Animation.Infinite
-              onRunningChanged: if (!running) waitingGlyph.opacity = 1
-              NumberAnimation { target: waitingGlyph; property: "opacity"; to: 0.25; duration: 450; easing.type: Easing.InOutSine }
-              NumberAnimation { target: waitingGlyph; property: "opacity"; to: 1; duration: 450; easing.type: Easing.InOutSine }
-            }
-            fontFamily: root.fontFamily
-            fontSize: Math.round(root.fieldHeight * 0.7)
-            color: root.errorFlash ? Color.polkit.textError : (root.securityKeyWaitingGlyph ? Util.alpha(root.accent, 0.4) : root.accent)
-          }
-
-          Row {
-            id: cardRow
-            visible: !root.waitingMode
-            anchors.fill: parent
-            anchors.topMargin: card.contentTopInset
-            anchors.rightMargin: card.contentRightInset
-            anchors.bottomMargin: card.contentBottomInset
-            anchors.leftMargin: card.contentLeftInset
-            spacing: Style.space(14)
-
-            Text {
-              // A key for the security key PIN, the padlock for the account password.
-              text: root.pinRequested ? root.securityKeyGlyph : "\uf023"
-              color: root.errorFlash ? Color.polkit.textError : root.accent
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.iconLarge
-              width: Style.space(26)
-              height: root.fieldHeight
-              horizontalAlignment: Text.AlignHCenter
-              verticalAlignment: Text.AlignVCenter
-            }
-
-            Item {
-              width: parent.width - Style.space(40)
-              height: root.fieldHeight
-
-              TextInput {
-                id: passwordInput
-                anchors.fill: parent
-                verticalAlignment: TextInput.AlignVCenter
-                activeFocusOnPress: true
-                clip: true
-                selectionColor: Util.alpha(root.accent, 0.45)
-                selectedTextColor: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.iconLarge
-                echoMode: root.responseVisible ? TextInput.Normal : TextInput.Password
-                passwordCharacter: "\u2022"
-                color: root.errorFlash ? Color.polkit.textError : root.foreground
-                cursorVisible: activeFocus && !root.submitted && !root.errorFlash
-                readOnly: root.submitted || root.errorFlash || root.inputGuard
-                enabled: root.dialogVisible
-                onAccepted: root.submitResponse()
-                Keys.onPressed: function(event) {
-                  if (root.inputGuard) {
-                    event.accepted = true
-                    return
-                  }
-                  if (event.key === Qt.Key_Escape) {
-                    root.cancelRequest()
-                    event.accepted = true
-                  }
-                }
-              }
-
-              Text {
-                textFormat: Text.PlainText
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                text: root.errorFlash ? "Wrong" : (root.submitted ? "Checking..." : (root.pinRequested ? "Security key PIN" : "Enter password"))
-                color: root.errorFlash ? Color.polkit.textError : root.foreground
-                opacity: root.errorFlash ? 1 : 0.36
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.iconLarge
-                elide: Text.ElideRight
-                visible: passwordInput.text.length === 0
-              }
-
-              Rectangle {
-                width: Math.max(1, Style.space(2))
-                height: Style.space(24)
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
-                color: root.errorFlash ? Color.polkit.textError : root.foreground
-                visible: passwordInput.visible && passwordInput.activeFocus && passwordInput.text.length === 0 && !root.submitted && !root.errorFlash
-              }
-
-              MouseArea {
-                anchors.fill: parent
-                acceptedButtons: Qt.LeftButton
-                enabled: passwordInput.visible
-                onClicked: passwordInput.forceActiveFocus()
-              }
-            }
-          }
-        }
-
-        Rectangle {
-          id: contextCard
-          width: root.inputCardWidth
-          height: Math.min(contextColumn.implicitHeight + Style.space(20),
-                           Math.max(Style.space(120), panel.height - root.cardHeight - Style.space(96)))
-          anchors.horizontalCenter: card.horizontalCenter
-          anchors.bottom: card.top
-          anchors.bottomMargin: Style.space(8)
-          color: root.background
-          radius: root.cornerRadius
-          border.color: root.accent
-          border.width: Math.max(1, Style.space(1))
-          Flickable {
-            anchors.fill: parent
-            anchors.margins: Style.space(10)
-            contentWidth: width
-            contentHeight: contextColumn.implicitHeight
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-            Column {
-              id: contextColumn
-              width: parent.width
-              spacing: Style.space(7)
-              Repeater {
-                model: [root.localContext.machine, root.localContext.account, root.localContext.actionLabel]
-                delegate: Text {
-                  required property string modelData
-                  width: contextColumn.width
-                  textFormat: Text.PlainText
-                  text: modelData
-                  color: root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                }
-              }
-              Rectangle {
-                width: parent.width
-                height: Math.min(Style.space(160), actionText.implicitHeight) + Style.space(16)
-                color: root.background
-                radius: root.cornerRadius
-                border.color: root.accent
-                border.width: Math.max(1, Style.space(1))
-                Flickable {
-                  anchors.fill: parent
-                  anchors.margins: Style.space(8)
-                  contentWidth: width
-                  contentHeight: actionText.implicitHeight
-                  clip: true
-                  boundsBehavior: Flickable.StopAtBounds
-                  Text {
-                    id: actionText
-                    width: parent.width
-                    textFormat: Text.PlainText
-                    text: root.localContext.action
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
-                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                  }
-                }
-              }
-              Repeater {
-                model: [{text: root.localContext.method, level: "context"}, {text: root.localAction, level: "context"}].concat(root.messages)
-                delegate: Text {
-                  required property var modelData
-                  width: contextColumn.width
-                  textFormat: Text.PlainText
-                  text: modelData.text
-                  color: modelData.level === "error" || modelData.level === "warn" ? Color.polkit.textError : root.foreground
-                  opacity: modelData.level === "muted" ? 0.66 : 1
-                  font.bold: modelData.level === "error"
-                  font.family: root.fontFamily
-                  font.pixelSize: modelData.level === "context" ? Style.font.bodySmall : Style.font.body
-                  wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                }
-              }
-            }
-          }
-        }
-
-        Rectangle {
-          id: contextHeading
-          width: root.inputCardWidth
-          height: Math.max(Style.space(28), justificationText.implicitHeight + Style.space(8))
-          anchors.horizontalCenter: card.horizontalCenter
-          anchors.bottom: contextCard.top
-          anchors.bottomMargin: Style.space(10)
-          radius: root.cornerRadius
-          color: root.labelReversed ? root.accent : root.background
-          Text {
-            id: justificationText
-            textFormat: Text.PlainText
-            width: parent.width - Style.space(24)
-            anchors.centerIn: parent
-            text: root.localContext.heading
-            color: root.labelReversed ? root.reversedLabelText : root.foreground
-            font.bold: true
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            horizontalAlignment: Text.AlignHCenter
-            wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-          }
-        }
-
-        // A preview is marked on screen, so it can never pass for a real request.
-        Rectangle {
-          visible: root.previewing && root.previewOpts.tag
-          width: previewTagText.implicitWidth + Style.space(8) * 2
-          height: previewTagText.implicitHeight + Style.space(3) * 2
-          anchors.right: card.right
-          anchors.top: card.top
-          anchors.margins: Style.space(4)
-          radius: Style.space(3)
-          color: root.foreground
-          opacity: 0.85
-
-          Text {
-            id: previewTagText
-            anchors.centerIn: parent
-            textFormat: Text.PlainText
-            text: "PREVIEW"
-            color: root.background
-            font.bold: true
-            font.family: root.fontFamily
-            font.pixelSize: Math.round(Style.font.bodySmall * 0.75)
-          }
-        }
-      }
+    MouseArea { anchors.fill: parent; onClicked: root.refocus() }
+    SharedAuth.AuthCard {
+      id: authCard
+      objectName: "authCard"
+      anchors.horizontalCenter: parent.horizontalCenter
+      y: Math.max(Style.space(16), (panel.height - authCard.anchorHeight) / 2)
+      anchors.horizontalCenterOffset: root.shakeOffset
+      width: Math.min(authCard.implicitWidth, panel.width - Style.gapsOut * 2)
+      height: Math.min(implicitHeight, panel.height - y - Style.space(16))
+      opacity: root.cardShown ? 1 : 0
+      requestKind: "pkexec"
+      title: root.presentation.title
+      iconOnly: root.presentation.iconOnly === true
+      status: root.presentation.status
+      warning: root.presentation.warning
+      detailRows: root.presentation.details
+      requestingProcess: root.requestingProcess
+      requestIdentity: root.requestIdentity
+      promptLabel: root.presentation.promptLabel
+      submitLabel: root.presentation.submitLabel
+      showInput: root.presentation.showInput
+      showSubmit: root.presentation.showSubmit
+      inputGuard: root.inputGuard
+      inputReadOnly: root.submitted || root.errorFlash
+      submitEnabled: !root.submitted && !root.errorFlash
+      secret: !root.responseVisible
+      preview: root.previewing
+      previewTag: root.previewOpts.tag
+      error: root.errorFlash || root.failed
+      accent: root.accent
+      background: root.background
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+      icon: root.fingerprintMode && !root.showSecurityKeyGlyph ? "\udb80\ude37" : root.securityKeyGlyph
+      blinkIcon: root.blinkSecurityKeyIcon
+      dimIcon: root.securityKeyWaitingGlyph
+      onSubmitRequested: root.submitResponse()
+      onCancelRequested: root.cancelRequest()
     }
   }
 }

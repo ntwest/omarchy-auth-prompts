@@ -92,4 +92,6 @@ fi
 if [[ -n $seq ]]; then
   "$at" mark "$seq" --state locked 2>/dev/null || "$at" release "$seq" 2>/dev/null
 fi
+# Optional presentation context was captured with the turn; never pass it to the command.
+unset OMARCHY_AUTH_AGENT_CONTEXT
 exec "$pkexec_bin" "$@"

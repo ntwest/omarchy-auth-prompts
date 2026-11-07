@@ -1058,6 +1058,41 @@ enum class CrashStage { prepared, committed, executed };
     return passed;
 }
 
+// This fails if lifecycle proof opens through OutcomeStore::open(), which prunes expired
+// terminal evidence before the proof can audit it.
+[[nodiscard]] auto
+lifecycle_audit_preserves_expired_terminal_evidence(const std::filesystem::path &root) -> bool {
+    const std::filesystem::path audit_root = root / "lifecycle-audit";
+    if (::mkdir(audit_root.c_str(), 0700) != 0) {
+        return false;
+    }
+    const Cleanup cleanup{audit_root};
+    std::ofstream const nobackup{audit_root / ".nobackup"};
+    const auto id = request(46U);
+    auto store = privilege::OutcomeStore::open(audit_root);
+    if (!store.has_value() || !(*store)->record_prepared(id).has_value() ||
+        !(*store)->cancel(id).has_value()) {
+        return false;
+    }
+    store->reset();
+    const std::filesystem::path record = audit_root / outcome_file_name(id);
+    if (!force_same_boot_terminal_expiry(record)) {
+        return false;
+    }
+    const auto audited = privilege::OutcomeStore::open_audit_for_lifecycle(audit_root);
+    const auto identity = audited.has_value()
+                              ? (*audited)->lifecycle_lock_identity()
+                              : privilege::Result<privilege::OutcomeStoreLockIdentity>{
+                                    std::unexpected{audited.error()}};
+    const auto settlement = audited.has_value()
+                                ? (*audited)->validate_terminal_for_lifecycle()
+                                : privilege::Result<privilege::LifecycleOutcomeSettlement>{
+                                      std::unexpected{audited.error()}};
+    return nobackup && audited.has_value() && identity.has_value() && identity->device != 0U &&
+           identity->inode != 0U && settlement.has_value() &&
+           settlement->active_committed_jobs == 0U && std::filesystem::exists(record);
+}
+
 [[nodiscard]] auto committed_child_retention_case(const std::filesystem::path &root) -> bool {
     const std::filesystem::path retained_root = root / "committed-retained";
     if (::mkdir(retained_root.c_str(), 0700) != 0) {
@@ -1485,6 +1520,7 @@ enum class CrashStage { prepared, committed, executed };
         !require(inherited_methods_case(root), "inherited_methods") ||
         !require(concurrent_stores_case(root), "concurrent_stores") ||
         !require(retention_case(root), "retention") ||
+        !require(lifecycle_audit_preserves_expired_terminal_evidence(root), "lifecycle_audit") ||
         !require(committed_child_retention_case(root), "committed_child_retention") ||
         !require(pid_reuse_retention_case(root), "pid_reuse_retention") ||
         !require(missing_proc_retention_case(root), "missing_proc_retention") ||

@@ -12,7 +12,7 @@ var CAPABILITY = Object.freeze({
   signedEnvelope: true,
   ready: true
 })
-var PHASES = ["approval", "pin", "touch", "queue", "wait", "retry", "cancelled", "failed"]
+var PHASES = ["approval", "pin", "touch", "queue", "wait", "retry", "cancelled", "failed", "expired", "unknown"]
 var FIELDS = ["capability", "verified", "phase", "requestId", "requester", "target",
   "seat", "requesterUser", "executionUser", "keyLabel", "keyFingerprint",
   "expiresInSeconds", "expiresLabel", "argv", "preview"]
@@ -175,3 +175,24 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {CAPABILITY: CAPABILITY, validate: validate, rows: rows,
     afterSubmit: afterSubmit}
 }
+
+function presentation(payload) {
+  var value = rows(payload)
+  if (!value) return null
+  var phase = value.phase === "failed" && payload.expiresInSeconds === 0 ? "expired" : value.phase
+  var command = payload.argv.map(function(argument) {
+    var text = decodeURIComponent(argument.map(function(byte) { return "%" + byte.toString(16).padStart(2, "0") }).join(""))
+    // Bash ANSI-C quoting preserves control bytes and literal quotes.
+    return /^[A-Za-z0-9_./:@%+=,-]+$/.test(text) ? text : "$'" + JSON.stringify(text).slice(1, -1).replace(/'/g, "\\'") + "'"
+  }).join(" ")
+  var status = phase === "touch" ? "Touch key " + payload.keyLabel : phase === "queue" ? "Waiting for another authentication request" : phase === "wait" ? "Waiting for the command result" : phase === "retry" ? "Incorrect PIN. Try again." : phase === "expired" ? "Approval expired. This request can no longer be approved." : phase === "unknown" ? "Outcome unknown. Check this request's status before trying again." : phase === "cancelled" ? "Request cancelled" : phase === "failed" ? "Approval failed" : ""
+  var details = [{text:"Requested from: " + payload.requester}, {text:"Approve on: " + payload.seat},
+    {text:"Account: " + payload.requesterUser + " → " + payload.executionUser},
+    {text:value.expiry}, {text:"Exact arguments (escaped bytes):\n" + value.command}].concat(value.diagnostics)
+  return {title:"root@" + payload.target, command:command,
+    promptLabel:"PIN for key " + payload.keyLabel, phase:phase, status:status, warning:"", details:details,
+    showInput:["approval","pin","retry"].indexOf(phase) !== -1,
+    showSubmit:["approval","pin","retry"].indexOf(phase) !== -1,
+    submitLabel:"Approve", cancelLabel:["cancelled","failed","expired","unknown"].indexOf(phase) !== -1 ? "Close" : "Cancel"}
+}
+if (typeof module !== "undefined" && module.exports) module.exports.presentation = presentation

@@ -134,7 +134,8 @@ constexpr int kill_signal{9};       // Linux SIGKILL ABI.
     char bus[] = "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus";
     char home[] = "HOME=/nonexistent";
     char lang[] = "LANG=C";
-    char *const environment[]{path, runtime, bus, home, lang, nullptr};
+    char omarchy_path[] = "OMARCHY_PATH=/usr/share/omarchy";
+    char *const environment[]{path, runtime, bus, home, lang, omarchy_path, nullptr};
     ::execve(executable.c_str(), argv.data(), environment);
     _exit(127);
 }

@@ -2,6 +2,8 @@ import QtQuick
 import QtQuick.Window
 import qs.Commons as Commons
 import "../../../ssh-askpass/plugin" as Plugin
+import "../../../.privilege-build/ui-preview" as Preview
+import "../../../ssh-askpass/plugin/AskpassModel.js" as AskpassModel
 
 Window {
     id: frame
@@ -15,11 +17,26 @@ Window {
         payload: ({})
     }
 
+    Preview.SshFixture {
+        id: ordinarySsh
+        width: 620; height: 620; visible: false
+        fixture: ({name:"ordinary-color",mode:"touch",presentation:AskpassModel.presentation({mode:"touch",verified:true,label:"ntw@Laptop"})})
+    }
+    Preview.SshFixture {
+        id: delegatedSsh
+        width: 620; height: 620; visible: false
+        fixture: ({name:"delegated-color",mode:"touch",seatDetails:"Laptop → Main",presentation:AskpassModel.presentation({mode:"touch",verified:true,label:"ntw@Main",seatDetails:"Laptop → Main"})})
+    }
     function checkColors(name) {
         var local = Commons.Color.polkit.accent
         var ssh = card.sshAccent
         var remote = card.accent
-        if (ssh.a < 0.9 || remote.a < 0.9 ||
+        if (ordinarySsh.remoteApproval || !delegatedSsh.remoteApproval ||
+            card.colorDistance(delegatedSsh.accent, ordinarySsh.accent) < 0.28 ||
+            card.colorDistance(delegatedSsh.accent, local) < 0.28 ||
+            card.contrast(delegatedSsh.accent, card.background) < 3 ||
+            card.colorDistance(delegatedSsh.accent, remote) > 0.01 ||
+            ssh.a < 0.9 || remote.a < 0.9 ||
             card.contrast(ssh, card.background) < 3 ||
             card.contrast(remote, card.background) < 3 ||
             card.colorDistance(local, ssh) < 0.28 ||

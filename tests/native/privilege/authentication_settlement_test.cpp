@@ -243,6 +243,35 @@ class Descriptor final {
                  "occupied write cannot replace retained evidence");
 }
 
+[[nodiscard]] auto cancellation_before_authentication_can_settle() -> bool {
+    const auto directory = unique_directory();
+    std::error_code error;
+    std::filesystem::create_directory(directory, error);
+    if (error || ::chmod(directory.c_str(), 0700U) != 0) {
+        return false;
+    }
+    const privilege::AuthenticationSettlementTestPaths paths{.directory = directory};
+    const auto record = evidence();
+    const auto prepared =
+        privilege::AuthenticationSettlementTestAccess::write_prepared(paths, record);
+    const auto committed_refused =
+        privilege::AuthenticationSettlementTestAccess::settle_cancelled_before_start(
+            paths, {.request_id = record.request_id, .outcome = privilege::Committed{}});
+    const auto unknown_refused =
+        privilege::AuthenticationSettlementTestAccess::settle_cancelled_before_start(
+            paths, {.request_id = record.request_id, .outcome = privilege::Unknown{}});
+    const auto cancelled =
+        privilege::AuthenticationSettlementTestAccess::settle_cancelled_before_start(
+            paths, {.request_id = record.request_id, .outcome = privilege::NotStarted{}});
+    const auto scanned = privilege::AuthenticationSettlementTestAccess::scan(
+        paths, record.boot, record.profile_epoch, record.policy_generation);
+    std::filesystem::remove_all(directory, error);
+    return check(prepared.has_value() && !committed_refused.has_value() &&
+                     !unknown_refused.has_value() && cancelled.has_value() && scanned.has_value() &&
+                     *scanned == 1U,
+                 "pre-authentication cancellation settles without starting authentication");
+}
+
 [[nodiscard]] auto transitions_are_durable_and_generation_fenced() -> bool {
     const auto directory = unique_directory();
     std::error_code error;
@@ -351,7 +380,8 @@ class Descriptor final {
 } // namespace
 
 auto main() -> int {
-    return transitions_are_durable_and_generation_fenced() &&
+    return cancellation_before_authentication_can_settle() &&
+                   transitions_are_durable_and_generation_fenced() &&
                    racing_initial_writers_preserve_one_immutable_record()
                ? 0
                : 1;

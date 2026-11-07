@@ -93,6 +93,7 @@ RELEASE_FILES: list[str] = [
     "polkit-dialog/PolkitAgent.qml",
     "polkit-dialog/PolkitModel.js",
     "polkit-dialog/manifest.json",
+    "auth-ui/AuthCard.qml",
     "bin/pkexec-queued",
     "bin/privilege-seat",
     "bin/privilege-test-remote",
@@ -115,10 +116,13 @@ RELEASE_FILES: list[str] = [
     "ssh-askpass/privilege-plugin/manifest.json",
     "ssh-askpass/privilege-plugin/TransportModel.js",
 ]
-# Copy the one card/model source into the separate plugin inside each immutable release.
+# Copy shared card/model sources into each plugin inside an immutable release.
 PRIVILEGE_PLUGIN_SHARED: dict[str, str] = {
     "ssh-askpass/privilege-plugin/PrivilegeCard.qml": "ssh-askpass/plugin/PrivilegeCard.qml",
     "ssh-askpass/privilege-plugin/PrivilegeModel.js": "ssh-askpass/plugin/PrivilegeModel.js",
+    "polkit-dialog/AuthUi/AuthCard.qml": "auth-ui/AuthCard.qml",
+    "ssh-askpass/plugin/AuthUi/AuthCard.qml": "auth-ui/AuthCard.qml",
+    "ssh-askpass/privilege-plugin/AuthUi/AuthCard.qml": "auth-ui/AuthCard.qml",
 }
 # ~/.local/bin/<name> -> the release program it runs.
 LAUNCHERS: dict[str, str] = {
@@ -143,11 +147,13 @@ SEAT_ARTIFACTS = ("omarchy-seat-agent", "ssh-sk-helper", "run-seat-agent", "mani
 # ~/.config/omarchy/plugins/<id> -> (release directory, files copied from it).
 PLUGINS: dict[str, tuple[str, list[str]]] = {
     "ntw.polkit": ("polkit-dialog", ["PolkitAgent.qml", "PolkitModel.js", "fido_locks.py",
-                                     "security-key-status.py", "pam-u2f-trace.py", "manifest.json"]),
-    "ntw.ssh-askpass": ("ssh-askpass/plugin", ["shell.qml", "manifest.json", "AskpassModel.js"]),
+                                     "security-key-status.py", "pam-u2f-trace.py", "manifest.json",
+                                     "AuthUi/AuthCard.qml"]),
+    "ntw.ssh-askpass": ("ssh-askpass/plugin", ["shell.qml", "manifest.json", "AskpassModel.js",
+                                                   "AuthUi/AuthCard.qml"]),
     "ntw.privilege-seat": ("ssh-askpass/privilege-plugin", ["shell.qml", "manifest.json",
                                                       "TransportModel.js", "PrivilegeCard.qml",
-                                                      "PrivilegeModel.js"]),
+                                                      "PrivilegeModel.js", "AuthUi/AuthCard.qml"]),
 }
 _INSTALL_PATHS_JS = "// Written by install.py: the installed launchers.\nvar authTurn = \"{bin}/auth-turn\"\n"
 # Plugin files generated at install, "{bin}" replaced by ~/.local/bin: plugin id -> name -> text.
@@ -625,8 +631,10 @@ class Installer:
         for n, text in spec.plugin_generated.get(plugin, {}).items():
             files[n] = text.format(bin=self.lay.bin).encode()
         for n, data in files.items():
-            (tmp / n).write_bytes(data)
-            (tmp / n).chmod(0o755 if n.endswith(".py") else 0o644)
+            output = tmp / n
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(data)
+            output.chmod(0o755 if n.endswith(".py") else 0o644)
         if ours:
             self.keep_unmanaged(target)
             for f in list(self.m["files"]):
@@ -1005,6 +1013,7 @@ def uninstall(*, home: Path | None = None, ssh_config_only: bool = False, restar
     for d in m["dirs"]:
         path = Path(d)
         shutil.rmtree(path / "__pycache__", ignore_errors=True)
+        _remove_empty_dirs(path)
         try:
             path.rmdir()
         except FileNotFoundError:

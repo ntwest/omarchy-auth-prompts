@@ -2444,6 +2444,18 @@ auto classify_caller(const KernelPeer &peer) -> Result<ScopeClassification> {
     return result;
 }
 
+auto close_scope(const RequestId &id, const RouteId &route) -> Result<void> {
+    if (::geteuid() != 0 || !valid_id(id) || !valid_id(route)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto record = read_scope(id);
+    if (!record.has_value() || record->route.value != route.value ||
+        record->boot_identity != boot_identity()) {
+        return std::unexpected{Error::denied};
+    }
+    return close_scope(id);
+}
+
 auto close_scope(const RequestId &id) -> Result<void> {
     if (::geteuid() != 0 || !valid_id(id)) {
         return std::unexpected{Error::denied};

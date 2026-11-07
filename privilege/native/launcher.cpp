@@ -1027,6 +1027,14 @@ enum class StatusChannelState { pending, complete, lost };
     if (record.authentication_started) {
         return settle_authenticated_record(record);
     }
+    if (record.authentication_settled) {
+        return {};
+    }
+    const auto settled = AuthenticationSettlementLedger::settle_cancelled_before_start(*cancelled);
+    if (!settled.has_value()) {
+        return std::unexpected{settled.error()};
+    }
+    record.authentication_settled = true;
     return {};
 }
 

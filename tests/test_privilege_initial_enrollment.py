@@ -34,7 +34,7 @@ class _Module(Protocol):
         required_uid: int,
         effective_uid: int,
         ssh_public_key: object,
-        machine: Literal["main", "laptop"] = "main",
+        machine: Literal["main", "laptop", "basement", "asus"] = "main",
         hostname: str | None = None,
     ) -> None: ...
 
@@ -82,12 +82,16 @@ def _owner_key(label: str) -> tuple[str, str]:
     ).decode("ascii")
 
 
+type _EnrollmentMachine = Literal["main", "laptop", "basement", "asus"]
+
+
 def _staging(
     tmp_path: Path,
-    machine: Literal["main", "laptop"] = "main",
+    machine: _EnrollmentMachine = "main",
     *,
     public_version: object = 2,
     public_generation: object = 1,
+    policy_generation: int = 1,
 ) -> tuple[Path, str, str, dict[Path, str], Path]:
     root = tmp_path / "root-staging"
     root.mkdir(mode=0o700)
@@ -95,8 +99,12 @@ def _staging(
     review_bytes = b'{"review":"evidence"}\n'
     review = _sha(review_bytes)
     profile_id = "3" * 128
-    main_pin = _broker_pin(1)
-    laptop_pin = _broker_pin(2)
+    pins = {
+        "main": _broker_pin(1),
+        "laptop": _broker_pin(2),
+        "basement": _broker_pin(3),
+        "asus": _broker_pin(4),
+    }
     fingerprint_0406, public_0406 = _owner_key("0406")
     fingerprint_0407, public_0407 = _owner_key("0407")
     route_id = "4" * 32
@@ -104,8 +112,8 @@ def _staging(
         "version": public_version,
         "local_machine": machine,
         "machines": [
-            {"id": "laptop", "label": "laptop", "broker_public_key": laptop_pin},
-            {"id": "main", "label": "main", "broker_public_key": main_pin},
+            {"id": identifier, "label": identifier, "broker_public_key": pin}
+            for identifier, pin in pins.items()
         ],
         "keys": [
             {
@@ -122,9 +130,9 @@ def _staging(
         "routes": [
             {
                 "route_id": route_id,
-                "requester": "main",
-                "target": "main",
-                "seat": "laptop",
+                "requester": machine,
+                "target": machine,
+                "seat": "main",
                 "selected_keys": [fingerprint_0406, fingerprint_0407],
                 "host": {"ignored": "by cross-document binding"},
             }
@@ -137,7 +145,7 @@ def _staging(
         "version": 1,
         "boot_identity": boot,
         "profile": profile_id,
-        "policy_generation": 1,
+        "policy_generation": policy_generation,
         "limits": {
             "maximum_route_seconds": 600,
             "maximum_approval_seconds": 120,
@@ -147,12 +155,12 @@ def _staging(
         "routes": [
             {
                 "id": route_id,
-                "requester": "main",
-                "target": "main",
-                "seat": "laptop",
-                "requester_broker": "ssh-ed25519 " + main_pin,
-                "target_broker": "ssh-ed25519 " + main_pin,
-                "seat_broker": "ssh-ed25519 " + laptop_pin,
+                "requester": machine,
+                "target": machine,
+                "seat": "main",
+                "requester_broker": "ssh-ed25519 " + pins[machine],
+                "target_broker": "ssh-ed25519 " + pins[machine],
+                "seat_broker": "ssh-ed25519 " + pins["main"],
                 "selected_key": fingerprint_0407,
                 "allowed_keys": [fingerprint_0406, fingerprint_0407],
                 "caller_uids": [1000],
@@ -297,7 +305,7 @@ def _staging(
         candidate_sha,
         plan_sha,
         {
-            bootstrap: "ssh-ed25519 " + (main_pin if machine == "main" else laptop_pin),
+            bootstrap: "ssh-ed25519 " + pins[machine],
             plan_directory / "owner-0406": public_0406,
             plan_directory / "owner-0407": public_0407,
         },
@@ -386,6 +394,58 @@ def test_initial_enrollment_accepts_v3_public_enrollment_bound_to_root_policy(
     )
 
     assert (destination / "etc/omarchy-privilege/installed").exists()
+
+
+def test_initial_enrollment_accepts_a_fresh_matching_generation_two_policy(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    root, candidate_sha, plan_sha, keys, _profile_directory = _staging(
+        tmp_path,
+        public_version=3,
+        public_generation=2,
+        policy_generation=2,
+    )
+    destination = tmp_path / "destination"
+    destination.mkdir(mode=0o700)
+
+    module.enroll(
+        candidate_sha,
+        plan_sha,
+        staging_root=root,
+        destination_root=destination,
+        required_uid=os.getuid(),
+        effective_uid=os.getuid(),
+        ssh_public_key=keys.__getitem__,
+    )
+
+    assert (
+        destination / "var/lib/omarchy-privilege/profile-epoch"
+    ).read_bytes() == b"2\n"
+
+
+def test_initial_enrollment_refuses_generation_two_without_v3_public_binding(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    root, candidate_sha, plan_sha, keys, _profile_directory = _staging(
+        tmp_path, policy_generation=2
+    )
+    destination = tmp_path / "destination"
+    destination.mkdir(mode=0o700)
+
+    with pytest.raises(module.RootPreparationError, match="initial generation"):
+        module.enroll(
+            candidate_sha,
+            plan_sha,
+            staging_root=root,
+            destination_root=destination,
+            required_uid=os.getuid(),
+            effective_uid=os.getuid(),
+            ssh_public_key=keys.__getitem__,
+        )
+
+    assert not tuple(destination.iterdir())
 
 
 @pytest.mark.parametrize("generation", [True, 0, 1 << 64, 2])
@@ -627,6 +687,74 @@ def test_laptop_enrollment_uses_only_laptop_preparation(tmp_path: Path) -> None:
     assert isinstance(document, dict)
     assert document["local_machine"] == "laptop"
     assert (destination / "etc/omarchy-privilege/installed").exists()
+
+
+@pytest.mark.parametrize(
+    ("machine", "hostname"),
+    [
+        ("basement", "omarchy-basement"),
+        ("asus", "omarchy-asus-l203m"),
+    ],
+)
+def test_new_machine_enrollment_uses_its_own_bound_identity(
+    tmp_path: Path, machine: _EnrollmentMachine, hostname: str
+) -> None:
+    module = _module()
+    root, candidate_sha, plan_sha, keys, _profile = _staging(tmp_path, machine)
+    destination = tmp_path / "destination"
+    destination.mkdir(mode=0o700)
+
+    module.enroll(
+        candidate_sha,
+        plan_sha,
+        staging_root=root,
+        destination_root=destination,
+        required_uid=os.getuid(),
+        effective_uid=os.getuid(),
+        ssh_public_key=keys.__getitem__,
+        machine=machine,
+        hostname=hostname,
+    )
+
+    document: object = json.loads(
+        (destination / "etc/omarchy-privilege/public-enrollment-v2.json").read_text()
+    )
+    assert isinstance(document, dict)
+    assert document["local_machine"] == machine
+    assert (destination / "etc/omarchy-privilege/installed").exists()
+
+
+@pytest.mark.parametrize(
+    ("machine", "hostname"),
+    [
+        ("basement", "omarchy-asus-l203m"),
+        ("asus", "omarchy-basement"),
+    ],
+)
+def test_new_machine_enrollment_refuses_a_mismatched_hostname(
+    tmp_path: Path, machine: _EnrollmentMachine, hostname: str
+) -> None:
+    module = _module()
+    root, candidate_sha, plan_sha, keys, _profile = _staging(tmp_path, machine)
+    destination = tmp_path / "destination"
+    destination.mkdir(mode=0o700)
+
+    with pytest.raises(
+        module.RootPreparationError, match="machine does not match hostname"
+    ):
+        module.enroll(
+            candidate_sha,
+            plan_sha,
+            staging_root=root,
+            destination_root=destination,
+            required_uid=os.getuid(),
+            effective_uid=os.getuid(),
+            ssh_public_key=keys.__getitem__,
+            machine=machine,
+            hostname=hostname,
+        )
+
+    assert not tuple(destination.iterdir())
 
 
 def test_enrollment_refuses_the_other_machine_hostname(tmp_path: Path) -> None:

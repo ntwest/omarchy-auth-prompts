@@ -9,7 +9,7 @@ import "FixtureData.js" as FixtureData
 Window {
     id: frame
     visible: true
-    width: narrow ? 372 : 620
+    width: narrow ? 372 : fixture.expanded === true ? 940 : 620
     height: shortScreen ? 360 : 820
     color: Commons.Color.polkit.background
     property int stateIndex: 0
@@ -28,7 +28,7 @@ Window {
             Plugin.PrivilegeCard {
                 id: card
                 anchors.centerIn: parent
-                width: frame.narrow ? 340 : 540
+                width: Math.min(implicitWidth, parent.width - 40)
                 height: Math.min(implicitHeight, parent.height - 40)
                 payload: frame.fixture.payload
                 diagnosticsExpanded: frame.fixture.expanded === true
@@ -57,15 +57,15 @@ Window {
         font.pixelSize: 12
     }
     function revealMarker(item) {
-        if (item.text !== undefined && String(item.text).indexOf("FINAL_") !== -1) {
-            var viewport = item.parent.contentY !== undefined ? item.parent : item.parent.parent
-            if (viewport.contentY === undefined) return false
-            viewport.contentY = Math.max(0, viewport.contentHeight - viewport.height)
-            var reached = viewport.contentY > 0 && Math.abs(viewport.contentY - (viewport.contentHeight - viewport.height)) < 1
-            var ancestor = viewport.parent
+        if (item.visible !== false && item.text !== undefined && String(item.text).indexOf("FINAL_") !== -1) {
+            var reached = false
+            var ancestor = item.parent
             while (ancestor && ancestor !== frame.contentItem) {
-                if (ancestor.contentY !== undefined)
-                    ancestor.contentY = Math.max(0, ancestor.contentHeight - ancestor.height)
+                if (ancestor.contentY !== undefined) {
+                    var maximum = Math.max(0, ancestor.contentHeight - ancestor.height)
+                    ancestor.contentY = maximum
+                    reached = reached || maximum > 0
+                }
                 ancestor = ancestor.parent
             }
             return reached
@@ -76,7 +76,7 @@ Window {
     }
     TestEvent { id: keyEvents }
     function disclosure(item) {
-        if (item.activeFocusOnTab && item.text !== undefined && String(item.text).indexOf("Diagnostics") !== -1)
+        if (item.objectName === "detailsToggle")
             return item
         for (var index = 0; index < item.children.length; index++) {
             var found = disclosure(item.children[index])
@@ -91,7 +91,7 @@ Window {
         frame.requestActivate()
         control.forceActiveFocus()
         if (!keyEvents.keyClick(Qt.Key_Space, Qt.NoModifier, 0) || !visual.item.diagnosticsExpanded) { console.error("Space did not expand diagnostics"); return false }
-        if (!keyEvents.keyClick(Qt.Key_Return, Qt.NoModifier, 0) || visual.item.diagnosticsExpanded) { console.error("Enter did not collapse diagnostics"); return false }
+        if (!keyEvents.keyClick(Qt.Key_Return, Qt.NoModifier, 0) || visual.item.diagnosticsExpanded) { console.error("Enter did not collapse details"); return false }
         keyEvents.keyClick(Qt.Key_Escape, Qt.NoModifier, 0)
         if (visual.item.dismissCount !== 1) { console.error("Escape did not dismiss focused diagnostics"); return false }
         visual.item.diagnosticsExpanded = true

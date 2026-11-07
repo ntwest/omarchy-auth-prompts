@@ -49,7 +49,13 @@ def test_privilege_plugin_is_staged_as_an_inactive_release(tmp_path: Path) -> No
     plugin = layout.plugins / "ntw.privilege-seat"
     assert plugin.is_dir()
     assert not plugin.is_symlink()
-    assert sorted(path.name for path in plugin.iterdir()) == sorted(install.PLUGINS["ntw.privilege-seat"][1])
+    expected_files = [
+        *install.PLUGINS["ntw.privilege-seat"][1],
+        *install.PLUGIN_GENERATED.get("ntw.privilege-seat", {}),
+    ]
+    assert sorted(
+        str(path.relative_to(plugin)) for path in plugin.rglob("*") if path.is_file()
+    ) == sorted(expected_files)
     assert (plugin / "PrivilegeCard.qml").read_bytes() == (
         ROOT / "ssh-askpass/plugin/PrivilegeCard.qml"
     ).read_bytes()

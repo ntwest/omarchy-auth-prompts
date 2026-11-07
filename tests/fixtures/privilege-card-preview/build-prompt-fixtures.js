@@ -12,6 +12,9 @@ assert.equal(process.argv.length, 4)
 const output = path.resolve(repo, process.argv[3])
 assert.equal(output, path.join(repo, ".privilege-build/ui-preview"), "output stays in ignored preview directory")
 fs.mkdirSync(output, {recursive: true})
+fs.mkdirSync(path.join(output, "AuthUi"), {recursive: true})
+fs.writeFileSync(path.join(output, "AuthUi", ".nobackup"), "")
+fs.copyFileSync(path.join(repo, "auth-ui/AuthCard.qml"), path.join(output, "AuthUi/AuthCard.qml"))
 
 function visual(file, namespace) {
   const source = fs.readFileSync(path.join(repo, file), "utf8")
@@ -41,6 +44,10 @@ function visual(file, namespace) {
 const common = `
   id: root
   property var fixture: ({})
+  property string requestIdentity: fixture.name || ""
+  function updateDetails() { authCard.detailsExpanded = fixture.expanded === true || (fixture.type === "local" && fixture.end === true) }
+  onFixtureChanged: Qt.callLater(updateDetails)
+  Component.onCompleted: Qt.callLater(updateDetails)
   property string fontFamily: Style.font.menuFamily
   property color accent: fixture.accent || "#3fa7d6"
   property color background: Color.polkit.background
@@ -59,10 +66,15 @@ const common = `
   function refocus() {}
   function submitResponse() {}
 `
-const ssh = common + `
+const sshSource = fs.readFileSync(path.join(repo, "ssh-askpass/plugin/shell.qml"), "utf8")
+const sshColorProperties = sshSource.slice(sshSource.indexOf("  property color preferredAccent:"), sshSource.indexOf("  property var borderSpec:"))
+const sshColorFunctions = sshSource.slice(sshSource.indexOf("  function linearChannel("), sshSource.indexOf("  function accentTextColor("))
+const sshCommon = common.replace(/  property color accent:[^\n]*\n  property color background:[^\n]*\n  property color foreground:[^\n]*\n/, sshColorProperties + sshColorFunctions)
+const ssh = sshCommon + `
   property bool opened: true
   property bool preview: true
   property string mode: fixture.mode || "pin"
+  property string kind: fixture.kind || "ssh"
   property bool verified: fixture.verified !== false
   property bool rootLogin: fixture.rootLogin || !verified
   property bool waiting: mode === "wait"
@@ -70,12 +82,20 @@ const ssh = common + `
   property bool keyView: touchMode || waiting
   property int cardWidth: keyView ? cardHeight : inputCardWidth
   property bool blinkKey: false
-  property bool clearText: false
+  property bool clearText: fixture.clear === true
   property string placeholder: fixture.placeholder || "Security key PIN"
   property var messages: fixture.primary || []
   property var displayMessages: messages
   property var diagnostics: fixture.diagnostics || []
-  property bool diagnosticsExpanded: fixture.expanded === true
+  property alias diagnosticsExpanded: authCard.detailsExpanded
+  property alias answerInput: authCard.input
+  property alias keyCatcher: authCard.focusTarget
+  property var requestingProcess: fixture.requestingProcess || null
+  property string requestKey: fixture.name || ""
+  property string replyPath: ""
+  property string seatDetails: fixture.seatDetails || (String(fixture.name || "").startsWith("delegated") || fixture.name === "ssh-approve-pin" ? "Delegated SSH request" : "")
+  property var presentation: fixture.presentation
+  property bool touchModeForPreview: mode === "touch"
   function labelText() { return fixture.heading || "Authorize SSH: ntw@Basement" }
   property int dismissCount: 0
   function dismiss() { dismissCount++ }
@@ -98,6 +118,11 @@ const local = common + `
   property bool errorFlash: fixture.mode === "error"
   property bool responseVisible: false
   property bool responseRequired: !waitingMode
+  property alias passwordInput: authCard.input
+  property alias keyCatcher: authCard.focusTarget
+  property var requestingProcess: fixture.requestingProcess || null
+  property bool failed: fixture.mode === "error"
+  property var presentation: fixture.presentation
   property color reversedLabelText: "#101315"
   property var localContext: fixture.context || ({})
   property string localAction: fixture.action || ""
@@ -108,7 +133,7 @@ for (const [name, file, namespace, props] of [
   ["SshFixture", "ssh-askpass/plugin/shell.qml", "omarchy-ssh-askpass", ssh],
   ["PolkitFixture", "polkit-dialog/PolkitAgent.qml", "omarchy-polkit", local]
 ]) {
-  const qml = ('import QtQuick\nimport qs.Commons as Commons\nimport qs.Ui\nItem {\n' + props + visual(file, namespace) + "\n}\n").replace(/\b(Style|Color|Util)\./g, "Commons.$1.")
+  const qml = ('import QtQuick\nimport qs.Commons as Commons\nimport qs.Ui\nimport "AuthUi" as SharedAuth\nItem {\n' + props + visual(file, namespace) + "\n}\n").replace(/\b(Style|Color|Util)\./g, "Commons.$1.")
   assert.doesNotMatch(qml, /\b(?:Process|IpcHandler|PolkitAgent|InstallPaths|Quickshell|WlrLayershell|ExclusionMode|Timer)\b/)
   fs.writeFileSync(path.join(output, name + ".qml"), qml)
 }
@@ -122,7 +147,7 @@ const payload = {
   argv: [bytes("/usr/bin/printf"), bytes('<b>Job: fake</b> $(echo literal) "quotes" \\'), [], [9, 27, 127]]
 }
 const states = []
-for (const phase of ["approval", "pin", "touch", "queue", "wait", "retry", "cancelled", "failed"])
+for (const phase of ["approval", "pin", "touch", "queue", "wait", "retry", "cancelled", "failed", "expired", "unknown"])
   states.push({name: "root-" + phase, type: "root", payload: {...payload, phase}})
 states.push({name: "root-diagnostics", type: "root", payload, expanded: true})
 states.push({name: "root-long-end", type: "root", end: true,
@@ -164,7 +189,60 @@ states.push({name: "local-long-end", type: "local", mode: "password", accent: "#
 for (const type of ["root", "ssh", "local"])
   states.push({...states.find(state => state.type === type), name: type + "-light", light: true,
     accent: type === "ssh" ? "#217384" : "#613b85"})
+states.push({...delegated, name:"ssh-approve-pin", mode:"approve-pin"})
+states.push({name:"ssh-host-key", type:"ssh", mode:"text", verified:true,
+  presentation:askpass.presentation({mode:"text",verified:true,label:"ntw@Laptop",prompt:"Host key fingerprint: SHA256:EXAMPLE\nAre you sure you want to continue connecting (yes/no/[fingerprint])?"})})
+const sshCases = JSON.parse(fs.readFileSync(path.join(__dirname, "ssh-cases.json"), "utf8"))
+for (const [index, item] of sshCases.entries()) {
+  const value = item.state
+  const mode = value.waiting ? "wait" : value.mode
+  states.push({name:"ssh-matrix-" + String(index + 1).padStart(2,"0"), title:item.title,
+    type:"ssh", mode, verified:value.verified, clear:value.clear, kind:value.kind || "ssh",
+    presentation:askpass.presentation({...value, mode, queueText:askpass.previewQueue(value.queue)})})
+}
+const localCases = [
+  ["pin-low", {mode:"pin", retries:3}], ["pin-last", {mode:"pin", retries:1}],
+  ["touch-two", {mode:"key", deviceCount:2}], ["bio-key", {mode:"key", bio:true, deviceCount:1}],
+  ["password-key-busy", {mode:"password", inUseBy:"Brave"}],
+  ["key-held-by-ssh", {mode:"waiting", otherHolder:"ssh"}],
+  ["cancelled-key-holder", {mode:"waiting", orphanLabel:"Authorize running '/usr/bin/true'"}],
+  ["password-queue", {mode:"password", queue:[{state:"waiting",label:"ntw@Laptop",requester:"Example terminal"}]}]
+]
+for (const [name, input] of localCases) {
+  const value = polkit.previewState({...input, message:"Authentication is required to install software."})
+  const context = polkit.localPresentation({message:value.message,mode:value.mode})
+  const status = polkit.securityKeyStatusText({keyMode:value.mode === "key",hint:polkit.securityKeyHint("",value.deviceCount,value.bio),
+    pending:value.mode === "waiting",orphaned:!!value.orphanLabel,otherHolder:value.otherHolder,revealed:true,deviceCount:value.deviceCount,cancelledLabel:value.orphanLabel})
+  const note = polkit.securityKeyPasswordNote({passwordPrompt:value.mode === "password",cueSeen:value.cueSeen,inUseBy:value.inUseBy})
+  const messages = polkit.cardMessages({status,showStatus:!!status,note,showNote:!!note,pin:value.mode === "pin" ? polkit.pinTriesNote(input.retries || 8,value.deviceCount):null,queue:value.queue})
+  states.push({name:"local-"+name,type:"local",mode:value.mode,bio:value.bio,accent:"#e68e0d",context,messages,
+    presentation:polkit.presentation({context,mode:value.mode,bio:value.bio,messages})})
+}
+const processExample = {pid:1234,start:5678,program:"ssh",requester:"Example terminal",source:"UI preview fixture"}
+states.push({...states.find(state=>state.name === "ordinary-pin"),name:"ssh-process-details",expanded:true,requestingProcess:processExample})
+states.push({...states.find(state=>state.name === "local-password"),name:"local-process-details",expanded:true,requestingProcess:{...processExample,program:"pkexec"}})
+const agentExample = {...processExample, program:"pkexec", requester:"codex (pid 5678)",
+  agentContext:{agent:"Codex",session:"Authentication UI",cwd:"/mnt/work/projects/omarchy-auth-prompts",reason:"Install the reviewed authentication UI update"}}
+states.push({...states.find(state=>state.name === "local-bio-key"),name:"local-agent-details",expanded:true,requestingProcess:agentExample})
+states.push({...states.find(state=>state.name === "ordinary-touch"),name:"ssh-agent-details",expanded:true,requestingProcess:{...agentExample,program:"ssh"}})
+states.push({...states.find(state=>state.name === "local-agent-details"),name:"local-agent",expanded:false})
+states.push({name:"remote-process-agent",type:"ssh",mode:"touch",expanded:true,seatDetails:"Laptop → ntw@Main · Seat: Main · Job: Example",
+  requestingProcess:{pid:4321,start:123456,program:"ssh-seat-remote",reportedBy:"Laptop",agentContext:{agent:"Codex",session:"SSH check",cwd:"/mnt/work/projects/example",reason:"Run true on Main"}},
+  presentation:askpass.presentation({mode:"touch",verified:true,label:"ntw@Main",requestingMachine:"Laptop",seatDetails:"Laptop → ntw@Main · Seat: Main · Job: Example"})})
 states.push({name: "completed-closed", type: "closed"})
+// Every fixture uses the same pure adapters as the installed presentation.
+for (const state of states) {
+  if (state.type === "ssh" && !state.presentation) {
+    state.presentation = askpass.presentation({mode: state.mode, verified: state.verified !== false,
+      label: String(state.heading || "ntw@Basement").replace(/^Authorize SSH: /, ""),
+      seatDetails: state.name.startsWith("delegated") || state.name === "ssh-approve-pin" ? seat + "Example SSH request" : "",
+      requestingMachine: "Main", keyCount: 1, pinRetries: 8,
+      prompt: state.mode === "text" ? "Password:" : ""})
+    if (state.name === "delegated-long-end") state.presentation.description = state.primary.find(item => item.level === "description").text
+  }
+  if (state.type === "local") state.presentation = polkit.presentation({context:state.context,
+    action:state.action, mode:state.mode, failed:state.mode === "error", messages:state.messages, bio:state.bio})
+}
 for (const state of states.filter(state => state.type === "root"))
   assert.equal(privilege.validate(state.payload), true, "accepted payload: " + state.name)
 fs.writeFileSync(path.join(output, "FixtureData.js"), "var states = " + JSON.stringify(states, null, 2) + "\n")

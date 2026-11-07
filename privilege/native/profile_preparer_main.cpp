@@ -1,10 +1,13 @@
 #include "authority_instance.hpp"
+#include "lifecycle_cold_runtime.hpp"
 #include "policy_image.hpp"
 #include "profile_preparer.hpp"
 #include "types.hpp"
+#include "upgrade_guard.hpp"
 
 #include <cstddef>
 #include <cstdlib>
+#include <expected>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -35,7 +38,10 @@ constexpr std::size_t maximum_public_identifier_bytes{64U};
 auto usage(const std::string_view program) -> int {
     std::cerr << "usage: " << program
               << " measure-sources | inspect IMAGE ENROLLMENT REVIEW |"
+                 " inspect-image IMAGE ENROLLMENT REVIEW |"
                  " activate IMAGE ENROLLMENT REVIEW | prepare IMAGE ENROLLMENT REVIEW |"
+                 " prepare-reactivation IMAGE ENROLLMENT REVIEW |"
+                 " measure-staged-sources CANDIDATE_SHA MACHINE SNAPSHOT_ID |"
                  " status | maintenance\n";
     return EXIT_FAILURE;
 }
@@ -68,6 +74,25 @@ auto inspect(const privilege::ProfileSources &sources) -> int {
     return print_profile(*profile, "verified");
 }
 
+auto inspect_image(const privilege::ProfileSources &sources) -> int {
+    const auto inspection = privilege::inspect_profile_image(sources);
+    if (!inspection.has_value()) {
+        return refused("offline image inspection did not verify");
+    }
+    const std::string profile_id = public_identifier(inspection->profile.value);
+    const std::string source_digest = public_identifier(inspection->source_tree_digest);
+    const std::string image_digest = public_identifier(inspection->image_digest);
+    const std::string verity_digest = public_identifier(inspection->verity_digest);
+    if (profile_id.empty() || source_digest.empty() || image_digest.empty() ||
+        verity_digest.empty()) {
+        return refused("invalid offline inspection identifier");
+    }
+    std::cout << "profile=inspected profile_id=" << profile_id
+              << " source_tree_sha256=" << source_digest << " image_sha256=" << image_digest
+              << " verity_sha256=" << verity_digest << '\n';
+    return EXIT_SUCCESS;
+}
+
 auto activate(const privilege::ProfileSources &sources) -> int {
     const auto profile = privilege::capture_profile(sources);
     if (!profile.has_value()) {
@@ -85,12 +110,24 @@ auto activate(const privilege::ProfileSources &sources) -> int {
     return EXIT_SUCCESS;
 }
 
-auto prepare(const privilege::ProfileSources &sources) -> int {
+auto prepare(const privilege::ProfileSources &sources, const bool reactivation) -> int {
     const auto profile = privilege::capture_profile(sources);
     if (!profile.has_value()) {
         return refused("profile capture did not verify");
     }
-    const auto prepared = privilege::prepare_profile(*profile);
+    if (reactivation) {
+        const auto cold = privilege::prove_reactivation_cold_runtime();
+        const auto verified =
+            !cold.has_value()
+                ? privilege::Result<void>{std::unexpected{cold.error()}}
+                : (cold->has_value() ? privilege::verify_historical_runtime_mask_transition(**cold)
+                                     : privilege::Result<void>{});
+        if (!verified.has_value()) {
+            return refused("reactivation cold runtime did not verify");
+        }
+    }
+    const auto prepared = reactivation ? privilege::prepare_profile_for_reactivation(*profile)
+                                       : privilege::prepare_profile(*profile);
     if (!prepared.has_value()) {
         return refused("profile preparation did not verify");
     }
@@ -133,12 +170,27 @@ auto run_command(const privilege::ProfilePreparerCommand &command) -> int {
         std::cout << "source_tree_sha256=" << source_digest << '\n';
         return EXIT_SUCCESS;
     }
+    case privilege::ProfilePreparerOperation::measure_staged_sources: {
+        const auto digest =
+            privilege::measure_root_owned_profile_sources(command.sources.source_directories);
+        const std::string source_digest =
+            digest.has_value() ? public_identifier(*digest) : std::string{};
+        if (source_digest.empty()) {
+            return refused("staged policy sources did not measure");
+        }
+        std::cout << "source_tree_sha256=" << source_digest << '\n';
+        return EXIT_SUCCESS;
+    }
     case privilege::ProfilePreparerOperation::inspect:
         return inspect(command.sources);
+    case privilege::ProfilePreparerOperation::inspect_image:
+        return inspect_image(command.sources);
     case privilege::ProfilePreparerOperation::activate:
         return activate(command.sources);
     case privilege::ProfilePreparerOperation::prepare:
-        return prepare(command.sources);
+        return prepare(command.sources, false);
+    case privilege::ProfilePreparerOperation::prepare_reactivation:
+        return prepare(command.sources, true);
     case privilege::ProfilePreparerOperation::status:
         return status();
     case privilege::ProfilePreparerOperation::maintenance:

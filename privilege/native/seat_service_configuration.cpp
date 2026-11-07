@@ -522,6 +522,25 @@ auto load_root_owned_seat_inbox_configuration(const std::filesystem::path &path)
     });
 }
 
+auto filter_routes_for_local_seat(const std::vector<RouteEnrollment> &routes,
+                                  const MachineIdentity &local_seat_broker)
+    -> Result<std::vector<RouteEnrollment>> {
+    if (local_seat_broker.pinned_key.empty()) {
+        return std::unexpected{Error::denied};
+    }
+    std::vector<RouteEnrollment> local_routes;
+    local_routes.reserve(routes.size());
+    for (const RouteEnrollment &route : routes) {
+        if (route.seat_broker.pinned_key == local_seat_broker.pinned_key) {
+            local_routes.push_back(route);
+        }
+    }
+    if (local_routes.empty()) {
+        return std::unexpected{Error::denied};
+    }
+    return local_routes;
+}
+
 auto build_seat_service_startup_configuration(const std::vector<RouteEnrollment> &routes,
                                               const UserId popup_uid,
                                               const SeatServiceExpiryConfiguration &expiry)

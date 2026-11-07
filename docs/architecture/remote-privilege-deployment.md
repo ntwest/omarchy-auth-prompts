@@ -1,0 +1,85 @@
+---
+kind: architecture
+status: active
+owner: ntw
+created: 2026-11-06
+last_verified: 2026-11-06
+---
+
+# Four-machine installation and verified behavior
+
+Remote root approval is installed on four machines. Main has approved root commands on Legion and basement through the normal installed `privilege-seat` CLI with key 0407. Plain SSH does not yet enter that approval path automatically.
+
+The [protocol architecture](remote-privilege.md) owns command authority and operating commands. The [UI architecture](authentication-ui.md) owns presentation. The [roadmap](../../plans/README.md) owns remaining delivery work.
+
+## Installed topology
+
+| CLI ID | Host | Root target | Approval seat | Latest live root check |
+| --- | --- | --- | --- | --- |
+| `main` | `omarchy-main` | Yes | Yes | Local `pkexec-queued /usr/bin/id -u` returned `0`. |
+| `laptop` | `omarchy-legion-laptop` | Yes | Yes | Main approved remote `id -u`; output `0`, exit zero. |
+| `basement` | `omarchy-basement`, SSH alias `office-tower-omarchy` | Yes | No | Main approved the normal CLI request; output `0`, exit zero. |
+| `asus` | `omarchy-asus-l203m` | Yes | Yes | Installed and startup-checked; live root approval remains untested. |
+
+All four root brokers use policy generation two. Enrollment contains twelve direct routes: four requester/target machines times three approval seats. Requester and target are the same machine within each route. Main can approve a basement command without becoming its original requester. This does not implement onward execution where requester and target differ.
+
+Both owner keys, 0406 and 0407, are enrolled. These live root checks used key 0407 at main. Enrollment is not proof that all twelve routes or both physical keys have been exercised. Physical root approval from Legion and Asus remains open.
+
+The root seat service runs on main, Legion and Asus. Its binary is installed but not started on basement. The three approval panels reported the complete version-three capability. A capability reply alone does not establish every cached local Polkit/SSH QML component was reloaded on basement or Asus.
+
+## Current artifact identity
+
+All four user installations select release `20261106-turn-runtime-17c82a26ffc2`. Its manifest SHA-256 is `2e55cf937a216368292ca3cf183fe5736a0bc748ecadc096ef46c043345e7610`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| User runtime module `privilege_scoped_relay.py` | `17c82a26ffc2624ad064673fb051cb22c3370761e2799a132fec130b21e6acd7` |
+| Native seat approval service | `b6c4ec6a2d99f8e1c3401dc830aa7cd3c0d17c3b763dfbff519b69cf11b84a83` |
+| Root lifecycle helper | `6e033c6ff28d7159d48da395932f57904893317bac2578b11d7458c5ff0ac30d` |
+
+The preceding four-host user release was `20261106-four-host-34654e4de6c9`, manifest SHA-256 `67899d7854cf1bba05be6653f9bf8fd94ef493279bab28e4f7c6884d28f3fcd4`. The final user update changed only the lock-directory module, its bytecode, version and digest metadata. UI files and the native SEAT signer bundle were retained.
+
+The source worktree still contains uncommitted integration work. Installed digests identify the delivered bytes; they are not a claim that a clean release commit contains the entire feature.
+
+## Manual enrollment preserved existing history
+
+The owner selected manual installation and rejected further upgrader or reinstall-tool development for this delivery. Main and Legion retained their broker identities. Native maintenance advanced their generations from one to two after confirming zero active committed jobs. No counter was reset.
+
+One existing outcome-store file on main and sixteen on Legion were retained. Fifteen settled Legion authentication records from generation one were archived rather than rewritten into the new generation. Backups are under `/var/lib/omarchy-privilege-staging/manual-four-host-20261106/` on the affected machines.
+
+Basement and Asus received distinct software broker identities. Existing hardware-key handles were reused; no new physical key enrollment was performed. Root SSH was used for authorized administration on remote machines. Root SSH on main remains disabled.
+
+## Startup defects corrected during installation
+
+Fresh enrollment can join a positive generation above one only with matching version-three public enrollment. Fresh-runtime and no-overwrite checks remain enforced.
+
+Initial activation no longer tries to release masks belonging to a previous runtime. Restart and reactivation retain that check. Basement and Asus policy snapshots were measured after the required empty polkit directories existed; otherwise first namespace setup changed recorded absences into directories. Their generations stayed at two during startup recovery.
+
+The seat service previously assumed all routes named one approval seat. It now identifies its local seat by proving the root-owned software key against enrollment, then filters seat admission, signing and inbox configuration to that seat. The target broker retains all twelve routes. Missing or ambiguous key binding refuses startup.
+
+Basement's requester runtime directory was absent. Acquiring `/run/user/1000/omarchy-auth-prompts/pkexec.lock` therefore failed before main's approval queue could receive a request. This looked like a lost second card after SSH authentication. The runtime now creates the missing final directory with mode 0700, reopens it without following links, and retains exact owner and permission checks. It does not repair an unsafe existing directory.
+
+Creating the directory allowed a diagnostic root request to return `0`. The final fresh test used ordinary installed `privilege-seat open` and `run`, reached main's active queue, returned `0` with exit zero, and ended with the route closed and the queue empty. Earlier failed or uncertain tests remain separate records and were not replayed.
+
+## Acceptance and its limits
+
+| Evidence | Established behavior | Limit |
+| --- | --- | --- |
+| November 4 main-seat/Legion-target physical tests | Repeated approvals, `id -u` output `0`, deliberate exit one, cancellation without output, close/reopen, busy restart refusal and approval after idle restart. | Key 0407 and that route only. A fresh local password dialog on Legion remains unchecked. |
+| November 4 busy restart | One committed job produced `active_committed_jobs:1`, `restarted:false`, and restart exit one. The original sleep caller finished with zero. | Does not prove crash/reboot or general replacement acceptance. |
+| November 6 main-seat/Legion-target test | Generation-two remote `id -u` returned `0`. | Does not repeat the full November 4 matrix. |
+| November 6 main-seat/basement-target retry | Ordinary installed CLI, physical approval on main, output `0`, exit zero, route closed and queue empty. | Does not establish plain-SSH integration or other approval seats. |
+| Installed directory regression on all four machines | The selected release creates an absent test directory with the required owner and modes. Each complete release manifest verified. | Uses a disposable directory; machines were not rebooted for this check. |
+| Shared UI and delegated SSH | Main's requested local key-intended, password and fresh SSH `true` calls returned zero. Main-to-Legion and delegated Legion-to-main SSH `true` calls returned zero. | The first local call's authentication method was not separately confirmed. Remote Details fields were checked automatically, not captured in a final live expanded card. |
+
+The four-host integration suite passed 4,432 Python tests with 171 skips, plus JavaScript, shell and eighteen Qt checks. The later lock-directory fix passed its new regression, all 42 scoped relay tests, Ruff, basedpyright, the project gate and focused review. The installed fix also passed the host-independent lint/type backstop.
+
+The native multi-seat change passed formatting, a targeted strict build, touched-file clang-tidy, the seat-configuration test and focused review. A full native-tree rerun after that change is not claimed. The older five-guest proof and upgrade matrices belong to their frozen candidates, not to these installed bytes.
+
+## Evidence
+
+- Code: [directory acquisition](../../lib/privilege_scoped_relay.py), [requester runtime](../../lib/privilege_queued_runtime.py), [seat configuration](../../privilege/native/seat_service_configuration.cpp), [seat startup](../../privilege/native/seat_service_main.cpp), [enrollment renderer](../../lib/privilege_enrollment_builder.py), and [lifecycle helper](../../privilege/packaging/lifecycle.py).
+- Tests: [relay regression](../../tests/test_privilege_scoped_relay.py), especially `test_turn_lock_creates_a_missing_final_runtime_directory`; [native seat configuration](../../tests/native/privilege/seat_service_configuration_test.cpp); [initial enrollment](../../tests/test_privilege_initial_enrollment.py); and [lifecycle executor](../../tests/test_privilege_lifecycle_executor.py).
+- Artifacts: `.privilege-build/four-host-rollout-20261106/` in the source worktree retains public enrollment, artifact receipts, gate logs, runtime-fix manifests and diagnostic records. These ignored files are local evidence, not portable repository attachments.
+- Historical evidence: [pre-consolidation state](../_archive/context/2026-11-06-remote-privilege-state.md) and the [bounded direct proof](../proof/2026-11-01-direct-queued-software-seat-proof.md).
+- Verified: November 6, 2026, through recorded installed CLI calls, root journal inspection, release-manifest checks and installed directory tests. This documentation migration performs no new authentication or reboot.

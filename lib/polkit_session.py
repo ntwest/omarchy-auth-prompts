@@ -90,7 +90,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 
 import events
 import key_recovery
@@ -110,6 +110,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from types import FrameType
 
+    from agent_context import AgentContext
+
 ENTRY = Path(__file__).resolve().parent.parent / "bin/auth-turn"
 FIRST_LINE_WAIT = 2.0
 
@@ -120,6 +122,17 @@ class World:
 
     helpers: tuple[keyuse.HelperProc, ...]
     look: keyuse.Look
+
+
+class RequestingProcess(TypedDict):
+    """Display-only process facts from a live pkexec turn-list entry."""
+
+    pid: int
+    start: int
+    program: str
+    requester: str
+    source: str
+    agentContext: NotRequired[AgentContext]
 
 
 def read_world(tl: TurnList, uid: int, debounce: keyuse.Debounce) -> World:
@@ -169,7 +182,7 @@ class Session:
         self.claim_wait: float = settings.seconds("claim_wait") if claim_wait is None else claim_wait
         self.cancel_ack: float = settings.seconds("cancel_ack") if cancel_ack is None else cancel_ack
         self.state: str = "starting"
-        self.shown: tuple[str, int, str, str, bool, int] | None = None
+        self.shown: tuple[str, int, str, str, bool, int, RequestingProcess | None] | None = None
         self.cancel_at: float | None = None
         self.restart_at: float | None = None
         self.marked: bool = False
@@ -202,15 +215,32 @@ class Session:
             self.bio_at = at
         return self.bio_seen
 
+    def _requesting_process(self) -> RequestingProcess | None:
+        link = self.entry["links"]
+        if link is None:
+            return None
+        entry = self.tl.get(link)
+        if entry is None or entry["kind"] != "pkexec" or not self.tl.is_alive(entry):
+            return None
+        proc = procs.stat(entry["pid"])
+        if proc is None or proc.start != entry["pid_start"] or proc.state == "Z":
+            return None
+        result: RequestingProcess = {"pid": proc.pid, "start": proc.start, "program": proc.comm,
+                                     "requester": entry["requester"], "source": "local process"}
+        if "agent_context" in entry:
+            result["agentContext"] = entry["agent_context"]
+        return result
+
     def _say(self, state: str, *, place: int = 0, blocked_by: str = "", reason: str = "") -> None:
         bio = self._bio(state)
         tries = self.reading.retries if self.reading is not None else -1
-        if self.shown == (state, place, blocked_by, reason, bio, tries):
+        requesting_process = self._requesting_process()
+        if self.shown == (state, place, blocked_by, reason, bio, tries, requesting_process):
             return
-        self.shown = (state, place, blocked_by, reason, bio, tries)
+        self.shown = (state, place, blocked_by, reason, bio, tries, requesting_process)
         self.emit({"state": state, "place": place, "blockedBy": blocked_by,
                    "waitedMs": round(self._waited() * 1000), "reason": reason, "bio": bio, "pinRetries": tries,
-                   "token": self.notice.token})
+                   "token": self.notice.token, "requestingProcess": requesting_process})
 
     def _ours_use_the_key(self, world: World) -> bool:
         """The scan classifies any key use for one of this request's listed helpers (F07): its flock,

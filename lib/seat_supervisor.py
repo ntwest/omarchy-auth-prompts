@@ -34,6 +34,7 @@ from seat_context import (
     reply_fifo,
 )
 from seat_policy import JobPolicy, Json, quote_command
+from seat_request_details import RemoteRequestDetails
 from turns import LockTimeout, TurnList, ready, wait_turn
 
 if TYPE_CHECKING:
@@ -184,10 +185,17 @@ def seat_unlocked() -> bool:
     if tool is None:
         return False
     try:
-        result = subprocess.run([tool, "lock", "status"], capture_output=True, text=True,
-                                stdin=subprocess.DEVNULL, timeout=0.2, check=False)
+        result = subprocess.run(
+            [tool, "lock", "status"],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=0.2,
+            check=False,
+        )
         if result.returncode != 0 or len(result.stdout) > 16384:
             return False
+
         def unique(pairs: list[tuple[str, Json]]) -> dict[str, Json]:
             fields: dict[str, Json] = {}
             for key, item in pairs:
@@ -197,7 +205,9 @@ def seat_unlocked() -> bool:
             return fields
 
         value: Json = json.loads(result.stdout, object_pairs_hook=unique)
-        return isinstance(value, dict) and all(value.get(flag) is False for flag in LOCK_FLAGS)
+        return isinstance(value, dict) and all(
+            value.get(flag) is False for flag in LOCK_FLAGS
+        )
     except OSError, ValueError, subprocess.TimeoutExpired:
         return False
 
@@ -209,14 +219,35 @@ def close_prompt(identity: str) -> None:
         mode = fifo.lstat()
     except FileNotFoundError:
         mode = None
-    if mode is not None and stat.S_ISFIFO(mode.st_mode) and mode.st_uid == os.getuid() and not mode.st_mode & 0o077:
+    if (
+        mode is not None
+        and stat.S_ISFIFO(mode.st_mode)
+        and mode.st_uid == os.getuid()
+        and not mode.st_mode & 0o077
+    ):
         fifo.unlink()
     tool = settings.tool("omarchy-shell")
     if tool is not None:
         try:
-            subprocess.run([tool, "shell", "summon", "ntw.ssh-askpass", json.dumps({"action": "close", "requestKey": reply_fifo(identity).name.removeprefix("r.")})],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=0.2, check=False)
+            subprocess.run(
+                [
+                    tool,
+                    "shell",
+                    "summon",
+                    "ntw.ssh-askpass",
+                    json.dumps(
+                        {
+                            "action": "close",
+                            "requestKey": reply_fifo(identity).name.removeprefix("r."),
+                        }
+                    ),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=0.2,
+                check=False,
+            )
         except OSError, subprocess.TimeoutExpired:
             # IPC loss is already cancellation; a disconnected shell cannot acknowledge hiding.
             return
@@ -239,9 +270,17 @@ class SeatHooks:
 
     def interrupted(self) -> bool:
         context = self.context
-        if (self.stopped or not seat_unlocked()
-                or (context is not None and (time.monotonic() >= context.deadline
-                    or not procs.alive(context.agent_pid, context.agent_start)))):
+        if (
+            self.stopped
+            or not seat_unlocked()
+            or (
+                context is not None
+                and (
+                    time.monotonic() >= context.deadline
+                    or not procs.alive(context.agent_pid, context.agent_start)
+                )
+            )
+        ):
             self.stopped = True
         if self.seq is not None:
             entry = self.turns.get(self.seq)
@@ -251,14 +290,21 @@ class SeatHooks:
 
     def phase(self, context: PromptContext, phase: str) -> bool:
         try:
-            if (self.interrupted() or time.monotonic() >= context.deadline
-                    or not procs.alive(context.agent_pid, context.agent_start)):
+            if (
+                self.interrupted()
+                or time.monotonic() >= context.deadline
+                or not procs.alive(context.agent_pid, context.agent_start)
+            ):
                 return False
             if phase != "prepare":
                 if phase == "pin":
                     self.pin_seen = True
                 return self.context == context and self.seq is not None
-            if self.context is not None or self.seq is not None or not prompt_ui_ready():
+            if (
+                self.context is not None
+                or self.seq is not None
+                or not prompt_ui_ready()
+            ):
                 return False
             owner = procs.stat(os.getpid())
             if owner is None:
@@ -268,22 +314,48 @@ class SeatHooks:
                 # Publish before admission: the independent guardian can close the
                 # exact card even if another queue reader prunes a dead owner.
                 marker = self.cleanup_runtime / ("request-" + context.request_id)
-                descriptor = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                descriptor = os.open(
+                    marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600
+                )
                 os.close(descriptor)
-            entry = self.turns.register("ssh", context.agent_pid, context.label(), context.requester,
-                                        requesting_machine=context.requester,
-                                        seat_context=json.dumps(asdict(context), separators=(",", ":")),
-                                        expected_start=context.agent_start, cleanup_owner=(owner.pid, owner.start))
+            context_record = asdict(context)
+            context_record.pop("remote_details", None)
+            entry = self.turns.register(
+                "ssh",
+                context.agent_pid,
+                context.label(),
+                context.requester,
+                requesting_machine=context.requester,
+                seat_context=json.dumps(context_record, separators=(",", ":")),
+                expected_start=context.agent_start,
+                cleanup_owner=(owner.pid, owner.start),
+            )
             self.seq = entry["seq"]
             token = notices.new_token()
             if not self.turns.update(self.seq, token=token):
                 return False
             outcome, _ = waiting.wait_for_turn(
-                self.turns, self.seq, token=token,
-                click=[str(Path(__file__).resolve().parent.parent / "bin/auth-turn"), "cancel", "--seq", str(self.seq), "--start", str(context.agent_start)],
-                timeout=min(120.0, settings.seconds("turn_timeout"), max(0.0, context.deadline - time.monotonic())),
+                self.turns,
+                self.seq,
+                token=token,
+                click=[
+                    str(Path(__file__).resolve().parent.parent / "bin/auth-turn"),
+                    "cancel",
+                    "--seq",
+                    str(self.seq),
+                    "--start",
+                    str(context.agent_start),
+                ],
+                timeout=min(
+                    120.0,
+                    settings.seconds("turn_timeout"),
+                    max(0.0, context.deadline - time.monotonic()),
+                ),
                 line=lambda verdict: notices.gate_line(context.label(), verdict),
-                ready=ready, wait_turn=wait_turn, cancelled=self.interrupted)
+                ready=ready,
+                wait_turn=wait_turn,
+                cancelled=self.interrupted,
+            )
             if outcome != "turn":
                 self.stopped = True
             return outcome == "turn" and not self.interrupted()
@@ -297,8 +369,14 @@ class SeatHooks:
         if self.context != context:
             raise ValueError("terminal context does not own the turn")
         if not success and self.pin_seen and not self.interrupted():
-            events.event("ssh-seat-failed", "SSH signing failed after PIN entry", context.label(),
-                         context.requester, detail="Retry requires a new confirmation. Check the PIN before trying again.", context_max=1800)
+            events.event(
+                "ssh-seat-failed",
+                "SSH signing failed after PIN entry",
+                context.label(),
+                context.requester,
+                detail="Retry requires a new confirmation. Check the PIN before trying again.",
+                context_max=1800,
+            )
         self._release()
 
     def _release(self) -> None:
@@ -308,7 +386,9 @@ class SeatHooks:
             self.turns.remove(self.seq)
         self.seq = None
         if self.context is not None and self.cleanup_runtime is not None:
-            (self.cleanup_runtime / ("request-" + self.context.request_id)).unlink(missing_ok=True)
+            (self.cleanup_runtime / ("request-" + self.context.request_id)).unlink(
+                missing_ok=True
+            )
         self.context = None
         self.pin_seen = False
 
@@ -325,17 +405,31 @@ class OuterTurn:
     """
 
     def __init__(self, policy: JobPolicy, pid: int, start: int) -> None:
-        self.context: OuterContext = OuterContext(pid, start, policy.seat.name, "ntw",
-            policy.requester.name, policy.key.label, policy.seat.name, policy.job_id,
-            policy.deadline, policy.description)
+        self.context: OuterContext = OuterContext(
+            pid,
+            start,
+            policy.seat.name,
+            "ntw",
+            policy.requester.name,
+            policy.key.label,
+            policy.seat.name,
+            policy.job_id,
+            policy.deadline,
+            policy.description,
+        )
         self.turns: TurnList = TurnList(lock_wait=0.1)
         self.seq: int | None = None
         self.stopped: bool = False
 
     def interrupted(self, cancelled: Callable[[], bool]) -> bool:
         ctx = self.context
-        if (self.stopped or cancelled() or time.monotonic() >= ctx.deadline
-                or not procs.alive(ctx.pid, ctx.start) or not seat_unlocked()):
+        if (
+            self.stopped
+            or cancelled()
+            or time.monotonic() >= ctx.deadline
+            or not procs.alive(ctx.pid, ctx.start)
+            or not seat_unlocked()
+        ):
             self.stopped = True
         if self.seq is not None:
             entry = self.turns.get(self.seq)
@@ -346,20 +440,46 @@ class OuterTurn:
     def admit(self, cancelled: Callable[[], bool]) -> bool:
         ctx = self.context
         try:
-            if self.seq is not None or self.interrupted(cancelled) or not prompt_ui_ready():
+            if (
+                self.seq is not None
+                or self.interrupted(cancelled)
+                or not prompt_ui_ready()
+            ):
                 return False
             owner = procs.stat(os.getpid())
             if owner is None:
                 return False
-            entry = self.turns.register("ssh", ctx.pid, ctx.label(), ctx.requester,
-                requesting_machine=ctx.requester, outer_context=json.dumps(asdict(ctx), separators=(",", ":")), outer_job=ctx.job_id,
-                destination=f"{ctx.user}@{ctx.destination}", expected_start=ctx.start, cleanup_owner=(owner.pid, owner.start))
+            entry = self.turns.register(
+                "ssh",
+                ctx.pid,
+                ctx.label(),
+                ctx.requester,
+                requesting_machine=ctx.requester,
+                outer_context=json.dumps(asdict(ctx), separators=(",", ":")),
+                outer_job=ctx.job_id,
+                destination=f"{ctx.user}@{ctx.destination}",
+                expected_start=ctx.start,
+                cleanup_owner=(owner.pid, owner.start),
+            )
             self.seq = entry["seq"]
-            outcome, _ = waiting.wait_for_turn(self.turns, self.seq, token=notices.new_token(),
-                click=[str(Path(__file__).resolve().parent.parent / "bin/auth-turn"), "cancel", "--seq", str(self.seq), "--start", str(ctx.start)],
+            outcome, _ = waiting.wait_for_turn(
+                self.turns,
+                self.seq,
+                token=notices.new_token(),
+                click=[
+                    str(Path(__file__).resolve().parent.parent / "bin/auth-turn"),
+                    "cancel",
+                    "--seq",
+                    str(self.seq),
+                    "--start",
+                    str(ctx.start),
+                ],
                 timeout=min(120.0, max(0.0, ctx.deadline - time.monotonic())),
-                line=lambda verdict: notices.gate_line(ctx.label(), verdict), ready=ready, wait_turn=wait_turn,
-                cancelled=lambda: self.interrupted(cancelled))
+                line=lambda verdict: notices.gate_line(ctx.label(), verdict),
+                ready=ready,
+                wait_turn=wait_turn,
+                cancelled=lambda: self.interrupted(cancelled),
+            )
             return outcome == "turn" and not self.interrupted(cancelled)
         except OSError, LockTimeout, ValueError:
             self.stopped = True
@@ -367,7 +487,11 @@ class OuterTurn:
 
     def close(self) -> None:
         if self.seq is not None:
-            close_prompt(outer_identity(self.context.job_id, self.context.pid, self.context.start))
+            close_prompt(
+                outer_identity(
+                    self.context.job_id, self.context.pid, self.context.start
+                )
+            )
         if self.seq is not None:
             self.turns.remove(self.seq)
         self.seq = None
@@ -383,6 +507,7 @@ class HookSession:
         store: ContextStore,
         hooks: AdmissionHooks | None = None,
         cancelled: Callable[[], bool] | None = None,
+        request_details: Callable[[], RemoteRequestDetails | None] | None = None,
     ) -> None:
         self.policy: JobPolicy = policy
         self.agent_pid: int = agent_pid
@@ -390,6 +515,9 @@ class HookSession:
         self.store: ContextStore = store
         self.hooks: AdmissionHooks = hooks or DenyHooks()
         self.cancelled: Callable[[], bool] = cancelled or (lambda: False)
+        self.request_details: Callable[[], RemoteRequestDetails | None] | None = (
+            request_details
+        )
         self.token: str | None = None
         self.active: AgentEvent | None = None
         self.context: PromptContext | None = None
@@ -429,6 +557,7 @@ class HookSession:
             self.seen.add(event.request)
             self.active = event
             self.denied = False
+            details = self._request_details()
             self.context = PromptContext(
                 self.policy.job_id,
                 event.request,
@@ -442,6 +571,7 @@ class HookSession:
                 self.policy.description,
                 self.policy.deadline,
                 self.remaining,
+                details,
             )
             self.store.set(self.context)
         else:
@@ -462,16 +592,27 @@ class HookSession:
                 context = self.context
                 if context is None:
                     raise ValueError("missing terminal context")
-                terminal_allowed = (event.phase == "completed" and not self.cancelled()
-                    and time.monotonic() < context.deadline and self.store.admission("completed")
+                terminal_allowed = (
+                    event.phase == "completed"
+                    and not self.cancelled()
+                    and time.monotonic() < context.deadline
+                    and self.store.admission("completed")
                     and self.hooks.phase(context, "completed")
-                    and not self.cancelled() and time.monotonic() < context.deadline
-                    and self.store.admission("completed"))
+                    and not self.cancelled()
+                    and time.monotonic() < context.deadline
+                    and self.store.admission("completed")
+                )
                 if event.phase == "completed":
                     self.pending_terminal = (context, terminal_allowed)
-                    return json.dumps({"v": 1, "request": event.request,
-                        "decision": "allow" if terminal_allowed else "deny",
-                        "deadline_ms": int(context.deadline * 1000)}, separators=(",", ":")).encode()
+                    return json.dumps(
+                        {
+                            "v": 1,
+                            "request": event.request,
+                            "decision": "allow" if terminal_allowed else "deny",
+                            "deadline_ms": int(context.deadline * 1000),
+                        },
+                        separators=(",", ":"),
+                    ).encode()
                 self.hooks.terminal(context, False)
                 self.store.clear()
                 self.context = None
@@ -508,7 +649,11 @@ class HookSession:
                 and not self.cancelled()
                 and current + time.monotonic() - started < self.policy.deadline
             )
-        if allowed and event.phase == "prepare" and self.policy.key.public_key.startswith("sk-"):
+        if (
+            allowed
+            and event.phase == "prepare"
+            and self.policy.key.public_key.startswith("sk-")
+        ):
             seq = self.hooks.seq if isinstance(self.hooks, SeatHooks) else 1
             if seq is None:
                 allowed = False
@@ -531,6 +676,16 @@ class HookSession:
             },
             separators=(",", ":"),
         ).encode()
+
+    def _request_details(self) -> str:
+        provider = self.request_details
+        if provider is None:
+            return ""
+        try:
+            details = provider()
+        except OSError, RuntimeError, ValueError:
+            return ""
+        return "" if details is None else details.encode()
 
     def acknowledged(self) -> None:
         """Release the turn only after the terminal reply has reached the agent pipe."""
@@ -613,7 +768,9 @@ class SeatSupervisor:
         self.cancelled: bool = False
 
     def _interrupted(self) -> bool:
-        return self.cancelled or (isinstance(self.hooks, SeatHooks) and self.hooks.interrupted())
+        return self.cancelled or (
+            isinstance(self.hooks, SeatHooks) and self.hooks.interrupted()
+        )
 
     def cancel(self) -> None:
         self.cancelled = True
@@ -623,11 +780,16 @@ class SeatSupervisor:
         # the prompt cleanup API. Unit-only transports keep their direct test seam.
         from seat_job_runtime import run_guarded
         from seat_remote import SeatTransport
+
         if isinstance(self.transport, SeatTransport):
             if threading.current_thread() is not threading.main_thread():
                 raise RuntimeError("guarded jobs must start on the main thread")
-            return run_guarded(policy, lambda runtime: self._run(policy, command, runtime),
-                               self.transport.session_alive, self._interrupted)
+            return run_guarded(
+                policy,
+                lambda runtime: self._run(policy, command, runtime),
+                self.transport.session_alive,
+                self._interrupted,
+            )
         return self._run_signalled(policy, command)
 
     def _run_signalled(self, policy: JobPolicy, command: list[str]) -> int:
@@ -649,7 +811,9 @@ class SeatSupervisor:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
 
-    def _run(self, policy: JobPolicy, command: list[str], guarded_runtime: Path | None = None) -> int:
+    def _run(
+        self, policy: JobPolicy, command: list[str], guarded_runtime: Path | None = None
+    ) -> int:
         quote_command(command)
         transport = self.transport
         if transport is None:
@@ -681,8 +845,16 @@ class SeatSupervisor:
             )
         (root / ".nobackup").touch()
         if guarded_runtime is not None:
-            return self._run_private(policy, command, transport, guarded_runtime,
-                                     agent_tool, add_tool, askpass, handle)
+            return self._run_private(
+                policy,
+                command,
+                transport,
+                guarded_runtime,
+                agent_tool,
+                add_tool,
+                askpass,
+                handle,
+            )
         with tempfile.TemporaryDirectory(prefix="seat-", dir=root) as temporary:
             runtime = Path(temporary)
             (runtime / ".nobackup").touch()
@@ -772,13 +944,24 @@ class SeatSupervisor:
             identity = OwnedProcess.record(agent)
             owned.append(identity)
             child.close()
+
             def unavailable() -> bool:
                 transport.check()
-                return self.cancelled or _callback_lost(parent) or identity.exited() or (remote_owner is not None and remote_owner.exited())
+                return (
+                    self.cancelled
+                    or _callback_lost(parent)
+                    or identity.exited()
+                    or (remote_owner is not None and remote_owner.exited())
+                )
 
             if isinstance(self.hooks, SeatHooks):
                 self.hooks.cleanup_runtime = runtime
                 self.hooks.bind(unavailable)
+
+            def reported_details() -> RemoteRequestDetails | None:
+                value = getattr(transport, "request_details", None)
+                return value if isinstance(value, RemoteRequestDetails) else None
+
             session = HookSession(
                 policy,
                 agent.pid,
@@ -786,6 +969,7 @@ class SeatSupervisor:
                 store,
                 self.hooks,
                 self._interrupted,
+                reported_details,
             )
             startup_deadline = min(policy.deadline, time.monotonic() + 5)
             while not agent_socket.exists():
@@ -844,14 +1028,28 @@ class SeatSupervisor:
                 )
             owned.remove(loading)
             try:
-                started = transport.start(policy, command, agent_socket, runtime, env,
-                    lambda: self._interrupted() or _callback_lost(parent) or identity.exited()
-                    or time.monotonic() >= policy.deadline)
+                started = transport.start(
+                    policy,
+                    command,
+                    agent_socket,
+                    runtime,
+                    env,
+                    lambda: (
+                        self._interrupted()
+                        or _callback_lost(parent)
+                        or identity.exited()
+                        or time.monotonic() >= policy.deadline
+                    ),
+                )
             except InterruptedError:
                 if _callback_lost(parent):
-                    raise RuntimeError("private seat agent callback disconnected during transport startup") from None
+                    raise RuntimeError(
+                        "private seat agent callback disconnected during transport startup"
+                    ) from None
                 if identity.exited():
-                    raise RuntimeError("private seat agent exited during transport startup") from None
+                    raise RuntimeError(
+                        "private seat agent exited during transport startup"
+                    ) from None
                 return 124
             remote = OwnedProcess.record(started)
             owned.append(remote)
@@ -860,7 +1058,9 @@ class SeatSupervisor:
                 output_fd = remote.process.stdout.fileno()
                 relay = subprocess.Popen(
                     ["/usr/bin/python3", "-I", "-c", OUTPUT_RELAY, str(output_fd)],
-                    env=env, pass_fds=(output_fd,), start_new_session=True,
+                    env=env,
+                    pass_fds=(output_fd,),
+                    start_new_session=True,
                     stdin=subprocess.DEVNULL,
                 )
                 output_owner = OwnedProcess.record(relay)
@@ -892,9 +1092,15 @@ class SeatSupervisor:
                 remote_done = remote.exited()
                 output_done = output_owner is None or output_owner.exited()
                 if output_owner is not None and output_done:
-                    output_result = os.waitid(os.P_PID, output_owner.process.pid,
-                        os.WEXITED | os.WNOHANG | os.WNOWAIT)
-                    if output_result is not None and (output_result.si_code != os.CLD_EXITED or output_result.si_status != 0):
+                    output_result = os.waitid(
+                        os.P_PID,
+                        output_owner.process.pid,
+                        os.WEXITED | os.WNOHANG | os.WNOWAIT,
+                    )
+                    if output_result is not None and (
+                        output_result.si_code != os.CLD_EXITED
+                        or output_result.si_status != 0
+                    ):
                         raise RuntimeError("job output relay failed")
                 if remote_done and output_done:
                     result = os.waitid(
@@ -948,7 +1154,9 @@ class SeatSupervisor:
                             try:
                                 parent.sendall(struct.pack(">I", len(reply)) + reply)
                             except OSError as error:
-                                raise RuntimeError("private seat agent callback disconnected during reply") from error
+                                raise RuntimeError(
+                                    "private seat agent callback disconnected during reply"
+                                ) from error
                             parent.setblocking(False)
                             session.acknowledged()
         finally:
@@ -960,10 +1168,15 @@ class SeatSupervisor:
                 cleanup.callback(parent.close)
                 cleanup.callback(selector.close)
                 if remote_owner is not None:
-                    for stream in (remote_owner.process.stdin, remote_owner.process.stdout):
+                    for stream in (
+                        remote_owner.process.stdin,
+                        remote_owner.process.stdout,
+                    ):
                         if stream is not None:
                             cleanup.callback(stream.close)
-                cleanup.callback(session.close if session is not None else self.hooks.cancel)
+                cleanup.callback(
+                    session.close if session is not None else self.hooks.cancel
+                )
                 cleanup.callback(transport.close)
                 for process in owned:
                     cleanup.callback(process.stop)

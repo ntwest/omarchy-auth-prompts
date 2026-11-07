@@ -41,6 +41,8 @@ class AuthenticationSettlementLedger final {
         -> Result<void>;
     [[nodiscard]] static auto transition(const RequestId &request_id,
                                          AuthenticationSettlementState state) -> Result<void>;
+    [[nodiscard]] static auto settle_cancelled_before_start(const ExecutionResult &result)
+        -> Result<void>;
     // Returns the number of records only when every durable record is settled and bound to this
     // exact boot and generation fence. Missing, unsafe, malformed, or unresolved evidence
     // refuses rather than inferring an empty runtime.
@@ -63,6 +65,9 @@ struct AuthenticationSettlementTestPaths final {
 
 class AuthenticationSettlementTestAccess final {
   public:
+    [[nodiscard]] static auto
+    settle_cancelled_before_start(const AuthenticationSettlementTestPaths &paths,
+                                  const ExecutionResult &result) -> Result<void>;
     [[nodiscard]] static auto write_prepared(const AuthenticationSettlementTestPaths &paths,
                                              const AuthenticationSettlementEvidence &evidence)
         -> Result<void>;

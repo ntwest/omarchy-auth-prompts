@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -54,6 +55,11 @@ struct LifecycleOutcomeSettlement final {
     std::size_t active_committed_jobs{};
 };
 
+struct OutcomeStoreLockIdentity final {
+    std::uint64_t device{};
+    std::uint64_t inode{};
+};
+
 class OutcomeStore final {
   private:
     struct VerifiedDirectory final {
@@ -64,6 +70,16 @@ class OutcomeStore final {
   public:
     [[nodiscard]] static auto open(const std::filesystem::path &root,
                                    OutcomeRetentionPolicy policy = {})
+        -> Result<std::unique_ptr<OutcomeStore>>;
+    // Opens and holds the existing OFD lock solely to audit durable lifecycle evidence. Unlike
+    // open(), this does not prune expired terminal records before the audit completes.
+    [[nodiscard]] static auto audit_terminal_for_lifecycle(const std::filesystem::path &root,
+                                                           OutcomeRetentionPolicy policy = {})
+        -> Result<LifecycleOutcomeSettlement>;
+    // Acquires the original root-owned OFD lock without pruning. The caller retains the returned
+    // store through any evidence publication that relies on this audit.
+    [[nodiscard]] static auto open_audit_for_lifecycle(const std::filesystem::path &root,
+                                                       OutcomeRetentionPolicy policy = {})
         -> Result<std::unique_ptr<OutcomeStore>>;
     [[nodiscard]] static auto capture_boot_identity() -> Result<VerifiedBootIdentity>;
 
@@ -105,6 +121,11 @@ class OutcomeStore final {
     // record is unresolved. A dead or changed committed child is durably rewritten as unknown,
     // never as NotStarted; a matching live child contributes to the replacement block count.
     [[nodiscard]] auto settle_for_lifecycle() -> Result<LifecycleOutcomeSettlement>;
+    // Lifecycle retirement validation never prunes or rewrites durable records. It scans while
+    // holding this store's existing OFD lock and refuses unresolved or ambiguous work.
+    [[nodiscard]] auto validate_terminal_for_lifecycle() -> Result<LifecycleOutcomeSettlement>;
+    // The identity is available only while this instance owns its validated OFD lock.
+    [[nodiscard]] auto lifecycle_lock_identity() const -> Result<OutcomeStoreLockIdentity>;
 
   private:
     [[nodiscard]] auto owned_by_current_process() const noexcept -> bool;

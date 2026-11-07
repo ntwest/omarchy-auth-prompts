@@ -11,7 +11,7 @@ gate: ## Lint + typecheck (strict)
 	uvx basedpyright
 
 test: export OMARCHY_AUTH_PROMPTS_TEST := 1
-test: test-py test-js test-shell ## All tests in test mode (`make -j test`: all three at once)
+test: test-py test-js test-shell test-ui ## All tests in test mode (`make -j test`: all three at once)
 
 test-py: export OMARCHY_AUTH_PROMPTS_TEST := 1
 PYTEST_WORKERS ?= 4
@@ -20,6 +20,7 @@ test-py: ## pytest with four workers by default (timing tests share one worker)
 	uv run pytest -q -n $(PYTEST_WORKERS) --dist loadgroup
 
 test-js: ## The dialogs' JS model tests
+	node tests/test-auth-presentation.js
 	cd polkit-dialog && node test-model.js
 	cd ssh-askpass/plugin && node test-model.js
 	cd ssh-askpass/plugin && node test-privilege-model.js
@@ -70,3 +71,8 @@ build-privilege-candidate: ## Build a factual inactive production payload invent
 test-privilege-native: ## Opt-in isolated QEMU bootstrap proof (OMARCHY_PRIVILEGE_LAB=1)
 	@test "$(OMARCHY_PRIVILEGE_LAB)" = 1 || { echo "set OMARCHY_PRIVILEGE_LAB=1 to boot the disposable privilege lab" >&2; exit 2; }
 	OMARCHY_PRIVILEGE_LAB=1 privilege/lab/run.sh "$(or $(SUITE),bootstrap)"
+
+.PHONY: test-ui
+QML_TEST_RUNNER ?= /usr/lib/qt6/bin/qmltestrunner
+test-ui: ## Shared authentication card keyboard, masking and lifecycle tests
+	QT_FORCE_STDERR_LOGGING=1 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(QML_TEST_RUNNER) -input tests/fixtures/auth-card -import tests/fixtures/privilege-card-preview

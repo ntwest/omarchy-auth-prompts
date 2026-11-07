@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <iostream>
 #ifndef OMARCHY_PRIVILEGE_ADMISSION_HANDOFF_TEST_HARNESS
 #include <fcntl.h>
 #endif
@@ -23,21 +24,31 @@
 #ifndef OMARCHY_PRIVILEGE_ADMISSION_HANDOFF_TEST_HARNESS
 #include <sys/un.h>
 #endif
+#include <string_view>
 #include <unistd.h>
 #include <variant>
 
 namespace omarchy::privilege {
 using Deadline = std::chrono::steady_clock::time_point;
 
-[[nodiscard]] static auto wait_for(int descriptor, short events, Deadline deadline) -> bool;
 [[nodiscard]] static auto receives_handoff_success_from_socket(int descriptor, Deadline deadline)
     -> bool;
 
 namespace {
 
+enum class WaitResult {
+    ready,
+    timeout,
+    failed,
+};
+
+[[nodiscard]] auto wait_for(int descriptor, short events, Deadline deadline) -> WaitResult;
+// Authority and filesystem revalidation are bounded but may take longer than a scheduler slice.
+// This limits only the local root transport; it does not alter authorization or job deadlines.
+constexpr auto handoff_timeout{std::chrono::seconds{5}};
+
 #ifndef OMARCHY_PRIVILEGE_ADMISSION_HANDOFF_TEST_HARNESS
 constexpr char socket_path[]{"/run/omarchy-privilege-broker/broker.sock"};
-constexpr auto handoff_timeout{std::chrono::milliseconds{250}};
 #endif
 
 class Descriptor final {
@@ -58,6 +69,16 @@ class Descriptor final {
   private:
     int descriptor_;
 };
+
+auto report_admission_handoff_client_stage(const std::string_view stage, const int error) -> void {
+    std::cerr << "admission-handoff client stage=" << stage << " error=" << error << '\n';
+}
+
+auto report_admission_handoff_client_wait(const std::string_view stage, const WaitResult result)
+    -> void {
+    const std::string_view outcome = result == WaitResult::timeout ? "timeout" : "failed";
+    std::cerr << "admission-handoff client stage=" << stage << " result=" << outcome << '\n';
+}
 
 #ifndef OMARCHY_PRIVILEGE_ADMISSION_HANDOFF_TEST_HARNESS
 [[nodiscard]] auto environment_is_empty() -> bool {
@@ -88,18 +109,33 @@ class Descriptor final {
                                              const Deadline deadline) -> bool {
     if (::connect(descriptor,
                   // INVARIANT: sockaddr_un begins with sa_family_t and address is initialized.
-                  reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0 &&
-        (errno != EINPROGRESS || !wait_for(descriptor, POLLOUT, deadline))) {
-        return false;
+                  reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0) {
+        if (errno != EINPROGRESS) {
+            report_admission_handoff_client_stage("connect", errno);
+            return false;
+        }
+        const WaitResult ready = wait_for(descriptor, POLLOUT, deadline);
+        if (ready != WaitResult::ready) {
+            report_admission_handoff_client_wait("connect", ready);
+            return false;
+        }
     }
     int error{};
     socklen_t size{sizeof(error)};
     struct ucred peer{};
     socklen_t peer_size{sizeof(peer)};
-    return ::getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &error, &size) == 0 &&
-           size == sizeof(error) && error == 0 &&
-           ::getsockopt(descriptor, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) == 0 &&
-           peer_size == sizeof(peer) && peer.uid == 0U && peer.pid > 0;
+    const int socket_error_result = ::getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &error, &size);
+    if (socket_error_result != 0 || size != sizeof(error) || error != 0) {
+        report_admission_handoff_client_stage("connect-complete",
+                                              socket_error_result == 0 ? error : errno);
+        return false;
+    }
+    const int peer_result = ::getsockopt(descriptor, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size);
+    if (peer_result != 0 || peer_size != sizeof(peer) || peer.uid != 0U || peer.pid <= 0) {
+        report_admission_handoff_client_stage("peer", peer_result == 0 ? 0 : errno);
+        return false;
+    }
+    return true;
 }
 #endif
 
@@ -107,6 +143,7 @@ class Descriptor final {
 [[nodiscard]] auto request_admission_handoff() -> bool {
     const Descriptor socket{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)};
     if (socket.get() < 0) {
+        report_admission_handoff_client_stage("socket", errno);
         return false;
     }
     sockaddr_un address{};
@@ -122,24 +159,25 @@ class Descriptor final {
     const auto request = encode_admission_handoff_wire_request();
     if (!request.has_value() || ::send(socket.get(), request->data(), request->size(),
                                        MSG_NOSIGNAL) != static_cast<ssize_t>(request->size())) {
+        report_admission_handoff_client_stage(
+            request.has_value() ? "send" : "encode-request",
+            request.has_value() ? errno : static_cast<int>(request.error()));
         return false;
     }
     return receives_handoff_success_from_socket(socket.get(), deadline);
 }
 #endif
 
-} // namespace
-
-[[nodiscard]] static auto wait_for(const int descriptor, const short events,
-                                   const Deadline deadline) -> bool {
+[[nodiscard]] auto wait_for(const int descriptor, const short events, const Deadline deadline)
+    -> WaitResult {
     for (;;) {
         const auto remaining = deadline - std::chrono::steady_clock::now();
         if (remaining <= std::chrono::steady_clock::duration::zero()) {
-            return false;
+            return WaitResult::timeout;
         }
         const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
         if (milliseconds.count() <= 0) {
-            return false;
+            return WaitResult::timeout;
         }
         pollfd pending{.fd = descriptor, .events = events, .revents = 0};
         const int ready = ::poll(&pending, 1U, static_cast<int>(milliseconds.count()));
@@ -147,21 +185,27 @@ class Descriptor final {
             const auto received = static_cast<unsigned int>(pending.revents);
             const auto fatal = static_cast<unsigned int>(POLLERR | POLLNVAL);
             if ((received & fatal) != 0U || (received & static_cast<unsigned int>(events)) == 0U) {
-                return false;
+                return WaitResult::failed;
             }
             // A fair broker closes this noninteractive connection after queuing PAHA. POLLIN
             // still requires recvmsg to validate that queued packet; HUP alone never suffices.
-            return events == POLLIN || (received & static_cast<unsigned int>(POLLHUP)) == 0U;
+            return events == POLLIN || (received & static_cast<unsigned int>(POLLHUP)) == 0U
+                       ? WaitResult::ready
+                       : WaitResult::failed;
         }
         if (ready == 0 || errno != EINTR) {
-            return false;
+            return ready == 0 ? WaitResult::timeout : WaitResult::failed;
         }
     }
 }
 
+} // namespace
+
 [[nodiscard]] static auto receives_handoff_success_from_socket(const int descriptor,
                                                                const Deadline deadline) -> bool {
-    if (!wait_for(descriptor, POLLIN, deadline)) {
+    const WaitResult ready = wait_for(descriptor, POLLIN, deadline);
+    if (ready != WaitResult::ready) {
+        report_admission_handoff_client_wait("response", ready);
         return false;
     }
     std::array<std::byte, 64U> frame{};
@@ -176,11 +220,21 @@ class Descriptor final {
     if (count <= 0 || message.msg_controllen != 0U ||
         (static_cast<unsigned int>(message.msg_flags) &
          static_cast<unsigned int>(MSG_CTRUNC | MSG_TRUNC)) != 0U) {
+        report_admission_handoff_client_stage("response-frame", count < 0 ? errno : 0);
         return false;
     }
     const auto decoded = decode_admission_handoff_wire_response(
         ByteView{frame.data(), static_cast<std::size_t>(count)}, {});
-    return decoded.has_value() && std::holds_alternative<AdmissionHandoffWireSuccess>(*decoded);
+    if (!decoded.has_value()) {
+        report_admission_handoff_client_stage("response-decode", static_cast<int>(decoded.error()));
+        return false;
+    }
+    if (const auto *const refusal = std::get_if<AdmissionHandoffWireRefusal>(&*decoded);
+        refusal != nullptr) {
+        report_admission_handoff_client_stage("response-refusal", static_cast<int>(refusal->error));
+        return false;
+    }
+    return true;
 }
 
 #ifdef OMARCHY_PRIVILEGE_ADMISSION_HANDOFF_TEST_HARNESS
@@ -188,6 +242,10 @@ auto AdmissionHandoffClientTestAccess::receives_handoff_success(
     const int descriptor, const std::chrono::milliseconds timeout) -> bool {
     return receives_handoff_success_from_socket(descriptor,
                                                 std::chrono::steady_clock::now() + timeout);
+}
+
+auto AdmissionHandoffClientTestAccess::transport_timeout() -> std::chrono::milliseconds {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(handoff_timeout);
 }
 #endif
 

@@ -24,7 +24,12 @@ if TYPE_CHECKING:
 
 _ROOT: Final = Path("/var/lib/omarchy-privilege-staging")
 type RuntimeLifecycleOperation = Literal[
-    "reactivate", "maintenance", "disable", "rollback", "recover-to-disabled", "boot-guard"
+    "reactivate",
+    "maintenance",
+    "disable",
+    "rollback",
+    "recover-to-disabled",
+    "boot-guard",
 ]
 _RUNTIME_OPERATIONS: Final[Mapping[str, RuntimeLifecycleOperation]] = MappingProxyType(
     {
@@ -49,7 +54,10 @@ _REGULAR_FLAGS: Final = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLO
 _MACHINE_HOSTNAMES: Final = {
     "main": "omarchy-main",
     "laptop": "omarchy-legion-laptop",
+    "basement": "omarchy-basement",
+    "asus": "omarchy-asus-l203m",
 }
+type EnrollmentMachine = Literal["main", "laptop", "basement", "asus"]
 _PLAN_FILES: Final = (
     "public-enrollment-v2.json",
     "administrator-enrollment-v1",
@@ -59,6 +67,10 @@ _PLAN_FILES: Final = (
     "owner-0407",
 )
 _RUNTIME_DESTINATIONS: Final = {
+    "root_upgrade_coordinator": "/usr/libexec/omarchy-privilege/upgrade.py",
+    "native_upgrade_guard": "/usr/libexec/omarchy-privilege/privilege-upgrade-guard",
+    "native_maintenance_settle": "/usr/libexec/omarchy-privilege/privilege-maintenance-settle",
+    "native_reactivation_quiesce": "/usr/libexec/omarchy-privilege/privilege-reactivation-quiesce",
     "helper_verify": "/usr/libexec/omarchy-privilege/privilege-verify",
     "helper_manifest": "/usr/lib/omarchy-privilege/manifest.json",
     "helper_sign": "/usr/libexec/omarchy-privilege/privilege-sign",
@@ -173,7 +185,7 @@ def _read_path_regular(path: Path, maximum: int, *, label: str) -> bytes:
 
 
 def _read_enrollment_plan(
-    root: Path, expected: str, machine: Literal["main", "laptop"]
+    root: Path, expected: str, machine: EnrollmentMachine
 ) -> _EnrollmentPlan:
     if not _is_sha256(expected):
         raise RootPreparationError("enrollment plan SHA-256 is invalid")
@@ -258,7 +270,7 @@ def preflight_enrollment(
     candidate_sha256: str,
     plan_sha256: str,
     *,
-    machine: Literal["main", "laptop"] = "main",
+    machine: EnrollmentMachine = "main",
     root_path: Path = _ROOT,
 ) -> _EnrollmentPlan:
     """Validate fixed initial-enrollment inputs without changing host state."""
@@ -461,7 +473,9 @@ def _enable_recovery_socket() -> None:
                 timeout=30,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise RootPreparationError("recovery socket wiring is unavailable") from error
+            raise RootPreparationError(
+                "recovery socket wiring is unavailable"
+            ) from error
         if completed.returncode != 0:
             raise RootPreparationError("recovery socket wiring failed")
 
@@ -641,7 +655,7 @@ def _validate_root_policy(
     machine: str,
     bootstrap: Path,
     ssh_public_key: Callable[[Path], str],
-) -> str:
+) -> tuple[str, int]:
     public_version = public.get("version")
     if type(public_version) is not int:
         raise RootPreparationError("public enrollment is invalid")
@@ -673,7 +687,9 @@ def _validate_root_policy(
     if (
         policy.get("version") != 1
         or type(policy_generation) is not int
-        or policy_generation != 1
+        or policy_generation <= 0
+        or policy_generation > _MAX_U64
+        or (policy_generation != 1 and public_version != 3)
     ):
         raise RootPreparationError("root policy initial generation is invalid")
     if public_version == 3:
@@ -720,7 +736,7 @@ def _validate_root_policy(
         pending.get("state") != "pending-activation"
         or pending.get("source_tree_sha256") != plan.profile_source_sha256
         or pending.get("review_sha256") != plan.profile_review_sha256
-        or profile_record.get("profile") != "verified"
+        or profile_record.get("profile") not in ("verified", "inspected")
         or profile_record.get("source_tree_sha256") != plan.profile_source_sha256
         or len(profile_id) != 128
         or any(character not in "0123456789abcdef" for character in profile_id)
@@ -815,7 +831,7 @@ def _validate_root_policy(
         seen_routes.add(route_id)
     if set(public_routes) != seen_routes:
         raise RootPreparationError("root policy routes differ from public enrollment")
-    return image_sha256
+    return image_sha256, policy_generation
 
 
 def _boot_sha256() -> str:
@@ -931,7 +947,7 @@ def enroll(
     required_uid: int = 0,
     effective_uid: int | None = None,
     ssh_public_key: Callable[[Path], str] | None = None,
-    machine: Literal["main", "laptop"] = "main",
+    machine: EnrollmentMachine = "main",
     hostname: str | None = None,
 ) -> None:
     """Perform one no-overwrite initial enrollment while remaining in maintenance."""
@@ -1001,7 +1017,7 @@ def enroll(
             profile_directory, plan
         )
         derive_public = _ssh_public_key if ssh_public_key is None else ssh_public_key
-        image_sha256 = _validate_root_policy(
+        image_sha256, policy_generation = _validate_root_policy(
             policy,
             public=public,
             profile=profile,
@@ -1033,7 +1049,9 @@ def enroll(
         _ensure_directory(handles, 0o700, required_uid)
         mode = state / "mode"
         _write_initial(mode, b"maintenance\n", 0o644)
-        _write_initial(state / "profile-epoch", b"1\n", 0o600)
+        _write_initial(
+            state / "profile-epoch", f"{policy_generation}\n".encode(), 0o600
+        )
         runtime = _destination(destination_root, "/run/omarchy-privilege")
         _ensure_directory(runtime, 0o700, required_uid)
         _write_initial(runtime / "authentication.lock", b"", 0o600)
@@ -1590,6 +1608,155 @@ def _execute_runtime_lifecycle(
         os.close(parent)
 
 
+def require_upgrade_authorization(
+    candidate_sha256: str,
+    *,
+    staging_root: Path = _ROOT,
+    required_uid: int = 0,
+    installer_path: Path | None = None,
+) -> None:
+    """Require the operator-pinned candidate and this exact installer before root work."""
+    if not _is_sha256(candidate_sha256):
+        raise RootPreparationError("upgrade candidate digest is invalid")
+    directory = _open_enrollment_directory(
+        staging_root / "upgrade-bootstrap" / "authorizations", required_uid=required_uid
+    )
+    try:
+        descriptor = os.open(
+            candidate_sha256 + ".pins", _REGULAR_FLAGS, dir_fd=directory
+        )
+        try:
+            details = os.fstat(descriptor)
+            if (
+                details.st_uid != required_uid
+                or details.st_nlink != 1
+                or stat.S_IMODE(details.st_mode) != 0o600
+            ):
+                raise RootPreparationError("upgrade authorization is unsafe")
+            contents = _read_limited(descriptor, 256, label="upgrade authorization")
+        finally:
+            os.close(descriptor)
+    except OSError as error:
+        raise RootPreparationError("upgrade authorization is unavailable") from error
+    finally:
+        os.close(directory)
+    installer = _read_path_regular(
+        Path(__file__) if installer_path is None else installer_path,
+        1024 * 1024,
+        label="executing upgrade installer",
+    )
+    expected = (
+        "candidate_sha256="
+        + candidate_sha256
+        + "\ninstaller_sha256="
+        + hashlib.sha256(installer).hexdigest()
+        + "\n"
+    ).encode("ascii")
+    if contents != expected:
+        raise RootPreparationError("upgrade differs from operator authorization")
+
+
+def execute_upgrade(
+    operation: str,
+    candidate_sha256: str,
+    plan_sha256: str | None,
+    machine: str,
+    *,
+    staging_root: Path = _ROOT,
+    required_uid: int = 0,
+    preparation: tuple[str, str, str, str, str, str] | None = None,
+) -> None:
+    """Execute the pinned coordinator from an already verified root staging tree."""
+    if operation not in (
+        "upgrade-check",
+        "upgrade-plan",
+        "upgrade",
+        "resume",
+        "rollback",
+    ):
+        raise RootPreparationError("upgrade operation is invalid")
+    if not _is_sha256(candidate_sha256) or machine not in ("main", "laptop"):
+        raise RootPreparationError("upgrade candidate or machine is invalid")
+    if operation == "upgrade-plan":
+        if (
+            preparation is None
+            or not all(_is_sha256(preparation[index]) for index in (0, 1, 2, 4))
+            or not 7 <= len(preparation[3]) <= 40
+            or any(character not in "0123456789abcdef" for character in preparation[3])
+            or not 1 <= len(preparation[5]) <= 19
+            or preparation[5].startswith("0")
+            or any(character not in "0123456789" for character in preparation[5])
+            or int(preparation[5]) > 9_223_372_036_854_775_806
+        ):
+            raise RootPreparationError("upgrade preparation pins are invalid")
+    elif preparation is not None:
+        raise RootPreparationError("unexpected upgrade preparation pins")
+    if operation not in ("upgrade-check", "upgrade-plan") and not _is_sha256(
+        plan_sha256
+    ):
+        raise RootPreparationError("upgrade plan digest is required")
+    if os.getuid() != required_uid or os.geteuid() != required_uid:
+        raise RootPreparationError("root upgrade requires real and effective UID 0")
+    require_upgrade_authorization(
+        candidate_sha256, staging_root=staging_root, required_uid=required_uid
+    )
+    candidate = staging_root / candidate_sha256
+    directory = _open_enrollment_directory(candidate, required_uid=required_uid)
+    try:
+        manifest = _validate_candidate(directory, candidate_sha256)
+        artifact = {item.role: item for item in manifest.artifacts}.get(
+            "root_upgrade_coordinator"
+        )
+        if artifact is None:
+            raise RootPreparationError("candidate lacks root upgrade coordinator")
+        descriptor = _open_candidate_regular(
+            directory, artifact.path, _MAX_ARTIFACT_BYTES
+        )
+        try:
+            metadata = os.fstat(descriptor)
+            contents = _read_limited(
+                descriptor, _MAX_ARTIFACT_BYTES, label="upgrade coordinator"
+            )
+            if (
+                metadata.st_uid != required_uid
+                or metadata.st_nlink != 1
+                or stat.S_IMODE(metadata.st_mode)
+                != (0o700 if artifact.mode == 0o755 else 0o600)
+                or hashlib.sha256(contents).hexdigest() != artifact.sha256
+            ):
+                raise RootPreparationError("staged upgrade coordinator differs")
+            arguments = [
+                "/usr/bin/python3",
+                "-I",
+                f"/proc/self/fd/{descriptor}",
+                operation,
+                candidate_sha256,
+            ]
+            if operation not in ("upgrade-check", "upgrade-plan"):
+                if plan_sha256 is None:
+                    raise RootPreparationError("upgrade plan digest is required")
+                arguments.append(plan_sha256)
+            arguments.append(machine)
+            if preparation is not None:
+                arguments.extend(preparation)
+            result = subprocess.run(
+                arguments,
+                env={},
+                stdin=subprocess.DEVNULL,
+                check=False,
+                timeout=900,
+                pass_fds=(descriptor,),
+            )
+            if result.returncode != 0:
+                raise RootPreparationError("root upgrade coordinator refused operation")
+        finally:
+            os.close(descriptor)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RootPreparationError("root upgrade coordinator is unavailable") from error
+    finally:
+        os.close(directory)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Prepare pinned input or invoke the installed fixed lifecycle helper."""
     parser = argparse.ArgumentParser(prog="omarchy-privilege-root")
@@ -1601,10 +1768,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         command = subcommands.add_parser(name)
         command.add_argument("--candidate", type=Path, required=True)
         command.add_argument("--manifest-sha256", required=True)
+        command.add_argument("--upgrade-authorized", action="store_true")
+    for name in (
+        "upgrade-check",
+        "upgrade-plan",
+        "upgrade",
+        "upgrade-resume",
+        "upgrade-rollback",
+    ):
+        command = subcommands.add_parser(name)
+        command.add_argument("--candidate-sha256", required=True)
+        command.add_argument("--machine", choices=("main", "laptop"), required=True)
+        command.add_argument(
+            "--plan-sha256", required=name not in ("upgrade-check", "upgrade-plan")
+        )
+        if name == "upgrade-plan":
+            for pin in (
+                "policy-source-sha256",
+                "policy-review-sha256",
+                "policy-image-sha256",
+                "target-user-release",
+                "target-user-release-manifest-sha256",
+                "target-generation",
+            ):
+                command.add_argument("--" + pin, required=True)
     enroll_command = subcommands.add_parser("enroll")
     enroll_command.add_argument("--candidate-sha256")
     enroll_command.add_argument("--plan-sha256")
-    enroll_command.add_argument("--machine", choices=("main", "laptop"))
+    enroll_command.add_argument("--machine", choices=tuple(_MACHINE_HOSTNAMES))
     arguments = parser.parse_args(argv)
     if arguments.command in _LIFECYCLE or (
         arguments.command == "enroll" and arguments.inactive_template
@@ -1621,11 +1812,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         return 0
     try:
-        if arguments.command == "enroll":
+        if arguments.command in (
+            "upgrade-check",
+            "upgrade-plan",
+            "upgrade",
+            "upgrade-resume",
+            "upgrade-rollback",
+        ):
+            execute_upgrade(
+                {"upgrade-resume": "resume", "upgrade-rollback": "rollback"}.get(
+                    arguments.command, arguments.command
+                ),
+                arguments.candidate_sha256,
+                arguments.plan_sha256,
+                arguments.machine,
+                preparation=(
+                    arguments.policy_source_sha256,
+                    arguments.policy_review_sha256,
+                    arguments.policy_image_sha256,
+                    arguments.target_user_release,
+                    arguments.target_user_release_manifest_sha256,
+                    arguments.target_generation,
+                )
+                if arguments.command == "upgrade-plan"
+                else None,
+            )
+        elif arguments.command == "enroll":
             if (
                 not isinstance(arguments.candidate_sha256, str)
                 or not isinstance(arguments.plan_sha256, str)
-                or arguments.machine not in ("main", "laptop")
+                or arguments.machine not in _MACHINE_HOSTNAMES
             ):
                 raise RootPreparationError("initial enrollment arguments are required")
             enroll(
@@ -1641,6 +1857,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "omarchy-privilege-root: candidate is inactive; lifecycle remains unavailable"
             )
         else:
+            if arguments.upgrade_authorized:
+                require_upgrade_authorization(arguments.manifest_sha256)
             stage(arguments.candidate, arguments.manifest_sha256)
             print(
                 "omarchy-privilege-root: candidate staged; lifecycle remains unavailable"

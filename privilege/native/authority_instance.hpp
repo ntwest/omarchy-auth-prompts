@@ -28,6 +28,13 @@ struct StockPolkitPackage final {
     std::filesystem::path package_description;
 };
 
+struct MaintenanceAuthorityObservation final {
+    ProcessIdentity process;
+    NamespaceIdentity mount_namespace{};
+    Bytes system_bus_owner;
+    NamespaceIdentity host_mount_namespace{};
+};
+
 // A maintenance-mode authority verified from the same root-owned evidence as an active
 // authority. It cannot be converted to AuthorityInstance or used by active-only APIs.
 class PreparedAuthorityInstance final {
@@ -41,6 +48,9 @@ class PreparedAuthorityInstance final {
     [[nodiscard]] auto profile() const noexcept -> const ProfileId & { return instance_.profile; }
     [[nodiscard]] auto policy_generation() const noexcept -> PolicyGeneration {
         return instance_.policy_generation;
+    }
+    [[nodiscard]] auto broker_boot_identity() const noexcept -> const BootIdentity & {
+        return instance_.broker_boot_identity;
     }
     [[nodiscard]] auto authority_record_digest() const noexcept -> const Bytes & {
         return authority_record_digest_;
@@ -74,9 +84,16 @@ class PreparedAuthorityInstance final {
 // Prepare a maintenance-only authority. This never publishes enabled mode or routes.
 [[nodiscard]] auto prepare_profile(const ProfileManifest &manifest)
     -> Result<PreparedAuthorityInstance>;
+// Replaces a previously prepared authority only after the native cold-runtime proof, including
+// the paired masks, has closed the old runtime at the same policy generation.
+[[nodiscard]] auto prepare_profile_for_reactivation(const ProfileManifest &manifest)
+    -> Result<PreparedAuthorityInstance>;
 // Recover only the currently enabled, root-recorded stock-polkit instance after broker restart.
 [[nodiscard]] auto load_active_instance() -> Result<AuthorityInstance>;
 [[nodiscard]] auto verify_instance(const AuthorityInstance &instance) -> Result<void>;
+// Verifies a retained active instance while lifecycle closure may have durably switched the
+// authority record to maintenance mode. It never constructs an active capability.
+[[nodiscard]] auto verify_closing_instance(const AuthorityInstance &instance) -> Result<void>;
 // Checks exact current enabled authority-record bytes against the digest published by the
 // closed-runtime witness. The caller holds the lifecycle write lock and has verified instance.
 [[nodiscard]] auto verify_active_instance_record_digest(const AuthorityInstance &instance,
@@ -91,9 +108,14 @@ class PreparedAuthorityInstance final {
 [[nodiscard]] auto load_prepared_instance() -> Result<PreparedAuthorityInstance>;
 [[nodiscard]] auto verify_prepared_instance(const PreparedAuthorityInstance &instance)
     -> Result<void>;
+[[nodiscard]] auto observe_maintenance_authority() -> Result<MaintenanceAuthorityObservation>;
 // Closes only the durable lifecycle marker after a post-acknowledgement handoff failure. It does
 // not run a policy transition or change the profile epoch.
 [[nodiscard]] auto persist_maintenance_after_admission_handoff_failure() -> Result<void>;
+// Closes the durable lifecycle marker for an authenticated upgrade. Unlike the handoff-failure
+// recovery, this accepts a deliberately disabled or already-maintenance legacy runtime. It does
+// not run a policy transition, open admission, or change the profile epoch.
+[[nodiscard]] auto persist_maintenance_for_upgrade_closure() -> Result<void>;
 [[nodiscard]] auto enter_maintenance() -> Result<void>;
 
 #ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
@@ -112,6 +134,16 @@ class AuthorityInstanceTestAccess final {
                                                              const Bytes &digest) -> bool;
     [[nodiscard]] static auto
     admission_handoff_mode_permissions_are_safe_for_test(unsigned int permissions) -> bool;
+    [[nodiscard]] static auto maintenance_process_uid_for_test(std::string_view status)
+        -> std::optional<UserId>;
+    // This test-only seam operates on a caller-owned temporary file. Production always validates
+    // the fixed root-owned mode path and all root-owned ancestors.
+    [[nodiscard]] static auto
+    persist_maintenance_after_admission_handoff_failure_for_test(const std::filesystem::path &path)
+        -> Result<void>;
+    [[nodiscard]] static auto
+    persist_maintenance_for_upgrade_closure_for_test(const std::filesystem::path &path)
+        -> Result<void>;
 };
 #endif
 

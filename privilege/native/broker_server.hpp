@@ -2,6 +2,7 @@
 
 #include "authority_instance.hpp"
 #include "broker.hpp"
+#include "lifecycle_settlement_wire.hpp"
 #include "types.hpp"
 
 #ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
@@ -55,6 +56,14 @@ struct BrokerSocketEndpoint final {
     uid_t owner{};
     gid_t group{};
     mode_t mode{};
+};
+
+struct LifecycleSettlementStatus final {
+    BootIdentity boot;
+    PolicyGeneration profile_epoch{};
+    PolicyGeneration policy_generation{};
+    std::size_t active_committed_jobs{};
+    ProcessIdentity broker;
 };
 
 // Root-owned inputs retained for the broker lifetime. None are accepted over PRPC.
@@ -125,6 +134,8 @@ class BrokerStatusServer final {
     // work pollable, and does not prove that any authenticator has settled.
     [[nodiscard]] auto quiesce_for_maintenance_internal() -> Result<BrokerMaintenanceStatus>;
     [[nodiscard]] auto maintenance_status_internal() const noexcept -> BrokerMaintenanceStatus;
+    [[nodiscard]] auto settle_for_lifecycle_internal(LifecycleSettlementOperation operation)
+        -> Result<LifecycleSettlementStatus>;
 
     // Root-internal only: PRPC has no prepare operation. KernelPeer must come from a live,
     // captured Unix peer after the broker opened and launched its scope.

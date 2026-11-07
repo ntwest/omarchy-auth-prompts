@@ -356,6 +356,36 @@ def test_runner_tightens_its_wait_to_the_native_remaining_lifetime() -> None:
         relay.close()
 
 
+@pytest.mark.parametrize("cancel_fails", [False, True])
+def test_notification_open_failure_cancels_the_prepared_request(
+    cancel_fails: bool,
+) -> None:
+    from privilege_inbox_dispatch import (
+        InboxApprovalDispatchRunner,
+        InboxApprovalDispatchUnknownOutcome,
+    )
+
+    challenge = _challenge()
+    controller = _Controller(
+        _prepared(challenge), [_readiness(QueuedCommandPhase.turn_confirmed)]
+    )
+    target = _Target(challenge, cancel_fails=cancel_fails)
+
+    def unavailable() -> Never:
+        raise OSError("notification connection unavailable")
+
+    runner = InboxApprovalDispatchRunner(
+        endpoint_factory=unavailable,
+        controller=controller,
+        target=target,
+        deadline_monotonic=time.monotonic() + 1,
+    )
+    with pytest.raises(InboxApprovalDispatchUnknownOutcome, match="notification"):
+        runner.run_next(_registration())
+    assert target.cancellations == 1
+    assert not target.approvals
+
+
 def test_runner_builds_pifm_from_prepared_signed_target_tuple() -> None:
     """Removing the target signature from PIFM must fail before the relay can receive it."""
     from privilege_inbox_dispatch import InboxApprovalDispatchRunner
@@ -366,9 +396,15 @@ def test_runner_builds_pifm_from_prepared_signed_target_tuple() -> None:
     )
     target = _Target(challenge)
     frontend, relay = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+
+    def open_notification() -> socket.socket:
+        assert controller.calls == 1
+        assert not controller.readiness_replies
+        return frontend
+
     try:
-        runner = InboxApprovalDispatchRunner.for_test(
-            endpoint=frontend,
+        runner = InboxApprovalDispatchRunner(
+            endpoint_factory=open_notification,
             controller=controller,
             target=target,
             deadline_monotonic=time.monotonic() + 1.0,

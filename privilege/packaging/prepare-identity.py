@@ -25,6 +25,7 @@ _MACHINES: Final = {
     "main": "omarchy-main",
     "laptop": "omarchy-legion-laptop",
     "basement": "omarchy-basement",
+    "asus": "omarchy-asus-l203m",
 }
 _BOOT_ID: Final = re.compile(
     rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\n\Z"

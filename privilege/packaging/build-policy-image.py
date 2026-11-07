@@ -26,6 +26,7 @@ _MACHINES: Final = {
     "main": "omarchy-main",
     "laptop": "omarchy-legion-laptop",
     "basement": "omarchy-basement",
+    "asus": "omarchy-asus-l203m",
 }
 _SOURCES: Final = (
     Path("/etc/polkit-1/actions"),
@@ -39,6 +40,7 @@ _SOURCES: Final = (
 )
 _HEX: Final = frozenset("0123456789abcdef")
 _MAX: Final = 4 * 1024 * 1024
+_MAX_NATIVE_EXECUTABLE_BYTES: Final = 64 * 1024 * 1024
 _CHUNK: Final = 65_536
 
 
@@ -47,7 +49,7 @@ class PolicyImageBuildError(ValueError):
 
 
 class ToolBackend(Protocol):
-    def run(self, arguments: Sequence[str]) -> bytes:
+    def run(self, arguments: Sequence[str], *, pass_fds: tuple[int, ...] = ()) -> bytes:
         """Run one fixed image-build command and return its bounded stdout."""
         ...
 
@@ -60,7 +62,7 @@ class _Review:
 
 
 class _ProductionTools:
-    def run(self, arguments: Sequence[str]) -> bytes:
+    def run(self, arguments: Sequence[str], *, pass_fds: tuple[int, ...] = ()) -> bytes:
         tool_name = Path(arguments[0]).name
         try:
             result = subprocess.run(
@@ -70,6 +72,7 @@ class _ProductionTools:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=60,
+                pass_fds=pass_fds,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise PolicyImageBuildError(f"{tool_name} failed") from error
@@ -255,7 +258,7 @@ def _review(path: Path, expected: str, inventory: str, source: str) -> _Review:
     return _Review(sha256=expected, contents=contents, mappings=tuple(mappings))
 
 
-def _staged_native(root: Path, candidate_sha256: str, required_uid: int) -> Path:
+def _staged_native(root: Path, candidate_sha256: str, required_uid: int) -> int:
     candidate = root / candidate_sha256
     _secure_chain(candidate, required_uid)
     manifest_bytes = _read(candidate / "manifest.json", label="candidate manifest")
@@ -279,21 +282,56 @@ def _staged_native(root: Path, candidate_sha256: str, required_uid: int) -> Path
     if not isinstance(digest, str) or not _is_sha256(digest):
         raise PolicyImageBuildError("candidate native preparer is invalid")
     binary = candidate / "native/policy-image-preparer"
-    contents = _read(binary, label="candidate native preparer")
+    _secure_chain(binary.parent, required_uid)
     try:
-        details = binary.lstat()
+        descriptor = os.open(binary, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     except OSError as error:
         raise PolicyImageBuildError(
             "candidate native preparer is unavailable"
         ) from error
-    if (
-        binary.is_symlink()
-        or details.st_uid != required_uid
-        or stat.S_IMODE(details.st_mode) & 0o022 != 0
-        or _sha256(contents) != digest
-    ):
-        raise PolicyImageBuildError("candidate native preparer differs from manifest")
-    return binary
+    try:
+        details = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or details.st_size > _MAX_NATIVE_EXECUTABLE_BYTES
+            or details.st_uid != required_uid
+            or stat.S_IMODE(details.st_mode) & 0o022 != 0
+        ):
+            raise PolicyImageBuildError("candidate native preparer is unsafe")
+        observed_size = 0
+        observed_digest = hashlib.sha256()
+        while observed_size <= _MAX_NATIVE_EXECUTABLE_BYTES:
+            chunk = os.read(descriptor, _CHUNK)
+            if not chunk:
+                break
+            observed_size += len(chunk)
+            observed_digest.update(chunk)
+        if observed_size > _MAX_NATIVE_EXECUTABLE_BYTES:
+            raise PolicyImageBuildError("candidate native preparer is unsafe")
+        after = os.fstat(descriptor)
+        if (
+            details.st_dev,
+            details.st_ino,
+            details.st_size,
+            details.st_mtime_ns,
+            details.st_ctime_ns,
+        ) != (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+        ):
+            raise PolicyImageBuildError("candidate native preparer changed during read")
+        if observed_digest.hexdigest() != digest:
+            raise PolicyImageBuildError(
+                "candidate native preparer differs from manifest"
+            )
+        os.lseek(descriptor, 0, os.SEEK_SET)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
 
 
 def _inventory(path: Path, source: str) -> tuple[str, list[dict[str, object]]]:
@@ -429,7 +467,9 @@ def _copy_frozen(
         raise PolicyImageBuildError("frozen inventory file is absent from tree")
 
 
-def _parse_profile(output: bytes, source: str) -> dict[str, str]:
+def _parse_profile(
+    output: bytes, source: str, *, expected_state: str = "verified"
+) -> dict[str, str]:
     try:
         text = output.decode("ascii")
     except UnicodeDecodeError as error:
@@ -450,7 +490,7 @@ def _parse_profile(output: bytes, source: str) -> dict[str, str]:
             "image_sha256",
             "verity_sha256",
         }
-        or values["profile"] != "verified"
+        or values["profile"] != expected_state
         or values["source_tree_sha256"] != source
         or not _is_sha256(values["image_sha256"])
         or not _is_sha256(values["verity_sha256"])
@@ -490,6 +530,7 @@ def build(
     tools: ToolBackend | None = None,
     directory_fsync: Callable[[Path], None] | None = None,
     filesystem_fragment_size: Callable[[Path], int] | None = None,
+    source_preview: bool = False,
 ) -> Path:
     """Build a pending profile only; it does not mount, activate, or restart policy."""
     if os.getuid() != required_uid or os.geteuid() != required_uid:
@@ -505,7 +546,6 @@ def build(
     ):
         raise PolicyImageBuildError("policy image build inputs are invalid")
     _secure_chain(root_path, required_uid)
-    native = _staged_native(root_path, candidate_sha256, required_uid)
     frozen = root_path / "policy" / machine / source_sha256
     inventory_sha256, records = _inventory(frozen / "inventory.json", source_sha256)
     review = _review(
@@ -569,11 +609,24 @@ def build(
         review_path = temporary / "policy.review"
         review_path.write_bytes(review.contents)
         review_path.chmod(0o600)
+        native_descriptor = _staged_native(root_path, candidate_sha256, required_uid)
+        try:
+            native_output = runner.run(
+                (
+                    f"/proc/self/fd/{native_descriptor}",
+                    "inspect-image" if source_preview else "inspect",
+                    str(image),
+                    str(enrollment),
+                    str(review_path),
+                ),
+                pass_fds=(native_descriptor,),
+            )
+        finally:
+            os.close(native_descriptor)
         profile = _parse_profile(
-            runner.run(
-                (str(native), "inspect", str(image), str(enrollment), str(review_path))
-            ),
+            native_output,
             source_sha256,
+            expected_state="inspected" if source_preview else "verified",
         )
         manifest = {
             "state": "pending-activation",
@@ -608,6 +661,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     parser.add_argument("--source-sha256", required=True)
     parser.add_argument("--review-sha256", required=True)
     parser.add_argument("--machine", choices=tuple(_MACHINES), required=True)
+    parser.add_argument("--source-preview", action="store_true")
     parsed = parser.parse_args(arguments)
     try:
         print(
@@ -616,6 +670,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 parsed.source_sha256,
                 parsed.review_sha256,
                 parsed.machine,
+                source_preview=parsed.source_preview,
             ).read_text(),
             end="",
         )

@@ -36,6 +36,10 @@ _REQUIRED_ROOT_ARTIFACTS = {
     "root_seat_popup_service": "root/privilege-seat-popup-service",
 }
 _ROOT_PAYLOADS = {
+    "root_upgrade_coordinator": "/usr/libexec/omarchy-privilege/upgrade.py",
+    "native_upgrade_guard": "/usr/libexec/omarchy-privilege/privilege-upgrade-guard",
+    "native_maintenance_settle": "/usr/libexec/omarchy-privilege/privilege-maintenance-settle",
+    "native_reactivation_quiesce": "/usr/libexec/omarchy-privilege/privilege-reactivation-quiesce",
     "helper_verify": "/usr/libexec/omarchy-privilege/privilege-verify",
     "helper_manifest": "/usr/lib/omarchy-privilege/manifest.json",
     "helper_sign": "/usr/libexec/omarchy-privilege/privilege-sign",
@@ -87,6 +91,10 @@ _ROOT_PAYLOADS = {
 }
 _EXECUTABLE_ROLES = frozenset(
     {
+        "root_upgrade_coordinator",
+        "native_upgrade_guard",
+        "native_maintenance_settle",
+        "native_reactivation_quiesce",
         "helper_verify",
         "helper_sign",
         "helper_broker_sign",
@@ -352,6 +360,7 @@ def _installed_privilege_payload_paths(root: Path) -> set[str]:
         for path in release_files
         if path
         in {
+            "auth-ui/AuthCard.qml",
             "ssh-askpass/plugin/PrivilegeCard.qml",
             "ssh-askpass/plugin/PrivilegeModel.js",
         }

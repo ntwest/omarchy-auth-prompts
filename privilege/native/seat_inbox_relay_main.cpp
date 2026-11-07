@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <sys/poll.h>
 #include <unistd.h>
+#include <utility>
 #include <variant>
 
 namespace privilege = omarchy::privilege;
@@ -27,12 +28,12 @@ namespace {
            privilege::decode_inbox_approval_reply(frame, {}).has_value() ||
            privilege::decode_inbox_cancel_request(frame, {}).has_value();
 }
-[[nodiscard]] auto discover(const int broker, const privilege::Bytes &query) -> bool {
+[[nodiscard]] auto discover(runtime::Descriptor &broker, const privilege::Bytes &query) -> bool {
     for (;;) {
-        if (!runtime::send_packet(broker, query)) {
+        if (!runtime::send_packet(broker.get(), query)) {
             return false;
         }
-        const auto response = runtime::receive_packet(broker);
+        const auto response = runtime::receive_packet(broker.get());
         const auto discovery = response
                                    ? privilege::decode_inbox_relay_discovery_reply(*response, {})
                                    : privilege::Result<privilege::InboxRelayDiscoveryReply>{
@@ -47,6 +48,12 @@ namespace {
         if (::poll(&carrier, 1U, 25) != 0) {
             return false;
         }
+        // An unsuccessful discovery is a one-shot broker request; its socket is closed.
+        auto next = runtime::connect_root_socket("/run/omarchy-privilege-broker/broker.sock");
+        if (!next) {
+            return false;
+        }
+        broker = std::move(*next);
     }
 }
 [[nodiscard]] auto forward_packet(const int broker, const std::size_t index) -> bool {
@@ -109,7 +116,7 @@ namespace {
     if (!query) {
         return 1;
     }
-    if (!discover(broker->get(), *query)) {
+    if (!discover(*broker, *query)) {
         return 1;
     }
     const auto claim = runtime::read_frame(STDIN_FILENO);

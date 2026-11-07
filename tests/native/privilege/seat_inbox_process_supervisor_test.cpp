@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <poll.h>
@@ -17,6 +18,10 @@ namespace runtime = privilege::inbox_runtime;
 
 namespace {
 [[nodiscard]] auto fixture(const std::string_view mode) -> int {
+    const char *const omarchy_path = std::getenv("OMARCHY_PATH");
+    if (omarchy_path == nullptr || std::string_view{omarchy_path} != "/usr/share/omarchy") {
+        return 5;
+    }
     const auto init = runtime::receive_packet(3);
     if (!init) {
         return 2;

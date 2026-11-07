@@ -160,6 +160,23 @@ def acquire_authentication_turn_lock(
         parent = os.open(
             path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
         )
+    except FileNotFoundError:
+        try:
+            path.parent.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        except OSError as error:
+            raise PrivilegeScopedRelayError(
+                "authentication turn lock directory is unsafe"
+            ) from error
+        try:
+            parent = os.open(
+                path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+            )
+        except OSError as error:
+            raise PrivilegeScopedRelayError(
+                "authentication turn lock directory is unsafe"
+            ) from error
     except OSError as error:
         raise PrivilegeScopedRelayError("authentication turn lock directory is unsafe") from error
     try:

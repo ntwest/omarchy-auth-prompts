@@ -51,6 +51,15 @@ def test_connect_defaults_to_one_hour_and_keeps_the_explicit_key() -> None:
     assert request.lifetime_seconds == 3600
 
 
+@pytest.mark.parametrize("machine", ["basement", "asus"])
+def test_connection_controls_accept_all_enrolled_requesters(machine: str) -> None:
+    request = cli.parse_connection_request(
+        ("connect", "--on", machine, "--key", "0407")
+    )
+
+    assert request.on == machine
+
+
 @pytest.mark.parametrize(
     ("duration", "seconds"), [("90s", 90), ("30m", 1800), ("24h", 86400)]
 )

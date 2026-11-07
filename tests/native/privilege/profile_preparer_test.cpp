@@ -4,6 +4,8 @@
 
 #include <array>
 #include <cstddef>
+#include <filesystem>
+#include <string>
 #include <string_view>
 #include <sys/wait.h>
 #include <type_traits>
@@ -53,6 +55,44 @@ constexpr std::array<std::string_view, 8U> expected_source_directories{
     return true;
 }
 
+[[nodiscard]] auto parses_staged_measurement_with_only_fixed_paths() -> bool {
+    const std::string candidate(64U, 'a');
+    const std::string snapshot(64U, 'b');
+    const std::array<std::string_view, 4U> arguments{
+        "measure-staged-sources",
+        candidate,
+        "main",
+        snapshot,
+    };
+    const auto parsed = privilege::parse_profile_preparer_command(arguments);
+    if (!parsed.has_value() ||
+        parsed->operation != privilege::ProfilePreparerOperation::measure_staged_sources ||
+        parsed->candidate_sha256 != candidate || parsed->snapshot_id != snapshot) {
+        return false;
+    }
+    const std::filesystem::path root{"/var/lib/omarchy-privilege-staging/policy-previews/main"};
+    for (std::size_t index{}; index < parsed->sources.source_directories.size(); ++index) {
+        if (parsed->sources.source_directories[index] !=
+            root / snapshot / "tree" / std::to_string(index)) {
+            return false;
+        }
+    }
+    constexpr std::array<std::string_view, 4U> bad_machine{
+        "measure-staged-sources",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "desktop",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    };
+    constexpr std::array<std::string_view, 4U> bad_snapshot{
+        "measure-staged-sources",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "main",
+        "not-a-canonical-snapshot-id",
+    };
+    return !privilege::parse_profile_preparer_command(bad_machine).has_value() &&
+           !privilege::parse_profile_preparer_command(bad_snapshot).has_value();
+}
+
 [[nodiscard]] auto parses_admin_commands_with_absolute_paths() -> bool {
     constexpr std::array<std::string_view, 4U> inspect{
         "inspect",
@@ -66,8 +106,20 @@ constexpr std::array<std::string_view, 8U> expected_source_directories{
         "/etc/omarchy-privilege/policy.enrollment",
         "/etc/omarchy-privilege/policy.review",
     };
+    constexpr std::array<std::string_view, 4U> inspect_image{
+        "inspect-image",
+        "/var/lib/omarchy-privilege/policy.squashfs",
+        "/etc/omarchy-privilege/policy.enrollment",
+        "/etc/omarchy-privilege/policy.review",
+    };
     constexpr std::array<std::string_view, 4U> prepare{
         "prepare",
+        "/var/lib/omarchy-privilege/policy.squashfs",
+        "/etc/omarchy-privilege/policy.enrollment",
+        "/etc/omarchy-privilege/policy.review",
+    };
+    constexpr std::array<std::string_view, 4U> prepare_reactivation{
+        "prepare-reactivation",
         "/var/lib/omarchy-privilege/policy.squashfs",
         "/etc/omarchy-privilege/policy.enrollment",
         "/etc/omarchy-privilege/policy.review",
@@ -76,7 +128,10 @@ constexpr std::array<std::string_view, 8U> expected_source_directories{
     constexpr std::array<std::string_view, 1U> maintenance{"maintenance"};
     const auto parsed_inspect = privilege::parse_profile_preparer_command(inspect);
     const auto parsed_activate = privilege::parse_profile_preparer_command(activate);
+    const auto parsed_inspect_image = privilege::parse_profile_preparer_command(inspect_image);
     const auto parsed_prepare = privilege::parse_profile_preparer_command(prepare);
+    const auto parsed_prepare_reactivation =
+        privilege::parse_profile_preparer_command(prepare_reactivation);
     const auto parsed_status = privilege::parse_profile_preparer_command(status);
     const auto parsed_maintenance = privilege::parse_profile_preparer_command(maintenance);
     return parsed_inspect.has_value() &&
@@ -86,8 +141,13 @@ constexpr std::array<std::string_view, 8U> expected_source_directories{
            parsed_inspect->sources.review_evidence_path == inspect[3] &&
            parsed_activate.has_value() &&
            parsed_activate->operation == privilege::ProfilePreparerOperation::activate &&
+           parsed_inspect_image.has_value() &&
+           parsed_inspect_image->operation == privilege::ProfilePreparerOperation::inspect_image &&
            parsed_prepare.has_value() &&
            parsed_prepare->operation == privilege::ProfilePreparerOperation::prepare &&
+           parsed_prepare_reactivation.has_value() &&
+           parsed_prepare_reactivation->operation ==
+               privilege::ProfilePreparerOperation::prepare_reactivation &&
            parsed_status.has_value() &&
            parsed_status->operation == privilege::ProfilePreparerOperation::status &&
            parsed_maintenance.has_value() &&
@@ -142,6 +202,7 @@ static_assert(!std::is_default_constructible_v<privilege::PreparedAuthorityInsta
 
 auto main(const int argc, char *const *const argv) -> int {
     return argc == 2 && parses_measure_sources_with_fixed_sources() &&
+                   parses_staged_measurement_with_only_fixed_paths() &&
                    parses_admin_commands_with_absolute_paths() &&
                    refuses_missing_extra_relative_and_unsafe_paths() &&
                    requires_real_and_effective_root_for_administration() &&

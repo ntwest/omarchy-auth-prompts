@@ -402,5 +402,6 @@ launch_scoped_relay(const Route &route, std::vector<ReceivedFd> descriptors,
 [[nodiscard]] auto classify_persisted_scope_peer(const KernelPeer &peer)
     -> Result<PersistedScopePeerDisposition>;
 [[nodiscard]] auto close_scope(const RequestId &id) -> Result<void>;
+[[nodiscard]] auto close_scope(const RequestId &id, const RouteId &route) -> Result<void>;
 
 } // namespace omarchy::privilege

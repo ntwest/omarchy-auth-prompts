@@ -10,6 +10,8 @@ class AdmissionHandoffClientTestAccess final {
     // This uninstalled seam exercises only the existing reply receiver on an owned test socket.
     [[nodiscard]] static auto receives_handoff_success(int descriptor,
                                                        std::chrono::milliseconds timeout) -> bool;
+    // This compile-only seam binds the delayed-reply test to the production transport deadline.
+    [[nodiscard]] static auto transport_timeout() -> std::chrono::milliseconds;
 };
 
 } // namespace omarchy::privilege

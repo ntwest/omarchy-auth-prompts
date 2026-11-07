@@ -33,11 +33,14 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 import fido_locks
 import procs
 import settings
+from agent_context import ENVIRONMENT_VARIABLE, normalize, parse
 from pam_waiter import current_key
 from textutil import clean
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
+
+    from agent_context import AgentContext
 
 type Kind = Literal["ssh", "pkexec"]
 type State = Literal["waiting", "active", "locked"]
@@ -77,6 +80,7 @@ class Entry(TypedDict):
     outer_context: NotRequired[str]        # locally registered outer connection details
     destination: NotRequired[str]          # short user@host for labelled outer cards
     seat_context: NotRequired[str]         # immutable delegated PromptContext JSON; v1 compatible
+    agent_context: NotRequired[AgentContext]  # optional requester-supplied display context
     cancel_requested: NotRequired[bool]     # `auth-turn cancel` (a notification click)
 
 
@@ -143,6 +147,13 @@ def _valid_v1(d: dict[str, object]) -> Entry | None:
     for key in ("checking", "cancel_requested", "bio"):
         if key in d and type(d[key]) is not bool:
             return None
+    if "agent_context" in d:
+        value = d["agent_context"]
+        normalized_context = normalize(value)
+        if normalized_context is None:
+            d.pop("agent_context")
+        else:
+            d["agent_context"] = normalized_context
     if "owners" in d:
         owners = d["owners"]
         if not isinstance(owners, list) or not all(_ints(o, 2) for o in cast("list[object]", owners)):
@@ -419,6 +430,9 @@ class TurnList:
             entry: Entry = {"v": VERSION, "seq": seq, "kind": kind, "state": "waiting",
                             "label": clean(label), "requester": clean(requester),
                             "pid": pid, "pid_start": proc.start}
+            current, raw_context = procs.environ_value_current(proc, ENVIRONMENT_VARIABLE)
+            if current and (agent_context := parse(raw_context)) is not None:
+                entry["agent_context"] = agent_context
             if cleanup_owner is not None:
                 if not procs.alive(*cleanup_owner):
                     raise ProcessLookupError(cleanup_owner[0])
@@ -435,6 +449,9 @@ class TurnList:
                 entry["seat_context"] = seat_context
                 entry["label"] = clean(label, 1800)
             encoded = json.dumps(entry)
+            if len(encoded.encode()) > MAX_ENTRY_BYTES - 256 and "agent_context" in entry:
+                entry.pop("agent_context")
+                encoded = json.dumps(entry)
             if len(encoded.encode()) > MAX_ENTRY_BYTES - 256:
                 raise ValueError("turn context exceeds compatible queue entry limit")
             self._write(self._path(seq), encoded)

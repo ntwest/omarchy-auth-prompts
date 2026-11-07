@@ -60,6 +60,16 @@ struct ImageMeasurement final {
     std::uint64_t inode{};
 };
 
+// A frozen-artifact inspection result. Unlike ProfileManifest, this cannot be prepared,
+// activated, or used by active runtime eligibility.
+struct OfflineProfileInspection final {
+    ProfileId profile;
+    Bytes source_tree_digest;
+    Bytes image_digest;
+    Bytes verity_digest;
+    Bytes review_evidence_digest;
+};
+
 // An immutable admission record derived only from a freshly captured active profile. It retains
 // the reviewed generic-exec mappings together with the authority tuple they were verified for.
 class VerifiedRuntimeEligibility final {
@@ -95,8 +105,29 @@ class VerifiedRuntimeEligibility final {
 
 [[nodiscard]] auto capture_profile(const ProfileSources &sources) -> Result<ProfileManifest>;
 [[nodiscard]] auto measure_profile_sources(const ProfileSources &sources) -> Result<Bytes>;
+// Measures only root-owned, no-follow source trees. This is for a fixed staged preview and does
+// not admit the directories as an active profile.
+[[nodiscard]] auto measure_root_owned_profile_sources(
+    const std::array<std::filesystem::path, policy_source_directory_count> &source_directories)
+    -> Result<Bytes>;
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+// Uninstalled fixture seam for exercising the same source-tree hash on temporary test trees.
+[[nodiscard]] auto measure_profile_source_directories_for_test(
+    const std::array<std::filesystem::path, policy_source_directory_count> &source_directories)
+    -> Result<Bytes>;
+#endif
 [[nodiscard]] auto measure_profile_image(const std::filesystem::path &image)
     -> Result<ImageMeasurement>;
+// Checks a frozen image, enrollment, and review without measuring live policy source trees.
+[[nodiscard]] auto inspect_profile_image(const ProfileSources &sources)
+    -> Result<OfflineProfileInspection>;
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+// Uninstalled fixture seam for the non-authorizing enrollment/review/image inspection.
+[[nodiscard]] auto inspect_profile_image_documents_for_test(const Bytes &enrollment,
+                                                            const Bytes &review,
+                                                            const ImageMeasurement &image)
+    -> Result<OfflineProfileInspection>;
+#endif
 // SHA-256 of bounded canonical authority-record bytes. This is a pure integrity helper.
 [[nodiscard]] auto authority_record_digest(std::string_view contents) -> Result<Bytes>;
 [[nodiscard]] auto current_boot_identity() -> Result<BootIdentity>;

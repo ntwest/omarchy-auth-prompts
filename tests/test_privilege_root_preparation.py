@@ -30,6 +30,27 @@ if TYPE_CHECKING:
 class _RootPreparationModule(Protocol):
     RootPreparationError: type[Exception]
 
+    def execute_upgrade(
+        self,
+        operation: str,
+        candidate_sha256: str,
+        plan_sha256: str | None,
+        machine: str,
+        *,
+        staging_root: Path,
+        required_uid: int,
+        preparation: tuple[str, str, str, str, str, str] | None = None,
+    ) -> None: ...
+
+    def require_upgrade_authorization(
+        self,
+        candidate_sha256: str,
+        *,
+        staging_root: Path,
+        required_uid: int,
+        installer_path: Path,
+    ) -> None: ...
+
     def check(self, candidate: Path, manifest_sha256: str) -> None: ...
 
     def stage(
@@ -280,7 +301,9 @@ def test_check_is_read_only_and_stage_copies_the_exact_candidate(
     assert (staged / ".nobackup").is_file()
     module.check(staged, manifest_sha256)
     (staged / ".nobackup").write_bytes(b"not a backup marker")
-    with pytest.raises(module.RootPreparationError, match="backup marker must be empty"):
+    with pytest.raises(
+        module.RootPreparationError, match="backup marker must be empty"
+    ):
         module.check(staged, manifest_sha256)
 
 
@@ -419,3 +442,161 @@ def test_check_refuses_a_relative_payload_path(tmp_path: Path) -> None:
 
     with pytest.raises(module.RootPreparationError, match="payload"):
         module.check(candidate, hashlib.sha256(manifest).hexdigest())
+
+
+def test_upgrade_authorization_binds_candidate_and_executing_installer(
+    tmp_path: Path,
+) -> None:
+    module = _root_preparation()
+    candidate = "a" * 64
+    installer = tmp_path / "installer.py"
+    installer.write_bytes(b"reviewed installer bytes")
+    authorization = tmp_path / "upgrade-bootstrap" / "authorizations"
+    authorization.mkdir(parents=True)
+    pins = authorization / (candidate + ".pins")
+    pins.write_text(
+        "candidate_sha256="
+        + candidate
+        + "\ninstaller_sha256="
+        + hashlib.sha256(installer.read_bytes()).hexdigest()
+        + "\n"
+    )
+    pins.chmod(0o600)
+    module.require_upgrade_authorization(
+        candidate,
+        staging_root=tmp_path,
+        required_uid=os.getuid(),
+        installer_path=installer,
+    )
+    installer.write_bytes(b"substituted installer bytes")
+    with pytest.raises(module.RootPreparationError, match="authorization"):
+        module.require_upgrade_authorization(
+            candidate,
+            staging_root=tmp_path,
+            required_uid=os.getuid(),
+            installer_path=installer,
+        )
+
+
+def test_upgrade_authorization_rejects_unsafe_pin_metadata(tmp_path: Path) -> None:
+    module = _root_preparation()
+    candidate = "a" * 64
+    installer = tmp_path / "installer.py"
+    installer.write_bytes(b"reviewed installer bytes")
+    authorization = tmp_path / "upgrade-bootstrap" / "authorizations"
+    authorization.mkdir(parents=True)
+    pins = authorization / (candidate + ".pins")
+    pins.write_text(
+        "candidate_sha256="
+        + candidate
+        + "\ninstaller_sha256="
+        + hashlib.sha256(installer.read_bytes()).hexdigest()
+        + "\n"
+    )
+    pins.chmod(0o644)
+    with pytest.raises(module.RootPreparationError, match="unsafe"):
+        module.require_upgrade_authorization(
+            candidate,
+            staging_root=tmp_path,
+            required_uid=os.getuid(),
+            installer_path=installer,
+        )
+
+
+@pytest.mark.parametrize(
+    ("operation", "preparation"),
+    [
+        ("upgrade-check", None),
+        ("upgrade-plan", ("a" * 64, "b" * 64, "c" * 64, "1234567", "d" * 64, "2")),
+    ],
+)
+def test_upgrade_executes_the_verified_private_staged_coordinator(
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+    operation: str,
+    preparation: tuple[str, str, str, str, str, str] | None,
+) -> None:
+    module = _root_preparation()
+    candidate, _, artifacts = _candidate(tmp_path)
+    coordinator = candidate / PRODUCTION_ARTIFACT_PATHS["root_upgrade_coordinator"]
+    contents = b"import sys\nprint('verified-coordinator', *sys.argv[1:])\n"
+    coordinator.write_bytes(contents)
+    artifacts["root_upgrade_coordinator"]["sha256"] = hashlib.sha256(
+        contents
+    ).hexdigest()
+    manifest = _manifest(artifacts)
+    (candidate / "manifest.json").write_bytes(manifest)
+    digest = hashlib.sha256(manifest).hexdigest()
+    staging = _staging_root(tmp_path)
+    staged = module.stage(
+        candidate,
+        digest,
+        destination_root=staging,
+        required_uid=os.getuid(),
+        effective_uid=os.geteuid(),
+    )
+    assert (
+        stat.S_IMODE(
+            (staged / PRODUCTION_ARTIFACT_PATHS["root_upgrade_coordinator"])
+            .stat()
+            .st_mode
+        )
+        == 0o700
+    )
+    authorization = staging / "upgrade-bootstrap" / "authorizations"
+    authorization.mkdir(parents=True, mode=0o700)
+    pins = authorization / (digest + ".pins")
+    pins.write_text(
+        "candidate_sha256="
+        + digest
+        + "\ninstaller_sha256="
+        + hashlib.sha256(_root_preparation_path().read_bytes()).hexdigest()
+        + "\n"
+    )
+    pins.chmod(0o600)
+    module.execute_upgrade(
+        operation,
+        digest,
+        None,
+        "main",
+        preparation=preparation,
+        staging_root=staging,
+        required_uid=os.getuid(),
+    )
+    assert (
+        capfd.readouterr().out
+        == "verified-coordinator "
+        + operation
+        + " "
+        + digest
+        + " main"
+        + (" " + " ".join(preparation) if preparation else "")
+        + "\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "preparation",
+    [
+        None,
+        ("wrong", "b" * 64, "c" * 64, "1234567", "d" * 64, "2"),
+        ("a" * 64, "b" * 64, "c" * 64, "../1234567", "d" * 64, "2"),
+        ("a" * 64, "b" * 64, "c" * 64, "1234567", "wrong", "2"),
+    ],
+)
+def test_upgrade_plan_rejects_unbound_inputs_before_staging_access(
+    tmp_path: Path, preparation: tuple[str, str, str, str, str, str] | None
+) -> None:
+    module = _root_preparation()
+    staging = tmp_path / "absent-staging"
+    with pytest.raises(module.RootPreparationError, match="preparation pins"):
+        module.execute_upgrade(
+            "upgrade-plan",
+            "a" * 64,
+            None,
+            "main",
+            preparation=preparation,
+            staging_root=staging,
+            required_uid=os.getuid(),
+        )
+    assert not staging.exists()

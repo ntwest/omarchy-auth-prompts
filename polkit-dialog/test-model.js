@@ -353,7 +353,7 @@ check(m.companionMessage('{"state":"turn","pinRetries":"3"}').pinRetries, -1, "o
 check(m.companionMessage('{"state":"turn"}').pinRetries, -1, "none: unknown")
 check(JSON.stringify(m.cardMessages({pin: {text: "Only 3 PIN tries left", level: "warn"}, queue: "Next: x"})),
       JSON.stringify([{text: "Only 3 PIN tries left", level: "warn"}, {text: "Next: x", level: "muted"}]), "tries, then the queue")
-check(m.cardMessages({pin: {text: "Last try: wrong PIN erases key's logins", level: "critical"}})[0].level, "error", "last try is an error")
+check(m.cardMessages({pin: {text: "Last PIN attempt — another mistake blocks the key", level: "critical"}})[0].level, "error", "last try is an error")
 check(m.cardMessages({pin: {text: "", level: "none"}}).length, 0, "no tries: no line")
 check(m.pinAnswerFailed({pinSubmitted: true, responseRequired: true, prompt: "Password: "}), true, "PIN, then the password prompt")
 check(m.pinAnswerFailed({pinSubmitted: true, failed: true}), true, "PIN, then a failure")

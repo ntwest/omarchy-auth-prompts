@@ -25,6 +25,7 @@
 #include <system_error>
 #include <unistd.h>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace omarchy::privilege {
@@ -669,6 +670,15 @@ struct Record final {
     return write_record(directory, Record{.evidence = prior->evidence, .state = next}, true);
 }
 
+[[nodiscard]] auto settle_cancelled(const int directory, const ExecutionResult &result)
+    -> Result<void> {
+    if (!std::holds_alternative<NotStarted>(result.outcome)) {
+        return std::unexpected{Error::denied};
+    }
+    return transition(directory, result.request_id, AuthenticationSettlementState::prepared,
+                      AuthenticationSettlementState::settled);
+}
+
 } // namespace
 
 auto AuthenticationSettlementLedger::initialize_root_owned() -> Result<void> {
@@ -746,6 +756,21 @@ auto AuthenticationSettlementLedger::transition(const RequestId &request_id,
     return std::unexpected{Error::invalid_input};
 }
 
+auto AuthenticationSettlementLedger::settle_cancelled_before_start(const ExecutionResult &result)
+    -> Result<void> {
+    const auto parent = root_owned_directory();
+    const auto ledger = parent.has_value() ? checked_ledger_directory(parent->get(), false)
+                                           : Result<Descriptor>{std::unexpected{parent.error()}};
+    if (!ledger.has_value()) {
+        return std::unexpected{ledger.error()};
+    }
+    const auto lock = acquire_ledger_lock(ledger->get(), LOCK_EX);
+    if (!lock.has_value() || !initialized_marker_is_valid(ledger->get()).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return settle_cancelled(ledger->get(), result);
+}
+
 auto AuthenticationSettlementLedger::verify_settled(const BootIdentity &boot,
                                                     const PolicyGeneration profile_epoch,
                                                     const PolicyGeneration policy_generation)
@@ -820,6 +845,17 @@ auto AuthenticationSettlementTestAccess::transition(const AuthenticationSettleme
             directory->get(), request_id, AuthenticationSettlementState::authenticating, state);
     }
     return std::unexpected{Error::invalid_input};
+}
+
+auto AuthenticationSettlementTestAccess::settle_cancelled_before_start(
+    const AuthenticationSettlementTestPaths &paths, const ExecutionResult &result) -> Result<void> {
+    const auto directory = checked_test_directory(paths.directory);
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    const auto lock = acquire_ledger_lock(directory->get(), LOCK_EX);
+    return lock.has_value() ? settle_cancelled(directory->get(), result)
+                            : Result<void>{std::unexpected{lock.error()}};
 }
 
 auto AuthenticationSettlementTestAccess::read_evidence(

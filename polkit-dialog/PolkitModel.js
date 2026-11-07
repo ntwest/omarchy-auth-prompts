@@ -393,9 +393,11 @@ function companionMessage(line) {
   var m
   try { m = JSON.parse(String(line || "")) } catch (e) { return null }
   if (!m || COMPANION_STATES.indexOf(m.state) === -1) return null
-  return {token: validNoticeToken(m.token) ? m.token : "", state: m.state, place: Number(m.place) || 0, blockedBy: String(m.blockedBy || ""),
+  var parsed = {token: validNoticeToken(m.token) ? m.token : "", state: m.state, place: Number(m.place) || 0, blockedBy: String(m.blockedBy || ""),
           waitedMs: Number(m.waitedMs) || 0, reason: String(m.reason || ""), bio: m.bio === true,
           pinRetries: Number.isInteger(m.pinRetries) && m.pinRetries >= 0 && m.pinRetries < 100 ? m.pinRetries : -1}
+  if (Object.prototype.hasOwnProperty.call(m, "requestingProcess")) parsed.requestingProcess = m.requestingProcess
+  return parsed
 }
 
 // The companion's waiting-notice token: exactly notices.new_token's form (`auth-` + 4 lowercase
@@ -616,7 +618,7 @@ if (typeof module !== "undefined") {
 function pinTriesNote(retries, keyCount) {
   var n = Number(retries)
   if (!isFinite(n) || n < 0 || keyCount !== 1) return {text: "", level: "none"}
-  if (n <= 1) return {text: "Last try: wrong PIN erases key's logins", level: "critical"}
+  if (n <= 1) return {text: "Last PIN attempt — another mistake blocks the key", level: "critical"}
   if (n <= 3) return {text: "Only " + n + " PIN tries left", level: "warn"}
   return {text: n + " PIN tries left", level: "muted"}
 }
@@ -721,3 +723,34 @@ function localPresentation(options) {
 }
 
 if (typeof module !== "undefined") module.exports.localPresentation = localPresentation
+
+function presentation(options) {
+  var o = options || {}
+  var context = o.context || {}
+  var messages = o.messages || []
+  var warnings = [], details = [], status = ""
+  var originalAction = String(context.action || "Authorize local action")
+  var title = "Authorize"
+  details.push({text:"Requested action: " + originalAction})
+  for (var i = 0; i < messages.length; i++) {
+    var item = messages[i]
+    if (item.level === "warn" || item.level === "error") warnings.push(item.text)
+    else if (String(item.text || "").indexOf("PIN tries left") === -1) {
+      if (!status) status = item.text
+      else details.push({text:item.text})
+    } else details.push({text:item.text})
+  }
+  if (o.mode === "key") status = o.bio ? "Scan your finger on the key" : (status || "Touch your security key")
+  else if (o.mode === "fingerprint") status = "Scan your finger"
+  else if (o.mode === "waiting") status = status || "Waiting for authentication"
+  else if (o.submitted) status = "Checking authentication…"
+  else if (o.failed) status = "Authentication failed. Try again."
+  details.push({text:"Authentication: " + (context.method || "Local authentication")})
+  if (o.actionId) details.push({text:"Polkit action: " + o.actionId})
+  return {title:title, subtitle:"", status:status, iconOnly:!o.submitted && !o.failed && ["key","fingerprint"].indexOf(o.mode) !== -1, warning:warnings.join("\n"), details:details,
+    promptLabel:o.mode === "pin" ? "Security-key PIN" : "Account password",
+    showInput:["key","fingerprint","waiting"].indexOf(o.mode) === -1,
+    showSubmit:["key","fingerprint","waiting"].indexOf(o.mode) === -1,
+    submitLabel:"Authorize"}
+}
+if (typeof module !== "undefined" && module.exports) module.exports.presentation = presentation

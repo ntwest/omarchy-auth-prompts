@@ -14,7 +14,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeIs
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -264,6 +264,8 @@ class Backend(Protocol):
 
     def settle_broker(self) -> BrokerSettlement: ...
 
+    def prepare_restart(self) -> ReactivationQuiescence: ...
+
     def quiesce_for_reactivation(self) -> ReactivationQuiescence: ...
 
     def current_policy_witness(self) -> CurrentPolicyWitness: ...
@@ -306,7 +308,9 @@ def _canonical_fields(
         text = contents.decode("ascii")
     except UnicodeDecodeError as error:
         raise LifecycleError(f"{label} is invalid") from error
-    if any(character != "\n" and not (0x20 <= ord(character) <= 0x7E) for character in text):
+    if any(
+        character != "\n" and not (0x20 <= ord(character) <= 0x7E) for character in text
+    ):
         raise LifecycleError(f"{label} is invalid")
     lines = text.split("\n")
     if not text.endswith("\n") or lines[-1] or len(lines) != len(fields) + 1:
@@ -419,18 +423,14 @@ def parse_prepared_activation(output: str) -> PreparedActivation:
         values.append(field.removeprefix(prefix))
     profile_id, profile_epoch, instance_generation, authority_sha = values
     parsed_epoch = _positive_u64(profile_epoch, label="prepared activation")
-    parsed_generation = _positive_u64(
-        instance_generation, label="prepared activation"
-    )
+    parsed_generation = _positive_u64(instance_generation, label="prepared activation")
     if parsed_epoch != parsed_generation:
         raise LifecycleError("prepared activation is invalid")
     return PreparedActivation(
         profile_id=_hex(profile_id, 128, label="prepared activation"),
         profile_epoch=parsed_epoch,
         active_instance_generation=parsed_generation,
-        authority_instance_sha256=_hex(
-            authority_sha, 64, label="prepared activation"
-        ),
+        authority_instance_sha256=_hex(authority_sha, 64, label="prepared activation"),
     )
 
 
@@ -557,9 +557,7 @@ class SystemBackend:
         finally:
             os.close(descriptor)
 
-    def read_evidence_record(
-        self, path: Path, *, require_state_parent: bool
-    ) -> bytes:
+    def read_evidence_record(self, path: Path, *, require_state_parent: bool) -> bytes:
         if not secure_ancestors(path):
             raise LifecycleError("evidence record parent is unsafe")
         try:
@@ -780,6 +778,7 @@ class SystemBackend:
         if not argv:
             raise LifecycleError("fixed command is invalid")
         command = tuple(argv)
+        executable = argv[0]
         preparer_prepare = (
             _POLICY_PREPARER,
             "prepare",
@@ -787,12 +786,22 @@ class SystemBackend:
             "/var/lib/omarchy-privilege/policy/policy.enrollment",
             "/var/lib/omarchy-privilege/policy/policy.review",
         )
-        allowed = {
+        preparer_reactivation = (
+            _POLICY_PREPARER,
+            "prepare-reactivation",
+            "/var/lib/omarchy-privilege/policy/profile.squashfs",
+            "/var/lib/omarchy-privilege/policy/policy.enrollment",
+            "/var/lib/omarchy-privilege/policy/policy.review",
+        )
+        allowed: set[tuple[str, ...]] = {
             (_POLICY_PREPARER, "maintenance"),
             preparer_prepare,
+            preparer_reactivation,
             (_BROKER_CONTROL,),
             (_SETTLER,),
             (_QUIESCER,),
+            (_QUIESCER, "--prepare-restart"),
+            (_QUIESCER, "--release-owned-masks"),
             (_ACTIVATION_BEGIN,),
             (_ADMISSION_HANDOFF,),
             (_SYSTEMCTL, "daemon-reload"),
@@ -822,7 +831,7 @@ class SystemBackend:
             ).strip()
             operation = command[1] if len(command) > 1 else "request"
             raise LifecycleError(
-                f"{Path(command[0]).name} {operation} exited {error.returncode}: {diagnostic}"
+                f"{Path(executable).name} {operation} exited {error.returncode}: {diagnostic}"
             ) from error
         except (OSError, subprocess.SubprocessError) as error:
             raise LifecycleError("fixed lifecycle command failed") from error
@@ -899,7 +908,7 @@ class SystemBackend:
             value: object = json.loads(completed.stdout)
         except json.JSONDecodeError as error:
             raise LifecycleError("broker control output is invalid") from error
-        if not isinstance(value, dict) or set(value) != {
+        if not _is_object(value) or set(value) != {
             "admission_closed",
             "scopes_closed",
             "active_committed_jobs",
@@ -947,9 +956,15 @@ class SystemBackend:
         jobs = _decimal(output.removeprefix(prefix)[:-1], label="broker settlement")
         return BrokerSettlement(True, True, True, True, jobs)
 
+    def prepare_restart(self) -> ReactivationQuiescence:
+        return self._parse_quiescence(self._run((_QUIESCER, "--prepare-restart")))
+
     def quiesce_for_reactivation(self) -> ReactivationQuiescence:
-        output = self._run((_QUIESCER,))
-        prefix = "reactivation_quiesce="
+        return self._parse_quiescence(self._run((_QUIESCER,)))
+
+    @staticmethod
+    def _parse_quiescence(output: str) -> ReactivationQuiescence:
+        prefix = "replacement="
         suffix = " active_committed_jobs="
         if not output.startswith(prefix) or not output.endswith("\n"):
             raise LifecycleError("reactivation quiesce output is invalid")
@@ -1028,12 +1043,20 @@ class SystemBackend:
             raise LifecycleError("admission handoff output is invalid")
 
 
+def _is_object(value: object) -> TypeIs[dict[str, object]]:
+    return isinstance(value, dict)
+
+
+def _is_list(value: object) -> TypeIs[list[object]]:
+    return isinstance(value, list)
+
+
 def _document(contents: bytes, *, label: str) -> dict[str, object]:
     try:
         value: object = json.loads(contents)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise LifecycleError(f"{label} is invalid") from error
-    if not isinstance(value, dict):
+    if not _is_object(value):
         raise LifecycleError(f"{label} is invalid")
     return value
 
@@ -1093,8 +1116,10 @@ class Lifecycle:
         activation_attempted = False
         try:
             activation_attempted = True
-            prepared = self._prepare_activation(activation)
-            self._start_closed_runtime(activation, prepared)
+            prepared = self._prepare_activation(activation, reactivation=False)
+            self._start_closed_runtime(
+                activation, prepared, release_owned_masks=False
+            )
         except BaseException as error:
             if activation_attempted:
                 self._preserve_primary_after_activation(error)
@@ -1144,29 +1169,51 @@ class Lifecycle:
         """Reopen admission only after an F-owned durable acknowledgement is reread."""
         self.backend.require_execution_context()
         activation = self._validate_reactivation()
+        self._restart_runtime(activation)
+
+    def restart(self) -> int:
+        """Replace an idle runtime without changing enrollment or policy epoch."""
+        self.backend.require_execution_context()
+        activation = self._validate_activation(initial=False, restarting=True)
+        if self.backend.read(self.paths.mode) == b"enabled\n":
+            prepared = self.backend.prepare_restart()
+            if not prepared.replacement_ready:
+                if prepared.active_committed_jobs <= 0:
+                    raise LifecycleError("restart preparation result is invalid")
+                return prepared.active_committed_jobs
+            if prepared.active_committed_jobs != 0:
+                raise LifecycleError("restart preparation result is invalid")
+        return self._restart_runtime(activation)
+
+    def _restart_runtime(self, activation: _Activation) -> int:
         self.backend.write_maintenance(self.paths.mode)
         try:
             quiescence = self.backend.quiesce_for_reactivation()
             if not quiescence.replacement_ready:
                 if quiescence.active_committed_jobs <= 0:
                     raise LifecycleError("reactivation quiesce result is invalid")
-                return
+                return quiescence.active_committed_jobs
             if quiescence.active_committed_jobs != 0:
                 raise LifecycleError("reactivation quiesce result is invalid")
-            prepared = self._prepare_activation(activation)
-            self._start_closed_runtime(activation, prepared)
+            prepared = self._prepare_activation(activation, reactivation=True)
+            self._start_closed_runtime(activation, prepared, release_owned_masks=True)
         except BaseException as error:
             self.backend.write_maintenance(self.paths.mode)
             try:
                 self._require_settlement(self.backend.settle_broker())
             except BaseException as settlement_error:
-                error.add_note(f"post-reactivation settlement failed: {settlement_error}")
+                error.add_note(
+                    f"post-reactivation settlement failed: {settlement_error}"
+                )
             raise
+        return 0
 
     def _validate_initial_activation(self) -> _Activation:
         return self._validate_activation(initial=True)
 
-    def _validate_activation(self, *, initial: bool) -> _Activation:
+    def _validate_activation(
+        self, *, initial: bool, restarting: bool = False
+    ) -> _Activation:
         for path in (
             self.paths.installed,
             self.paths.mode,
@@ -1188,10 +1235,13 @@ class Lifecycle:
             self.backend.secure_regular(path)
         if self.backend.read(self.paths.installed) != b"installed\n":
             raise LifecycleError("installed marker is invalid")
-        if self.backend.read(self.paths.mode) != b"maintenance\n":
+        allowed_modes = (
+            (b"maintenance\n", b"enabled\n") if restarting else (b"maintenance\n",)
+        )
+        if self.backend.read(self.paths.mode) not in allowed_modes:
             raise LifecycleError("lifecycle mode is not maintenance")
         epoch = _epoch(self.backend.read(self.paths.epoch))
-        if (initial and epoch != 1) or (not initial and epoch <= 0):
+        if epoch <= 0:
             raise LifecycleError("profile epoch is invalid for activation")
         if initial and not self.backend.fresh_runtime_absent(self.paths):
             raise LifecycleError(
@@ -1203,8 +1253,8 @@ class Lifecycle:
         profile_record = manifest.get("profile")
         if (
             manifest.get("state") != "pending-activation"
-            or not isinstance(profile_record, dict)
-            or profile_record.get("profile") != "verified"
+            or not _is_object(profile_record)
+            or profile_record.get("profile") not in ("verified", "inspected")
         ):
             raise LifecycleError("profile manifest is invalid")
         profile = _hex(profile_record.get("profile_id"), 128, label="profile")
@@ -1220,7 +1270,6 @@ class Lifecycle:
             or type(generation) is not int
             or generation <= 0
             or generation > _MAX_U64
-            or (initial and generation != 1)
             or generation != epoch
             or root_policy.get("profile") != profile
             or root_policy.get("boot_identity") != current_boot
@@ -1238,7 +1287,8 @@ class Lifecycle:
             type(public_version) is not int
             or public_version not in {2, 3}
             or not isinstance(local, str)
-            or not isinstance(routes, list)
+            or not _is_list(routes)
+            or (initial and generation != 1 and public_version != 3)
         ):
             raise LifecycleError("public enrollment is invalid")
         if public_version == 3:
@@ -1250,7 +1300,7 @@ class Lifecycle:
             ):
                 raise LifecycleError("public enrollment is invalid")
         starts_seat = any(
-            isinstance(route, dict) and route.get("seat") == local for route in routes
+            _is_object(route) and route.get("seat") == local for route in routes
         )
         return _Activation(profile, image, verity, current_boot, starts_seat)
 
@@ -1301,13 +1351,15 @@ class Lifecycle:
         ):
             raise LifecycleError("current policy witness is invalid")
 
-    def _prepare_activation(self, activation: _Activation) -> PreparedActivation:
+    def _prepare_activation(
+        self, activation: _Activation, *, reactivation: bool
+    ) -> PreparedActivation:
         """Prepare inactive authority and bind it to the still-current rooted policy."""
         prepared = parse_prepared_activation(
             self.backend.run(
                 (
                     str(self.paths.preparer),
-                    "prepare",
+                    "prepare-reactivation" if reactivation else "prepare",
                     str(self.paths.image),
                     str(self.paths.enrollment),
                     str(self.paths.review),
@@ -1326,14 +1378,24 @@ class Lifecycle:
             or type(generation) is not int
             or generation != epoch
         ):
-            raise LifecycleError("prepared activation does not match the current policy")
+            raise LifecycleError(
+                "prepared activation does not match the current policy"
+            )
         return prepared
 
     def _start_closed_runtime(
-        self, activation: _Activation, prepared: PreparedActivation
+        self,
+        activation: _Activation,
+        prepared: PreparedActivation,
+        *,
+        release_owned_masks: bool,
     ) -> None:
         """Start closed endpoints and open admission only after durable acknowledgement."""
         self.backend.prepare_scope_runtime(self.paths.cgroup)
+        if release_owned_masks:
+            released = self.backend.run((_QUIESCER, "--release-owned-masks"))
+            if released != "replacement=masks-released\n":
+                raise LifecycleError("owned runtime masks were not released")
         self.backend.daemon_reload()
         self.backend.start(_BROKER_UNIT)
         if activation.starts_seat:
@@ -1359,12 +1421,12 @@ class Lifecycle:
         if (
             prepared.profile_id != witness.profile_id
             or prepared.profile_epoch != witness.profile_epoch
-            or prepared.active_instance_generation
-            != witness.active_instance_generation
-            or prepared.authority_instance_sha256
-            != witness.authority_instance_sha256
+            or prepared.active_instance_generation != witness.active_instance_generation
+            or prepared.authority_instance_sha256 != witness.authority_instance_sha256
         ):
-            raise LifecycleError("prepared activation does not match the current witness")
+            raise LifecycleError(
+                "prepared activation does not match the current witness"
+            )
         pending = self.backend.begin_activation_transaction()
         self._require_transaction(pending, witness, state="pending")
         self.backend.write_enabled(self.paths.mode)
@@ -1391,7 +1453,9 @@ class Lifecycle:
             public_enrollment_sha256=witness.public_enrollment_sha256,
             authority_instance_sha256=witness.authority_instance_sha256,
         ):
-            raise LifecycleError("activation transaction does not match the current witness")
+            raise LifecycleError(
+                "activation transaction does not match the current witness"
+            )
 
     def _enter_native_maintenance(self, before: int) -> None:
         output = self.backend.run((str(self.paths.preparer), "maintenance"))
@@ -1416,6 +1480,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         choices=(
             "initial-activate",
             "reactivate",
+            "restart",
             "boot-guard",
             "maintenance",
             "disable",
@@ -1430,6 +1495,16 @@ def main(arguments: Sequence[str] | None = None) -> int:
             lifecycle.initial_activate()
         elif parsed.operation == "reactivate":
             lifecycle.reactivate()
+        elif parsed.operation == "restart":
+            jobs = lifecycle.restart()
+            print(
+                json.dumps(
+                    {"active_committed_jobs": jobs, "restarted": jobs == 0},
+                    separators=(",", ":"),
+                )
+            )
+            if jobs:
+                return 1
         elif parsed.operation == "boot-guard":
             print(
                 json.dumps(

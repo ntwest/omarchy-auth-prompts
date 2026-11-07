@@ -15,6 +15,7 @@
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <limits>
 #include <linux/loop.h>
 #include <optional>
 #include <string>
@@ -35,6 +36,9 @@ namespace {
 
 constexpr char mode_path[] = "/var/lib/omarchy-privilege/mode";
 constexpr char instance_path[] = "/run/omarchy-privilege/authority-instance-v1";
+constexpr char managed_dropin_path[]{
+    "/run/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf",
+};
 constexpr char transition_helper_path[] = "/usr/lib/omarchy-privilege/policy-transition";
 constexpr std::array<std::string_view, policy_source_directory_count> policy_targets{
     "/etc/polkit-1/actions",
@@ -64,6 +68,24 @@ struct RecordedInstance final {
     Bytes serialized_digest;
 };
 
+auto stock_polkit_packages() -> const std::array<StockPolkitPackage, 2U> & {
+    static const std::array<StockPolkitPackage, 2U> packages{
+        StockPolkitPackage{
+            .release = StockPolkitVersion::version_127_3,
+            .version = "127-3",
+            .authority_executable = "/usr/lib/polkit-1/polkitd",
+            .package_description = "/var/lib/pacman/local/polkit-127-3/desc",
+        },
+        StockPolkitPackage{
+            .release = StockPolkitVersion::version_128_1,
+            .version = "128-1",
+            .authority_executable = "/usr/lib/polkit-1/polkitd",
+            .package_description = "/var/lib/pacman/local/polkit-128-1/desc",
+        },
+    };
+    return packages;
+}
+
 auto report_stage(const char *const stage) -> void {
     const char *const enabled = ::getenv("OMARCHY_PRIVILEGE_POLICY_DIAGNOSTIC");
     if (::geteuid() == 0 && enabled != nullptr && std::string_view{enabled} == "1") {
@@ -89,6 +111,34 @@ auto secure_root_ancestors(const std::filesystem::path &path) -> bool {
         current = current.parent_path();
     }
     return false;
+}
+
+// A removed managed drop-in may leave its parent directory behind, or systemd may have removed
+// that directory as well. Every existing component must still be a root-owned, non-writable
+// directory; an ENOENT component proves all remaining components are absent.
+auto secure_root_ancestors_or_missing(const std::filesystem::path &path) -> bool {
+    std::filesystem::path current = path.root_path();
+    for (const auto &component : path.relative_path()) {
+        current /= component;
+        struct stat metadata{};
+        if (::lstat(current.c_str(), &metadata) != 0) {
+            return errno == ENOENT;
+        }
+        if (!S_ISDIR(metadata.st_mode) || metadata.st_uid != 0U ||
+            (static_cast<unsigned int>(metadata.st_mode) &
+             (static_cast<unsigned int>(S_IWGRP) | static_cast<unsigned int>(S_IWOTH))) != 0U) {
+            return false;
+        }
+    }
+    return true;
+}
+
+auto is_genuinely_absent(const std::filesystem::path &path) -> bool {
+    struct stat metadata{};
+    if (::lstat(path.c_str(), &metadata) == 0 || errno != ENOENT) {
+        return false;
+    }
+    return secure_root_ancestors_or_missing(path.parent_path());
 }
 
 [[nodiscard]] auto admission_handoff_mode_permissions_are_safe(const mode_t permissions) -> bool {
@@ -190,7 +240,7 @@ auto read_root_file(const std::filesystem::path &path) -> Result<std::string> {
 }
 
 auto read_proc_file(const ProcessId pid, const std::string_view leaf) -> Result<std::string> {
-    if (pid <= 0 || (leaf != "stat" && leaf != "mountinfo")) {
+    if (pid <= 0 || (leaf != "stat" && leaf != "mountinfo" && leaf != "status")) {
         return std::unexpected{Error::invalid_input};
     }
     const std::filesystem::path path =
@@ -537,6 +587,46 @@ auto stock_polkit_identity(const ProcessId pid, const std::filesystem::path &exp
     return {};
 }
 
+auto parse_maintenance_uid_line(const std::string_view line) -> Result<UserId> {
+    if (!line.starts_with("Uid:\t")) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::array<UserId, 4U> values{};
+    std::string_view remaining = line.substr(5U);
+    for (std::size_t index{}; index < values.size(); ++index) {
+        const std::size_t delimiter = remaining.find('\t');
+        const bool final_field = index + 1U == values.size();
+        if ((final_field && delimiter != std::string_view::npos) ||
+            (!final_field && delimiter == std::string_view::npos)) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const auto parsed = parse_unsigned(remaining.substr(0U, delimiter));
+        if (!parsed.has_value() || *parsed > std::numeric_limits<UserId>::max()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        values[index] = static_cast<UserId>(*parsed);
+        if (!final_field) {
+            remaining.remove_prefix(delimiter + 1U);
+        }
+    }
+    if (!std::ranges::all_of(
+            values, [first = values.front()](const UserId value) { return value == first; })) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return values.front();
+}
+
+auto maintenance_process_uid(const std::string_view status) -> Result<UserId> {
+    const std::size_t uid_start = status.find("Uid:");
+    if (uid_start == std::string_view::npos ||
+        status.find("Uid:", uid_start + 1U) != std::string_view::npos ||
+        (uid_start != 0U && status[uid_start - 1U] != '\n')) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const std::size_t uid_end = status.find('\n', uid_start);
+    return parse_maintenance_uid_line(status.substr(uid_start, uid_end - uid_start));
+}
+
 auto split_words(const std::string_view line) -> std::vector<std::string_view> {
     std::vector<std::string_view> words;
     std::size_t cursor{};
@@ -631,6 +721,39 @@ auto snapshot_mounts_image(const ProcessId pid, const ImageMeasurement &image) -
         if (!found) {
             return std::unexpected{Error::denied};
         }
+    }
+    return {};
+}
+
+auto stock_authority_has_no_managed_policy_mounts(const ProcessId pid) -> Result<void> {
+    const auto contents = read_proc_file(pid, "mountinfo");
+    if (!contents.has_value()) {
+        return std::unexpected{contents.error()};
+    }
+    std::size_t cursor{};
+    while (cursor < contents->size()) {
+        const std::size_t next = contents->find('\n', cursor);
+        const std::string_view line = std::string_view{*contents}.substr(cursor, next - cursor);
+        const std::size_t separator = line.find(" - ");
+        if (separator == std::string_view::npos) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const auto before = split_words(line.substr(0U, separator));
+        const auto after = split_words(line.substr(separator + 3U));
+        if (before.size() < 5U || after.size() < 2U) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const bool policy_target =
+            std::ranges::any_of(policy_targets, [&before](const std::string_view target) {
+                return before[4] == target;
+            });
+        if (policy_target && after[0] == "squashfs" && after[1].starts_with("/dev/loop")) {
+            return std::unexpected{Error::denied};
+        }
+        if (next == std::string_view::npos) {
+            break;
+        }
+        cursor = next + 1U;
     }
     return {};
 }
@@ -792,7 +915,8 @@ auto trusted_transition_helper() -> Result<int> {
 
 auto run_transition(const std::string_view operation, const ProfileManifest *const manifest)
     -> Result<std::string> {
-    if (operation != "activate" && operation != "prepare" && operation != "maintenance") {
+    if (operation != "activate" && operation != "prepare" && operation != "reprepare" &&
+        operation != "maintenance") {
         return std::unexpected{Error::invalid_input};
     }
     std::string image_path;
@@ -801,7 +925,7 @@ auto run_transition(const std::string_view operation, const ProfileManifest *con
     std::string profile_digest;
     std::string boot_digest;
     std::string generation;
-    if (operation == "activate" || operation == "prepare") {
+    if (operation == "activate" || operation == "prepare" || operation == "reprepare") {
         if (manifest == nullptr || manifest->image_path.native().size() > 4096U) {
             return std::unexpected{Error::invalid_input};
         }
@@ -837,12 +961,15 @@ auto run_transition(const std::string_view operation, const ProfileManifest *con
         char program_name[] = "policy-transition";
         char activate_operation[] = "activate";
         char prepare_operation[] = "prepare";
+        char reprepare_operation[] = "reprepare";
         char maintenance_operation[] = "maintenance";
         char *const environment[] = {nullptr};
-        if (operation == "activate" || operation == "prepare") {
+        if (operation == "activate" || operation == "prepare" || operation == "reprepare") {
             char *const arguments[] = {
                 program_name,
-                operation == "activate" ? activate_operation : prepare_operation,
+                operation == "activate"  ? activate_operation
+                : operation == "prepare" ? prepare_operation
+                                         : reprepare_operation,
                 image_path.data(),
                 image_digest.data(),
                 verity_digest.data(),
@@ -931,21 +1058,11 @@ auto verify_bus_binding(const RecordedInstance &record, const AuthorityInstance 
 
 auto supported_stock_polkit_package(const std::string_view version)
     -> std::optional<StockPolkitPackage> {
-    if (version == "127-3") {
-        return StockPolkitPackage{
-            .release = StockPolkitVersion::version_127_3,
-            .version = "127-3",
-            .authority_executable = "/usr/lib/polkit-1/polkitd",
-            .package_description = "/var/lib/pacman/local/polkit-127-3/desc",
-        };
-    }
-    if (version == "128-1") {
-        return StockPolkitPackage{
-            .release = StockPolkitVersion::version_128_1,
-            .version = "128-1",
-            .authority_executable = "/usr/lib/polkit-1/polkitd",
-            .package_description = "/var/lib/pacman/local/polkit-128-1/desc",
-        };
+    const auto package = std::ranges::find_if(
+        stock_polkit_packages(),
+        [version](const StockPolkitPackage &candidate) { return candidate.version == version; });
+    if (package != stock_polkit_packages().end()) {
+        return *package;
     }
     return std::nullopt;
 }
@@ -1028,7 +1145,10 @@ auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstan
     return instance;
 }
 
-auto prepare_profile(const ProfileManifest &manifest) -> Result<PreparedAuthorityInstance> {
+namespace {
+
+auto prepare_profile_impl(const ProfileManifest &manifest, const bool reactivation)
+    -> Result<PreparedAuthorityInstance> {
     if (!valid_manifest(manifest)) {
         report_stage("prepare_manifest");
         return std::unexpected{Error::invalid_input};
@@ -1063,7 +1183,7 @@ auto prepare_profile(const ProfileManifest &manifest) -> Result<PreparedAuthorit
             return std::unexpected{initialized.error()};
         }
     }
-    auto transition = run_transition("prepare", &*recaptured);
+    auto transition = run_transition(reactivation ? "reprepare" : "prepare", &*recaptured);
     if (!transition.has_value()) {
         report_stage("prepare_transition");
         return std::unexpected{transition.error()};
@@ -1087,6 +1207,17 @@ auto prepare_profile(const ProfileManifest &manifest) -> Result<PreparedAuthorit
         return std::unexpected{Error::denied};
     }
     return prepared;
+}
+
+} // namespace
+
+auto prepare_profile(const ProfileManifest &manifest) -> Result<PreparedAuthorityInstance> {
+    return prepare_profile_impl(manifest, false);
+}
+
+auto prepare_profile_for_reactivation(const ProfileManifest &manifest)
+    -> Result<PreparedAuthorityInstance> {
+    return prepare_profile_impl(manifest, true);
 }
 
 auto load_active_instance() -> Result<AuthorityInstance> {
@@ -1136,6 +1267,53 @@ auto load_prepared_instance() -> Result<PreparedAuthorityInstance> {
         return std::unexpected{verified.error()};
     }
     return prepared;
+}
+
+auto observe_maintenance_authority() -> Result<MaintenanceAuthorityObservation> {
+    if (::geteuid() != 0) {
+        return std::unexpected{Error::denied};
+    }
+    const auto mode = read_root_file(std::filesystem::path{mode_path});
+    if (!mode.has_value() || *mode != "maintenance\n" ||
+        !is_genuinely_absent(std::filesystem::path{instance_path}) ||
+        !is_genuinely_absent(std::filesystem::path{managed_dropin_path})) {
+        return std::unexpected{Error::denied};
+    }
+    const auto owner = current_bus_owner();
+    const auto pid = owner.has_value() ? bus_owner_pid(*owner)
+                                       : Result<ProcessId>{std::unexpected{owner.error()}};
+    const auto start = pid.has_value() ? observed_start_identity(*pid)
+                                       : Result<ProcessStartIdentity>{std::unexpected{pid.error()}};
+    const auto mount_namespace = pid.has_value()
+                                     ? observed_mount_namespace(*pid)
+                                     : Result<NamespaceIdentity>{std::unexpected{pid.error()}};
+    const auto status = pid.has_value() ? read_proc_file(*pid, "status")
+                                        : Result<std::string>{std::unexpected{pid.error()}};
+    const auto uid = status.has_value() ? maintenance_process_uid(*status)
+                                        : Result<UserId>{std::unexpected{status.error()}};
+    if (!owner.has_value() || !pid.has_value() || !start.has_value() ||
+        !mount_namespace.has_value() || !status.has_value() || *pid <= 0 || *start == 0U ||
+        *mount_namespace == 0U || !uid.has_value() || *uid == 0U) {
+        return std::unexpected{Error::denied};
+    }
+    bool stock{};
+    for (const StockPolkitPackage &package : stock_polkit_packages()) {
+        if (stock_polkit_identity(*pid, package.authority_executable, std::string{package.version})
+                .has_value()) {
+            stock = true;
+            break;
+        }
+    }
+    const auto no_managed_mounts = stock_authority_has_no_managed_policy_mounts(*pid);
+    if (!stock || !no_managed_mounts.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return MaintenanceAuthorityObservation{
+        .process = {.uid = *uid, .pid = *pid, .start_identity = *start},
+        .mount_namespace = *mount_namespace,
+        .system_bus_owner = *owner,
+        .host_mount_namespace = 0U,
+    };
 }
 
 static auto verify_instance_for_mode(const AuthorityInstance &instance, const std::string_view mode)
@@ -1243,6 +1421,13 @@ auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
     return verify_instance_for_mode(instance, "enabled\n");
 }
 
+auto verify_closing_instance(const AuthorityInstance &instance) -> Result<void> {
+    const auto enabled = verify_instance_for_mode(instance, "enabled\n");
+    return enabled.has_value() || enabled.error() != Error::denied
+               ? enabled
+               : verify_instance_for_mode(instance, "maintenance\n");
+}
+
 auto active_authority_record_digest_matches_published(const Bytes &current_digest,
                                                       const Bytes &published_digest) -> bool {
     return current_digest.size() == 32U && published_digest.size() == 32U &&
@@ -1307,13 +1492,41 @@ auto AuthorityInstanceTestAccess::admission_handoff_mode_permissions_are_safe_fo
     const unsigned int permissions) -> bool {
     return admission_handoff_mode_permissions_are_safe(static_cast<mode_t>(permissions));
 }
+
+auto AuthorityInstanceTestAccess::maintenance_process_uid_for_test(const std::string_view status)
+    -> std::optional<UserId> {
+    const auto uid = maintenance_process_uid(status);
+    if (!uid.has_value()) {
+        return std::nullopt;
+    }
+    return *uid;
+}
+
 #endif
 
-auto persist_maintenance_after_admission_handoff_failure() -> Result<void> {
-    if (::geteuid() != 0 || !secure_root_ancestors(std::filesystem::path{mode_path})) {
+namespace {
+enum class MaintenancePersistencePolicy {
+    handoff_failure,
+    upgrade_closure,
+};
+
+[[nodiscard]] auto mode_is_accepted_for_maintenance(const std::string_view mode,
+                                                    const MaintenancePersistencePolicy policy)
+    -> bool {
+    if (policy == MaintenancePersistencePolicy::handoff_failure) {
+        return mode == "enabled\n";
+    }
+    return mode == "enabled\n" || mode == "disabled\n" || mode == "maintenance\n";
+}
+
+auto persist_maintenance_mode(const std::filesystem::path &path,
+                              const MaintenancePersistencePolicy policy,
+                              const UserId required_owner, const bool require_root_ancestors)
+    -> Result<void> {
+    if ((require_root_ancestors && (::geteuid() != 0 || !secure_root_ancestors(path))) ||
+        (!require_root_ancestors && path.parent_path().empty())) {
         return std::unexpected{Error::denied};
     }
-    const std::filesystem::path path{mode_path};
     const std::filesystem::path parent_path = path.parent_path();
     const std::string name = path.filename().string();
     const int directory =
@@ -1324,16 +1537,30 @@ auto persist_maintenance_after_admission_handoff_failure() -> Result<void> {
     const auto close_directory = [&directory] noexcept { (void)::close(directory); };
     struct stat parent{};
     struct stat current{};
-    if (::fstat(directory, &parent) != 0 || !S_ISDIR(parent.st_mode) || parent.st_uid != 0 ||
-        (parent.st_mode & 0022U) != 0U ||
+    if (::fstat(directory, &parent) != 0 || !S_ISDIR(parent.st_mode) ||
+        parent.st_uid != required_owner || (parent.st_mode & 0022U) != 0U ||
         ::fstatat(directory, name.c_str(), &current, AT_SYMLINK_NOFOLLOW) != 0 ||
-        !S_ISREG(current.st_mode) || current.st_uid != 0 ||
+        !S_ISREG(current.st_mode) || current.st_uid != required_owner ||
         !admission_handoff_mode_permissions_are_safe(current.st_mode & 0777U)) {
         close_directory();
         return std::unexpected{Error::denied};
     }
-    const auto current_mode = read_root_file(path);
-    if (!current_mode.has_value() || *current_mode != "enabled\n") {
+    const int current_descriptor =
+        ::openat(directory, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (current_descriptor < 0) {
+        close_directory();
+        return std::unexpected{Error::unavailable};
+    }
+    struct stat opened{};
+    std::array<char, 64U> contents{};
+    const auto count = ::read(current_descriptor, contents.data(), contents.size());
+    const bool current_is_valid =
+        ::fstat(current_descriptor, &opened) == 0 && count >= 0 &&
+        static_cast<std::size_t>(count) != contents.size() && opened.st_dev == current.st_dev &&
+        opened.st_ino == current.st_ino &&
+        mode_is_accepted_for_maintenance(
+            std::string_view{contents.data(), static_cast<std::size_t>(count)}, policy);
+    if (::close(current_descriptor) != 0 || !current_is_valid) {
         close_directory();
         return std::unexpected{Error::denied};
     }
@@ -1356,7 +1583,7 @@ auto persist_maintenance_after_admission_handoff_failure() -> Result<void> {
     const bool completed =
         write_all(temporary, "maintenance\n") && ::fchmod(temporary, mode_permissions) == 0 &&
         ::fsync(temporary) == 0 && ::fstat(temporary, &written) == 0 && S_ISREG(written.st_mode) &&
-        written.st_uid == 0 && (written.st_mode & 0777U) == mode_permissions &&
+        written.st_uid == required_owner && (written.st_mode & 0777U) == mode_permissions &&
         ::close(temporary) == 0 &&
         ::syscall(SYS_renameat, directory, temporary_name->c_str(), directory, name.c_str()) == 0 &&
         ::fsync(directory) == 0;
@@ -1369,6 +1596,32 @@ auto persist_maintenance_after_admission_handoff_failure() -> Result<void> {
     close_directory();
     return {};
 }
+
+} // namespace
+
+auto persist_maintenance_after_admission_handoff_failure() -> Result<void> {
+    return persist_maintenance_mode(std::filesystem::path{mode_path},
+                                    MaintenancePersistencePolicy::handoff_failure, 0U, true);
+}
+
+auto persist_maintenance_for_upgrade_closure() -> Result<void> {
+    return persist_maintenance_mode(std::filesystem::path{mode_path},
+                                    MaintenancePersistencePolicy::upgrade_closure, 0U, true);
+}
+
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+auto AuthorityInstanceTestAccess::persist_maintenance_after_admission_handoff_failure_for_test(
+    const std::filesystem::path &path) -> Result<void> {
+    return persist_maintenance_mode(path, MaintenancePersistencePolicy::handoff_failure,
+                                    static_cast<UserId>(::geteuid()), false);
+}
+
+auto AuthorityInstanceTestAccess::persist_maintenance_for_upgrade_closure_for_test(
+    const std::filesystem::path &path) -> Result<void> {
+    return persist_maintenance_mode(path, MaintenancePersistencePolicy::upgrade_closure,
+                                    static_cast<UserId>(::geteuid()), false);
+}
+#endif
 
 auto enter_maintenance() -> Result<void> {
     if (::geteuid() != 0) {

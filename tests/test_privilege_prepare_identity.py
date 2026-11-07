@@ -235,6 +235,19 @@ def test_prepare_refuses_a_public_file_that_differs_from_the_existing_key(
     assert facts.read_text(encoding="ascii")
 
 
+def test_prepare_accepts_the_asus_hostname(tmp_path: Path) -> None:
+    module = _module()
+
+    facts = module.prepare(
+        "asus",
+        root_path=_root(tmp_path),
+        required_uid=os.getuid(),
+        hostname="omarchy-asus-l203m",
+    )
+
+    assert facts.is_file()
+
+
 def test_main_prints_public_facts_instead_of_a_root_only_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

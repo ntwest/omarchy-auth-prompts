@@ -34,6 +34,7 @@ UNAVAILABLE_ROLES = frozenset(
     }
 )
 RELAY_BUILDERS = {
+    "root_upgrade_coordinator": "build-upgrade.py",
     "root_scoped_relay": "build-scoped-relay.py",
     "root_scoped_relay_launch": "build-scoped-relay-launch.py",
     "root_broker_relay": "build-broker-relay.py",
@@ -42,6 +43,9 @@ RELAY_BUILDERS = {
     "root_inbox_approval_helper": "build-inbox-approval.py",
 }
 NATIVE_SOURCES = {
+    "native_upgrade_guard": "privilege-upgrade-guard",
+    "native_maintenance_settle": "privilege-maintenance-settle",
+    "native_reactivation_quiesce": "privilege-reactivation-quiesce",
     "native_broker": "omarchy_privilege_broker_service",
     "native_seat_inbox_controller": "omarchy_privilege_seat_inbox_controller_process",
     "native_seat_inbox_relay": "omarchy_privilege_seat_inbox_relay",

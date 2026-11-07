@@ -159,6 +159,16 @@ def _secure_ancestors(path: Path) -> bool:
         current = current.parent
 
 
+def _directory_role(path: Path) -> str:
+    if path == Paths().state_root:
+        return "state-root"
+    if path == Paths().runtime_root:
+        return "runtime-root"
+    if path == Paths().image_root:
+        return "image-root"
+    return "other"
+
+
 def _record(
     *,
     profile: str,
@@ -213,7 +223,10 @@ class SystemBackend:
         try:
             path.chmod(mode)
         except OSError as error:
-            raise TransitionError("required directory mode cannot be set") from error
+            raise TransitionError(
+                "required directory mode cannot be set "
+                f"role={_directory_role(path)} errno={error.errno}"
+            ) from error
 
     def secure_regular(self, path: Path) -> None:
         self._require_root()
@@ -512,6 +525,15 @@ class Transition:
 
     def prepare_activate(self, arguments: Sequence[str]) -> PreparedActivation:
         """Prepare and verify a new authority while durable mode stays maintenance."""
+        return self._prepare_activate(arguments, reactivation=False)
+
+    def reprepare_activate(self, arguments: Sequence[str]) -> PreparedActivation:
+        """Replace a cold, masked authority without advancing its policy generation."""
+        return self._prepare_activate(arguments, reactivation=True)
+
+    def _prepare_activate(
+        self, arguments: Sequence[str], *, reactivation: bool
+    ) -> PreparedActivation:
         if len(arguments) != 6:
             raise TransitionError("activate arguments are invalid")
         image, image_sha, verity_sha, profile, boot, generation_text = arguments
@@ -541,6 +563,15 @@ class Transition:
         ):
             raise TransitionError("activation input does not match the current policy")
         with self.backend.lock(self.paths.authentication_lock):
+            if reactivation:
+                self.backend.remove(self.paths.dropin)
+                self.backend.remove(self.paths.instance)
+                self.backend.run(("/usr/bin/systemctl", "daemon-reload"))
+                self.backend.run(("/usr/bin/systemctl", "restart", "polkit.service"))
+                if self.backend.is_mounted(self.paths.image_root):
+                    self.backend.unmount(self.paths.image_root)
+                if self._polkit_package() != package_before_transition:
+                    raise TransitionError("polkit package changed during replacement teardown")
             self.backend.ensure_directory(self.paths.image_root, 0o700)
             self.backend.ensure_directory(self.paths.dropin.parent, 0o755)
             self.backend.mount(self.paths.image, self.paths.image_root)
@@ -628,8 +659,12 @@ def main(arguments: Sequence[str] | None = None) -> int:
         return 1
     transition = Transition(SystemBackend())
     try:
-        if argv[:1] == ["prepare"]:
-            prepared = transition.prepare_activate(argv[1:])
+        if argv[:1] == ["prepare"] or argv[:1] == ["reprepare"]:
+            prepared = (
+                transition.prepare_activate(argv[1:])
+                if argv[:1] == ["prepare"]
+                else transition.reprepare_activate(argv[1:])
+            )
             print(
                 f"prepared profile_id={prepared.profile_id} "
                 f"profile_epoch={prepared.profile_epoch} "

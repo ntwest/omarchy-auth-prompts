@@ -87,12 +87,58 @@ def test_install_builds_a_release_launchers_and_plugin_copies(home: Path) -> Non
         d = lay.plugins / plugin
         assert d.is_dir()
         assert not d.is_symlink()
-        assert sorted(p.name for p in d.iterdir()) == sorted([*names, *install.PLUGIN_GENERATED.get(plugin, {})])
+        assert sorted(str(p.relative_to(d)) for p in d.rglob("*") if p.is_file()) == sorted(
+            [*names, *install.PLUGIN_GENERATED.get(plugin, {})]
+        )
     m = install.load_manifest(lay)
     assert m is not None
     assert m["current"] == "t1"
     assert m["backups"] == {}
     assert not list(lay.releases.glob(".stage-*"))
+
+
+def test_shared_auth_card_is_copied_to_each_release_and_installed_plugin(home: Path,
+                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """A later shared-card install must not alter a release built before the card inventory."""
+    shared_paths = (
+        "auth-ui/AuthCard.qml",
+        "polkit-dialog/AuthUi/AuthCard.qml",
+        "ssh-askpass/plugin/AuthUi/AuthCard.qml",
+        "ssh-askpass/privilege-plugin/AuthUi/AuthCard.qml",
+    )
+    with monkeypatch.context() as old_release:
+        old_release.setattr(install, "RELEASE_FILES", [
+            path for path in install.RELEASE_FILES if path != "auth-ui/AuthCard.qml"
+        ])
+        old_release.setattr(install, "PRIVILEGE_PLUGIN_SHARED", {
+            destination: origin for destination, origin in install.PRIVILEGE_PLUGIN_SHARED.items()
+            if "AuthUi/" not in destination
+        })
+        old_release.setattr(install, "PLUGINS", {
+            plugin: (directory, [name for name in names if name != "AuthUi/AuthCard.qml"])
+            for plugin, (directory, names) in install.PLUGINS.items()
+        })
+        old = install.build("old", home=home, out=Out())
+    old_manifest = (old / "RELEASE.json").read_bytes()
+    assert all(not (old / path).exists() for path in shared_paths)
+
+    install.install("current", home=home, out=Out())
+    lay = install.Layout(home)
+    current = lay.releases / "current"
+    canonical = (current / "auth-ui/AuthCard.qml").read_bytes()
+    assert canonical
+    for path in shared_paths:
+        copied = current / path
+        assert copied.is_file()
+        assert not copied.is_symlink()
+        assert copied.read_bytes() == canonical
+    for plugin in install.PLUGINS:
+        copied = lay.plugins / plugin / "AuthUi/AuthCard.qml"
+        assert copied.is_file()
+        assert not copied.is_symlink()
+        assert copied.read_bytes() == canonical
+    assert (old / "RELEASE.json").read_bytes() == old_manifest
+    assert all(not (old / path).exists() for path in shared_paths)
 
 
 def test_launcher_runs_the_current_release(home: Path) -> None:

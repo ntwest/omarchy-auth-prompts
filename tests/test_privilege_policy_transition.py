@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -95,6 +96,8 @@ class _Transition(Protocol):
 
     def prepare_activate(self, arguments: Sequence[str]) -> _PreparedActivation: ...
 
+    def reprepare_activate(self, arguments: Sequence[str]) -> _PreparedActivation: ...
+
     def publish_enabled(self, prepared: _PreparedActivation) -> None: ...
 
     def maintenance(self) -> None: ...
@@ -107,6 +110,8 @@ class _PreparedActivation(Protocol):
 
 class _SystemBackend(Protocol):
     def _require_root(self) -> None: ...
+
+    def ensure_directory(self, path: Path, mode: int) -> None: ...
 
     def polkit_package(self) -> str: ...
 
@@ -223,6 +228,54 @@ def test_system_backend_writes_public_mode_and_private_controls(
     assert epoch.stat().st_mode & 0o777 == 0o600
 
 
+def test_system_backend_reports_mode_change_errno_without_a_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+    directory = tmp_path / "runtime"
+    directory.mkdir(mode=0o700)
+
+    def ignore_root(_backend: _SystemBackend) -> None:
+        return None
+
+    def allow_ancestors(_path: Path) -> bool:
+        return True
+
+    def refuse_mode_change(_path: Path, _mode: int) -> None:
+        raise OSError(errno.EROFS, "read-only filesystem")
+
+    original_lstat = os.lstat
+
+    def root_owned_lstat(path: str | Path) -> os.stat_result:
+        observed = original_lstat(path)
+        return os.stat_result(
+            (
+                observed.st_mode,
+                observed.st_ino,
+                observed.st_dev,
+                observed.st_nlink,
+                0,
+                observed.st_gid,
+                observed.st_size,
+                observed.st_atime,
+                observed.st_mtime,
+                observed.st_ctime,
+            )
+        )
+
+    monkeypatch.setattr(type(backend), "_require_root", ignore_root)
+    monkeypatch.setattr(module, "_secure_ancestors", allow_ancestors)
+    monkeypatch.setattr(os, "lstat", root_owned_lstat)
+    monkeypatch.setattr(Path, "chmod", refuse_mode_change)
+
+    with pytest.raises(
+        module.TransitionError,
+        match=r"required directory mode cannot be set role=other errno=30$",
+    ):
+        backend.ensure_directory(directory, 0o700)
+
+
 def test_runtime_authentication_lock_is_created_reused_and_recreated_after_boot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -265,6 +318,43 @@ def test_authentication_lock_refuses_effective_root_with_an_untrusted_real_uid(
     with pytest.raises(module.TransitionError, match="requires root"), backend.lock(lock):
         pytest.fail("untrusted real UID acquired the root authentication lock")
     assert not lock.exists()
+
+
+def test_reprepare_tears_down_the_cold_snapshot_under_the_authentication_lock(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    backend = _Backend(mounted=True)
+    paths = _paths(module, tmp_path)
+
+    prepared = module.Transition(backend, paths).reprepare_activate(
+        _activate_arguments(paths, backend)
+    )
+
+    lock = f"lock:{paths.authentication_lock}"
+    dropin = f"remove:{paths.dropin}"
+    instance = f"remove:{paths.instance}"
+    restart = "run:/usr/bin/systemctl restart polkit.service"
+    unmount = f"unmount:{paths.image_root}"
+    mount = f"mount:{paths.image}:{paths.image_root}"
+    assert prepared.profile_epoch == backend.epoch
+    assert backend.events.index(lock) < backend.events.index(dropin)
+    assert backend.events.index(dropin) < backend.events.index(instance)
+    assert backend.events.index(instance) < backend.events.index(restart)
+    assert backend.events.index(restart) < backend.events.index(unmount)
+    assert backend.events.index(unmount) < backend.events.index(mount)
+
+
+def test_prepare_does_not_teardown_a_current_snapshot(tmp_path: Path) -> None:
+    module = _module()
+    backend = _Backend(mounted=True)
+    paths = _paths(module, tmp_path)
+
+    module.Transition(backend, paths).prepare_activate(_activate_arguments(paths, backend))
+
+    assert f"remove:{paths.dropin}" not in backend.events
+    assert f"remove:{paths.instance}" not in backend.events
+    assert f"unmount:{paths.image_root}" not in backend.events
 
 
 def test_router_reads_public_lifecycle_mode_but_rejects_writable_control(

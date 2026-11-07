@@ -128,6 +128,68 @@ def test_every_message_says_bio_and_a_change_is_said_again(tmp_path: Path) -> No
     assert (h.out[-1]["state"], h.out[-1]["bio"]) == ("turn", True)
 
 
+def test_message_reports_unknown_requesting_process_without_a_pkexec_link(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.session.show("test")
+    assert h.out[-1]["requestingProcess"] is None
+
+
+def test_message_reports_a_live_linked_pkexec_process(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    requester = "Terminal"
+    linked = h.tl.register("pkexec", os.getpid(), "pkexec /usr/bin/true", requester)
+    assert h.tl.update(linked["seq"], state="active")
+    h.session.entry = {**h.session.entry, "links": linked["seq"]}
+    proc = procs.stat(os.getpid())
+    assert proc is not None
+
+    h.session.show("test")
+
+    assert h.out[-1]["requestingProcess"] == {"pid": proc.pid, "start": proc.start,
+                                                "program": proc.comm, "requester": requester,
+                                                "source": "local process"}
+
+
+def test_message_relays_snapshotted_agent_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    h = Harness(tmp_path)
+    def current_context(_proc: procs.Proc, _name: str) -> tuple[bool, str | None]:
+        return True, '{"agent":"Codex","session":"ui"}'
+
+    monkeypatch.setattr(turns.procs, "environ_value_current", current_context)
+    linked = h.tl.register("pkexec", os.getpid(), "pkexec /usr/bin/true", "codex")
+    assert h.tl.update(linked["seq"], state="active")
+    h.session.entry = {**h.session.entry, "links": linked["seq"]}
+
+    h.session.show("test")
+
+    proc = procs.stat(os.getpid())
+    assert proc is not None
+    requesting_process = h.out[-1]["requestingProcess"]
+    assert isinstance(requesting_process, dict)
+    assert requesting_process == {"pid": proc.pid, "start": proc.start,
+                                 "program": proc.comm, "requester": "codex",
+                                 "source": "local process", "agentContext": {"agent": "Codex", "session": "ui"}}
+
+
+def test_message_rejects_a_linked_pkexec_entry_after_its_pid_is_reused(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    h = Harness(tmp_path)
+    linked = h.tl.register("pkexec", os.getpid(), "pkexec /usr/bin/true", "Terminal")
+    assert h.tl.update(linked["seq"], state="active")
+    h.session.entry = {**h.session.entry, "links": linked["seq"]}
+    proc = procs.stat(os.getpid())
+    assert proc is not None
+
+    def reused_pid(_pid: int) -> procs.Proc:
+        return procs.Proc(proc.pid, proc.ppid, proc.state, proc.start + 1, proc.comm, proc.tty_nr)
+
+    monkeypatch.setattr(procs, "stat", reused_pid)
+
+    h.session.show("test")
+
+    assert h.out[-1]["requestingProcess"] is None
+
+
 def test_helpers_of_another_agent_are_not_claimed(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.tick(helpers=[(7001, 5001, 42, 999)], busy=[BRAVE])
@@ -212,7 +274,8 @@ def test_waiting_then_notification_then_turn(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.tick(helpers=[MINE], busy=[BRAVE])
     assert h.out == [{"state": "waiting", "place": 1, "blockedBy": "Brave (brave, pid 4120)", "waitedMs": 0,
-                      "reason": "", "bio": False, "pinRetries": -1, "token": "auth-0b1c"}]
+                      "reason": "", "bio": False, "pinRetries": -1, "token": "auth-0b1c",
+                      "requestingProcess": None}]
     h.tick(1.0, helpers=[MINE], busy=[BRAVE])
     assert h.toasts.sent == []                                # within the 1.5 s grace
     assert len(h.out) == 1                                    # nothing changed: nothing said

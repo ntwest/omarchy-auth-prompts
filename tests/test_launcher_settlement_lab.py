@@ -1131,6 +1131,7 @@ def test_launcher_socket_removal_requires_verified_stale_identity(
         ("empty", b"", 0),
         ("self-stat", Path("/proc/self/stat").read_bytes(), 1),
     ],
+    ids=("empty", "self-stat"),
 )
 def test_launcher_empty_byte_check_reads_content_not_stat_size(
     tmp_path: Path, name: str, contents: bytes, expected_status: int

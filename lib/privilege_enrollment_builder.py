@@ -37,6 +37,9 @@ _APPROVED_ROUTE_TOPOLOGY: Final = frozenset(
         ("laptop", "laptop", "main"),
         ("main", "basement", "laptop"),
         ("laptop", "basement", "main"),
+        *((requester, requester, seat)
+          for requester in ("main", "laptop", "basement", "asus")
+          for seat in ("main", "laptop", "asus")),
     }
 )
 _OWNER_KEY_LABELS: Final = ("0406", "0407")

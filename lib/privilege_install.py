@@ -69,6 +69,10 @@ _REVIEWED_PATHS: Final = {
 # above. Keeping this list here makes the absence explicit and prevents a
 # future installer from treating the inactive manifest as activation evidence.
 PRODUCTION_ARTIFACT_PATHS: Final = {
+    "root_upgrade_coordinator": "root/upgrade.py",
+    "native_upgrade_guard": "native/privilege-upgrade-guard",
+    "native_maintenance_settle": "native/privilege-maintenance-settle",
+    "native_reactivation_quiesce": "native/privilege-reactivation-quiesce",
     "helper_verify": "crypto/privilege-verify",
     "shared_busy": "user/lib/busy.py",
     "shared_diagnostics": "user/lib/diagnostics.py",
@@ -87,6 +91,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "shared_seat_pin": "user/lib/seat_pin.py",
     "shared_seat_policy": "user/lib/seat_policy.py",
     "shared_seat_profiles": "user/lib/seat_profiles.py",
+    "shared_seat_request_details": "user/lib/seat_request_details.py",
     "shared_seat_remote": "user/lib/seat_remote.py",
     "shared_seat_session": "user/lib/seat_session.py",
     "shared_seat_session_protocol": "user/lib/seat_session_protocol.py",
@@ -95,6 +100,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "shared_settings": "user/lib/settings.py",
     "shared_ssh_args": "user/lib/ssh_args.py",
     "shared_sshkey": "user/lib/sshkey.py",
+    "shared_agent_context": "user/lib/agent_context.py",
     "shared_textutil": "user/lib/textutil.py",
     "shared_turns": "user/lib/turns.py",
     "shared_waiting": "user/lib/waiting.py",
@@ -232,6 +238,10 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_target_verifier": "user/lib/privilege_target_verifier.py",
     "privilege_transport": "user/lib/privilege_transport.py",
     "privilege_test_remote": "user/lib/privilege_test_remote.py",
+    "auth_card_source": "user/auth-ui/AuthCard.qml",
+    "polkit_auth_card": "user/polkit-dialog/AuthUi/AuthCard.qml",
+    "askpass_auth_card": "user/ssh-askpass/plugin/AuthUi/AuthCard.qml",
+    "privilege_auth_card": "user/ssh-askpass/privilege-plugin/AuthUi/AuthCard.qml",
     "privilege_card_source": "user/ssh-askpass/plugin/PrivilegeCard.qml",
     "privilege_card_model_source": "user/ssh-askpass/plugin/PrivilegeModel.js",
     "privilege_card": "user/ssh-askpass/privilege-plugin/PrivilegeCard.qml",
@@ -241,6 +251,10 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_transport_model": "user/ssh-askpass/privilege-plugin/TransportModel.js",
 }
 _ROOT_PAYLOADS: Final = {
+    "root_upgrade_coordinator": "/usr/libexec/omarchy-privilege/upgrade.py",
+    "native_upgrade_guard": "/usr/libexec/omarchy-privilege/privilege-upgrade-guard",
+    "native_maintenance_settle": "/usr/libexec/omarchy-privilege/privilege-maintenance-settle",
+    "native_reactivation_quiesce": "/usr/libexec/omarchy-privilege/privilege-reactivation-quiesce",
     "helper_verify": "/usr/libexec/omarchy-privilege/privilege-verify",
     "helper_manifest": "/usr/lib/omarchy-privilege/manifest.json",
     "helper_sign": "/usr/libexec/omarchy-privilege/privilege-sign",
@@ -295,6 +309,10 @@ _USER_RELEASE_PAYLOAD_PREFIX: Final = (
 )
 _EXECUTABLE_ROLES: Final = frozenset(
     {
+        "root_upgrade_coordinator",
+        "native_upgrade_guard",
+        "native_maintenance_settle",
+        "native_reactivation_quiesce",
         "helper_verify",
         "helper_sign",
         "helper_broker_sign",

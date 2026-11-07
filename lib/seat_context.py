@@ -44,18 +44,24 @@ class PromptContext:
     description: str
     deadline: float
     signatures_remaining: int
-
+    remote_details: str = ""
 
     def label(self) -> str:
-        expires = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(time.time() + self.deadline - time.monotonic()))
-        return (f"{self.requester} → {self.user}@{self.destination} · Key: {self.key} · "
-                f"Seat: {self.seat} · Job: {self.job_id} · Expires: {expires} · "
-                f"Submitted description: {self.description}")
+        expires = time.strftime(
+            "%Y-%m-%d %H:%M:%S %Z",
+            time.localtime(time.time() + self.deadline - time.monotonic()),
+        )
+        return (
+            f"{self.requester} → {self.user}@{self.destination} · Key: {self.key} · "
+            f"Seat: {self.seat} · Job: {self.job_id} · Expires: {expires} · "
+            f"Submitted description: {self.description}"
+        )
 
 
 @dataclass(frozen=True)
 class OuterContext:
     """Local launch association, distinct from delegated agent request identifiers."""
+
     pid: int
     start: int
     requester: str
@@ -68,10 +74,15 @@ class OuterContext:
     description: str
 
     def label(self) -> str:
-        expires = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(time.time() + self.deadline - time.monotonic()))
-        return (f"{self.requester} → {self.user}@{self.destination} · Key: {self.key} · "
-                f"Seat: {self.seat} · Job: {self.job_id} · Expires: {expires} · "
-                f"Submitted description: {self.description}")
+        expires = time.strftime(
+            "%Y-%m-%d %H:%M:%S %Z",
+            time.localtime(time.time() + self.deadline - time.monotonic()),
+        )
+        return (
+            f"{self.requester} → {self.user}@{self.destination} · Key: {self.key} · "
+            f"Seat: {self.seat} · Job: {self.job_id} · Expires: {expires} · "
+            f"Submitted description: {self.description}"
+        )
 
 
 def reply_fifo(identity: str) -> Path:
@@ -93,9 +104,19 @@ def prompt_ui_ready() -> bool:
     if tool is None:
         return False
     try:
-        result = subprocess.run([tool, "ssh-askpass-seat", "status"],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=0.2, check=False)
-        return result.returncode == 0 and result.stdout.strip() == '{"version":3,"completeContext":true,"requestCleanup":true,"combinedApproval":true}'
+        result = subprocess.run(
+            [tool, "ssh-askpass-seat", "status"],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=0.2,
+            check=False,
+        )
+        return (
+            result.returncode == 0
+            and result.stdout.strip()
+            == '{"version":3,"completeContext":true,"requestCleanup":true,"combinedApproval":true}'
+        )
     except OSError, ValueError, subprocess.TimeoutExpired:
         return False
 
@@ -111,38 +132,91 @@ def lookup_context(request: str, path: str) -> PromptContext | None:
     until = time.monotonic() + 0.2
     try:
         mode = Path(path).lstat()
-        if not stat.S_ISSOCK(mode.st_mode) or mode.st_uid != os.getuid() or mode.st_mode & 0o077:
+        if (
+            not stat.S_ISSOCK(mode.st_mode)
+            or mode.st_uid != os.getuid()
+            or mode.st_mode & 0o077
+        ):
             return None
         with socket.socket(socket.AF_UNIX) as connection:
             connection.settimeout(0.2)
             connection.connect(path)
-            peer, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            peer, uid, _ = struct.unpack(
+                "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            )
             if peer != agent.ppid or uid != os.getuid():
                 return None
             connection.setblocking(False)
-            raw = json.dumps({"v": 1, "request": request}, separators=(",", ":")).encode()
+            raw = json.dumps(
+                {"v": 1, "request": request}, separators=(",", ":")
+            ).encode()
             _send(connection, struct.pack(">I", len(raw)) + raw, until, lambda: False)
             size = struct.unpack(">I", _exact(connection, 4, until, lambda: False))[0]
             if not 1 <= size <= 8192:
                 return None
             value: Json = json.loads(_exact(connection, size, until, lambda: False))
-        if not isinstance(value, dict) or set(value) != set(PromptContext.__dataclass_fields__):
+        required = set(PromptContext.__dataclass_fields__) - {"remote_details"}
+        if not isinstance(value, dict) or set(value) not in (
+            required,
+            required | {"remote_details"},
+        ):
             return None
         strings: list[str] = []
-        for field in ("job_id", "request_id", "seat", "requester", "user", "destination", "key", "description"):
+        for field in (
+            "job_id",
+            "request_id",
+            "seat",
+            "requester",
+            "user",
+            "destination",
+            "key",
+            "description",
+        ):
             item = value[field]
             if not isinstance(item, str) or not item or item != clean(item, 4096):
                 return None
             strings.append(item)
-        pid, start, deadline, remaining = (value[field] for field in ("agent_pid", "agent_start", "deadline", "signatures_remaining"))
-        if (type(pid) is not int or type(start) is not int or type(remaining) is not int
-                or type(deadline) not in (float, int) or not isinstance(deadline, (float, int))
-                or not math.isfinite(deadline) or deadline <= time.monotonic()
-                or pid != agent.pid or start != agent.start or remaining <= 0
-                or strings[1] != request or strings[4] != "ntw"
-                or re.fullmatch("[0-9a-f]{32}", strings[0]) is None):
+        pid, start, deadline, remaining = (
+            value[field]
+            for field in (
+                "agent_pid",
+                "agent_start",
+                "deadline",
+                "signatures_remaining",
+            )
+        )
+        if (
+            type(pid) is not int
+            or type(start) is not int
+            or type(remaining) is not int
+            or type(deadline) not in (float, int)
+            or not isinstance(deadline, (float, int))
+            or not math.isfinite(deadline)
+            or deadline <= time.monotonic()
+            or pid != agent.pid
+            or start != agent.start
+            or remaining <= 0
+            or strings[1] != request
+            or strings[4] != "ntw"
+            or re.fullmatch("[0-9a-f]{32}", strings[0]) is None
+        ):
             return None
-        return PromptContext(strings[0], strings[1], pid, start, strings[2], strings[3], strings[4], strings[5], strings[6], strings[7], float(deadline), remaining)
+        details = value.get("remote_details", "")
+        return PromptContext(
+            strings[0],
+            strings[1],
+            pid,
+            start,
+            strings[2],
+            strings[3],
+            strings[4],
+            strings[5],
+            strings[6],
+            strings[7],
+            float(deadline),
+            remaining,
+            details if isinstance(details, str) else "",
+        )
     except OSError, ValueError, EOFError, struct.error:
         return None
 
@@ -242,9 +316,22 @@ class ContextStore:
             if not isinstance(value, dict):
                 return
             if set(value) == {"v", "request", "operation", "seq"}:
-                if raw != json.dumps({name: value[name] for name in ("v", "request", "operation", "seq")}, separators=(",", ":")).encode():
+                if (
+                    raw
+                    != json.dumps(
+                        {
+                            name: value[name]
+                            for name in ("v", "request", "operation", "seq")
+                        },
+                        separators=(",", ":"),
+                    ).encode()
+                ):
                     return
-                pin_until = min(started + PIN_IO_TIMEOUT, deadline) if deadline is not None else started + PIN_IO_TIMEOUT
+                pin_until = (
+                    min(started + PIN_IO_TIMEOUT, deadline)
+                    if deadline is not None
+                    else started + PIN_IO_TIMEOUT
+                )
                 self._pin_operation(connection, value, peer_pid, pin_until, stopped)
                 return
             if set(value) != {"v", "request"}:
@@ -268,15 +355,18 @@ class ContextStore:
             context = (
                 None if peer is None else self.lookup(peer_pid, peer.start, request)
             )
-            response = json.dumps(
-                None if context is None else asdict(context), separators=(",", ":")
-            ).encode()
+            response_value: object = None if context is None else asdict(context)
+            response = json.dumps(response_value, separators=(",", ":")).encode()
+            if len(response) > 8192 and isinstance(response_value, dict):
+                response_value.pop("remote_details", None)
+                response = json.dumps(response_value, separators=(",", ":")).encode()
+            if len(response) > 8192:
+                return
             _send(
                 connection, struct.pack(">I", len(response)) + response, until, stopped
             )
         except OSError, EOFError, ValueError, struct.error:
             return
-
 
     def _canonical_peer(self, pid: int) -> bool:
         """Match the kernel executable and exact script invocation, never an argv substring."""
@@ -291,21 +381,42 @@ class ContextStore:
                 if not interpreter or not interpreter[0].startswith("/"):
                     return False
                 expected = [*interpreter, str(self.askpass)]
-                return (executable == Path(interpreter[0]).resolve(strict=True)
-                        and argv[:len(expected)] == expected)
-            return executable == configured and bool(argv) and argv[0] == str(self.askpass)
-        except (OSError, ValueError):
+                return (
+                    executable == Path(interpreter[0]).resolve(strict=True)
+                    and argv[: len(expected)] == expected
+                )
+            return (
+                executable == configured and bool(argv) and argv[0] == str(self.askpass)
+            )
+        except OSError, ValueError:
             return False
 
-    def _pin_operation(self, connection: socket.socket, value: dict[str, Json],
-                       pid: int, until: float, stopped: Callable[[], bool]) -> None:
-        request, operation, seq = value.get("request"), value.get("operation"), value.get("seq")
+    def _pin_operation(
+        self,
+        connection: socket.socket,
+        value: dict[str, Json],
+        pid: int,
+        until: float,
+        stopped: Callable[[], bool],
+    ) -> None:
+        request, operation, seq = (
+            value.get("request"),
+            value.get("operation"),
+            value.get("seq"),
+        )
         bank = self.handoff
         peer = procs.stat(pid)
-        if (type(value.get("v")) is not int or value.get("v") != 1
-                or not isinstance(request, str) or type(seq) is not int
-                or bank is None or seq != bank.seq or peer is None
-                or self.lookup(pid, peer.start, request) is None or not self._canonical_peer(pid)):
+        if (
+            type(value.get("v")) is not int
+            or value.get("v") != 1
+            or not isinstance(request, str)
+            or type(seq) is not int
+            or bank is None
+            or seq != bank.seq
+            or peer is None
+            or self.lookup(pid, peer.start, request) is None
+            or not self._canonical_peer(pid)
+        ):
             return
         # Authenticate every operation before touching the bank, including cancellation.
         until = min(until, bank.deadline)
@@ -336,7 +447,7 @@ class ContextStore:
                     raise ValueError("PIN delivery cancelled")
                 bank.delivered()
                 _send(connection, b"1", until, stopped)
-            except (OSError, EOFError, ValueError):
+            except OSError, EOFError, ValueError:
                 bank.cancel()
                 raise
             finally:
@@ -345,27 +456,41 @@ class ContextStore:
             bank.cancel()
 
 
-def pin_exchange(context: PromptContext, path: str, seq: int,
-                 pin: bytearray | None = None) -> bytearray | None:
+def pin_exchange(
+    context: PromptContext, path: str, seq: int, pin: bytearray | None = None
+) -> bytearray | None:
     """Raw PIN frames on the authenticated context socket; metadata contains no secret."""
     result = bytearray()
     until = min(context.deadline, time.monotonic() + PIN_IO_TIMEOUT)
     try:
         mode = Path(path).lstat()
         agent = procs.stat(context.agent_pid)
-        if (agent is None or agent.start != context.agent_start
-                or not stat.S_ISSOCK(mode.st_mode) or mode.st_uid != os.getuid()
-                or mode.st_mode & 0o077):
+        if (
+            agent is None
+            or agent.start != context.agent_start
+            or not stat.S_ISSOCK(mode.st_mode)
+            or mode.st_uid != os.getuid()
+            or mode.st_mode & 0o077
+        ):
             return None
         with socket.socket(socket.AF_UNIX) as connection:
             connection.settimeout(PIN_IO_TIMEOUT)
             connection.connect(path)
-            peer, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            peer, uid, _ = struct.unpack(
+                "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            )
             if peer != agent.ppid or uid != os.getuid():
                 return None
             connection.setblocking(False)
-            raw = json.dumps({"v": 1, "request": context.request_id,
-                "operation": "claim" if pin is None else "offer", "seq": seq}, separators=(",", ":")).encode()
+            raw = json.dumps(
+                {
+                    "v": 1,
+                    "request": context.request_id,
+                    "operation": "claim" if pin is None else "offer",
+                    "seq": seq,
+                },
+                separators=(",", ":"),
+            ).encode()
             _send(connection, struct.pack(">I", len(raw)) + raw, until, lambda: False)
             if pin is not None:
                 if not 0 < len(pin) <= MAX_PIN or 0 in pin:
@@ -373,7 +498,9 @@ def pin_exchange(context: PromptContext, path: str, seq: int,
                 _send(connection, struct.pack(">I", len(pin)), until, lambda: False)
                 _send(connection, pin, until, lambda: False)
             else:
-                size = struct.unpack(">I", _exact(connection, 4, until, lambda: False))[0]
+                size = struct.unpack(">I", _exact(connection, 4, until, lambda: False))[
+                    0
+                ]
                 if not 0 < size <= MAX_PIN:
                     return None
                 result = _secret_exact(connection, size, until, lambda: False)
@@ -385,7 +512,7 @@ def pin_exchange(context: PromptContext, path: str, seq: int,
                 wipe(result)
                 return None
             return result
-    except (OSError, EOFError, ValueError, struct.error):
+    except OSError, EOFError, ValueError, struct.error:
         wipe(result)
         return None
     finally:
@@ -393,8 +520,9 @@ def pin_exchange(context: PromptContext, path: str, seq: int,
             wipe(pin)
 
 
-def _secret_exact(connection: socket.socket, size: int, deadline: float,
-                  cancelled: Callable[[], bool]) -> bytearray:
+def _secret_exact(
+    connection: socket.socket, size: int, deadline: float, cancelled: Callable[[], bool]
+) -> bytearray:
     data = bytearray(size)
     offset = 0
     try:

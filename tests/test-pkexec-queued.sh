@@ -24,6 +24,9 @@ check() { if [[ $2 == "$3" ]]; then echo "ok   $1"; else echo "FAIL $1: expected
 cat > "$tmp/pkexec" <<'F'
 #!/bin/bash
 echo "start $* $(date +%s.%N)" >> "$FAKE_LOG"
+if [[ -n ${FAKE_ENV_LOG:-} ]]; then
+  printf '%s' "${OMARCHY_AUTH_AGENT_CONTEXT-absent}" > "$FAKE_ENV_LOG"
+fi
 sleep "${FAKE_SLEEP:-0}"
 echo "end $* $(date +%s.%N)" >> "$FAKE_LOG"
 exit "${FAKE_RC:-0}"
@@ -48,6 +51,10 @@ grep -q "waiting for another authentication to finish" "$tmp/err2"; check "waiti
 
 # 3. No message when nothing is waiting.
 "$tool" solo 2>"$tmp/err3"; check "silent when free" "$(cat "$tmp/err3")" ""
+
+# Optional agent display context must not reach the elevated command.
+OMARCHY_AUTH_AGENT_CONTEXT='{"agent":"Codex","reason":"test"}' FAKE_ENV_LOG="$tmp/agent-env" "$tool" context 2>/dev/null
+check "agent context removed before pkexec" "$(cat "$tmp/agent-env")" "absent"
 
 # 4. Timeout: gives up with exit 75, does not run pkexec, logs in the test state dir.
 : > "$tmp/log"

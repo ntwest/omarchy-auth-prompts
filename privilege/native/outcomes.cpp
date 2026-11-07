@@ -1004,6 +1004,34 @@ auto OutcomeStore::open(const std::filesystem::path &root, const OutcomeRetentio
     return store;
 }
 
+auto OutcomeStore::audit_terminal_for_lifecycle(const std::filesystem::path &root,
+                                                const OutcomeRetentionPolicy policy)
+    -> Result<LifecycleOutcomeSettlement> {
+    auto audit_store = open_audit_for_lifecycle(root, policy);
+    return audit_store.has_value()
+               ? (*audit_store)->validate_terminal_for_lifecycle()
+               : Result<LifecycleOutcomeSettlement>{std::unexpected{audit_store.error()}};
+}
+
+auto OutcomeStore::open_audit_for_lifecycle(const std::filesystem::path &root,
+                                            const OutcomeRetentionPolicy policy)
+    -> Result<std::unique_ptr<OutcomeStore>> {
+    if (!valid_policy(policy)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    auto directory = secure_directory(root);
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    auto lock = lock_directory(directory->get());
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    return std::make_unique<OutcomeStore>(
+        VerifiedDirectory{.descriptor = directory->release(), .lock_descriptor = lock->release()},
+        policy);
+}
+
 auto OutcomeStore::prune_expired_locked(const std::array<std::byte, 16> &boot_identity,
                                         const std::uint64_t monotonic_ns,
                                         const std::uint64_t wall_ns) -> Result<void> {
@@ -1395,6 +1423,49 @@ auto OutcomeStore::settle_for_lifecycle() -> Result<LifecycleOutcomeSettlement> 
         }
     }
     return settlement;
+}
+
+auto OutcomeStore::validate_terminal_for_lifecycle() -> Result<LifecycleOutcomeSettlement> {
+    if (!owned_by_current_process()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current = current_times(policy_.verified_boot_identity);
+    if (!current.has_value()) {
+        return std::unexpected{current.error()};
+    }
+    const std::scoped_lock lock{mutex_};
+    const auto records = scan_records(directory_descriptor_);
+    if (!records.has_value()) {
+        return std::unexpected{records.error()};
+    }
+    LifecycleOutcomeSettlement settlement;
+    for (const ScannedRecord &scanned : *records) {
+        const Record &record = scanned.record;
+        if (terminal(record.state)) {
+            continue;
+        }
+        if (record.state != RecordState::committed) {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+        if (committed_child_state(record, current->boot_identity) != CommittedChildState::live) {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+        ++settlement.active_committed_jobs;
+    }
+    return settlement;
+}
+
+auto OutcomeStore::lifecycle_lock_identity() const -> Result<OutcomeStoreLockIdentity> {
+    struct stat metadata{};
+    if (!owned_by_current_process() || ::fstat(lock_descriptor_, &metadata) != 0 ||
+        !S_ISREG(metadata.st_mode) || metadata.st_uid != 0U || metadata.st_nlink != 1U ||
+        (metadata.st_mode & 0777U) != 0600U || metadata.st_dev == 0 || metadata.st_ino == 0) {
+        return std::unexpected{Error::denied};
+    }
+    return OutcomeStoreLockIdentity{
+        .device = static_cast<std::uint64_t>(metadata.st_dev),
+        .inode = static_cast<std::uint64_t>(metadata.st_ino),
+    };
 }
 
 auto query_outcome(const RequestId &id) -> Result<ExecutionResult> {

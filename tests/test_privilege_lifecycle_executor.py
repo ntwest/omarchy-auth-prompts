@@ -36,6 +36,8 @@ class _Lifecycle(Protocol):
 
     def reactivate(self) -> None: ...
 
+    def restart(self) -> int: ...
+
 
 class _BrokerStatus(Protocol):
     admission_closed: bool
@@ -151,6 +153,10 @@ class _SystemBackend(Protocol):
 
     def broker_status(self) -> _BrokerStatus | None: ...
 
+    def prepare_restart(self) -> _ReactivationQuiescence: ...
+
+    def quiesce_for_reactivation(self) -> _ReactivationQuiescence: ...
+
 
 class _SubprocessModule(Protocol):
     def run(
@@ -228,6 +234,7 @@ class _Backend:
     broker: _BrokerStatus | None = None
     quiescence: _ReactivationQuiescence | None = None
     fail_quiesce: bool = False
+    quiesce_failure_reason: str | None = None
     transaction_state: str = "pending"
     witness_profile: str | None = None
     fail: str | None = None
@@ -316,8 +323,13 @@ class _Backend:
         self.events.append("run:" + " ".join(command))
         if self.fail is not None and self.fail in " ".join(command):
             raise self.module.LifecycleError(f"failed: {self.fail}")
+        if command == (
+            "/usr/libexec/omarchy-privilege/privilege-reactivation-quiesce",
+            "--release-owned-masks",
+        ):
+            return "replacement=masks-released\n"
         if command[0].endswith("policy-image-preparer"):
-            if command[1] == "prepare":
+            if command[1] in {"prepare", "prepare-reactivation"}:
                 if self.prepare_output is not None:
                     return self.prepare_output
                 return (
@@ -372,8 +384,14 @@ class _Backend:
     def remove_installed(self, _path: Path) -> None:
         self.events.append("remove:installed")
 
+    def prepare_restart(self) -> _ReactivationQuiescence:
+        self.events.append("prepare-restart")
+        return self.quiescence or self.module.ReactivationQuiescence(True, 0)
+
     def quiesce_for_reactivation(self) -> _ReactivationQuiescence:
         self.events.append("reactivation-quiesce")
+        if self.quiesce_failure_reason is not None:
+            raise self.module.LifecycleError(self.quiesce_failure_reason)
         if self.fail_quiesce:
             raise self.module.LifecycleError("quiesce refused")
         if self.quiescence is not None:
@@ -386,7 +404,9 @@ class _Backend:
     def current_policy_witness(self) -> _CurrentPolicyWitness:
         self.events.append("current-policy-witness")
         return self.module.CurrentPolicyWitness(
-            profile_id=self.profile if self.witness_profile is None else self.witness_profile,
+            profile_id=self.profile
+            if self.witness_profile is None
+            else self.witness_profile,
             profile_epoch=int(self.epoch[:-1]),
             active_instance_generation=int(self.epoch[:-1]),
             root_policy_generation=self.root_policy_generation,
@@ -416,6 +436,8 @@ class _Backend:
 
     def admission_handoff(self) -> None:
         self.events.append("admission-handoff")
+        if self.fail == "admission-handoff":
+            raise self.module.LifecycleError("failed: admission-handoff")
         self.transaction_state = "acknowledged"
 
 
@@ -534,7 +556,9 @@ def test_initial_activation_prepares_before_it_starts_closed_services() -> None:
     enabled = backend.events.index("write-enabled")
     handoff = backend.events.index("admission-handoff")
     assert prepare < broker < pending < enabled < handoff
-    assert not any("policy-image-preparer activate" in event for event in backend.events)
+    assert not any(
+        "policy-image-preparer activate" in event for event in backend.events
+    )
 
 
 def test_initial_activation_accepts_v3_public_enrollment_bound_to_root_policy() -> None:
@@ -549,6 +573,37 @@ def test_initial_activation_accepts_v3_public_enrollment_bound_to_root_policy() 
     _lifecycle(module, backend).initial_activate()
 
     assert "write-enabled" in backend.events
+
+
+def test_initial_activation_accepts_a_fresh_matching_generation_two_policy() -> None:
+    module = _module()
+    backend = _Backend(
+        module,
+        root_policy_generation=2,
+        public_version=3,
+        public_generation=2,
+        epoch=b"2\n",
+        broker=module.BrokerStatus(True, True, 0),
+    )
+
+    _lifecycle(module, backend).initial_activate()
+
+    assert "write-enabled" in backend.events
+
+
+def test_initial_activation_refuses_generation_two_without_v3_public_binding() -> None:
+    module = _module()
+    backend = _Backend(
+        module,
+        root_policy_generation=2,
+        epoch=b"2\n",
+        broker=module.BrokerStatus(True, True, 0),
+    )
+
+    with pytest.raises(module.LifecycleError, match="public enrollment"):
+        _lifecycle(module, backend).initial_activate()
+
+    assert "write-enabled" not in backend.events
 
 
 @pytest.mark.parametrize("generation", [True, 0, 1 << 64, 2])
@@ -607,7 +662,9 @@ def test_reactivate_refuses_unequal_epoch_and_root_policy_generation() -> None:
     assert not any("policy-image-preparer prepare" in event for event in backend.events)
 
 
-def test_reactivate_refuses_a_prepared_receipt_that_does_not_match_the_witness() -> None:
+def test_reactivate_refuses_a_prepared_receipt_that_does_not_match_the_witness() -> (
+    None
+):
     """A receipt from another prepared authority cannot reach pending or publication."""
     module = _module()
     backend = _Backend(
@@ -897,14 +954,16 @@ def test_system_backend_waits_for_closed_broker_before_returning_from_start(
     def sleep(seconds: float) -> None:
         pauses.append(seconds)
 
-    def run(
-        argv: Sequence[str], **kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def run(argv: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         timeout = kwargs["timeout"]
         assert isinstance(timeout, float | int)
         command = tuple(argv)
         calls.append((command, float(timeout)))
-        if command == ("/usr/bin/systemctl", "start", "omarchy-privilege-broker.service"):
+        if command == (
+            "/usr/bin/systemctl",
+            "start",
+            "omarchy-privilege-broker.service",
+        ):
             return subprocess.CompletedProcess(command, 0, "", "")
         assert command == ("/usr/libexec/omarchy-privilege/broker-control.py",)
         if len(calls) == 2:
@@ -955,14 +1014,16 @@ def test_system_backend_refuses_when_broker_startup_never_becomes_ready(
         pauses.append(seconds)
         clock[0] = 9.5 if len(pauses) == 1 else 10.0
 
-    def run(
-        argv: Sequence[str], **kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def run(argv: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         command = tuple(argv)
         timeout = kwargs["timeout"]
         assert isinstance(timeout, float | int)
         calls.append((*command, str(float(timeout))))
-        if command == ("/usr/bin/systemctl", "start", "omarchy-privilege-broker.service"):
+        if command == (
+            "/usr/bin/systemctl",
+            "start",
+            "omarchy-privilege-broker.service",
+        ):
             return subprocess.CompletedProcess(command, 0, "", "")
         assert command == ("/usr/libexec/omarchy-privilege/broker-control.py",)
         return subprocess.CompletedProcess(
@@ -1011,12 +1072,14 @@ def test_system_backend_retries_a_bounded_broker_status_timeout_during_start(
     def sleep(seconds: float) -> None:
         pauses.append(seconds)
 
-    def run(
-        argv: Sequence[str], **_kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def run(argv: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         command = tuple(argv)
         calls.append(command)
-        if command == ("/usr/bin/systemctl", "start", "omarchy-privilege-broker.service"):
+        if command == (
+            "/usr/bin/systemctl",
+            "start",
+            "omarchy-privilege-broker.service",
+        ):
             return subprocess.CompletedProcess(command, 0, "", "")
         assert command == ("/usr/libexec/omarchy-privilege/broker-control.py",)
         if len(calls) == 2:
@@ -1063,12 +1126,14 @@ def test_system_backend_refuses_open_or_malformed_broker_startup_status(
     def secure_regular(_self: _SystemBackend, _path: Path) -> None:
         return None
 
-    def run(
-        argv: Sequence[str], **_kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def run(argv: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         command = tuple(argv)
         calls.append(command)
-        if command == ("/usr/bin/systemctl", "start", "omarchy-privilege-broker.service"):
+        if command == (
+            "/usr/bin/systemctl",
+            "start",
+            "omarchy-privilege-broker.service",
+        ):
             return subprocess.CompletedProcess(command, 0, "", "")
         assert command == ("/usr/libexec/omarchy-privilege/broker-control.py",)
         return subprocess.CompletedProcess(command, 0, stdout, "")
@@ -1096,9 +1161,7 @@ def test_system_backend_propagates_unsafe_broker_status_during_start(
         if path.name == "broker-control.py":
             raise module.LifecycleError("root-owned runtime file is unsafe")
 
-    def run(
-        argv: Sequence[str], **_kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def run(argv: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         command = tuple(argv)
         calls.append(command)
         assert command == (
@@ -1129,9 +1192,7 @@ def test_system_backend_does_not_probe_broker_when_starting_seat_service(
     def secure_regular(_self: _SystemBackend, _path: Path) -> None:
         return None
 
-    def run(
-        argv: Sequence[str], **_kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def run(argv: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         command = tuple(argv)
         calls.append(command)
         return subprocess.CompletedProcess(command, 0, "", "")
@@ -1154,9 +1215,7 @@ def test_system_backend_keeps_ordinary_broker_status_timeout(
     def secure_regular(_self: _SystemBackend, _path: Path) -> None:
         return None
 
-    def run(
-        argv: Sequence[str], **kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def run(argv: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         assert tuple(argv) == ("/usr/libexec/omarchy-privilege/broker-control.py",)
         timeout = kwargs["timeout"]
         assert isinstance(timeout, float | int)
@@ -1233,7 +1292,9 @@ def test_boot_guard_unit_starts_only_the_fixed_boot_guard_command() -> None:
     assert "ConditionPathExists=/etc/omarchy-privilege/installed\n" in unit
     assert "Wants=polkit.service\nAfter=polkit.service\n" in unit
     assert "Before=graphical.target\n" in unit
-    assert "ExecStart=/usr/libexec/omarchy-privilege/install-root.py boot-guard\n" in unit
+    assert (
+        "ExecStart=/usr/libexec/omarchy-privilege/install-root.py boot-guard\n" in unit
+    )
     assert "WantedBy=multi-user.target\n" in unit
     assert "Private" not in unit
 
@@ -1258,6 +1319,83 @@ def test_rollback_writes_disabled_before_removing_the_installed_marker() -> None
     )
 
 
+def test_restart_preserves_policy_and_enrollment() -> None:
+    module = _module()
+    backend = _Backend(module, mode=b"enabled\n", runtime_absent=False)
+    paths = (
+        Path("profile-epoch"),
+        Path("root-policy-v1.json"),
+        Path("public-enrollment-v2.json"),
+    )
+    before = tuple(backend.read(path) for path in paths)
+
+    assert _lifecycle(module, backend).restart() == 0
+
+    assert tuple(backend.read(path) for path in paths) == before
+    assert backend.mode == b"enabled\n"
+    assert backend.events.index("prepare-restart") < backend.events.index(
+        "write-maintenance"
+    )
+    assert backend.events.index("reactivation-quiesce") < backend.events.index(
+        "start:omarchy-privilege-broker.service"
+    )
+    assert backend.events.index("write-enabled") < backend.events.index(
+        "admission-handoff"
+    )
+    assert not any(
+        event.endswith("policy-image-preparer maintenance") for event in backend.events
+    )
+
+
+def test_restart_refuses_committed_jobs() -> None:
+    module = _module()
+    backend = _Backend(
+        module,
+        mode=b"enabled\n",
+        quiescence=module.ReactivationQuiescence(False, 2),
+    )
+
+    assert _lifecycle(module, backend).restart() == 2
+
+    assert backend.mode == b"enabled\n"
+    assert "prepare-restart" in backend.events
+    assert "write-maintenance" not in backend.events
+    assert "reactivation-quiesce" not in backend.events
+    assert backend.epoch == b"1\n"
+    assert not any(
+        event.startswith(("start:", "stop:", "run:")) for event in backend.events
+    )
+
+
+@pytest.mark.parametrize("failure", ["prepare-reactivation", "admission-handoff"])
+def test_restart_failure_keeps_admission_closed(failure: str) -> None:
+    module = _module()
+    backend = _Backend(
+        module,
+        mode=b"enabled\n",
+        fail=failure,
+        broker=module.BrokerStatus(True, True, 0),
+    )
+
+    with pytest.raises(module.LifecycleError):
+        _lifecycle(module, backend).restart()
+
+    assert backend.mode == b"maintenance\n"
+    assert backend.epoch == b"1\n"
+    assert "settle-broker" in backend.events
+
+
+def test_restart_does_not_enable_a_disabled_installation() -> None:
+    module = _module()
+    backend = _Backend(module, mode=b"disabled\n")
+
+    with pytest.raises(module.LifecycleError, match="mode"):
+        _lifecycle(module, backend).restart()
+
+    assert backend.mode == b"disabled\n"
+    assert "reactivation-quiesce" not in backend.events
+
+
 def test_reactivate_epoch_two_publishes_only_after_pending_transaction() -> None:
     """Moving publication before the pending record would admit a crash window."""
     module = _module()
@@ -1275,12 +1413,17 @@ def test_reactivate_epoch_two_publishes_only_after_pending_transaction() -> None
     assert backend.events.index("reactivation-quiesce") < backend.events.index(
         "start:omarchy-privilege-broker.service"
     )
-    assert backend.events.index("current-policy-witness") < backend.events.index(
-        "activation-transaction-begin"
-    ) < backend.events.index("write-enabled") < backend.events.index("admission-handoff")
+    assert (
+        backend.events.index("current-policy-witness")
+        < backend.events.index("activation-transaction-begin")
+        < backend.events.index("write-enabled")
+        < backend.events.index("admission-handoff")
+    )
 
 
-def test_reactivate_with_a_committed_job_leaves_maintenance_without_replacement() -> None:
+def test_reactivate_with_a_committed_job_leaves_maintenance_without_replacement() -> (
+    None
+):
     """Treating a blocked quiescer as ready would replace an authority with a live root job."""
     module = _module()
     backend = _Backend(
@@ -1298,7 +1441,12 @@ def test_reactivate_with_a_committed_job_leaves_maintenance_without_replacement(
     _lifecycle(module, backend).reactivate()
 
     assert backend.mode == b"maintenance\n"
+    assert backend.epoch == b"2\n"
     assert "start:omarchy-privilege-broker.service" not in backend.events
+    assert not any(
+        "policy-image-preparer prepare-reactivation" in event
+        for event in backend.events
+    )
     assert not any("kill" in event or "cancel" in event for event in backend.events)
 
 
@@ -1342,15 +1490,53 @@ def test_reactivate_settles_after_quiescer_failure() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "owned runtime masks are missing",
+        "owned runtime masks do not match the current authority",
+        "pending lifecycle ledger is not terminal",
+    ],
+)
+def test_reactivate_never_runs_reprepare_after_a_native_cold_proof_failure(
+    failure: str,
+) -> None:
+    """A missing cold proof keeps the existing image mounted and mode closed."""
+    module = _module()
+    backend = _Backend(
+        module,
+        runtime_absent=False,
+        epoch=b"2\n",
+        root_policy_generation=2,
+        broker=module.BrokerStatus(True, True, 0),
+        quiesce_failure_reason=failure,
+    )
+
+    with pytest.raises(module.LifecycleError, match=failure):
+        _lifecycle(module, backend).reactivate()
+
+    assert backend.mode == b"maintenance\n"
+    assert backend.epoch == b"2\n"
+    assert not any(
+        "policy-image-preparer prepare-reactivation" in event
+        for event in backend.events
+    )
+
+
 @dataclass
 class _CliLifecycle:
     calls: list[str] = field(default_factory=list)
+    restart_jobs: int = 0
 
     def initial_activate(self) -> None:
         self.calls.append("initial-activate")
 
     def reactivate(self) -> None:
         self.calls.append("reactivate")
+
+    def restart(self) -> int:
+        self.calls.append("restart")
+        return self.restart_jobs
 
     def boot_guard(self) -> int:
         self.calls.append("boot-guard")
@@ -1389,6 +1575,7 @@ def test_main_dispatches_each_fixed_lifecycle_operation(
     for operation in (
         "initial-activate",
         "reactivate",
+        "restart",
         "boot-guard",
         "maintenance",
         "disable",
@@ -1400,9 +1587,121 @@ def test_main_dispatches_each_fixed_lifecycle_operation(
     assert lifecycle.calls == [
         "initial-activate",
         "reactivate",
+        "restart",
         "boot-guard",
         "maintenance",
         "disable",
         "rollback",
         "recover-to-disabled",
+    ]
+
+
+def test_restart_cli_reports_a_blocked_restart_as_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _module()
+    lifecycle = _CliLifecycle(restart_jobs=2)
+    monkeypatch.setattr(module, "SystemBackend", lambda: object())
+
+    def build_lifecycle(_backend: object) -> _CliLifecycle:
+        return lifecycle
+
+    monkeypatch.setattr(module, "Lifecycle", build_lifecycle)
+
+    assert module.main(["restart"]) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "active_committed_jobs": 2,
+        "restarted": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("output", "ready", "count"),
+    [
+        ("replacement=ready active_committed_jobs=0\n", True, 0),
+        ("replacement=blocked active_committed_jobs=2\n", False, 2),
+    ],
+)
+@pytest.mark.parametrize("preparing_restart", [False, True])
+def test_native_quiesce_output_contract(
+    output: str,
+    ready: bool,
+    count: int,
+    preparing_restart: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+
+    def run(_self: object, argv: Sequence[str]) -> str:
+        expected = ("/usr/libexec/omarchy-privilege/privilege-reactivation-quiesce",)
+        assert tuple(argv) == (
+            (*expected, "--prepare-restart") if preparing_restart else expected
+        )
+        return output
+
+    monkeypatch.setattr(type(backend), "_run", run)
+    result = (
+        backend.prepare_restart()
+        if preparing_restart
+        else backend.quiesce_for_reactivation()
+    )
+    assert result.replacement_ready is ready
+    assert result.active_committed_jobs == count
+
+
+def test_initial_activation_does_not_release_nonexistent_runtime_masks() -> None:
+    module = _module()
+    backend = _Backend(module, fail="--release-owned-masks")
+    _lifecycle(module, backend).initial_activate()
+
+    assert backend.mode == b"enabled\n"
+    assert not any("--release-owned-masks" in event for event in backend.events)
+
+
+def test_restart_mask_release_failure_keeps_closed_runtime() -> None:
+    module = _module()
+    backend = _Backend(
+        module,
+        fail="--release-owned-masks",
+        mode=b"enabled\n",
+        runtime_absent=False,
+        broker=module.BrokerStatus(True, True, 0),
+    )
+
+    with pytest.raises(module.LifecycleError, match="--release-owned-masks"):
+        _lifecycle(module, backend).restart()
+
+    assert backend.mode == b"maintenance\n"
+    assert any("--release-owned-masks" in event for event in backend.events)
+    assert not any(event.startswith("start:") for event in backend.events)
+
+
+def test_restart_preparation_runs_through_the_fixed_command_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+    commands: list[tuple[str, ...]] = []
+
+    def secure_regular(_self: _SystemBackend, _path: Path) -> None:
+        return None
+
+    def run(argv: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert kwargs["env"] == {}
+        commands.append(tuple(argv))
+        return subprocess.CompletedProcess(
+            tuple(argv), 0, "replacement=blocked active_committed_jobs=1\n", ""
+        )
+
+    monkeypatch.setattr(type(backend), "secure_regular", secure_regular)
+    monkeypatch.setattr(module.subprocess, "run", run)
+    result = backend.prepare_restart()
+    assert not result.replacement_ready
+    assert result.active_committed_jobs == 1
+    assert commands == [
+        (
+            "/usr/libexec/omarchy-privilege/privilege-reactivation-quiesce",
+            "--prepare-restart",
+        )
     ]

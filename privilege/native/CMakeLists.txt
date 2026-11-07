@@ -581,6 +581,255 @@ target_include_directories(omarchy_privilege_maintenance_wire PUBLIC "${CMAKE_CU
 target_compile_features(omarchy_privilege_maintenance_wire PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_maintenance_wire PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(omarchy_privilege_lifecycle_settlement_wire
+    "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle_settlement_wire.cpp"
+)
+add_library(omarchy::privilege_lifecycle_settlement_wire ALIAS
+    omarchy_privilege_lifecycle_settlement_wire)
+target_link_libraries(omarchy_privilege_lifecycle_settlement_wire PUBLIC omarchy::privilege_types)
+target_include_directories(omarchy_privilege_lifecycle_settlement_wire PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_lifecycle_settlement_wire PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_lifecycle_settlement_wire PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_lifecycle_settlement_client
+    "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle_settlement_client.cpp"
+)
+add_library(omarchy::privilege_lifecycle_settlement_client ALIAS
+    omarchy_privilege_lifecycle_settlement_client)
+target_link_libraries(omarchy_privilege_lifecycle_settlement_client PUBLIC
+    omarchy::privilege_lifecycle_settlement_wire)
+target_include_directories(omarchy_privilege_lifecycle_settlement_client PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_lifecycle_settlement_client PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_lifecycle_settlement_client PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_lifecycle_cold_runtime
+    "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle_cold_runtime.cpp"
+)
+add_library(omarchy::privilege_lifecycle_cold_runtime ALIAS
+    omarchy_privilege_lifecycle_cold_runtime)
+target_link_libraries(omarchy_privilege_lifecycle_cold_runtime PUBLIC
+    omarchy::privilege_lifecycle_settlement_client omarchy::privilege_authentication_settlement
+    omarchy::privilege_outcomes omarchy::privilege_policy omarchy::privilege_broker
+    omarchy::privilege_stale_socket_retirement)
+target_include_directories(omarchy_privilege_lifecycle_cold_runtime PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_lifecycle_cold_runtime PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_lifecycle_cold_runtime PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_upgrade_records
+    "${CMAKE_CURRENT_SOURCE_DIR}/upgrade_records.cpp"
+)
+add_library(omarchy::privilege_upgrade_records ALIAS omarchy_privilege_upgrade_records)
+target_link_libraries(omarchy_privilege_upgrade_records PUBLIC omarchy::privilege_types)
+target_include_directories(omarchy_privilege_upgrade_records PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_upgrade_records PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_upgrade_records PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_upgrade_guard
+    "${CMAKE_CURRENT_SOURCE_DIR}/upgrade_guard.cpp"
+)
+add_library(omarchy::privilege_upgrade_guard ALIAS omarchy_privilege_upgrade_guard)
+target_link_libraries(omarchy_privilege_upgrade_guard PUBLIC omarchy::privilege_upgrade_records)
+target_include_directories(omarchy_privilege_upgrade_guard PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_upgrade_guard PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_upgrade_guard PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_upgrade_publication
+    "${CMAKE_CURRENT_SOURCE_DIR}/upgrade_publication.cpp"
+)
+add_library(omarchy::privilege_upgrade_publication ALIAS omarchy_privilege_upgrade_publication)
+target_link_libraries(omarchy_privilege_upgrade_publication PUBLIC omarchy::privilege_upgrade_records)
+target_include_directories(omarchy_privilege_upgrade_publication PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_upgrade_publication PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_upgrade_publication PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_upgrade_legacy_runtime
+    "${CMAKE_CURRENT_SOURCE_DIR}/upgrade_legacy_runtime.cpp"
+)
+add_library(omarchy::privilege_upgrade_legacy_runtime ALIAS omarchy_privilege_upgrade_legacy_runtime)
+target_link_libraries(omarchy_privilege_upgrade_legacy_runtime PUBLIC
+    omarchy::privilege_types omarchy::privilege_outcomes omarchy::privilege_upgrade_records
+    omarchy::privilege_policy omarchy::privilege_stale_socket_retirement)
+target_include_directories(omarchy_privilege_upgrade_legacy_runtime PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_upgrade_legacy_runtime PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_upgrade_legacy_runtime PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_stale_socket_retirement
+    "${CMAKE_CURRENT_SOURCE_DIR}/stale_socket_retirement.cpp")
+add_library(omarchy::privilege_stale_socket_retirement ALIAS omarchy_privilege_stale_socket_retirement)
+target_link_libraries(omarchy_privilege_stale_socket_retirement PUBLIC omarchy::privilege_types)
+target_include_directories(omarchy_privilege_stale_socket_retirement PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_stale_socket_retirement PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_stale_socket_retirement PROPERTIES CXX_EXTENSIONS OFF)
+
+target_link_libraries(omarchy_privilege_upgrade_guard PUBLIC
+    omarchy::privilege_upgrade_publication omarchy::privilege_upgrade_legacy_runtime
+    omarchy::privilege_lifecycle_cold_runtime omarchy::privilege_lifecycle_records
+    omarchy::privilege_policy omarchy::privilege_authentication_settlement
+    omarchy::privilege_lifecycle_lock)
+
+if(BUILD_TESTING)
+    add_library(omarchy_privilege_lifecycle_cold_runtime_test_harness
+        "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle_cold_runtime.cpp"
+    )
+    add_library(omarchy::privilege_lifecycle_cold_runtime_test_harness ALIAS
+        omarchy_privilege_lifecycle_cold_runtime_test_harness)
+    target_compile_definitions(omarchy_privilege_lifecycle_cold_runtime_test_harness PUBLIC
+        OMARCHY_PRIVILEGE_LIFECYCLE_COLD_RUNTIME_TEST_HARNESS=1)
+    target_link_libraries(omarchy_privilege_lifecycle_cold_runtime_test_harness PUBLIC
+        omarchy::privilege_lifecycle_settlement_client omarchy::privilege_authentication_settlement
+        omarchy::privilege_outcomes omarchy::privilege_policy omarchy::privilege_broker
+        omarchy::privilege_stale_socket_retirement)
+    target_include_directories(omarchy_privilege_lifecycle_cold_runtime_test_harness PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(omarchy_privilege_lifecycle_cold_runtime_test_harness PUBLIC cxx_std_23)
+    set_target_properties(omarchy_privilege_lifecycle_cold_runtime_test_harness PROPERTIES
+        CXX_EXTENSIONS OFF)
+
+    add_library(omarchy_privilege_stale_socket_retirement_test_harness
+        "${CMAKE_CURRENT_SOURCE_DIR}/stale_socket_retirement.cpp"
+    )
+    add_library(omarchy::privilege_stale_socket_retirement_test_harness ALIAS
+        omarchy_privilege_stale_socket_retirement_test_harness)
+    target_compile_definitions(omarchy_privilege_stale_socket_retirement_test_harness PUBLIC
+        OMARCHY_PRIVILEGE_STALE_SOCKET_RETIREMENT_TEST_HARNESS=1)
+    target_link_libraries(omarchy_privilege_stale_socket_retirement_test_harness PUBLIC
+        omarchy::privilege_types)
+    target_include_directories(omarchy_privilege_stale_socket_retirement_test_harness PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(omarchy_privilege_stale_socket_retirement_test_harness PUBLIC cxx_std_23)
+    set_target_properties(omarchy_privilege_stale_socket_retirement_test_harness PROPERTIES
+        CXX_EXTENSIONS OFF)
+
+    add_library(omarchy_privilege_upgrade_guard_test_harness
+        "${CMAKE_CURRENT_SOURCE_DIR}/upgrade_guard.cpp"
+    )
+    add_library(omarchy::privilege_upgrade_guard_test_harness ALIAS
+        omarchy_privilege_upgrade_guard_test_harness)
+    target_compile_definitions(omarchy_privilege_upgrade_guard_test_harness PUBLIC
+        OMARCHY_PRIVILEGE_UPGRADE_GUARD_TEST_HARNESS=1)
+    target_link_libraries(omarchy_privilege_upgrade_guard_test_harness PUBLIC
+        omarchy::privilege_upgrade_records omarchy::privilege_upgrade_publication
+        omarchy::privilege_lifecycle_records omarchy::privilege_upgrade_legacy_runtime
+        omarchy::privilege_lifecycle_cold_runtime)
+    target_include_directories(omarchy_privilege_upgrade_guard_test_harness PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(omarchy_privilege_upgrade_guard_test_harness PUBLIC cxx_std_23)
+    set_target_properties(omarchy_privilege_upgrade_guard_test_harness PROPERTIES
+        CXX_EXTENSIONS OFF)
+
+    add_library(omarchy_privilege_upgrade_publication_test_harness
+        "${CMAKE_CURRENT_SOURCE_DIR}/upgrade_publication.cpp"
+    )
+    add_library(omarchy::privilege_upgrade_publication_test_harness ALIAS
+        omarchy_privilege_upgrade_publication_test_harness)
+    target_compile_definitions(omarchy_privilege_upgrade_publication_test_harness PUBLIC
+        OMARCHY_PRIVILEGE_UPGRADE_PUBLICATION_TEST_HARNESS=1)
+    target_link_libraries(omarchy_privilege_upgrade_publication_test_harness PUBLIC
+        omarchy::privilege_upgrade_records)
+    target_include_directories(omarchy_privilege_upgrade_publication_test_harness PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(omarchy_privilege_upgrade_publication_test_harness PUBLIC cxx_std_23)
+    set_target_properties(omarchy_privilege_upgrade_publication_test_harness PROPERTIES
+        CXX_EXTENSIONS OFF)
+
+    add_library(omarchy_privilege_upgrade_legacy_runtime_test_harness
+        "${CMAKE_CURRENT_SOURCE_DIR}/upgrade_legacy_runtime.cpp"
+    )
+    add_library(omarchy::privilege_upgrade_legacy_runtime_test_harness ALIAS
+        omarchy_privilege_upgrade_legacy_runtime_test_harness)
+    target_compile_definitions(omarchy_privilege_upgrade_legacy_runtime_test_harness PUBLIC
+        OMARCHY_PRIVILEGE_UPGRADE_LEGACY_RUNTIME_TEST_HARNESS=1)
+    target_link_libraries(omarchy_privilege_upgrade_legacy_runtime_test_harness PUBLIC
+        omarchy::privilege_types)
+    target_include_directories(omarchy_privilege_upgrade_legacy_runtime_test_harness PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(omarchy_privilege_upgrade_legacy_runtime_test_harness PUBLIC cxx_std_23)
+    set_target_properties(omarchy_privilege_upgrade_legacy_runtime_test_harness PROPERTIES
+        CXX_EXTENSIONS OFF)
+endif()
+
+add_executable(omarchy_privilege_maintenance_settle
+    "${CMAKE_CURRENT_SOURCE_DIR}/maintenance_settle_main.cpp"
+)
+target_link_libraries(omarchy_privilege_maintenance_settle PRIVATE
+    omarchy::privilege_lifecycle_settlement_client)
+set_target_properties(omarchy_privilege_maintenance_settle PROPERTIES
+    CXX_EXTENSIONS OFF
+    OUTPUT_NAME privilege-maintenance-settle
+)
+
+add_executable(omarchy_privilege_reactivation_quiesce
+    "${CMAKE_CURRENT_SOURCE_DIR}/reactivation_quiesce_main.cpp"
+)
+target_link_libraries(omarchy_privilege_reactivation_quiesce PRIVATE
+    omarchy::privilege_lifecycle_cold_runtime omarchy::privilege_upgrade_guard)
+set_target_properties(omarchy_privilege_reactivation_quiesce PROPERTIES
+    CXX_EXTENSIONS OFF
+    OUTPUT_NAME privilege-reactivation-quiesce
+)
+
+add_executable(omarchy_privilege_upgrade_guard_main
+    "${CMAKE_CURRENT_SOURCE_DIR}/upgrade_guard_main.cpp"
+)
+target_link_libraries(omarchy_privilege_upgrade_guard_main PRIVATE omarchy::privilege_upgrade_guard)
+set_target_properties(omarchy_privilege_upgrade_guard_main PROPERTIES
+    CXX_EXTENSIONS OFF
+    OUTPUT_NAME privilege-upgrade-guard
+)
+
+add_executable(privilege_lifecycle_settlement_wire_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/lifecycle_settlement_wire_test.cpp"
+)
+target_link_libraries(privilege_lifecycle_settlement_wire_test PRIVATE
+    omarchy::privilege_lifecycle_settlement_wire)
+set_target_properties(privilege_lifecycle_settlement_wire_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_lifecycle_cold_runtime_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/lifecycle_cold_runtime_test.cpp"
+)
+target_link_libraries(privilege_lifecycle_cold_runtime_test PRIVATE
+    omarchy::privilege_lifecycle_cold_runtime_test_harness)
+set_target_properties(privilege_lifecycle_cold_runtime_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_upgrade_records_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/upgrade_records_test.cpp"
+)
+target_link_libraries(privilege_upgrade_records_test PRIVATE omarchy::privilege_upgrade_records)
+set_target_properties(privilege_upgrade_records_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_upgrade_guard_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/upgrade_guard_test.cpp"
+)
+target_link_libraries(privilege_upgrade_guard_test PRIVATE omarchy::privilege_upgrade_guard_test_harness)
+set_target_properties(privilege_upgrade_guard_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_upgrade_publication_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/upgrade_publication_test.cpp"
+)
+target_link_libraries(privilege_upgrade_publication_test PRIVATE
+    omarchy::privilege_upgrade_publication_test_harness)
+set_target_properties(privilege_upgrade_publication_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_upgrade_legacy_runtime_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/upgrade_legacy_runtime_test.cpp"
+)
+target_link_libraries(privilege_upgrade_legacy_runtime_test PRIVATE
+    omarchy::privilege_upgrade_legacy_runtime_test_harness)
+set_target_properties(privilege_upgrade_legacy_runtime_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_upgrade_legacy_socket_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/upgrade_legacy_socket_test.cpp"
+)
+target_link_libraries(privilege_upgrade_legacy_socket_test PRIVATE
+    omarchy::privilege_stale_socket_retirement_test_harness)
+target_include_directories(privilege_upgrade_legacy_socket_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+set_target_properties(privilege_upgrade_legacy_socket_test PROPERTIES CXX_EXTENSIONS OFF)
+
 
 add_library(omarchy_privilege_closed_status_wire
     "${CMAKE_CURRENT_SOURCE_DIR}/closed_status_wire.cpp")
@@ -698,7 +947,8 @@ endif()
 add_library(omarchy_privilege_broker_server "${CMAKE_CURRENT_SOURCE_DIR}/broker_server.cpp")
 add_library(omarchy::privilege_broker_server ALIAS omarchy_privilege_broker_server)
 target_link_libraries(omarchy_privilege_broker_server PUBLIC omarchy::privilege_broker_wire
-    omarchy::privilege_maintenance_wire omarchy::privilege_closed_status_wire
+    omarchy::privilege_maintenance_wire omarchy::privilege_lifecycle_settlement_wire
+    omarchy::privilege_closed_status_wire
 
     omarchy::privilege_admission_handoff_wire
 
@@ -728,7 +978,7 @@ if(BUILD_TESTING)
     )
     target_link_libraries(omarchy_privilege_broker_server_test_harness PUBLIC
         omarchy::privilege_broker_wire omarchy::privilege_maintenance_wire
-        omarchy::privilege_closed_status_wire
+        omarchy::privilege_lifecycle_settlement_wire omarchy::privilege_closed_status_wire
         omarchy::privilege_admission_handoff_wire
         omarchy::privilege_lifecycle_records omarchy::privilege_authentication_settlement
         omarchy::privilege_interactive_command_wire omarchy::privilege_scope omarchy::privilege_status_runtime
@@ -798,7 +1048,9 @@ set_target_properties(omarchy_privilege_policy_check PROPERTIES
 add_executable(omarchy_privilege_profile_preparer
     "${CMAKE_CURRENT_SOURCE_DIR}/profile_preparer_main.cpp"
 )
-target_link_libraries(omarchy_privilege_profile_preparer PRIVATE omarchy::privilege_profile_preparer)
+target_link_libraries(omarchy_privilege_profile_preparer PRIVATE
+    omarchy::privilege_profile_preparer omarchy::privilege_lifecycle_cold_runtime
+    omarchy::privilege_upgrade_guard)
 set_target_properties(omarchy_privilege_profile_preparer PROPERTIES
     CXX_EXTENSIONS OFF
     OUTPUT_NAME "policy-image-preparer"
@@ -1065,7 +1317,13 @@ set_target_properties(privilege_policy_image_test PROPERTIES CXX_EXTENSIONS OFF)
 add_executable(privilege_authority_instance_version_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/authority_instance_version_test.cpp"
 )
-target_link_libraries(privilege_authority_instance_version_test PRIVATE omarchy::privilege_policy)
+if(BUILD_TESTING)
+    target_link_libraries(privilege_authority_instance_version_test PRIVATE
+        omarchy_privilege_policy_image_test_harness
+    )
+else()
+    target_link_libraries(privilege_authority_instance_version_test PRIVATE omarchy::privilege_policy)
+endif()
 set_target_properties(privilege_authority_instance_version_test PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(privilege_profile_preparer_test
@@ -1818,7 +2076,8 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/broker_server_test.cpp"
     )
     target_link_libraries(privilege_broker_server_test PRIVATE
-        omarchy_privilege_broker_server_test_harness OpenSSL::Crypto
+        omarchy_privilege_broker_server_test_harness omarchy::privilege_lifecycle_settlement_wire
+        OpenSSL::Crypto
     )
     set_target_properties(privilege_broker_server_test PROPERTIES CXX_EXTENSIONS OFF)
 endif()
@@ -1833,7 +2092,7 @@ set_target_properties(privilege_broker_executor_test PROPERTIES CXX_EXTENSIONS O
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     foreach(target omarchy_privilege_recovery_test_harness omarchy_privilege_offline_scope_admission omarchy_privilege_recovery_admission omarchy_privilege_recovery_service omarchy_privilege_recovery_client privilege_recovery_admission_test omarchy_privilege_policy omarchy_privilege_profile_preparer_core omarchy_privilege_invocation_inspect_core omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_wire omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_requester_submissions omarchy_privilege_requester_status_proof omarchy_privilege_requester_status_proof_wire omarchy_privilege_requester_origin_proof omarchy_privilege_requester_proof_wire omarchy_privilege_seat_observation omarchy_privilege_seat_observation_wire omarchy_privilege_seat_signing_wire omarchy_privilege_seat_observation_signer omarchy_privilege_seat_observation_issuer omarchy_privilege_seat_observation_verifier omarchy_privilege_seat_challenge_verifier omarchy_privilege_seat_lock_source omarchy_privilege_seat_runtime_sources omarchy_privilege_popup_admission omarchy_privilege_popup_admission_issuer omarchy_privilege_seat_popup_service omarchy_privilege_seat_admission_wire omarchy_privilege_seat_popup_request_verifier omarchy_privilege_root_seat_admission_controller omarchy_privilege_seat_admission_socket omarchy_privilege_seat_signing_socket omarchy_privilege_root_popup_reply_endpoint omarchy_privilege_seat_context_socket omarchy_privilege_seat_service_configuration omarchy_privilege_seat_key_binding omarchy_privilege_target_exchange_wire omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto omarchy_privilege_status_runtime omarchy_privilege_origin_preflight
-                   omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire omarchy_privilege_maintenance_wire omarchy_privilege_closed_status_wire omarchy_privilege_closed_status_client omarchy_privilege_target_authentication_turn_wire
+                   omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire omarchy_privilege_maintenance_wire omarchy_privilege_lifecycle_settlement_wire omarchy_privilege_lifecycle_settlement_client omarchy_privilege_lifecycle_cold_runtime omarchy_privilege_lifecycle_cold_runtime_test_harness omarchy_privilege_stale_socket_retirement omarchy_privilege_stale_socket_retirement_test_harness omarchy_privilege_upgrade_records omarchy_privilege_upgrade_guard omarchy_privilege_upgrade_guard_test_harness omarchy_privilege_upgrade_publication omarchy_privilege_upgrade_publication_test_harness omarchy_privilege_upgrade_legacy_runtime omarchy_privilege_upgrade_legacy_runtime_test_harness omarchy_privilege_maintenance_settle omarchy_privilege_reactivation_quiesce omarchy_privilege_upgrade_guard_main omarchy_privilege_closed_status_wire omarchy_privilege_closed_status_client omarchy_privilege_target_authentication_turn_wire
                    omarchy_privilege_broker_server omarchy_privilege_broker_executor omarchy_privilege_interactive_launch_wire omarchy_privilege_interactive_exit omarchy_privilege_seat_inbox_controller omarchy_privilege_seat_controller_role omarchy_privilege_interactive_command_wire omarchy_privilege_queued_command
                    omarchy_privilege_broker_service omarchy_privilege_policy_check_core omarchy_privilege_policy_check omarchy_privilege_profile_preparer omarchy_privilege_invocation_inspect omarchy_privilege_seat_service
                    omarchy_privilege_launcher omarchy_privilege_target_controller omarchy_privilege_target_seat_state privilege_types_test
@@ -1843,7 +2102,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
                    privilege_requester_status_proof_test privilege_requester_status_proof_wire_test privilege_requester_origin_proof_test privilege_requester_proof_wire_test privilege_seat_observation_test privilege_seat_observation_wire_test privilege_seat_signing_wire_test privilege_seat_observation_signer_test privilege_seat_observation_issuer_test privilege_seat_observation_verifier_test privilege_seat_challenge_verifier_test privilege_seat_lock_source_test privilege_seat_runtime_sources_test privilege_popup_admission_test privilege_popup_admission_issuer_test privilege_seat_popup_service_test privilege_seat_admission_wire_test privilege_seat_popup_request_verifier_test privilege_root_seat_admission_controller_test privilege_seat_admission_socket_test privilege_seat_signing_socket_test privilege_root_popup_reply_endpoint_test privilege_seat_context_socket_test privilege_seat_service_configuration_test privilege_seat_key_binding_test privilege_target_exchange_wire_test privilege_target_authentication_turn_wire_test
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_target_controller_test privilege_target_seat_state_test privilege_polkit_agent_test privilege_authority_marker_test
-                   privilege_scope_outcome_marker_test privilege_broker_test privilege_policy_check_test privilege_broker_wire_test privilege_maintenance_wire_test privilege_closed_status_wire_test privilege_closed_status_client_test
+                   privilege_scope_outcome_marker_test privilege_broker_test privilege_policy_check_test privilege_broker_wire_test privilege_maintenance_wire_test privilege_lifecycle_settlement_wire_test privilege_lifecycle_cold_runtime_test privilege_upgrade_records_test privilege_upgrade_guard_test privilege_upgrade_publication_test privilege_upgrade_legacy_runtime_test privilege_upgrade_legacy_socket_test privilege_closed_status_wire_test privilege_closed_status_client_test
                    privilege_broker_executor_test privilege_interactive_launch_wire_test privilege_interactive_exit_test privilege_interactive_command_wire_test privilege_seat_controller_role_test privilege_queued_command_test privilege_interactive_broker_factory_test)
         target_compile_options(${target} PRIVATE
             -Wall
@@ -1957,7 +2216,7 @@ endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     foreach(target omarchy_privilege_recovery_test_harness omarchy_privilege_offline_scope_admission omarchy_privilege_recovery_admission omarchy_privilege_recovery_service omarchy_privilege_recovery_client privilege_recovery_admission_test omarchy_privilege_policy omarchy_privilege_profile_preparer_core omarchy_privilege_invocation_inspect_core omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_wire omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_requester_submissions omarchy_privilege_requester_status_proof omarchy_privilege_requester_status_proof_wire omarchy_privilege_requester_origin_proof omarchy_privilege_requester_proof_wire omarchy_privilege_seat_observation omarchy_privilege_seat_observation_wire omarchy_privilege_seat_signing_wire omarchy_privilege_seat_observation_signer omarchy_privilege_seat_observation_issuer omarchy_privilege_seat_observation_verifier omarchy_privilege_seat_challenge_verifier omarchy_privilege_seat_lock_source omarchy_privilege_seat_runtime_sources omarchy_privilege_popup_admission omarchy_privilege_popup_admission_issuer omarchy_privilege_seat_popup_service omarchy_privilege_seat_admission_wire omarchy_privilege_seat_popup_request_verifier omarchy_privilege_root_seat_admission_controller omarchy_privilege_seat_admission_socket omarchy_privilege_seat_signing_socket omarchy_privilege_root_popup_reply_endpoint omarchy_privilege_seat_context_socket omarchy_privilege_seat_service_configuration omarchy_privilege_seat_key_binding omarchy_privilege_target_exchange_wire omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto omarchy_privilege_status_runtime omarchy_privilege_origin_preflight
-                   omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire omarchy_privilege_maintenance_wire omarchy_privilege_closed_status_wire omarchy_privilege_closed_status_client omarchy_privilege_target_authentication_turn_wire
+                   omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire omarchy_privilege_maintenance_wire omarchy_privilege_lifecycle_settlement_wire omarchy_privilege_lifecycle_settlement_client omarchy_privilege_lifecycle_cold_runtime omarchy_privilege_lifecycle_cold_runtime_test_harness omarchy_privilege_stale_socket_retirement omarchy_privilege_stale_socket_retirement_test_harness omarchy_privilege_upgrade_records omarchy_privilege_upgrade_guard omarchy_privilege_upgrade_guard_test_harness omarchy_privilege_upgrade_publication omarchy_privilege_upgrade_publication_test_harness omarchy_privilege_upgrade_legacy_runtime omarchy_privilege_upgrade_legacy_runtime_test_harness omarchy_privilege_maintenance_settle omarchy_privilege_reactivation_quiesce omarchy_privilege_upgrade_guard_main omarchy_privilege_closed_status_wire omarchy_privilege_closed_status_client omarchy_privilege_target_authentication_turn_wire
                    omarchy_privilege_broker_server omarchy_privilege_broker_executor omarchy_privilege_interactive_launch_wire omarchy_privilege_interactive_exit omarchy_privilege_seat_inbox_controller omarchy_privilege_seat_controller_role omarchy_privilege_interactive_command_wire omarchy_privilege_queued_command
                    omarchy_privilege_broker_service omarchy_privilege_policy_check_core omarchy_privilege_policy_check omarchy_privilege_profile_preparer omarchy_privilege_invocation_inspect omarchy_privilege_seat_service
                    omarchy_privilege_launcher omarchy_privilege_target_controller omarchy_privilege_target_seat_state privilege_types_test
@@ -1967,7 +2226,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
                    privilege_requester_status_proof_test privilege_requester_status_proof_wire_test privilege_requester_origin_proof_test privilege_requester_proof_wire_test privilege_seat_observation_test privilege_seat_observation_wire_test privilege_seat_signing_wire_test privilege_seat_observation_signer_test privilege_seat_observation_issuer_test privilege_seat_observation_verifier_test privilege_seat_challenge_verifier_test privilege_seat_lock_source_test privilege_seat_runtime_sources_test privilege_popup_admission_test privilege_popup_admission_issuer_test privilege_seat_popup_service_test privilege_seat_admission_wire_test privilege_seat_popup_request_verifier_test privilege_root_seat_admission_controller_test privilege_seat_admission_socket_test privilege_seat_signing_socket_test privilege_root_popup_reply_endpoint_test privilege_seat_context_socket_test privilege_seat_service_configuration_test privilege_seat_key_binding_test privilege_target_exchange_wire_test privilege_target_authentication_turn_wire_test
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_target_controller_test privilege_target_seat_state_test privilege_polkit_agent_test privilege_authority_marker_test
-                   privilege_scope_outcome_marker_test privilege_broker_test privilege_policy_check_test privilege_broker_wire_test privilege_maintenance_wire_test privilege_closed_status_wire_test privilege_closed_status_client_test
+                   privilege_scope_outcome_marker_test privilege_broker_test privilege_policy_check_test privilege_broker_wire_test privilege_maintenance_wire_test privilege_lifecycle_settlement_wire_test privilege_lifecycle_cold_runtime_test privilege_upgrade_records_test privilege_upgrade_guard_test privilege_upgrade_publication_test privilege_upgrade_legacy_runtime_test privilege_upgrade_legacy_socket_test privilege_closed_status_wire_test privilege_closed_status_client_test
                    privilege_broker_executor_test privilege_interactive_launch_wire_test privilege_interactive_exit_test privilege_interactive_command_wire_test privilege_seat_controller_role_test privilege_queued_command_test privilege_interactive_broker_factory_test)
         target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)
     endforeach()
@@ -2062,6 +2321,14 @@ if(BUILD_TESTING)
     add_test(NAME privilege_policy_check_test COMMAND privilege_policy_check_test)
     add_test(NAME privilege_broker_wire_test COMMAND privilege_broker_wire_test)
     add_test(NAME privilege_maintenance_wire_test COMMAND privilege_maintenance_wire_test)
+    add_test(NAME privilege_lifecycle_settlement_wire_test
+             COMMAND privilege_lifecycle_settlement_wire_test)
+    add_test(NAME privilege_lifecycle_cold_runtime_test COMMAND privilege_lifecycle_cold_runtime_test)
+    add_test(NAME privilege_upgrade_records_test COMMAND privilege_upgrade_records_test)
+    add_test(NAME privilege_upgrade_guard_test COMMAND privilege_upgrade_guard_test)
+    add_test(NAME privilege_upgrade_publication_test COMMAND privilege_upgrade_publication_test)
+    add_test(NAME privilege_upgrade_legacy_runtime_test COMMAND privilege_upgrade_legacy_runtime_test)
+    add_test(NAME privilege_upgrade_legacy_socket_test COMMAND privilege_upgrade_legacy_socket_test)
     add_test(NAME privilege_closed_status_wire_test COMMAND privilege_closed_status_wire_test)
     add_test(NAME privilege_closed_status_client_test COMMAND privilege_closed_status_client_test)
     add_test(NAME privilege_lifecycle_records_test COMMAND privilege_lifecycle_records_test)

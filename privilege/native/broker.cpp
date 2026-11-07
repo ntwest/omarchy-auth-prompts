@@ -2911,7 +2911,7 @@ auto Broker::read_queued_interactive_command_with_role_internal(
                    entry.second.state == QueuedInteractiveCommand::State::queued;
         });
     if (queued == queued_commands_.end()) {
-        return std::unexpected{Error::denied};
+        return std::unexpected{Error::unavailable};
     }
     const auto remaining =
         std::chrono::duration_cast<std::chrono::nanoseconds>(queued->second.deadline - current);
@@ -2977,19 +2977,38 @@ auto Broker::claim_queued_original_owner_internal(KernelPeer &peer, const Reques
         std::chrono::steady_clock::time_point{scope.deadline} <= current ||
         controller == interactive_controllers_.end() ||
         !same_process_identity(controller->second.peer, peer.process()) ||
-        !pidfd_is_live(controller->second.peer_pidfd.get()) ||
-        queued->second.ticket.value != ticket.value || queued->second.origin_proof_claimed ||
+        !pidfd_is_live(controller->second.peer_pidfd.get())) {
+        std::cerr << "broker queued-origin-claim stage=controller\n";
+        return std::unexpected{Error::denied};
+    }
+    if (queued->second.ticket.value != ticket.value || queued->second.origin_proof_claimed ||
         queued->second.state != QueuedInteractiveCommand::State::prepared ||
-        !same_process_identity(queued->second.delivered_to, peer.process()) ||
-        (delivered_role == nullptr || !delivered_role->matches_peer(peer).has_value()) ||
-        delivered_role->route_id_.value != route_id.value ||
+        !same_process_identity(queued->second.delivered_to, peer.process())) {
+        std::cerr << "broker queued-origin-claim stage=delivery\n";
+        return std::unexpected{Error::denied};
+    }
+    if (delivered_role == nullptr || !delivered_role->matches_peer(peer).has_value()) {
+        std::cerr << "broker queued-origin-claim stage=role\n";
+        return std::unexpected{Error::denied};
+    }
+    if (delivered_role->route_id_.value != route_id.value ||
         delivered_role->scope_id_.value != scope.request_id.value ||
         queued->second.scope.request_id.value != scope.request_id.value ||
-        queued->second.scope.route_id.value != route_id.value ||
-        queued->second.deadline <= current ||
-        !std::ranges::equal(queued->second.invocation_digest.value,
-                            notice.invocation_digest.value) ||
-        !pidfd_is_live(queued->second.original_owner_pidfd.get())) {
+        queued->second.scope.route_id.value != route_id.value) {
+        std::cerr << "broker queued-origin-claim stage=scope\n";
+        return std::unexpected{Error::denied};
+    }
+    if (queued->second.deadline <= current) {
+        std::cerr << "broker queued-origin-claim stage=expired\n";
+        return std::unexpected{Error::denied};
+    }
+    if (!std::ranges::equal(queued->second.invocation_digest.value,
+                            notice.invocation_digest.value)) {
+        std::cerr << "broker queued-origin-claim stage=digest\n";
+        return std::unexpected{Error::denied};
+    }
+    if (!pidfd_is_live(queued->second.original_owner_pidfd.get())) {
+        std::cerr << "broker queued-origin-claim stage=owner-gone\n";
         return std::unexpected{Error::denied};
     }
     const auto invocation = decode_invocation_record(queued->second.canonical_invocation);
@@ -4074,7 +4093,8 @@ auto Broker::query_queued_interactive_terminal_internal(KernelPeer &peer,
 auto Broker::query_queued_interactive_readiness_internal(KernelPeer &peer,
                                                          const RequestId &request_id,
                                                          const QueueTicket &ticket,
-                                                         const RouteId &route_id)
+                                                         const RouteId &route_id,
+                                                         const bool target_prepared)
     -> Result<QueuedInteractiveCommandReadiness> {
     if (::geteuid() != 0 || peer.pidfd() < 0 || !pidfd_is_live(peer.pidfd()) ||
         peer.transferred_descriptor_count() != 0U) {
@@ -4100,11 +4120,12 @@ auto Broker::query_queued_interactive_readiness_internal(KernelPeer &peer,
         return std::unexpected{Error::denied};
     }
     QueuedInteractiveReadinessPhase phase = QueuedInteractiveReadinessPhase::waiting;
-    if (queued->second.state == QueuedInteractiveCommand::State::prepared) {
+    if (queued->second.state == QueuedInteractiveCommand::State::prepared && target_prepared) {
         phase = queued->second.target_turn_attached && queued->second.original_owner_turn_confirmed
                     ? QueuedInteractiveReadinessPhase::turn_confirmed
                     : QueuedInteractiveReadinessPhase::prepared;
-    } else if (queued->second.state != QueuedInteractiveCommand::State::queued) {
+    } else if (queued->second.state != QueuedInteractiveCommand::State::queued &&
+               queued->second.state != QueuedInteractiveCommand::State::prepared) {
         return std::unexpected{Error::denied};
     }
     const auto remaining =
@@ -4257,11 +4278,15 @@ auto Broker::revoke_interactive_internal(const RouteId &route_id, const RequestI
     const auto found = leases_.find(route_id.value);
     if (found == leases_.end() || !found->second.scope.has_value() ||
         found->second.scope->request_id.value != scope_id.value) {
-        return std::unexpected{Error::denied};
+        return close_scope(scope_id, route_id);
     }
-    const auto closed = close_scope(scope_id);
+    const auto closed = close_scope(scope_id, route_id);
     if (!closed.has_value()) {
         return std::unexpected{closed.error()};
+    }
+    const auto origin_closed = close_origin_route_if_active(route_id);
+    if (!origin_closed.has_value()) {
+        return std::unexpected{origin_closed.error()};
     }
     found->second.scope.reset();
     interactive_controllers_.erase(scope_id.value);
@@ -4387,6 +4412,10 @@ auto Broker::close(KernelPeer &peer, const CloseRequest &request) -> Result<Resp
             capability->second.capability.close_streams();
         }
     }
+    const auto origin_closed = close_origin_route_if_active(request.route_id);
+    if (!origin_closed.has_value()) {
+        return std::unexpected{origin_closed.error()};
+    }
     RouteLease closed = std::move(found->second);
     if (closed.scope.has_value()) {
         interactive_controllers_.erase(closed.scope->request_id.value);
@@ -4406,9 +4435,9 @@ auto Broker::close_internal(KernelPeer &peer, const CloseRequest &request,
     if (!local_peer_is_admitted(peer) || !cleanup) {
         return std::unexpected{Error::denied};
     }
-    std::scoped_lock const guard{mutex_};
+    std::unique_lock guard{mutex_};
     discard_expired(std::chrono::steady_clock::now());
-    const auto found = leases_.find(request.route_id.value);
+    auto found = leases_.find(request.route_id.value);
     const auto *const enrollment = policy_.find_route(request.route_id);
     if (found == leases_.end() || enrollment == nullptr ||
         !lease_is_managed_by(found->second, *enrollment, peer)) {
@@ -4423,11 +4452,27 @@ auto Broker::close_internal(KernelPeer &peer, const CloseRequest &request,
             return std::unexpected{cancelled.error()};
         }
     }
-    // This runs only after peer and lease authentication under mutex_. The controller must close
-    // while this lease still exists because its relay-capability cleanup closes the same scope.
+    // Controller cleanup publishes native outcomes back into this broker. Authenticate first,
+    // release the mutex for that callback, then recheck the lease before removing it.
+    const auto original_deadline = found->second.deadline;
+    const auto original_owner = found->second.owner;
+    const auto original_key = found->second.route.selected_key;
+    const auto original_scope =
+        found->second.scope.transform([](const Scope &scope) { return scope.request_id.value; });
+    guard.unlock();
     const auto cleaned = cleanup(request.route_id);
     if (!cleaned.has_value()) {
         return std::unexpected{cleaned.error()};
+    }
+    guard.lock();
+    found = leases_.find(request.route_id.value);
+    if (found == leases_.end() || found->second.deadline != original_deadline ||
+        !same_process_identity(found->second.owner, original_owner) ||
+        found->second.route.selected_key.value != original_key.value ||
+        found->second.scope.transform([](const Scope &scope) { return scope.request_id.value; }) !=
+            original_scope ||
+        !lease_is_managed_by(found->second, *enrollment, peer)) {
+        return std::unexpected{Error::denied};
     }
     if (found->second.scope.has_value() && found->second.scope->state != ScopeState::closed) {
         const auto closed = close_scope(found->second.scope->request_id);
@@ -4439,6 +4484,10 @@ auto Broker::close_internal(KernelPeer &peer, const CloseRequest &request,
             capability->second.scope_closed = true;
             capability->second.capability.close_streams();
         }
+    }
+    const auto origin_closed = close_origin_route_if_active(request.route_id);
+    if (!origin_closed.has_value()) {
+        return std::unexpected{origin_closed.error()};
     }
     RouteLease closed = std::move(found->second);
     if (closed.scope.has_value()) {

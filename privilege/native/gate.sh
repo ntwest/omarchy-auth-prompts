@@ -145,22 +145,22 @@ readonly target_authentication_turn_wire_header="${source_dir}/target_authentica
 readonly target_authentication_turn_wire="${source_dir}/target_authentication_turn_wire.cpp"
 readonly target_authentication_turn_wire_test="${repository_dir}/tests/native/privilege/target_authentication_turn_wire_test.cpp"
 readonly recovery_format_sources=(
-    "${source_dir}/offline_scope_admission.hpp"
-    "${source_dir}/offline_scope_admission.cpp"
-    "${source_dir}/recovery_admission.hpp"
-    "${source_dir}/recovery_admission.cpp"
-    "${source_dir}/recovery_service_main.cpp"
-    "${source_dir}/recovery_client_main.cpp"
-    "${repository_dir}/tests/native/privilege/recovery_admission_test.cpp"
-    "${repository_dir}/privilege/lab/recovery_scope_suite.cpp"
+	"${source_dir}/offline_scope_admission.hpp"
+	"${source_dir}/offline_scope_admission.cpp"
+	"${source_dir}/recovery_admission.hpp"
+	"${source_dir}/recovery_admission.cpp"
+	"${source_dir}/recovery_service_main.cpp"
+	"${source_dir}/recovery_client_main.cpp"
+	"${repository_dir}/tests/native/privilege/recovery_admission_test.cpp"
+	"${repository_dir}/privilege/lab/recovery_scope_suite.cpp"
 )
 readonly recovery_tidy_sources=(
-    "${source_dir}/offline_scope_admission.cpp"
-    "${source_dir}/recovery_admission.cpp"
-    "${source_dir}/recovery_service_main.cpp"
-    "${source_dir}/recovery_client_main.cpp"
-    "${repository_dir}/tests/native/privilege/recovery_admission_test.cpp"
-    "${repository_dir}/privilege/lab/recovery_scope_suite.cpp"
+	"${source_dir}/offline_scope_admission.cpp"
+	"${source_dir}/recovery_admission.cpp"
+	"${source_dir}/recovery_service_main.cpp"
+	"${source_dir}/recovery_client_main.cpp"
+	"${repository_dir}/tests/native/privilege/recovery_admission_test.cpp"
+	"${repository_dir}/privilege/lab/recovery_scope_suite.cpp"
 )
 readonly scope="${source_dir}/scope.cpp"
 readonly scope_suite="${repository_dir}/privilege/lab/scope_suite.cpp"
@@ -190,6 +190,32 @@ readonly broker_wire_test="${repository_dir}/tests/native/privilege/broker_wire_
 readonly maintenance_wire_header="${source_dir}/maintenance_wire.hpp"
 readonly maintenance_wire="${source_dir}/maintenance_wire.cpp"
 readonly maintenance_wire_test="${repository_dir}/tests/native/privilege/maintenance_wire_test.cpp"
+readonly lifecycle_settlement_wire_header="${source_dir}/lifecycle_settlement_wire.hpp"
+readonly lifecycle_settlement_wire="${source_dir}/lifecycle_settlement_wire.cpp"
+readonly lifecycle_settlement_wire_test="${repository_dir}/tests/native/privilege/lifecycle_settlement_wire_test.cpp"
+readonly lifecycle_settlement_client_header="${source_dir}/lifecycle_settlement_client.hpp"
+readonly lifecycle_settlement_client="${source_dir}/lifecycle_settlement_client.cpp"
+readonly lifecycle_cold_runtime_header="${source_dir}/lifecycle_cold_runtime.hpp"
+readonly lifecycle_cold_runtime="${source_dir}/lifecycle_cold_runtime.cpp"
+readonly lifecycle_cold_runtime_test="${repository_dir}/tests/native/privilege/lifecycle_cold_runtime_test.cpp"
+readonly stale_socket_retirement_header="${source_dir}/stale_socket_retirement.hpp"
+readonly stale_socket_retirement="${source_dir}/stale_socket_retirement.cpp"
+readonly upgrade_legacy_socket_test="${repository_dir}/tests/native/privilege/upgrade_legacy_socket_test.cpp"
+readonly upgrade_records_header="${source_dir}/upgrade_records.hpp"
+readonly upgrade_records="${source_dir}/upgrade_records.cpp"
+readonly upgrade_records_test="${repository_dir}/tests/native/privilege/upgrade_records_test.cpp"
+readonly upgrade_guard_header="${source_dir}/upgrade_guard.hpp"
+readonly upgrade_guard="${source_dir}/upgrade_guard.cpp"
+readonly upgrade_guard_main="${source_dir}/upgrade_guard_main.cpp"
+readonly upgrade_guard_test="${repository_dir}/tests/native/privilege/upgrade_guard_test.cpp"
+readonly upgrade_publication_header="${source_dir}/upgrade_publication.hpp"
+readonly upgrade_publication="${source_dir}/upgrade_publication.cpp"
+readonly upgrade_publication_test="${repository_dir}/tests/native/privilege/upgrade_publication_test.cpp"
+readonly upgrade_legacy_runtime_header="${source_dir}/upgrade_legacy_runtime.hpp"
+readonly upgrade_legacy_runtime="${source_dir}/upgrade_legacy_runtime.cpp"
+readonly upgrade_legacy_runtime_test="${repository_dir}/tests/native/privilege/upgrade_legacy_runtime_test.cpp"
+readonly maintenance_settle_main="${source_dir}/maintenance_settle_main.cpp"
+readonly reactivation_quiesce_main="${source_dir}/reactivation_quiesce_main.cpp"
 readonly closed_status_wire_header="${source_dir}/closed_status_wire.hpp"
 readonly closed_status_wire="${source_dir}/closed_status_wire.cpp"
 readonly closed_status_wire_test="${repository_dir}/tests/native/privilege/closed_status_wire_test.cpp"
@@ -280,204 +306,220 @@ chmod 700 "${build_dir}"
 touch "${build_dir}/.nobackup"
 
 run_format() {
-    clang-format --dry-run -Werror --style="file:${source_dir}/.clang-format" \
-        "${profile_preparer_header}" "${profile_preparer}" "${profile_preparer_main}" \
-        "${profile_preparer_test}" \
-        "${invocation_inspect_header}" "${invocation_inspect}" "${invocation_inspect_main}" \
-        "${invocation_inspect_test}" \
-        "${source_dir}/types.hpp" "${source_dir}/policy_image.hpp" \
-        "${source_dir}/authority_instance.hpp" "${policy_image}" "${authority_instance}" \
-        "${authority_instance_version_test}" \
-        "${admission_handoff_wire_header}" "${admission_handoff_wire}" "${admission_handoff_main}" \
-        "${admission_handoff_wire_test}" \
-        "${policy_suite}" "${pending_auth_agent}" \
-        "${source_dir}/protocol.hpp" "${protocol}" "${source_dir}/status_protocol.hpp" \
-        "${status_protocol}" "${status_protocol_test}" "${status_wire_header}" "${status_wire}" \
-        "${status_wire_test}" "${status_session_header}" \
-        "${status_session}" "${status_session_test}" "${status_owner_adapter_header}" \
-        "${status_owner_adapter}" "${status_owner_adapter_test}" "${status_helper_crypto_header}" \
-        "${status_helper_crypto}" "${status_helper_crypto_test}" "${types_test}" "${policy_test}" \
-        "${status_runtime_header}" "${status_runtime}" "${status_runtime_test}" \
-        "${origin_preflight_header}" "${origin_preflight}" "${origin_preflight_test}" \
-        "${protocol_test}" "${source_dir}/outcomes.hpp" "${outcomes}" "${outcomes_test}" \
-        "${authentication_settlement_header}" "${authentication_settlement}" "${authentication_settlement_test}" \
-        "${requester_submissions_header}" "${requester_submissions}" "${requester_submissions_test}" \
-        "${requester_status_proof_header}" "${requester_status_proof}" "${requester_status_proof_test}" \
-        "${requester_status_proof_wire_header}" "${requester_status_proof_wire}" "${requester_status_proof_wire_test}" \
-        "${requester_origin_proof_header}" "${requester_origin_proof}" "${requester_origin_proof_test}" \
-        "${requester_proof_wire_header}" "${requester_proof_wire}" "${requester_proof_wire_test}" \
-        "${seat_observation_header}" "${seat_observation}" "${seat_observation_test}" \
-        "${seat_boot_proof_header}" "${seat_boot_proof}" "${seat_boot_proof_test}" \
-        "${seat_observation_wire_header}" "${seat_observation_wire}" "${seat_observation_wire_test}" \
-        "${seat_signing_wire_header}" "${seat_signing_wire}" "${seat_signing_wire_test}" \
-        "${root_seat_signing_controller_header}" "${root_seat_signing_controller}" "${root_seat_signing_controller_test}" \
-        "${seat_activation_gate_header}" "${seat_activation_gate}" "${seat_activation_gate_test}" \
-        "${seat_admission_socket_header}" "${seat_admission_socket}" "${seat_admission_socket_test}" \
-        "${seat_signing_socket_header}" "${seat_signing_socket}" "${seat_signing_socket_test}" \
-        "${seat_observation_issuer_header}" "${seat_observation_issuer}" "${seat_observation_issuer_test}" \
-        "${seat_observation_verifier_header}" "${seat_observation_verifier}" "${seat_observation_verifier_test}" \
-        "${seat_challenge_verifier_header}" "${seat_challenge_verifier}" "${seat_challenge_verifier_test}" \
-        "${seat_lock_source_header}" "${seat_lock_source}" "${seat_lock_source_test}" \
-        "${seat_runtime_sources_header}" "${seat_runtime_sources}" "${seat_runtime_sources_test}" \
-        "${popup_admission_header}" "${popup_admission}" "${popup_admission_test}" \
-        "${popup_admission_issuer_header}" "${popup_admission_issuer}" "${popup_admission_issuer_test}" \
-        "${seat_popup_service_header}" "${seat_popup_service}" "${seat_popup_service_test}" \
-        "${seat_admission_wire_header}" "${seat_admission_wire}" "${seat_admission_wire_test}" \
-        "${seat_popup_request_verifier_header}" "${seat_popup_request_verifier}" "${seat_popup_request_verifier_test}" \
-        "${root_popup_reply_endpoint_header}" "${root_popup_reply_endpoint}" "${root_popup_reply_endpoint_test}" \
-        "${seat_context_socket_header}" "${seat_context_socket}" "${seat_context_socket_test}" \
-        "${seat_key_binding_header}" "${seat_key_binding}" "${seat_key_binding_test}" \
-        "${seat_service_configuration_header}" "${seat_service_configuration}" \
-        "${seat_service_configuration_test}" "${seat_service_main}" \
-        "${target_exchange_wire_header}" "${target_exchange_wire}" "${target_exchange_wire_test}" \
-        "${target_authentication_turn_wire_header}" "${target_authentication_turn_wire}" "${target_authentication_turn_wire_test}" \
-        "${recovery_format_sources[@]}" \
-        "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${interactive_scope_suite}" "${scope_test}" \
-        "${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
-        "${source_dir}/launcher.hpp" "${launcher}" "${offline_verifier}" "${launcher_test}" \
-        "${repository_dir}/tests/native/privilege/launcher_authentication_settlement_test.cpp" \
-        "${target_controller_header}" "${target_controller}" "${target_controller_test}" \
-        "${target_seat_state_header}" "${target_seat_state}" "${target_seat_state_test}" \
-        "${source_dir}/polkit_agent.hpp" "${polkit_agent}" "${polkit_agent_test}" \
-        "${broker_header}" "${broker}" "${broker_test}" \
-        "${broker_wire_header}" "${broker_wire}" "${broker_wire_test}" \
-        "${maintenance_wire_header}" "${maintenance_wire}" "${maintenance_wire_test}" \
-        "${closed_status_wire_header}" "${closed_status_wire}" "${closed_status_wire_test}" \
-        "${closed_status_client_header}" "${closed_status_client}" "${closed_status_client_test}" \
-        "${admission_handoff_client_header}" "${admission_handoff_client}" "${admission_handoff_client_test}" \
-        "${activation_transaction_header}" "${activation_transaction}" \
-        "${activation_transaction_begin_test}" "${current_policy_witness_header}" "${current_policy_witness}" "${lifecycle_lock_header}" "${lifecycle_lock}" "${lifecycle_lock_test}" "${lifecycle_records_test}" \
-        "${interactive_launch_wire_header}" "${interactive_launch_wire}" "${interactive_launch_wire_test}" \
-        "${interactive_exit_header}" "${interactive_exit}" "${interactive_exit_test}" \
-        "${seat_inbox_controller_header}" "${seat_inbox_controller}" \
-        "${seat_controller_role_header}" "${seat_controller_role}" "${seat_controller_role_test}" \
-        "${interactive_command_wire_header}" "${interactive_command_wire}" "${interactive_command_wire_test}" \
-        "${inbox_freshness_wire_header}" "${inbox_freshness_wire}" "${inbox_freshness_wire_test}" \
-        "${seat_inbox_issuer_header}" "${seat_inbox_issuer}" "${seat_inbox_issuer_test}" \
-        "${seat_inbox_signing_wire_header}" "${seat_inbox_signing_wire}" "${seat_inbox_signing_wire_test}" \
-        "${seat_inbox_signing_socket_header}" "${seat_inbox_signing_socket}" \
-        "${seat_inbox_management_wire_header}" "${seat_inbox_management_wire}" "${seat_inbox_management_wire_test}" \
-        "${seat_inbox_master_verifier_header}" "${seat_inbox_master_verifier}" "${seat_inbox_master_verifier_test}" \
-        "${seat_inbox_master_backend_header}" "${seat_inbox_master_backend}" "${seat_inbox_master_backend_test}" \
-        "${seat_inbox_supervisor_header}" "${seat_inbox_supervisor}" "${seat_inbox_supervisor_test}" \
-        "${seat_inbox_management_socket_header}" "${seat_inbox_management_socket}" "${seat_inbox_management_socket_test}" \
-        "${seat_inbox_runtime_header}" "${seat_inbox_runtime}" \
-        "${seat_inbox_process_supervisor_header}" "${seat_inbox_process_supervisor}" "${seat_inbox_process_supervisor_test}" \
-        "${seat_inbox_controller_runtime_header}" "${seat_inbox_controller_runtime}" "${seat_inbox_controller_runtime_test}" \
-        "${seat_inbox_fixed_signer_header}" "${seat_inbox_fixed_signer}" \
-        "${seat_inbox_controller_main}" "${seat_inbox_relay_main}" \
-        "${queued_command_header}" "${queued_command}" "${queued_command_test}" \
-        "${interactive_broker_factory_test}" \
-        "${broker_server_header}" "${broker_server}" "${broker_main}" "${policy_check_header}" "${policy_check_main}" "${policy_check_entry}" "${policy_check_test}" "${broker_server_test}" \
-        "${broker_executor_header}" "${broker_executor}" "${broker_executor_test}"
+	clang-format --dry-run -Werror --style="file:${source_dir}/.clang-format" \
+		"${profile_preparer_header}" "${profile_preparer}" "${profile_preparer_main}" \
+		"${profile_preparer_test}" \
+		"${invocation_inspect_header}" "${invocation_inspect}" "${invocation_inspect_main}" \
+		"${invocation_inspect_test}" \
+		"${source_dir}/types.hpp" "${source_dir}/policy_image.hpp" \
+		"${source_dir}/authority_instance.hpp" "${policy_image}" "${authority_instance}" \
+		"${authority_instance_version_test}" \
+		"${admission_handoff_wire_header}" "${admission_handoff_wire}" "${admission_handoff_main}" \
+		"${admission_handoff_wire_test}" \
+		"${policy_suite}" "${pending_auth_agent}" \
+		"${source_dir}/protocol.hpp" "${protocol}" "${source_dir}/status_protocol.hpp" \
+		"${status_protocol}" "${status_protocol_test}" "${status_wire_header}" "${status_wire}" \
+		"${status_wire_test}" "${status_session_header}" \
+		"${status_session}" "${status_session_test}" "${status_owner_adapter_header}" \
+		"${status_owner_adapter}" "${status_owner_adapter_test}" "${status_helper_crypto_header}" \
+		"${status_helper_crypto}" "${status_helper_crypto_test}" "${types_test}" "${policy_test}" \
+		"${status_runtime_header}" "${status_runtime}" "${status_runtime_test}" \
+		"${origin_preflight_header}" "${origin_preflight}" "${origin_preflight_test}" \
+		"${protocol_test}" "${source_dir}/outcomes.hpp" "${outcomes}" "${outcomes_test}" \
+		"${authentication_settlement_header}" "${authentication_settlement}" "${authentication_settlement_test}" \
+		"${requester_submissions_header}" "${requester_submissions}" "${requester_submissions_test}" \
+		"${requester_status_proof_header}" "${requester_status_proof}" "${requester_status_proof_test}" \
+		"${requester_status_proof_wire_header}" "${requester_status_proof_wire}" "${requester_status_proof_wire_test}" \
+		"${requester_origin_proof_header}" "${requester_origin_proof}" "${requester_origin_proof_test}" \
+		"${requester_proof_wire_header}" "${requester_proof_wire}" "${requester_proof_wire_test}" \
+		"${seat_observation_header}" "${seat_observation}" "${seat_observation_test}" \
+		"${seat_boot_proof_header}" "${seat_boot_proof}" "${seat_boot_proof_test}" \
+		"${seat_observation_wire_header}" "${seat_observation_wire}" "${seat_observation_wire_test}" \
+		"${seat_signing_wire_header}" "${seat_signing_wire}" "${seat_signing_wire_test}" \
+		"${root_seat_signing_controller_header}" "${root_seat_signing_controller}" "${root_seat_signing_controller_test}" \
+		"${seat_activation_gate_header}" "${seat_activation_gate}" "${seat_activation_gate_test}" \
+		"${seat_admission_socket_header}" "${seat_admission_socket}" "${seat_admission_socket_test}" \
+		"${seat_signing_socket_header}" "${seat_signing_socket}" "${seat_signing_socket_test}" \
+		"${seat_observation_issuer_header}" "${seat_observation_issuer}" "${seat_observation_issuer_test}" \
+		"${seat_observation_verifier_header}" "${seat_observation_verifier}" "${seat_observation_verifier_test}" \
+		"${seat_challenge_verifier_header}" "${seat_challenge_verifier}" "${seat_challenge_verifier_test}" \
+		"${seat_lock_source_header}" "${seat_lock_source}" "${seat_lock_source_test}" \
+		"${seat_runtime_sources_header}" "${seat_runtime_sources}" "${seat_runtime_sources_test}" \
+		"${popup_admission_header}" "${popup_admission}" "${popup_admission_test}" \
+		"${popup_admission_issuer_header}" "${popup_admission_issuer}" "${popup_admission_issuer_test}" \
+		"${seat_popup_service_header}" "${seat_popup_service}" "${seat_popup_service_test}" \
+		"${seat_admission_wire_header}" "${seat_admission_wire}" "${seat_admission_wire_test}" \
+		"${seat_popup_request_verifier_header}" "${seat_popup_request_verifier}" "${seat_popup_request_verifier_test}" \
+		"${root_popup_reply_endpoint_header}" "${root_popup_reply_endpoint}" "${root_popup_reply_endpoint_test}" \
+		"${seat_context_socket_header}" "${seat_context_socket}" "${seat_context_socket_test}" \
+		"${seat_key_binding_header}" "${seat_key_binding}" "${seat_key_binding_test}" \
+		"${seat_service_configuration_header}" "${seat_service_configuration}" \
+		"${seat_service_configuration_test}" "${seat_service_main}" \
+		"${target_exchange_wire_header}" "${target_exchange_wire}" "${target_exchange_wire_test}" \
+		"${target_authentication_turn_wire_header}" "${target_authentication_turn_wire}" "${target_authentication_turn_wire_test}" \
+		"${recovery_format_sources[@]}" \
+		"${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${interactive_scope_suite}" "${scope_test}" \
+		"${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
+		"${source_dir}/launcher.hpp" "${launcher}" "${offline_verifier}" "${launcher_test}" \
+		"${repository_dir}/tests/native/privilege/launcher_authentication_settlement_test.cpp" \
+		"${target_controller_header}" "${target_controller}" "${target_controller_test}" \
+		"${target_seat_state_header}" "${target_seat_state}" "${target_seat_state_test}" \
+		"${source_dir}/polkit_agent.hpp" "${polkit_agent}" "${polkit_agent_test}" \
+		"${broker_header}" "${broker}" "${broker_test}" \
+		"${broker_wire_header}" "${broker_wire}" "${broker_wire_test}" \
+		"${maintenance_wire_header}" "${maintenance_wire}" "${maintenance_wire_test}" \
+		"${lifecycle_settlement_wire_header}" "${lifecycle_settlement_wire}" "${lifecycle_settlement_wire_test}" \
+		"${lifecycle_settlement_client_header}" "${lifecycle_settlement_client}" \
+		"${lifecycle_cold_runtime_header}" "${lifecycle_cold_runtime}" "${lifecycle_cold_runtime_test}" \
+		"${stale_socket_retirement_header}" "${stale_socket_retirement}" "${upgrade_legacy_socket_test}" \
+		"${upgrade_records_header}" "${upgrade_records}" "${upgrade_records_test}" \
+		"${upgrade_guard_header}" "${upgrade_guard}" "${upgrade_guard_main}" "${upgrade_guard_test}" \
+		"${upgrade_publication_header}" "${upgrade_publication}" "${upgrade_publication_test}" \
+		"${upgrade_legacy_runtime_header}" "${upgrade_legacy_runtime}" "${upgrade_legacy_runtime_test}" \
+		"${maintenance_settle_main}" "${reactivation_quiesce_main}" \
+		"${closed_status_wire_header}" "${closed_status_wire}" "${closed_status_wire_test}" \
+		"${closed_status_client_header}" "${closed_status_client}" "${closed_status_client_test}" \
+		"${admission_handoff_client_header}" "${admission_handoff_client}" "${admission_handoff_client_test}" \
+		"${activation_transaction_header}" "${activation_transaction}" \
+		"${activation_transaction_begin_test}" "${current_policy_witness_header}" "${current_policy_witness}" "${lifecycle_lock_header}" "${lifecycle_lock}" "${lifecycle_lock_test}" "${lifecycle_records_test}" \
+		"${interactive_launch_wire_header}" "${interactive_launch_wire}" "${interactive_launch_wire_test}" \
+		"${interactive_exit_header}" "${interactive_exit}" "${interactive_exit_test}" \
+		"${seat_inbox_controller_header}" "${seat_inbox_controller}" \
+		"${seat_controller_role_header}" "${seat_controller_role}" "${seat_controller_role_test}" \
+		"${interactive_command_wire_header}" "${interactive_command_wire}" "${interactive_command_wire_test}" \
+		"${inbox_freshness_wire_header}" "${inbox_freshness_wire}" "${inbox_freshness_wire_test}" \
+		"${seat_inbox_issuer_header}" "${seat_inbox_issuer}" "${seat_inbox_issuer_test}" \
+		"${seat_inbox_signing_wire_header}" "${seat_inbox_signing_wire}" "${seat_inbox_signing_wire_test}" \
+		"${seat_inbox_signing_socket_header}" "${seat_inbox_signing_socket}" \
+		"${seat_inbox_management_wire_header}" "${seat_inbox_management_wire}" "${seat_inbox_management_wire_test}" \
+		"${seat_inbox_master_verifier_header}" "${seat_inbox_master_verifier}" "${seat_inbox_master_verifier_test}" \
+		"${seat_inbox_master_backend_header}" "${seat_inbox_master_backend}" "${seat_inbox_master_backend_test}" \
+		"${seat_inbox_supervisor_header}" "${seat_inbox_supervisor}" "${seat_inbox_supervisor_test}" \
+		"${seat_inbox_management_socket_header}" "${seat_inbox_management_socket}" "${seat_inbox_management_socket_test}" \
+		"${seat_inbox_runtime_header}" "${seat_inbox_runtime}" \
+		"${seat_inbox_process_supervisor_header}" "${seat_inbox_process_supervisor}" "${seat_inbox_process_supervisor_test}" \
+		"${seat_inbox_controller_runtime_header}" "${seat_inbox_controller_runtime}" "${seat_inbox_controller_runtime_test}" \
+		"${seat_inbox_fixed_signer_header}" "${seat_inbox_fixed_signer}" \
+		"${seat_inbox_controller_main}" "${seat_inbox_relay_main}" \
+		"${queued_command_header}" "${queued_command}" "${queued_command_test}" \
+		"${interactive_broker_factory_test}" \
+		"${broker_server_header}" "${broker_server}" "${broker_main}" "${policy_check_header}" "${policy_check_main}" "${policy_check_entry}" "${policy_check_test}" "${broker_server_test}" \
+		"${broker_executor_header}" "${broker_executor}" "${broker_executor_test}"
 }
 
 run_lint() {
-    cd "${source_dir}"
-    cmake --preset gate
-    cmake --build --preset gate
-    run-clang-tidy -p "${build_dir}" -quiet -config-file "${tidy_config}" \
-        -warnings-as-errors='*' "${policy_image}" "${authority_instance}" \
-        "${authority_instance_version_test}" "${profile_preparer}" "${profile_preparer_main}" \
-        "${admission_handoff_wire}" "${admission_handoff_main}" "${admission_handoff_wire_test}" \
-        "${profile_preparer_test}" "${types_test}" "${invocation_inspect}" \
-        "${invocation_inspect_main}" "${invocation_inspect_test}" \
-        "${policy_test}" "${policy_suite}" "${pending_auth_agent}" "${protocol}" \
-        "${protocol_test}" "${status_protocol}" "${status_protocol_test}" "${status_wire}" \
-        "${status_wire_test}" "${status_session}" \
-        "${status_session_test}" "${status_owner_adapter}" "${status_owner_adapter_test}" "${outcomes}" \
-        "${authentication_settlement}" "${authentication_settlement_test}" \
-        "${requester_submissions}" "${requester_submissions_test}" \
-        "${requester_status_proof}" "${requester_status_proof_test}" \
-        "${requester_status_proof_wire}" "${requester_status_proof_wire_test}" \
-        "${requester_origin_proof}" "${requester_origin_proof_test}" \
-        "${requester_proof_wire}" "${requester_proof_wire_test}" \
-        "${seat_observation}" "${seat_observation_test}" \
-        "${seat_boot_proof}" "${seat_boot_proof_test}" \
-        "${seat_observation_wire}" "${seat_observation_wire_test}" \
-        "${seat_signing_wire}" "${seat_signing_wire_test}" \
-        "${root_seat_signing_controller}" "${root_seat_signing_controller_test}" \
-        "${seat_activation_gate}" "${seat_activation_gate_test}" \
-        "${seat_admission_socket}" "${seat_admission_socket_test}" \
-        "${seat_signing_socket}" "${seat_signing_socket_test}" \
-        "${seat_observation_issuer}" "${seat_observation_issuer_test}" \
-        "${seat_observation_verifier}" "${seat_observation_verifier_test}" \
-        "${seat_challenge_verifier}" "${seat_challenge_verifier_test}" \
-        "${seat_lock_source}" "${seat_lock_source_test}" \
-        "${seat_runtime_sources}" "${seat_runtime_sources_test}" \
-        "${popup_admission}" "${popup_admission_test}" \
-        "${popup_admission_issuer}" "${popup_admission_issuer_test}" \
-        "${seat_popup_service}" "${seat_popup_service_test}" \
-        "${seat_admission_wire}" "${seat_admission_wire_test}" \
-        "${seat_popup_request_verifier}" "${seat_popup_request_verifier_test}" \
-        "${root_popup_reply_endpoint}" "${root_popup_reply_endpoint_test}" \
-        "${seat_context_socket}" "${seat_context_socket_test}" \
-        "${seat_key_binding}" "${seat_key_binding_test}" \
-        "${seat_service_configuration}" "${seat_service_configuration_test}" "${seat_service_main}" \
-        "${target_exchange_wire}" "${target_exchange_wire_test}" \
-        "${target_authentication_turn_wire}" "${target_authentication_turn_wire_test}" \
-        "${status_helper_crypto}" "${status_helper_crypto_test}" \
-        "${status_runtime}" "${status_runtime_test}" \
-        "${origin_preflight}" "${origin_preflight_test}" \
-        "${recovery_tidy_sources[@]}" \
-        "${outcomes_test}" "${scope}" "${scope_suite}" "${interactive_scope_suite}" \
-        "${scope_test}" "${authority_suite}" "${callback_suite}" "${authority_marker_test}" \
-        "${scope_outcome_marker_test}" \
-        "${launcher}" "${offline_verifier}" "${launcher_test}" \
-        "${repository_dir}/tests/native/privilege/launcher_authentication_settlement_test.cpp" \
-        "${polkit_agent}" "${polkit_agent_test}" \
-        "${target_controller}" "${target_controller_test}" \
-        "${target_seat_state}" "${target_seat_state_test}" \
-        "${broker}" "${broker_test}" "${broker_wire}" "${broker_wire_test}" \
-        "${maintenance_wire}" "${maintenance_wire_test}" \
-        "${closed_status_wire}" "${closed_status_wire_test}" \
-        "${closed_status_client}" "${closed_status_client_test}" \
-        "${admission_handoff_client}" "${admission_handoff_client_test}" \
-        "${activation_transaction}" "${activation_transaction_begin_test}" "${current_policy_witness}" "${lifecycle_lock}" "${lifecycle_lock_test}" "${lifecycle_records_test}" \
-        "${interactive_launch_wire}" "${interactive_launch_wire_test}" \
-        "${interactive_exit}" "${interactive_exit_test}" "${interactive_broker_factory_test}" \
-        "${seat_inbox_controller}" "${seat_controller_role}" "${seat_controller_role_test}" \
-        "${interactive_command_wire}" "${interactive_command_wire_test}" \
-        "${inbox_freshness_wire}" "${inbox_freshness_wire_test}" \
-        "${seat_inbox_issuer}" "${seat_inbox_issuer_test}" \
-        "${seat_inbox_signing_wire}" "${seat_inbox_signing_wire_test}" \
-        "${seat_inbox_signing_socket}" \
-        "${seat_inbox_management_wire}" "${seat_inbox_management_wire_test}" \
-        "${seat_inbox_master_verifier}" "${seat_inbox_master_verifier_test}" \
-        "${seat_inbox_master_backend}" "${seat_inbox_master_backend_test}" \
-        "${seat_inbox_supervisor}" "${seat_inbox_supervisor_test}" \
-        "${seat_inbox_management_socket}" "${seat_inbox_management_socket_test}" \
-        "${seat_inbox_runtime}" \
-        "${seat_inbox_process_supervisor}" "${seat_inbox_process_supervisor_test}" \
-        "${seat_inbox_controller_runtime}" "${seat_inbox_controller_runtime_test}" \
-        "${seat_inbox_fixed_signer}" "${seat_inbox_controller_main}" "${seat_inbox_relay_main}" \
-        "${queued_command}" "${queued_command_test}" \
-        "${broker_server}" "${broker_main}" "${policy_check_main}" "${policy_check_entry}" "${policy_check_test}" "${broker_server_test}" \
-        "${broker_executor}" "${broker_executor_test}"
+	cd "${source_dir}"
+	cmake --preset gate
+	cmake --build --preset gate
+	run-clang-tidy -p "${build_dir}" -quiet -config-file "${tidy_config}" \
+		-warnings-as-errors='*' "${policy_image}" "${authority_instance}" \
+		"${authority_instance_version_test}" "${profile_preparer}" "${profile_preparer_main}" \
+		"${admission_handoff_wire}" "${admission_handoff_main}" "${admission_handoff_wire_test}" \
+		"${profile_preparer_test}" "${types_test}" "${invocation_inspect}" \
+		"${invocation_inspect_main}" "${invocation_inspect_test}" \
+		"${policy_test}" "${policy_suite}" "${pending_auth_agent}" "${protocol}" \
+		"${protocol_test}" "${status_protocol}" "${status_protocol_test}" "${status_wire}" \
+		"${status_wire_test}" "${status_session}" \
+		"${status_session_test}" "${status_owner_adapter}" "${status_owner_adapter_test}" "${outcomes}" \
+		"${authentication_settlement}" "${authentication_settlement_test}" \
+		"${requester_submissions}" "${requester_submissions_test}" \
+		"${requester_status_proof}" "${requester_status_proof_test}" \
+		"${requester_status_proof_wire}" "${requester_status_proof_wire_test}" \
+		"${requester_origin_proof}" "${requester_origin_proof_test}" \
+		"${requester_proof_wire}" "${requester_proof_wire_test}" \
+		"${seat_observation}" "${seat_observation_test}" \
+		"${seat_boot_proof}" "${seat_boot_proof_test}" \
+		"${seat_observation_wire}" "${seat_observation_wire_test}" \
+		"${seat_signing_wire}" "${seat_signing_wire_test}" \
+		"${root_seat_signing_controller}" "${root_seat_signing_controller_test}" \
+		"${seat_activation_gate}" "${seat_activation_gate_test}" \
+		"${seat_admission_socket}" "${seat_admission_socket_test}" \
+		"${seat_signing_socket}" "${seat_signing_socket_test}" \
+		"${seat_observation_issuer}" "${seat_observation_issuer_test}" \
+		"${seat_observation_verifier}" "${seat_observation_verifier_test}" \
+		"${seat_challenge_verifier}" "${seat_challenge_verifier_test}" \
+		"${seat_lock_source}" "${seat_lock_source_test}" \
+		"${seat_runtime_sources}" "${seat_runtime_sources_test}" \
+		"${popup_admission}" "${popup_admission_test}" \
+		"${popup_admission_issuer}" "${popup_admission_issuer_test}" \
+		"${seat_popup_service}" "${seat_popup_service_test}" \
+		"${seat_admission_wire}" "${seat_admission_wire_test}" \
+		"${seat_popup_request_verifier}" "${seat_popup_request_verifier_test}" \
+		"${root_popup_reply_endpoint}" "${root_popup_reply_endpoint_test}" \
+		"${seat_context_socket}" "${seat_context_socket_test}" \
+		"${seat_key_binding}" "${seat_key_binding_test}" \
+		"${seat_service_configuration}" "${seat_service_configuration_test}" "${seat_service_main}" \
+		"${target_exchange_wire}" "${target_exchange_wire_test}" \
+		"${target_authentication_turn_wire}" "${target_authentication_turn_wire_test}" \
+		"${status_helper_crypto}" "${status_helper_crypto_test}" \
+		"${status_runtime}" "${status_runtime_test}" \
+		"${origin_preflight}" "${origin_preflight_test}" \
+		"${recovery_tidy_sources[@]}" \
+		"${outcomes_test}" "${scope}" "${scope_suite}" "${interactive_scope_suite}" \
+		"${scope_test}" "${authority_suite}" "${callback_suite}" "${authority_marker_test}" \
+		"${scope_outcome_marker_test}" \
+		"${launcher}" "${offline_verifier}" "${launcher_test}" \
+		"${repository_dir}/tests/native/privilege/launcher_authentication_settlement_test.cpp" \
+		"${polkit_agent}" "${polkit_agent_test}" \
+		"${target_controller}" "${target_controller_test}" \
+		"${target_seat_state}" "${target_seat_state_test}" \
+		"${broker}" "${broker_test}" "${broker_wire}" "${broker_wire_test}" \
+		"${maintenance_wire}" "${maintenance_wire_test}" \
+		"${lifecycle_settlement_wire}" "${lifecycle_settlement_wire_test}" \
+		"${lifecycle_settlement_client}" "${lifecycle_cold_runtime}" "${lifecycle_cold_runtime_test}" \
+		"${stale_socket_retirement}" "${upgrade_legacy_socket_test}" \
+		"${upgrade_records}" "${upgrade_records_test}" "${upgrade_guard}" "${upgrade_guard_main}" "${upgrade_guard_test}" \
+		"${upgrade_publication}" "${upgrade_publication_test}" \
+		"${upgrade_legacy_runtime}" "${upgrade_legacy_runtime_test}" \
+		"${maintenance_settle_main}" "${reactivation_quiesce_main}" \
+		"${closed_status_wire}" "${closed_status_wire_test}" \
+		"${closed_status_client}" "${closed_status_client_test}" \
+		"${admission_handoff_client}" "${admission_handoff_client_test}" \
+		"${activation_transaction}" "${activation_transaction_begin_test}" "${current_policy_witness}" "${lifecycle_lock}" "${lifecycle_lock_test}" "${lifecycle_records_test}" \
+		"${interactive_launch_wire}" "${interactive_launch_wire_test}" \
+		"${interactive_exit}" "${interactive_exit_test}" "${interactive_broker_factory_test}" \
+		"${seat_inbox_controller}" "${seat_controller_role}" "${seat_controller_role_test}" \
+		"${interactive_command_wire}" "${interactive_command_wire_test}" \
+		"${inbox_freshness_wire}" "${inbox_freshness_wire_test}" \
+		"${seat_inbox_issuer}" "${seat_inbox_issuer_test}" \
+		"${seat_inbox_signing_wire}" "${seat_inbox_signing_wire_test}" \
+		"${seat_inbox_signing_socket}" \
+		"${seat_inbox_management_wire}" "${seat_inbox_management_wire_test}" \
+		"${seat_inbox_master_verifier}" "${seat_inbox_master_verifier_test}" \
+		"${seat_inbox_master_backend}" "${seat_inbox_master_backend_test}" \
+		"${seat_inbox_supervisor}" "${seat_inbox_supervisor_test}" \
+		"${seat_inbox_management_socket}" "${seat_inbox_management_socket_test}" \
+		"${seat_inbox_runtime}" \
+		"${seat_inbox_process_supervisor}" "${seat_inbox_process_supervisor_test}" \
+		"${seat_inbox_controller_runtime}" "${seat_inbox_controller_runtime_test}" \
+		"${seat_inbox_fixed_signer}" "${seat_inbox_controller_main}" "${seat_inbox_relay_main}" \
+		"${queued_command}" "${queued_command_test}" \
+		"${broker_server}" "${broker_main}" "${policy_check_main}" "${policy_check_entry}" "${policy_check_test}" "${broker_server_test}" \
+		"${broker_executor}" "${broker_executor_test}"
 }
 
 run_tests() {
-    cd "${source_dir}"
-    ctest --preset gate --no-tests=error
+	cd "${source_dir}"
+	ctest --preset gate --no-tests=error
 }
 
 case "${1:-all}" in
-    all)
-        run_format
-        run_lint
-        run_tests
-        ;;
-    format)
-        run_format
-        ;;
-    lint)
-        run_lint
-        ;;
-    test)
-        run_tests
-        ;;
-    *)
-        printf 'usage: %s [all|format|lint|test]\n' "${0}" >&2
-        exit 64
-        ;;
+all)
+	run_format
+	run_lint
+	run_tests
+	;;
+format)
+	run_format
+	;;
+lint)
+	run_lint
+	;;
+test)
+	run_tests
+	;;
+*)
+	printf 'usage: %s [all|format|lint|test]\n' "${0}" >&2
+	exit 64
+	;;
 esac

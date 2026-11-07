@@ -230,9 +230,10 @@ Item {
 
         PrivilegeCard {
             id: card
-            anchors.centerIn: parent
-            width: Math.min(Commons.Style.space(540), panel.width - Commons.Style.space(28))
-            height: Math.min(implicitHeight, panel.height - Commons.Style.space(28))
+            anchors.horizontalCenter: parent.horizontalCenter
+            y: Math.max(Commons.Style.space(14), (panel.height - card.anchorHeight) / 2)
+            width: Math.min(implicitWidth, panel.width - Commons.Style.space(28))
+            height: Math.min(implicitHeight, panel.height - y - Commons.Style.space(14))
             payload: root.displayCard
             onApproveRequested: function(pin) { root.submitPin(pin) }
             onCancelRequested: root.dismiss()

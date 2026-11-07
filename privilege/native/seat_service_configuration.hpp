@@ -93,6 +93,12 @@ load_root_owned_seat_service_expiry_configuration(const std::filesystem::path &p
 [[nodiscard]] auto load_root_owned_seat_inbox_configuration(const std::filesystem::path &path)
     -> Result<SeatInboxConfiguration>;
 
+// Reduces the global root policy to the routes owned by the already verified local seat. An
+// unknown or empty seat identity is refused so a service cannot start for another machine.
+[[nodiscard]] auto filter_routes_for_local_seat(const std::vector<RouteEnrollment> &routes,
+                                                const MachineIdentity &local_seat_broker)
+    -> Result<std::vector<RouteEnrollment>>;
+
 // Builds only the fixed root-controller configuration from already authenticated startup
 // inputs. It performs no account, filesystem, or root operation, so its invariants have a
 // deterministic test seam.

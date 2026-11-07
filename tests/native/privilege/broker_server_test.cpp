@@ -6,7 +6,9 @@
 #include "current_policy_witness.hpp"
 #include "inbox_freshness_wire.hpp"
 #include "interactive_command_wire.hpp"
+#include "lifecycle_settlement_wire.hpp"
 #include "maintenance_wire.hpp"
+#include "outcomes.hpp"
 #include "policy_image.hpp"
 #include "protocol.hpp"
 #include "queued_command.hpp"
@@ -2174,7 +2176,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
     }
     const Descriptor foreign_sender{foreign[0]};
     const Descriptor foreign_receiver{foreign[1]};
-    if (!privilege::BrokerStatusServerTestAccess::cancel_retained_inbox(**server)) {
+    if (!check(privilege::BrokerStatusServerTestAccess::cancel_retained_inbox(**server).has_value(),
+               "registered relay survives idle cleanup until parent cancellation")) {
         return false;
     }
     pollfd ended{.fd = relay.get(), .events = POLLIN, .revents = 0};
@@ -3045,6 +3048,14 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
         return false;
     }
     const auto initial = (*server)->maintenance_status_internal();
+    const auto restart = (*server)->settle_for_lifecycle_internal(
+        privilege::LifecycleSettlementOperation::prepare_restart);
+    const auto after_restart = (*server)->maintenance_status_internal();
+    if (!check(!restart.has_value() && !after_restart.admission_closed &&
+                   !after_restart.scopes_closed,
+               "restart without current authority refuses without changing runtime")) {
+        return false;
+    }
     const auto first = (*server)->quiesce_for_maintenance_internal();
     const auto second = (*server)->quiesce_for_maintenance_internal();
     const auto current = (*server)->maintenance_status_internal();
@@ -3096,6 +3107,76 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                      !status.admission_closed && !status.scopes_closed &&
                      status.active_committed_jobs == 0U,
                  "a nonroot maintenance frame is denied without latching admission");
+}
+
+[[nodiscard]] auto lifecycle_settlement_wire_refuses_nonroot_without_latching() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    const auto request = privilege::encode_lifecycle_settlement_wire_request(
+        privilege::LifecycleSettlementOperation::settle);
+    if (!directory.valid() || !server.has_value() || !request.has_value()) {
+        return false;
+    }
+    const Descriptor client = connect_client(endpoint.path);
+    if (client.get() < 0 || !(*server)->accept_client().has_value() ||
+        !write_packet(client.get(), *request) || !(*server)->serve_request().has_value()) {
+        return false;
+    }
+    const auto response =
+        privilege::decode_lifecycle_settlement_wire_response(read_response(client.get()), {});
+    const auto *const refusal =
+        response.has_value() ? std::get_if<privilege::LifecycleSettlementWireRefusal>(&*response)
+                             : nullptr;
+    const auto status = (*server)->maintenance_status_internal();
+    return check(refusal != nullptr &&
+                     refusal->operation == privilege::LifecycleSettlementOperation::settle &&
+                     refusal->error == privilege::Error::denied && !status.admission_closed &&
+                     !status.scopes_closed && status.active_committed_jobs == 0U,
+                 "a nonroot lifecycle settlement frame is denied without latching admission");
+}
+
+[[nodiscard]] auto closed_runtime_refuses_root_lifecycle_settlement_without_ledger() -> bool {
+    const TemporaryDirectory directory;
+    if (!directory.valid()) {
+        return false;
+    }
+    auto endpoint = endpoint_for(directory);
+    endpoint.owner = 0U;
+    endpoint.group = 0U;
+    const int child = ::fork();
+    if (child < 0) {
+        return false;
+    }
+    if (child == 0) {
+        if (!enter_root_user_namespace()) {
+            _exit(2);
+        }
+        auto server = create_closed_runtime_fixture(endpoint);
+        const auto request = privilege::encode_lifecycle_settlement_wire_request(
+            privilege::LifecycleSettlementOperation::quiesce);
+        const Descriptor client = connect_client(endpoint.path);
+        const bool served = server.has_value() && request.has_value() && client.get() >= 0 &&
+                            (*server)->accept_client().has_value() &&
+                            write_packet(client.get(), *request) &&
+                            (*server)->serve_request().has_value();
+        const auto response =
+            served ? privilege::decode_lifecycle_settlement_wire_response(
+                         read_response_for(client.get(), std::chrono::milliseconds{500}), {})
+                   : privilege::Result<privilege::LifecycleSettlementWireReply>{
+                         std::unexpected{privilege::Error::unavailable}};
+        const auto *const refusal =
+            response.has_value()
+                ? std::get_if<privilege::LifecycleSettlementWireRefusal>(&*response)
+                : nullptr;
+        _exit(refusal != nullptr &&
+                      refusal->operation == privilege::LifecycleSettlementOperation::quiesce &&
+                      refusal->error == privilege::Error::denied
+                  ? 0
+                  : 1);
+    }
+    return check(wait_for_owned_child_for(child, std::chrono::seconds{2}),
+                 "closed runtime refuses root lifecycle settlement without a retained ledger");
 }
 
 [[nodiscard]] auto closed_runtime_starts_closed_and_refuses_public_frames() -> bool {
@@ -3279,6 +3360,75 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
         reply.has_value() ? std::get_if<privilege::AdmissionHandoffWireRefusal>(&*reply) : nullptr;
     return check(refusal != nullptr && refusal->error == privilege::Error::denied,
                  "closed runtime refuses nonroot admission handoff");
+}
+
+// This fails if a prepared replacement opens a second outcomes lock or allows normal startup
+// pruning to discard the terminal record before the pending activation is acknowledged.
+[[nodiscard]] auto prepared_closed_runtime_retains_the_original_outcomes_lock() -> bool {
+    const TemporaryDirectory directory;
+    const int child = ::fork();
+    if (!directory.valid() || child < 0) {
+        return false;
+    }
+    if (child == 0) {
+        if (!enter_root_scope_fixture(directory.path()) ||
+            ::mkdir("/var/lib/omarchy-privilege/outcomes", 0700U) != 0) {
+            _exit(1);
+        }
+        std::ofstream const nobackup{"/var/lib/omarchy-privilege/outcomes/.nobackup"};
+        const std::filesystem::path outcomes_path{"/var/lib/omarchy-privilege/outcomes"};
+        const auto policy = closed_factory_policy(std::chrono::seconds{60}, 1U);
+        const auto current_policy = closed_factory_policy(std::chrono::seconds{60}, 1U);
+        const auto binding = closed_factory_binding();
+        const auto id = request_id(std::byte{0x41});
+        auto store = privilege::OutcomeStore::open(outcomes_path);
+        if (!policy.has_value() || !current_policy.has_value() || !nobackup || !store.has_value() ||
+            !(*store)->record_prepared(id).has_value() || !(*store)->cancel(id).has_value()) {
+            _exit(1);
+        }
+        store->reset();
+        privilege::BrokerRuntimePaths runtime_paths;
+        runtime_paths.outcomes = outcomes_path;
+        privilege::BrokerStatusServerTestAccess::install_closed_evidence({
+            .prepared_verified = true,
+            .current_policy = *current_policy,
+            .witness = closed_factory_witness(binding),
+            .witness_published = true,
+        });
+        const privilege::BrokerSocketEndpoint endpoint{
+            .path = "/run/omarchy-privilege-broker/broker.sock",
+            .owner = 0U,
+            .group = 0U,
+            .mode = 0660U,
+        };
+        auto server = privilege::BrokerStatusServer::create_closed(
+            endpoint, *policy,
+            privilege::BrokerStatusServerTestAccess::create_prepared(
+                closed_factory_authority(binding), binding.authority_record_digest),
+            std::move(runtime_paths));
+        const auto competing_audit =
+            privilege::OutcomeStore::open_audit_for_lifecycle(outcomes_path);
+        const auto settled = server.has_value()
+                                 ? (*server)->settle_for_lifecycle_internal(
+                                       privilege::LifecycleSettlementOperation::quiesce)
+                                 : privilege::Result<privilege::LifecycleSettlementStatus>{
+                                       std::unexpected{server.error()}};
+        const bool held = server.has_value() && !competing_audit.has_value() &&
+                          competing_audit.error() == privilege::Error::unavailable &&
+                          !settled.has_value() && settled.error() == privilege::Error::denied;
+        server->reset();
+        const auto audit = privilege::OutcomeStore::open_audit_for_lifecycle(outcomes_path);
+        const auto preserved =
+            audit.has_value()
+                ? (*audit)->query(id)
+                : privilege::Result<privilege::ExecutionResult>{std::unexpected{audit.error()}};
+        _exit(held && audit.has_value() && preserved.has_value() &&
+                      std::holds_alternative<privilege::NotStarted>(preserved->outcome)
+                  ? 0
+                  : 1);
+    }
+    return check(wait_for_owned_child_for(child, std::chrono::seconds{2}),
+                 "prepared replacement retains terminal outcomes and its original OFD lock");
 }
 
 [[nodiscard]] auto closed_runtime_rejects_changed_prepared_or_root_evidence() -> bool {
@@ -3568,9 +3718,12 @@ auto main() -> int {
         maintenance_status_latches_admission_before_empty_cleanup() &&
         admission_handoff_failure_closes_without_regular_maintenance_transition() &&
         maintenance_wire_refuses_nonroot_without_latching() &&
+        lifecycle_settlement_wire_refuses_nonroot_without_latching() &&
         closed_runtime_starts_closed_and_refuses_public_frames() &&
         closed_runtime_allows_root_maintenance_in_user_namespace() &&
+        closed_runtime_refuses_root_lifecycle_settlement_without_ledger() &&
         closed_runtime_refuses_nonroot_admission_handoff() &&
+        prepared_closed_runtime_retains_the_original_outcomes_lock() &&
         closed_runtime_rejects_changed_prepared_or_root_evidence() &&
         reviewed_profile_mapping_allows_only_the_exact_program();
     return passed ? 0 : 1;

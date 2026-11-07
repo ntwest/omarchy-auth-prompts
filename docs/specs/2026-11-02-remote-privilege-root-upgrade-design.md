@@ -1,12 +1,14 @@
 ---
 kind: spec
-status: draft
+status: retired
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-02
+last_verified: 2026-11-06
 ---
 
 # Preserve existing state while upgrading remote privilege
+
+Historical design. The owner replaced this delivery direction with manual installation and ordinary restart. The [current operating architecture](../architecture/remote-privilege.md) is the successor. Retained upgrade contracts and bounded guest evidence do not make this an active execution plan or establish complete upgrade acceptance.
 
 Build and test an upgrade for existing root enrollment, then install the matched user and native feature. Preserve the owner's identities, keys, grants, command outcomes, and rollback data. This design follows the owner's November 2 choice of a full upgrade rather than a user-tools-only install.
 
@@ -125,6 +127,8 @@ Installation completion requires matched participants, the acknowledged native h
 
 ## Source references
 
+Historical approval: the owner approved the upgrade direction on November 2, then replaced it with manual deployment on November 4. The [former implementation plan](../plans/2026-11-02-remote-privilege-root-upgrade.md) is retained as retired history, not an instruction to execute.
+
 - [Initial-only root enrollment](../../privilege/packaging/install-root.py)
 - [Lifecycle coordinator and backend](../../privilege/packaging/lifecycle.py)
 - [Policy transition and epoch fence](../../privilege/packaging/policy-transition)
@@ -133,3 +137,21 @@ Installation completion requires matched participants, the acknowledged native h
 - [OutcomeStore lifecycle contract](../../privilege/native/outcomes.hpp)
 - [Prepared authority and maintenance](../../privilege/native/authority_instance.hpp)
 - [Current installation and bounded proof](../context/current-state.md)
+
+## Adversarial Review
+
+On November 6, 2026, the independent `review_final_docs` documentation review checked this design's lifecycle disposition against the manual-deployment decision, current architecture and retained evidence. It found one medium issue: the superseded design still carried active status and directed execution. The required correction is superseded status with successor, contract and evidence pointers.
+
+This is a scoped documentation and lifecycle review. It does not accept the upgrade implementation, its unfinished physical/paired cases, or a new deployment. The [operating architecture](../architecture/remote-privilege.md#root-upgrades-keep-admission-closed-during-replacement) preserves implemented contracts; the [checkpoint archive](../_archive/context/2026-11-06-remote-privilege-state.md) preserves exact historical guest evidence. The declaration is applied by the governed migration and checked again afterward.
+
+## Agent Index
+- **Status:** retired
+
+<!-- docgraph-retired
+plan_id: e6743f747918cd5ce57f1e2cde136f127dc720ee940089230e03641385e44da3
+path: docs/specs/2026-11-02-remote-privilege-root-upgrade-design.md
+action: retire_with_decision
+replacement: docs/architecture/remote-privilege.md
+residual_intent: No upgrader delivery prerequisite. General recovery acceptance is retained in plans/README.md.
+evidence: docs/architecture/remote-privilege.md
+-->

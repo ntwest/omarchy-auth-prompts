@@ -3,19 +3,34 @@
 import QtQuick
 import qs.Commons as Commons
 import "PrivilegeModel.js" as PrivilegeModel
+import "AuthUi" as SharedAuth
 
 Item {
     id: root
-    implicitWidth: Commons.Style.space(540)
-    implicitHeight: Math.min(Commons.Style.space(620), Math.max(Commons.Style.space(300), contentColumn.implicitHeight + Commons.Style.spacing.panelPadding * 2))
+    implicitWidth: authCard.implicitWidth
+    implicitHeight: authCard.implicitHeight
+    readonly property real anchorHeight: authCard.anchorHeight
 
     property var payload: ({})
+    property alias pinInput: authCard.input
+    property real deadlineMs: 0
+    property real nowMs: Date.now()
+    readonly property var viewPayload: {
+        var copy = Object.assign({}, payload)
+        if (deadlineMs > 0) {
+            copy.expiresInSeconds = Math.max(0, Math.min(Number(payload.expiresInSeconds || 0), Math.ceil((deadlineMs - nowMs) / 1000)))
+            if (copy.expiresInSeconds === 0 && ["approval", "pin", "retry", "touch", "queue"].indexOf(copy.phase) !== -1)
+                copy.phase = "expired"
+        }
+        return copy
+    }
+    readonly property var presentation: PrivilegeModel.presentation(viewPayload)
     readonly property var details: PrivilegeModel.rows(payload)
     property string lastRequestId: ""
     property string lastPhase: ""
     property bool submitted: false
-    property bool diagnosticsExpanded: false
-    readonly property bool pinPhase: details !== null && ["approval", "pin", "retry"].indexOf(details.phase) !== -1
+    property alias diagnosticsExpanded: authCard.detailsExpanded
+    readonly property bool pinPhase: presentation !== null && presentation.showInput
     readonly property bool canApprove: pinPhase && !details.preview && !submitted
     readonly property bool canCancel: details !== null && !details.preview
     property color background: Commons.Color.polkit.background
@@ -84,6 +99,9 @@ Item {
         var current = payload || ({});
         var requestId = String(current.requestId || "");
         var phase = String(current.phase || "");
+        var candidate = Date.now() + Number(current.expiresInSeconds || 0) * 1000;
+        deadlineMs = requestId !== lastRequestId || deadlineMs === 0 ? candidate : Math.min(deadlineMs, candidate);
+        nowMs = Date.now();
         if (requestId !== lastRequestId)
             diagnosticsExpanded = false;
         if (requestId !== lastRequestId || phase !== lastPhase) {
@@ -104,245 +122,48 @@ Item {
     }
 
     function focusInput() {
-        if (canApprove)
-            pinInput.forceActiveFocus();
-        else
-            root.forceActiveFocus();
+        authCard.focusInput()
     }
 
     function scrollCommandToEnd() {
-        var maximum = Math.max(0, commandScroll.contentHeight - commandScroll.height);
-        commandScroll.contentY = maximum;
-        return maximum > 0 && Math.abs(commandScroll.contentY - maximum) < 1;
+        return authCard.scrollCommandToEnd()
     }
 
-    Rectangle {
+    Timer {
+        interval: 250
+        repeat: true
+        running: root.details !== null && ["approval", "pin", "retry", "touch", "queue"].indexOf(String(root.payload.phase || "")) !== -1
+        onTriggered: {
+            root.nowMs = Date.now()
+            if (!root.pinPhase) pinInput.text = ""
+        }
+    }
+    SharedAuth.AuthCard {
+        id: authCard
+        objectName: "authCard"
         anchors.fill: parent
-        radius: Commons.Style.cornerRadius
-        color: root.background
-        border.color: root.accent
-        border.width: Math.max(1, Commons.Style.space(2))
-
-        Flickable {
-            id: cardScroll
-            anchors.fill: parent
-            anchors.margins: Commons.Style.space(10)
-            clip: true
-            contentWidth: width
-            contentHeight: contentColumn.implicitHeight
-            boundsBehavior: Flickable.StopAtBounds
-
-            Column {
-                id: contentColumn
-                width: cardScroll.width
-                spacing: Commons.Style.space(7)
-
-                Text {
-                    width: parent.width
-                    textFormat: Text.PlainText
-                    text: root.details ? root.details.heading : "Remote root approval unavailable"
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Commons.Style.font.body
-                    font.bold: true
-                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                }
-
-                Text {
-                    width: parent.width
-                    textFormat: Text.PlainText
-                    text: root.details ? root.details.route : ""
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                }
-
-                Text {
-                    width: parent.width
-                    textFormat: Text.PlainText
-                    text: root.details ? root.details.requester : ""
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                }
-
-                Text {
-                    width: parent.width
-                    textFormat: Text.PlainText
-                    text: "Verified command arguments"
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    font.bold: true
-                }
-
-                Rectangle {
-                    width: parent.width
-                    height: Math.min(Commons.Style.space(214), Math.max(Commons.Style.space(96), commandText.implicitHeight + Commons.Style.space(16)))
-                    radius: Commons.Style.cornerRadius
-                    color: root.background
-                    border.color: root.accent
-                    border.width: Math.max(1, Commons.Style.space(1))
-
-                    Flickable {
-                        id: commandScroll
-                        anchors.fill: parent
-                        anchors.margins: Commons.Style.space(8)
-                        clip: true
-                        contentWidth: width
-                        contentHeight: commandText.implicitHeight
-                        boundsBehavior: Flickable.StopAtBounds
-
-                        Text {
-                            id: commandText
-                            width: commandScroll.width
-                            textFormat: Text.PlainText
-                            text: root.details ? root.details.command : ""
-                            color: root.foreground
-                            font.family: "monospace"
-                            font.pixelSize: Commons.Style.font.bodySmall
-                            wrapMode: Text.WrapAnywhere
-                        }
-                    }
-                }
-
-                Text {
-                    width: parent.width
-                    visible: commandScroll.contentHeight > commandScroll.height
-                    textFormat: Text.PlainText
-                    text: "Scroll to inspect the complete command"
-                    color: root.foreground
-                    opacity: 0.72
-                    font.family: root.fontFamily
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                }
-
-                Text {
-                    width: parent.width
-                    textFormat: Text.PlainText
-                    text: root.details ? root.details.seat : ""
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Commons.Style.font.body
-                    font.bold: true
-                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                }
-
-                Text {
-                    width: parent.width
-                    textFormat: Text.PlainText
-                    text: root.details ? root.details.expiry : ""
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                }
-
-                Text {
-                    width: parent.width
-                    textFormat: Text.PlainText
-                    text: root.details ? root.details.action : "Missing verified request context"
-                    bottomPadding: Commons.Style.space(1)
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                }
-
-                Rectangle {
-                    width: parent.width
-                    height: Math.max(Commons.Style.space(42), Commons.Style.spacing.controlHeight)
-                    visible: root.pinPhase
-                    color: root.background
-                    radius: Commons.Style.cornerRadius
-                    border.color: root.accent
-                    border.width: Math.max(1, Commons.Style.space(2))
-
-                    Text {
-                        anchors.left: parent.left
-                        anchors.leftMargin: Commons.Style.space(9)
-                        anchors.verticalCenter: parent.verticalCenter
-                        visible: pinInput.text.length === 0
-                        textFormat: Text.PlainText
-                        text: "Security key PIN"
-                        color: root.foreground
-                        opacity: 0.5
-                        font.family: root.fontFamily
-                        font.pixelSize: Commons.Style.font.body
-                    }
-
-                    TextInput {
-                        id: pinInput
-                        anchors.fill: parent
-                        anchors.margins: Commons.Style.space(9)
-                        verticalAlignment: TextInput.AlignVCenter
-                        echoMode: TextInput.Password
-                        passwordCharacter: "•"
-                        color: root.foreground
-                        font.family: root.fontFamily
-                        font.pixelSize: Commons.Style.font.body
-                        readOnly: !root.canApprove
-                        enabled: root.canApprove
-                        onAccepted: root.submit()
-                    }
-                }
-
-                Text {
-                    width: parent.width
-                    visible: root.details !== null
-                    textFormat: Text.PlainText
-                    text: (root.diagnosticsExpanded ? "▾ " : "▸ ") + "Diagnostics"
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    activeFocusOnTab: true
-                    Accessible.role: Accessible.Button
-                    Accessible.name: "Diagnostics"
-                    Accessible.description: root.diagnosticsExpanded ? "Expanded" : "Collapsed"
-                    opacity: activeFocus ? 1 : 0.8
-                    Keys.onPressed: function(event) {
-                        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
-                            root.diagnosticsExpanded = !root.diagnosticsExpanded;
-                            event.accepted = true;
-                        }
-                    }
-                    MouseArea { anchors.fill: parent; onClicked: root.diagnosticsExpanded = !root.diagnosticsExpanded }
-                }
-
-                Repeater {
-                    model: root.diagnosticsExpanded && root.details ? root.details.diagnostics : []
-                    delegate: Text {
-                        required property var modelData
-                        width: contentColumn.width
-                        textFormat: Text.PlainText
-                        text: modelData.text
-                        color: root.foreground
-                        font.family: "monospace"
-                        font.pixelSize: Commons.Style.font.bodySmall
-                        wrapMode: Text.WrapAnywhere
-                    }
-                }
-                Text {
-                    width: parent.width
-                    visible: root.details && root.details.preview
-                    textFormat: Text.PlainText
-                    text: "PREVIEW — no input accepted"
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    font.bold: true
-                }
-            }
-        }
-    }
-
-    Keys.onPressed: function (event) {
-        if (event.key === Qt.Key_Escape && root.canCancel) {
-            root.cancelRequested();
-            event.accepted = true;
-        }
+        title: root.presentation ? root.presentation.title : "Request unavailable"
+        command: root.presentation ? root.presentation.command : ""
+        promptLabel: root.presentation ? root.presentation.promptLabel : "Security-key PIN"
+        status: root.presentation ? root.presentation.status : "This request cannot be verified."
+        iconOnly: root.presentation !== null && root.presentation.phase === "touch"
+        warning: root.presentation ? root.presentation.warning : ""
+        detailRows: root.presentation ? root.presentation.details : []
+        requestIdentity: String(root.payload.requestId || "")
+        processUnavailableText: "Remote process: not provided by the requester"
+        showInput: root.presentation !== null && root.presentation.showInput
+        showSubmit: root.presentation !== null && root.presentation.showSubmit
+        submitLabel: "Approve"
+        cancelLabel: root.presentation ? root.presentation.cancelLabel : "Close"
+        inputReadOnly: !root.canApprove
+        submitEnabled: root.canApprove
+        cancelEnabled: root.canCancel || !!root.payload.preview
+        preview: !!root.payload.preview
+        accent: root.accent
+        background: root.background
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        onSubmitRequested: root.submit()
+        onCancelRequested: root.cancelRequested()
     }
 }

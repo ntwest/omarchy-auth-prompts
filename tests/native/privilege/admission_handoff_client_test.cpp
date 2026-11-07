@@ -1,11 +1,14 @@
 #include "admission_handoff_client.hpp"
 
 #include "admission_handoff_wire.hpp"
+#include "types.hpp"
 
 #include <array>
 #include <chrono>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -70,8 +73,62 @@ class Descriptor final {
                          receiver.get(), std::chrono::milliseconds{100});
 }
 
+[[nodiscard]] auto refuses_queued_refusal_after_peer_close() -> bool {
+    std::array<int, 2U> pair{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair.data()) != 0) {
+        return false;
+    }
+    const Descriptor receiver{pair[0]};
+    Descriptor sender{pair[1]};
+    const auto response = privilege::encode_admission_handoff_wire_response(
+        privilege::AdmissionHandoffWireRefusal{.error = privilege::Error::denied});
+    const bool queued = response.has_value() &&
+                        ::send(sender.get(), response->data(), response->size(), MSG_NOSIGNAL) ==
+                            static_cast<ssize_t>(response->size());
+    const bool closed = queued && ::close(sender.release()) == 0;
+    return closed && !privilege::AdmissionHandoffClientTestAccess::receives_handoff_success(
+                         receiver.get(), std::chrono::milliseconds{100});
+}
+
+[[nodiscard]] auto delayed_valid_refusal_is_decoded_before_transport_deadline() -> bool {
+    constexpr auto peer_delay{std::chrono::milliseconds{500}};
+    std::array<int, 2U> pair{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair.data()) != 0) {
+        return false;
+    }
+    const Descriptor receiver{pair[0]};
+    Descriptor sender{pair[1]};
+    const int child = ::fork();
+    if (child < 0) {
+        return false;
+    }
+    if (child == 0) {
+        (void)::close(receiver.get());
+        std::this_thread::sleep_for(peer_delay);
+        const auto response = privilege::encode_admission_handoff_wire_response(
+            privilege::AdmissionHandoffWireRefusal{.error = privilege::Error::denied});
+        const bool sent = response.has_value() &&
+                          ::send(sender.get(), response->data(), response->size(), MSG_NOSIGNAL) ==
+                              static_cast<ssize_t>(response->size());
+        _exit(sent ? 0 : 1);
+    }
+    const bool closed = ::close(sender.release()) == 0;
+    const auto started = std::chrono::steady_clock::now();
+    const bool accepted = privilege::AdmissionHandoffClientTestAccess::receives_handoff_success(
+        receiver.get(), privilege::AdmissionHandoffClientTestAccess::transport_timeout());
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    int status{};
+    const bool reaped = ::waitpid(child, &status, 0) == child;
+    return closed && !accepted && reaped && status == 0 && elapsed >= peer_delay &&
+           elapsed < privilege::AdmissionHandoffClientTestAccess::transport_timeout();
+}
+
 } // namespace
 
 auto main() -> int {
-    return receives_queued_success_after_peer_close() && refuses_hangup_without_packet() ? 0 : 1;
+    return receives_queued_success_after_peer_close() && refuses_hangup_without_packet() &&
+                   refuses_queued_refusal_after_peer_close() &&
+                   delayed_valid_refusal_is_decoded_before_transport_deadline()
+               ? 0
+               : 1;
 }

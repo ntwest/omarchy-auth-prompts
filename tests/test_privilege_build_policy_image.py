@@ -21,7 +21,9 @@ if TYPE_CHECKING:
 class _Tools(Protocol):
     calls: list[tuple[str, ...]]
 
-    def run(self, arguments: Sequence[str]) -> bytes: ...
+    def run(
+        self, arguments: Sequence[str], *, pass_fds: tuple[int, ...] = ()
+    ) -> bytes: ...
 
 
 class _Module(Protocol):
@@ -40,6 +42,7 @@ class _Module(Protocol):
         tools: _Tools,
         directory_fsync: Callable[[Path], None] | None = None,
         filesystem_fragment_size: Callable[[Path], int] | None = None,
+        source_preview: bool = False,
     ) -> Path: ...
 
 
@@ -67,12 +70,21 @@ def _module() -> _Module:
 
 @final
 class _FakeTools:
-    def __init__(self, source: str, *, fail: bool = False) -> None:
+    def __init__(
+        self,
+        source: str,
+        *,
+        fail: bool = False,
+        native_replacement: tuple[Path, Path] | None = None,
+    ) -> None:
         self.calls: list[tuple[str, ...]] = []
         self._source = source
         self._fail = fail
+        self._native_replacement = native_replacement
+        self.native_descriptor_bytes: bytes | None = None
+        self.native_pass_fds: tuple[int, ...] | None = None
 
-    def run(self, arguments: Sequence[str]) -> bytes:
+    def run(self, arguments: Sequence[str], *, pass_fds: tuple[int, ...] = ()) -> bytes:
         command = tuple(arguments)
         self.calls.append(command)
         if self._fail:
@@ -82,8 +94,18 @@ class _FakeTools:
             return b""
         if command[0] == "/usr/bin/fsverity":
             return b"sha256: fake\n"
+        if command[0].startswith("/proc/self/fd/"):
+            if self._native_replacement is not None:
+                replacement, target = self._native_replacement
+                replacement.replace(target)
+            self.native_descriptor_bytes = Path(command[0]).read_bytes()
+            self.native_pass_fds = pass_fds
         return (
-            "profile=verified profile_id="
+            (
+                "profile=inspected profile_id="
+                if command[1] == "inspect-image"
+                else "profile=verified profile_id="
+            )
             + "c" * 128
             + " source_tree_sha256="
             + self._source
@@ -168,13 +190,31 @@ def _frozen(
     return review_sha
 
 
-def _candidate(root: Path) -> str:
-    binary = b"fake-native-preparer"
+def _candidate(
+    root: Path,
+    *,
+    native_size: int | None = None,
+    sparse_native: bool = False,
+    native_byte: bytes = b"f",
+) -> str:
+    if len(native_byte) != 1:
+        raise ValueError("test native preparer byte must be one byte")
+    if sparse_native and native_size is None:
+        raise ValueError("sparse test native preparer needs an explicit size")
+    binary = (
+        b"fake-native-preparer"
+        if native_size is None
+        else native_byte
+        if sparse_native
+        else native_byte * native_size
+    )
     manifest = {
         "artifacts": {
             "policy_image_preparer": {
                 "path": "native/policy-image-preparer",
-                "sha256": hashlib.sha256(binary).hexdigest(),
+                "sha256": "a" * 64
+                if sparse_native
+                else hashlib.sha256(binary).hexdigest(),
             }
         }
     }
@@ -183,7 +223,10 @@ def _candidate(root: Path) -> str:
     directory = root / candidate / "native"
     directory.mkdir(mode=0o700, parents=True)
     preparer = directory / "policy-image-preparer"
-    preparer.write_bytes(binary)
+    with preparer.open("wb") as output:
+        output.write(binary)
+        if sparse_native:
+            output.truncate(native_size)
     preparer.chmod(0o700)
     (directory.parent / "manifest.json").write_bytes(contents)
     return candidate
@@ -197,6 +240,8 @@ def _build(
     review: str,
     tools: _Tools,
     filesystem_fragment_size: Callable[[Path], int] | None = None,
+    *,
+    source_preview: bool = False,
 ) -> Path:
     return module.build(
         candidate,
@@ -208,10 +253,14 @@ def _build(
         hostname="omarchy-main",
         tools=tools,
         filesystem_fragment_size=filesystem_fragment_size,
+        source_preview=source_preview,
     )
 
 
-def test_builds_a_pending_profile_and_uses_only_fixed_commands(tmp_path: Path) -> None:
+@pytest.mark.parametrize("source_preview", [False, True])
+def test_builds_a_pending_profile_and_uses_only_fixed_commands(
+    tmp_path: Path, source_preview: bool
+) -> None:
     module = _module()
     root = tmp_path / "stage"
     root.mkdir(mode=0o700)
@@ -220,17 +269,26 @@ def test_builds_a_pending_profile_and_uses_only_fixed_commands(tmp_path: Path) -
     candidate = _candidate(root)
     tools = _FakeTools(source)
 
-    manifest_path = _build(module, root, candidate, source, review, tools)
+    manifest_path = _build(
+        module, root, candidate, source, review, tools, source_preview=source_preview
+    )
 
     manifest = json.loads(manifest_path.read_text())
     assert manifest["state"] == "pending-activation"
+    assert manifest["profile"]["profile"] == (
+        "inspected" if source_preview else "verified"
+    )
+    assert tools.calls[-1][1] == ("inspect-image" if source_preview else "inspect")
     assert manifest["source_tree_sha256"] == source
     assert [call[0] for call in tools.calls] == [
         "/usr/bin/mksquashfs",
         "/usr/bin/fsverity",
         "/usr/bin/fsverity",
-        str(root / candidate / "native/policy-image-preparer"),
+        tools.calls[-1][0],
     ]
+    assert tools.calls[-1][0].startswith("/proc/self/fd/")
+    assert tools.native_pass_fds is not None
+    assert len(tools.native_pass_fds) == 1
     assert (
         manifest_path.parent / "image-root/etc/polkit-1/actions/example.rules"
     ).read_text() == "rule\n"
@@ -248,6 +306,71 @@ def test_builds_a_pending_profile_and_uses_only_fixed_commands(tmp_path: Path) -
         "mapping=/usr/bin/true|org.freedesktop.policykit.exec|/usr/bin/true"
         in (manifest_path.parent / "policy.enrollment").read_text()
     )
+
+
+def test_build_accepts_a_native_preparer_above_the_report_bound(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    root = tmp_path / "stage"
+    root.mkdir(mode=0o700)
+    source = "b" * 64
+    review = _frozen(root, source)
+    candidate = _candidate(root, native_size=4 * 1024 * 1024 + 1)
+    tools = _FakeTools(source)
+
+    manifest_path = _build(module, root, candidate, source, review, tools)
+
+    assert manifest_path.is_file()
+    assert tools.native_descriptor_bytes == b"f" * (4 * 1024 * 1024 + 1)
+
+
+def test_build_refuses_a_native_preparer_above_the_native_bound_before_execution(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    root = tmp_path / "stage"
+    root.mkdir(mode=0o700)
+    source = "b" * 64
+    review = _frozen(root, source)
+    candidate = _candidate(
+        root,
+        native_size=64 * 1024 * 1024 + 1,
+        sparse_native=True,
+    )
+    tools = _FakeTools(source)
+
+    with pytest.raises(module.PolicyImageBuildError, match="native preparer is unsafe"):
+        _build(module, root, candidate, source, review, tools)
+
+    assert not any(call[0].startswith("/proc/self/fd/") for call in tools.calls)
+
+
+def test_build_executes_the_verified_native_preparer_descriptor_after_replacement(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    root = tmp_path / "stage"
+    root.mkdir(mode=0o700)
+    source = "b" * 64
+    review = _frozen(root, source)
+    candidate = _candidate(
+        root,
+        native_size=len(b"fake-native-preparer"),
+        native_byte=b"a",
+    )
+    native = root / candidate / "native/policy-image-preparer"
+    replacement = tmp_path / "replacement-native"
+    replacement.write_bytes(b"b" * len(b"fake-native-preparer"))
+    replacement.chmod(0o700)
+    tools = _FakeTools(source, native_replacement=(replacement, native))
+
+    manifest_path = _build(module, root, candidate, source, review, tools)
+
+    assert manifest_path.is_file()
+    assert tools.native_descriptor_bytes == b"a" * len(b"fake-native-preparer")
+    assert tools.native_pass_fds is not None
+    assert len(tools.native_pass_fds) == 1
 
 
 def test_tampered_frozen_file_refuses_without_publication(tmp_path: Path) -> None:

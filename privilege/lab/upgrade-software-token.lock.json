@@ -1,0 +1,59 @@
+{
+  "artifacts": {
+    "passless": "bin/passless"
+  },
+  "build": {
+    "cargo_arguments": [
+      "build",
+      "--locked",
+      "--release",
+      "--bin",
+      "passless"
+    ],
+    "forbidden_arguments": [
+      "--testing"
+    ],
+    "forbidden_environment": [
+      "PASSLESS_E2E_AUTO_ACCEPT_UV"
+    ]
+  },
+  "dependencies": [
+    {
+      "archive_sha256": "7b8abbdd36d1a412e07e85c59b059737a8ab409088a81cb6d1ae8beb86682624",
+      "archive_url": "https://github.com/pando85/soft-fido2/archive/04992df1123a677f20ec245a5370446bf06cd58a.tar.gz",
+      "cargo_lock": null,
+      "commit": "04992df1123a677f20ec245a5370446bf06cd58a",
+      "license_path": "LICENSE",
+      "license_sha256": "8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef",
+      "name": "soft-fido2",
+      "repository": "https://github.com/pando85/soft-fido2",
+      "tag": "v0.12.2",
+      "tree": "soft-fido2-04992df1123a677f20ec245a5370446bf06cd58a",
+      "version": "0.12.2"
+    }
+  ],
+  "format": 1,
+  "guest": {
+    "artifact_root": "/usr/local/libexec/omarchy-privilege-lab-software-token",
+    "runtime_root": "/run/omarchy-privilege-lab-software-token",
+    "state_root": "/var/lib/omarchy-privilege-lab-software-token"
+  },
+  "kind": "omarchy-privilege-lab-software-token",
+  "patch": {
+    "path": "privilege/lab/upgrade-software-token-passless.patch",
+    "sha256": "56178d5d54fd6f5cc3e39e848544b7e29518e2f5be9a07cf1ae69789a139f8e9"
+  },
+  "source": {
+    "archive_sha256": "30eb5af4412d4b099e71c4f645fdd72f22df34d99ba5b5211ad30c929e5c9941",
+    "archive_url": "https://github.com/pando85/passless/archive/41895bc04dbadd69fa09be835c3820247d9771d4.tar.gz",
+    "cargo_lock": "2fc14065bcc31afb68d30580a2462867198b4720ac860c57f389282484cc036e",
+    "commit": "41895bc04dbadd69fa09be835c3820247d9771d4",
+    "license_path": "LICENSE",
+    "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+    "name": "passless",
+    "repository": "https://github.com/pando85/passless",
+    "tag": "v0.9.3",
+    "tree": "passless-41895bc04dbadd69fa09be835c3820247d9771d4",
+    "version": "0.9.3"
+  }
+}

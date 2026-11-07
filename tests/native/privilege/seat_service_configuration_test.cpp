@@ -115,6 +115,27 @@ short_read_and_post_read_mutation_are_refused() -> bool {
     return result;
 }
 
+[[nodiscard]] auto local_seat_routes_exclude_foreign_seats() -> bool {
+    const privilege::MachineIdentity main_seat{.pinned_key = bytes("seat-main")};
+    const std::vector<privilege::RouteEnrollment> routes{
+        route("seat-main", 1000U),
+        route("seat-laptop", 1000U),
+        route("seat-main", 1000U),
+    };
+    const auto local_routes = privilege::filter_routes_for_local_seat(routes, main_seat);
+    const auto unknown_routes = privilege::filter_routes_for_local_seat(
+        routes, privilege::MachineIdentity{.pinned_key = bytes("seat-asus")});
+    const auto single_route = privilege::filter_routes_for_local_seat(
+        std::vector<privilege::RouteEnrollment>{route("seat-main", 1000U)}, main_seat);
+    return check(local_routes.has_value() && local_routes->size() == 2U &&
+                     local_routes->front().seat_broker.pinned_key == main_seat.pinned_key &&
+                     local_routes->back().seat_broker.pinned_key == main_seat.pinned_key,
+                 "local seat filtering excludes foreign seats") &&
+           check(!unknown_routes.has_value(), "unknown seat is refused") &&
+           check(single_route.has_value() && single_route->size() == 1U,
+                 "single seat enrollment remains accepted");
+}
+
 [[nodiscard]] auto startup_configuration_is_built_from_enrolled_seat() -> bool {
     const privilege::SeatServiceExpiryConfiguration expiry{
         .admission_open_lifetime = std::chrono::milliseconds{100},
@@ -273,6 +294,7 @@ short_read_and_post_read_mutation_are_refused() -> bool {
 auto main() -> int {
     return explicit_bounded_expiry_is_accepted() && missing_or_out_of_bound_expiry_is_refused() &&
                    short_read_and_post_read_mutation_are_refused() &&
+                   local_seat_routes_exclude_foreign_seats() &&
                    startup_configuration_is_built_from_enrolled_seat() &&
                    startup_configuration_refuses_untrusted_inputs() &&
                    observation_route_uses_enrollment_and_rejects_other_seats() &&

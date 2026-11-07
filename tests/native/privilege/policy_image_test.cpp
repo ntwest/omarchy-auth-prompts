@@ -5,9 +5,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <ios>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <unistd.h>
 
 #ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
 namespace omarchy::privilege {
@@ -67,6 +72,57 @@ auto profile_sources() -> privilege::ProfileSources {
         .review_evidence_path = std::filesystem::path{"/etc/omarchy-privilege/policy.review"},
     };
 }
+
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+[[nodiscard]] auto staged_source_tree_hashes_actual_bytes_and_refuses_links() -> bool {
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() /
+        ("omarchy-policy-source-test-" + std::to_string(static_cast<unsigned long>(::getpid())));
+    std::error_code error;
+    if (!std::filesystem::create_directory(root, error) || error) {
+        return false;
+    }
+    const auto finish = [&root](const bool result) {
+        std::error_code cleanup_error;
+        std::filesystem::remove_all(root, cleanup_error);
+        return result && !cleanup_error;
+    };
+    {
+        const std::ofstream marker{root / ".nobackup", std::ios::binary};
+        if (!marker) {
+            return finish(false);
+        }
+    }
+    std::array<std::filesystem::path, privilege::policy_source_directory_count> directories{};
+    for (std::size_t index{}; index < directories.size(); ++index) {
+        directories[index] = root / std::to_string(index);
+        if (!std::filesystem::create_directory(directories[index], error) || error) {
+            return finish(false);
+        }
+    }
+    const std::filesystem::path rule = directories[6U] / "fixture.rules";
+    {
+        std::ofstream output{rule, std::ios::binary};
+        output << "fixture-one\n";
+        if (!output) {
+            return finish(false);
+        }
+    }
+    const auto first = privilege::measure_profile_source_directories_for_test(directories);
+    {
+        std::ofstream output{rule, std::ios::binary | std::ios::trunc};
+        output << "fixture-two\n";
+        if (!output) {
+            return finish(false);
+        }
+    }
+    const auto changed = privilege::measure_profile_source_directories_for_test(directories);
+    std::filesystem::create_symlink(rule, directories[7U] / "unsafe-link", error);
+    const auto linked = privilege::measure_profile_source_directories_for_test(directories);
+    return finish(first.has_value() && changed.has_value() && *first != *changed &&
+                  !linked.has_value());
+}
+#endif
 
 #ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
 auto bytes(const std::string_view value) -> privilege::Bytes {
@@ -251,6 +307,8 @@ auto repeated_hex(const char value, const std::size_t count) -> std::string {
     };
     const auto allowed = privilege::PolicyImageTestAccess::runtime_eligibility_is_allowed(
         bytes(metadata), bytes(enrollment), bytes(review), measurement, authority, invocation);
+    const auto offline = privilege::inspect_profile_image_documents_for_test(
+        bytes(enrollment), bytes(review), measurement);
     // Runtime eligibility consumes the attested documents and image measurement
     // only; no mutable policy-source directory is an input after activation.
     const auto attested_documents_reloaded =
@@ -275,10 +333,25 @@ auto repeated_hex(const char value, const std::size_t count) -> std::string {
         privilege::PolicyImageTestAccess::runtime_eligibility_is_allowed(
             bytes(metadata), bytes(altered_enrollment), bytes(review), measurement, authority,
             invocation);
+    const auto offline_review_tampered = privilege::inspect_profile_image_documents_for_test(
+        bytes(enrollment), bytes(altered_review), measurement);
+    const auto offline_mapping_tampered = privilege::inspect_profile_image_documents_for_test(
+        bytes(altered_enrollment), bytes(review), measurement);
+    const privilege::ImageMeasurement altered_verity{
+        .digest = image,
+        .verity_digest = privilege::Bytes(32U, std::byte{0x23}),
+        .device = authority.policy_snapshot_device,
+        .inode = authority.policy_snapshot_inode,
+    };
+    const auto offline_altered_verity = privilege::inspect_profile_image_documents_for_test(
+        bytes(enrollment), bytes(review), altered_verity);
     return allowed.has_value() && *allowed && attested_documents_reloaded.has_value() &&
            *attested_documents_reloaded && manifest_tampered.has_value() && !*manifest_tampered &&
            review_tampered.has_value() && !*review_tampered && enrollment_tampered.has_value() &&
-           !*enrollment_tampered;
+           !*enrollment_tampered && offline.has_value() && offline->profile.value == profile &&
+           offline->source_tree_digest == privilege::Bytes(32U, std::byte{0x33}) &&
+           !offline_review_tampered.has_value() && !offline_mapping_tampered.has_value() &&
+           offline_altered_verity.has_value() && offline_altered_verity->profile.value != profile;
 }
 #endif
 
@@ -286,7 +359,8 @@ auto repeated_hex(const char value, const std::size_t count) -> std::string {
 
 auto main() -> int {
     if (!hashes_canonical_authority_record_bytes() ||
-        !prepared_authority_fixture_rejects_mismatches()) {
+        !prepared_authority_fixture_rejects_mismatches() ||
+        !staged_source_tree_hashes_actual_bytes_and_refuses_links()) {
         return 1;
     }
     const auto boot = privilege::current_boot_identity();

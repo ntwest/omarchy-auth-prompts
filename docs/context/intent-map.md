@@ -3,51 +3,43 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-02
+last_verified: 2026-11-06
 ---
 
-# Remaining authentication and remote privilege work
+# Remaining authentication work
 
-Inbox/PICV and ordinary CLI source integration now exists and passes project and native verification. Fresh runtime acceptance is the next gap. The accepted software-seat proof remains bounded to its older frozen source and does not establish full product readiness.
+Normal SSH entry without manual route setup is next. The [roadmap](../../plans/README.md) owns delivery order and completion criteria. The [deployment architecture](../architecture/remote-privilege-deployment.md) owns installed state and accepted tests.
 
-## Active bets
+## Active work
 
-| Order | Remaining work | Completion evidence required |
+| Priority | Need | State |
 | --- | --- | --- |
-| 1 | Accept native inbox/PICV registration, controller freshness, and PIF handling | Native gates pass. Fresh genuine registration must confirm absent, stale, substituted, and disconnected-controller refusals. No synthetic success. |
-| 2 | Accept ordinary `privilege-seat` and `pkexec-queued` dispatch | The enrolled default runtime, classifier, original-requester output, and honest exit mapping now have source and component tests. Fresh runtime evidence must confirm them. Classification loss refuses before local authentication. |
-| 3 | Accept interactive shell and detached status behavior | Source now composes launch/release/exit and independently pinned status relays. Fresh runtime evidence must cover terminal/descendant isolation, replacement-process recovery, and no command resubmission. |
-| 4 | Real SSH and onward execution | Fresh transport acceptance and native role/grant/mediator/output composition, including laptop approval of main-to-basement execution. No direct SSH shortcut. |
-| 5 | Lifecycle and recovery acceptance | Concurrent handoffs, successful-reply dispatch ordering, crash/reboot, epoch/replacement/rollback boundaries, committed-job conservation, and automated fresh-onboarding prerequisite order. |
-| 6 | Full physical and installed UI acceptance | Eight seat/key/target combinations with two distinct approved invocations each, onward approval with both keys, actual prompt labels/cancellation, and preserved local authentication. |
-| 7 | Candidate freeze and supervised release | Matched user/native artifacts, refreshed source-generation and role pins, appropriate complete gates, per-machine version reconciliation, and verified rollback. |
+| 1 | Normal SSH followed by a root request approved at an enrolled seat. | Automatic entry is unbuilt. Explicit checked connection/open/run works. Define seat selection and scope lifetime before changing behavior. |
+| 2 | Four-machine live acceptance. | Asus target, physical root approvals from Legion/Asus, key 0406, fresh Legion local password, and basement/Asus cached UI checks remain open. Twelve enrolled routes are not twelve verified routes. |
+| 3 | Clear failures and proven queue advancement. | Missing requester directory fixed on all four. Retain receipt IDs and distinguish pre-queue refusal, waiting, cancellation, expiry and unknown execution. Test two sequential approvals. |
+| 4 | Recovery and release acceptance. | Interactive descendants, replacement-process status, controller loss, concurrent lifecycle work, crash/reboot and integrated rollback remain incomplete. Freeze matching source/runtime manifests. |
 
-The [parallel delivery plan](../plans/2026-10-29-remote-privilege-parallel-delivery.md), [native integration plan](../plans/2026-10-29-privilege-native-integration.md), and [native lifecycle plan](../plans/2026-10-29-privilege-native-lifecycle.md) retain exact requirements. The ordinary-SSH entry amendment and reviewed interfaces remain prerequisites for changed product behavior. This docs migration supplies no rollout approval.
+## Completed bounded work
 
-## Deferred work
+- Shared UI, inline Details, keyboard controls, process provenance and optional agent text: [UI architecture](../architecture/authentication-ui.md).
+- Native inbox/CLI composition, command output ownership and repeatable direct approval: [protocol architecture](../architecture/remote-privilege.md).
+- Main-seat root approval on Legion and basement with key 0407, generation-two installation, startup repairs and retained history: [deployment architecture](../architecture/remote-privilege-deployment.md).
+- Main-to-Legion and delegated Legion-to-main SSH demonstrations: [SSH-signing architecture](../architecture/seat-signing.md). Its [physical runbook](../../plans/ssh-seat-signing-live-validation.md) remains open.
 
-- Complete the separate delegated SSH-signing [physical runbook](../../plans/ssh-seat-signing-live-validation.md). Its direct baselines, four delegated routes, transfers, observed cards, negatives, and rollback are distinct from privilege approval.
-- Reconcile the older `remote-auth-bridge` and `auth-plugin-spec` proposals selectively. Preserve their dirty worktrees; do not merge overlapping authority protocols wholesale.
-- Build M4 boot unlock after its USB-first/PIN proposals are reconciled. The key-helper and scratch-LUKS proof precede boot service, remote client, rehearsal, and machine rollout.
-- Finish the key-manager/profile, root-owned dialog distribution, and upstream tracks recorded by the [roadmap](../../plans/README.md).
-- Handle the herdr desktop connection opener separately from supervised SSH-signing sessions and ordinary master ownership.
+## Deferred and rejected directions
 
-## Rejected directions
+Onward root execution through a requester distinct from the target is deferred. Normal SSH into a target followed by a target-local root request does not require that separate feature. Broader SSH-signing cases, full two-key/twelve-route coverage, crash/reboot and rollback need their own results.
 
-- Do not replace the production Broker, expose public output/result setters, fabricate PICV success, or use a dummy transport to close an acceptance gap.
-- Do not promote uncertain execution to NotStarted, replay it, or fall back to local authentication after remote routing failure.
-- Do not treat software-seat guests, sequential duplicate refusal, or one narrow live path as full hardware, concurrency, onward, or reboot acceptance.
+An upgrader or reinstall tool is not a delivery prerequisite. The owner chose manual deployment. Existing upgrade source is retained; wholesale deletion is deferred. Preserve older dirty `remote-auth-bridge` and `auth-plugin-spec` worktrees and reconcile them selectively.
 
-These boundaries come from the [accepted proof](../proof/2026-11-01-direct-queued-software-seat-proof.md) and [current architecture](../architecture/remote-privilege.md).
-
-## Blocked (waiting on)
-
-The owner chose the full root upgrade and installation. Candidate `be628e7` is built but inactive. The root installer cannot upgrade existing enrollment. Full deployment needs the [tested upgrade path](../specs/2026-11-02-remote-privilege-root-upgrade-design.md), including real native settlement and legacy adoption, before activation.
+Boot unlock, key-manager/PAM profiles, root-owned dialog distribution, upstream reporting and the herdr connection opener remain [separate product tracks](../../plans/README.md).
 
 ## Needs owner decision
 
-The [roadmap](../../plans/README.md) retains older unresolved decisions: the private lock-screen finding's disposition, remote-session PAM policy, final authentication profile/PIN policy, restoring `system-auth`, and the second-key PIN placeholder. This migration found no evidence to decide them.
+For normal SSH entry, settle approval-seat selection and behavior when a seat is locked, unavailable or competing with another seat. Preserve per-command approval and the original requester's output. An SSH environment variable cannot establish root authority.
+
+Older unresolved policy choices remain: disposition of the private lock-screen finding, remote-session PAM policy, final authentication profile/PIN policy, restoring `system-auth`, and the second-key PIN placeholder. This migration does not decide them.
 
 ## Legacy-unverified sweep
 
-The initial docgraph check reported no legacy-unverified findings. This repo has no `docgraph.toml` workflow configuration, so that result is not a completed repository-wide legacy verification sweep. This migration reconciles the remote privilege and seat-signing documentation from explicit source and proof evidence.
+The scoped migration began with ten stale warnings, zero errors and no legacy-unverified findings. Default docgraph discovery omits some `plans/` and `machines/` material, and no `docgraph.toml` workflow is configured. This is not a completed repository-wide legacy audit. Historical stale warnings outside this migration remain separate debt.

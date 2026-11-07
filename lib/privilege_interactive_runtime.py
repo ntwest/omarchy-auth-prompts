@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import pwd
 import socket
-import struct
 import time
 from threading import Event, Thread
 from typing import TYPE_CHECKING, final
@@ -22,8 +21,8 @@ from privilege_inbox_frontend import (
     InteractivePrivilegeEntry,
 )
 from privilege_local_channel import (
-    MAX_PACKET_BYTES,
     BrokerSocketEndpoint,
+    LocalBrokerChannel,
     open_verified_broker_socket,
 )
 from privilege_route_client import RouteClient
@@ -42,34 +41,6 @@ if TYPE_CHECKING:
     from privilege_route_client import RouteLease
     from privilege_scope_client import InteractiveScopeSession
     from privilege_terminal_proxy import InteractiveProxyResult
-
-
-@final
-class InboxOperationChannel:
-    """Use one separately verified socket for all target exchanges in this scope."""
-
-    def __init__(self, endpoint: socket.socket) -> None:
-        self._endpoint = endpoint
-
-    def exchange(self, request: bytes) -> bytes:
-        """Exchange one bounded descriptor-free packet without reconnecting or replaying."""
-        if not request or len(request) > MAX_PACKET_BYTES:
-            raise TransportUnavailable("invalid inbox operation packet")
-        if self._endpoint.send(request) != len(request):
-            raise TransportUnavailable("partial inbox operation send")
-        reply, ancillary, flags, _address = self._endpoint.recvmsg(
-            MAX_PACKET_BYTES,
-            socket.CMSG_SPACE(32 * struct.calcsize("i")),
-            socket.MSG_CMSG_CLOEXEC,
-        )
-        for level, kind, data in ancillary:
-            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
-                usable = len(data) - len(data) % struct.calcsize("i")
-                for (descriptor,) in struct.iter_unpack("i", data[:usable]):
-                    os.close(descriptor)
-        if not reply or ancillary or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
-            raise TransportUnavailable("invalid inbox operation reply")
-        return reply
 
 
 @final
@@ -105,7 +76,7 @@ class ExistingInteractiveRouteValidator:
 
 @final
 class InteractiveInboxDispatchLoop:
-    """Own the same-F notification and operation sockets until terminal cleanup."""
+    """Own the notification socket and use bounded, fresh operation connections."""
 
     def __init__(
         self,
@@ -120,7 +91,6 @@ class InteractiveInboxDispatchLoop:
         self._stop = Event()
         self._thread: Thread | None = None
         self._notification: socket.socket | None = None
-        self._operations: socket.socket | None = None
         self._error: Exception | None = None
 
     def start(self, session: InteractiveScopeSession) -> None:
@@ -138,19 +108,8 @@ class InteractiveInboxDispatchLoop:
             self._deadline,
             time.monotonic() + session.prepared.remaining_lifetime_ns / 1_000_000_000,
         )
-        endpoint = BrokerSocketEndpoint.production()
-        try:
-            self._notification = open_verified_broker_socket(endpoint)
-            self._operations = open_verified_broker_socket(endpoint)
-        except BaseException:
-            self.close()
-            raise
-        notification = self._notification
-        operations = self._operations
-
         def dispatch() -> None:
             try:
-                channel = InboxOperationChannel(operations)
                 while not self._stop.is_set() and time.monotonic() < self._deadline:
                     target = TargetExchangeClient(
                         route=TargetExchangeRoute(
@@ -163,7 +122,7 @@ class InteractiveInboxDispatchLoop:
                             ),
                             target_broker_pin=self._selected.target.broker_public_key,
                         ),
-                        channel=channel,
+                        channel=LocalBrokerChannel(),
                         verifier=NativeTargetExchangeSignatureVerifier(),
                     )
                     controller = DirectQueuedControllerClient(
@@ -178,7 +137,7 @@ class InteractiveInboxDispatchLoop:
                         InboxApprovalDispatchFactory(
                             controller=controller,
                             target=target,
-                            endpoint=notification,
+                            endpoint_factory=self._open_notification,
                             deadline_monotonic=self._deadline,
                         ).run_next(registration)
                     except DirectQueuedControllerEmptyQueue:
@@ -190,10 +149,23 @@ class InteractiveInboxDispatchLoop:
         self._thread = Thread(target=dispatch, name="privilege-inbox-dispatch")
         self._thread.start()
 
+    def _open_notification(self) -> socket.socket:
+        """Open only when preparation has finished, before the first notification packet."""
+        if self._stop.is_set():
+            raise TransportUnavailable("interactive inbox dispatch is closing")
+        if self._notification is not None:
+            self._notification.close()
+        endpoint = open_verified_broker_socket(BrokerSocketEndpoint.production())
+        self._notification = endpoint
+        if self._stop.is_set():
+            endpoint.close()
+            raise TransportUnavailable("interactive inbox dispatch is closing")
+        return endpoint
+
     def close(self) -> None:
-        """Interrupt pending reads and join the worker before its sockets are released."""
+        """Interrupt notification reads and join the bounded operation worker."""
         self._stop.set()
-        for endpoint in (self._notification, self._operations):
+        for endpoint in (self._notification,):
             if endpoint is not None:
                 try:
                     endpoint.shutdown(socket.SHUT_RDWR)
@@ -202,11 +174,10 @@ class InteractiveInboxDispatchLoop:
                     endpoint.close()
         if self._thread is not None:
             self._thread.join()
-        for endpoint in (self._notification, self._operations):
+        for endpoint in (self._notification,):
             if endpoint is not None:
                 endpoint.close()
         self._notification = None
-        self._operations = None
 
     @property
     def failed(self) -> bool:
@@ -245,7 +216,6 @@ def enter(
         raise TransportUnavailable(
             "enter requires the local enrolled account, seat and key"
         )
-    from privilege_local_channel import LocalBrokerChannel
 
     selected = enrollment.select_by_key_label(
         requester=enrollment.local_machine,
