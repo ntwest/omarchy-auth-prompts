@@ -59,6 +59,9 @@ _AUTHENTICATION_LOCK: Final = Path("/run/omarchy-privilege/authentication.lock")
 # Written only when the boot guard closes an enabled install at boot; the refresh socket may
 # reactivate maintenance only while this names the current boot.
 _BOOT_GUARD_MARKER: Final = Path("/run/omarchy-privilege/boot-guard-maintenance")
+# Persists across reboots for as long as nothing but the boot guard has written the mode, so a
+# second reboot before any refresh still counts as the boot guard's close.
+_CLOSED_BY_BOOT_GUARD: Final = Path("/var/lib/omarchy-privilege/closed-by-boot-guard")
 _AUTHORITY_INSTANCE: Final = Path("/run/omarchy-privilege/authority-instance-v1")
 _WITNESS_FIELDS: Final = (
     "profile_id",
@@ -309,6 +312,10 @@ class Backend(Protocol):
     def ensure_runtime_mask_root(self) -> None: ...
 
     def write_boot_guard_marker(self, boot: str) -> None: ...
+
+    def closed_by_boot_guard(self) -> bool: ...
+
+    def write_closed_by_boot_guard(self) -> None: ...
 
 
 def secure_ancestors(path: Path) -> bool:
@@ -759,6 +766,7 @@ class SystemBackend:
             raise LifecycleError("lifecycle mode is invalid")
         if path == Paths().mode:
             self.remove_boot_guard_marker()
+            self.remove_boot_guard_marker(_CLOSED_BY_BOOT_GUARD)
         contents = mode
         temporary = f".{path.name}.{os.getpid()}.{secrets.token_hex(16)}"
         created = False
@@ -808,20 +816,57 @@ class SystemBackend:
     ) -> None:
         """Record the current boot hash in a root-owned 0600 file under a 0700 directory."""
         _hex(boot, 64, label="boot identity")
+        SystemBackend._write_private(
+            path,
+            boot.encode("ascii") + b"\n",
+            required_uid=required_uid,
+            parent_mode=0o700,
+        )
+
+    @staticmethod
+    def closed_by_boot_guard(path: Path = _CLOSED_BY_BOOT_GUARD) -> bool:
         try:
-            path.parent.mkdir(mode=0o700, exist_ok=True)
+            details = os.lstat(path)
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            raise LifecycleError("boot guard flag is unavailable") from error
+        return (
+            stat.S_ISREG(details.st_mode)
+            and details.st_uid == 0
+            and stat.S_IMODE(details.st_mode) == 0o600
+        )
+
+    @staticmethod
+    def write_closed_by_boot_guard(
+        path: Path = _CLOSED_BY_BOOT_GUARD, *, required_uid: int = 0
+    ) -> None:
+        SystemBackend._write_private(
+            path, b"closed-by-boot-guard\n", required_uid=required_uid, parent_mode=None
+        )
+
+    @staticmethod
+    def _write_private(
+        path: Path, contents: bytes, *, required_uid: int, parent_mode: int | None
+    ) -> None:
+        """Atomically publish a root-owned 0600 file; parent_mode None keeps the parent as is."""
+        try:
+            if parent_mode is not None:
+                path.parent.mkdir(mode=parent_mode, exist_ok=True)
             parent = os.open(
                 path.parent,
                 os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
             )
         except OSError as error:
-            raise LifecycleError("boot guard marker parent is unavailable") from error
+            raise LifecycleError("boot guard record parent is unavailable") from error
         temporary = f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}"
         created = False
         try:
             details = os.fstat(parent)
-            if details.st_uid != required_uid or stat.S_IMODE(details.st_mode) != 0o700:
-                raise LifecycleError("boot guard marker parent is unsafe")
+            if details.st_uid != required_uid or (
+                parent_mode is not None and stat.S_IMODE(details.st_mode) != parent_mode
+            ):
+                raise LifecycleError("boot guard record parent is unsafe")
             descriptor = os.open(
                 temporary,
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
@@ -831,7 +876,7 @@ class SystemBackend:
             created = True
             try:
                 os.fchmod(descriptor, 0o600)
-                os.write(descriptor, boot.encode("ascii") + b"\n")
+                os.write(descriptor, contents)
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
@@ -839,7 +884,7 @@ class SystemBackend:
             created = False
             os.fsync(parent)
         except OSError as error:
-            raise LifecycleError("boot guard marker cannot be persisted") from error
+            raise LifecycleError("boot guard record cannot be persisted") from error
         finally:
             if created:
                 with suppress(OSError):
@@ -1507,8 +1552,10 @@ class Lifecycle:
         mode = self.backend.read(self.paths.mode)
         if mode == b"disabled\n":
             return 0
+        flagged = self.backend.closed_by_boot_guard()
         self.backend.write_maintenance(self.paths.mode)
-        if mode != b"maintenance\n":
+        if mode != b"maintenance\n" or flagged:
+            self.backend.write_closed_by_boot_guard()
             self.backend.write_boot_guard_marker(self.backend.boot_sha256())
         return 0
 

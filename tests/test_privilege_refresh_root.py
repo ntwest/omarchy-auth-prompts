@@ -7,13 +7,14 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypeGuard, TypeIs, final
+from typing import TYPE_CHECKING, Protocol, TypeGuard, TypeIs, final, override
 
 import pytest
 
@@ -106,6 +107,7 @@ class _Module(Protocol):
     def read_key_stick(self, device: str, filesystem: str, key_path: str) -> int: ...
 
     REFRESH_BUDGET_SECONDS: int
+    AUTHORIZATION_BUDGET_SECONDS: int
 
     def main(self, argv: Sequence[str] | None = None) -> int: ...
 
@@ -251,6 +253,7 @@ class _Tools:
     seen_during_lifecycle: list[tuple[str, bytes]] = field(default_factory=list)
     quiesce_fails: bool = False
     rebind_failures: int = 0
+    kill_on_rebind: bool = False
     sync_output: bytes = b'{"routes_raised":1}\n'
     stdin_seen: list[bytes | None] = field(default_factory=list)
     inventory: bytes = b""
@@ -309,6 +312,8 @@ class _Tools:
         )
         if operation == "quiesce" and self.quiesce_fails:
             raise self.error("installed lifecycle transition failed")
+        if operation == "rebind" and self.kill_on_rebind:
+            os.kill(os.getpid(), signal.SIGTERM)
         if operation == "rebind" and self.rebind_failures > 0:
             self.rebind_failures -= 1
             raise self.error("installed lifecycle transition failed")
@@ -621,7 +626,9 @@ class _Runner:
                     options["--path"],
                 )
             except Exception as error:
-                return subprocess.CompletedProcess(command, 2, str(error).encode(), b"")
+                return subprocess.CompletedProcess(
+                    command, 2, _KEY + str(error).encode(), b""
+                )
             return subprocess.CompletedProcess(command, 0, bytes(key), b"")
         if name == "mount":
             if self.mount_fails:
@@ -789,13 +796,13 @@ def test_a_failed_mount_a_symlinked_key_and_an_oversized_key_are_refused(
 ) -> None:
     module = _module()
     cases: list[tuple[_Runner, str]] = [
-        (_Runner({"keys/root.key": _KEY}, {}, mount_fails=True), "cannot be mounted"),
+        (_Runner({"keys/root.key": _KEY}, {}, mount_fails=True), "cannot be read"),
         (
             _Runner({"keys/root.key": b"symlink:/etc/passwd"}, {}),
-            "not readable",
+            "cannot be read",
         ),
-        (_Runner({"keys/root.key": b"k" * (32 * 1024 + 1)}, {}), "unsafe size"),
-        (_Runner({"keys/root.key": b""}, {}), "unsafe size"),
+        (_Runner({"keys/root.key": b"k" * (32 * 1024 + 1)}, {}), "cannot be read"),
+        (_Runner({"keys/root.key": b""}, {}), "cannot be read"),
     ]
     for index, (runner, message) in enumerate(cases):
         directory = tmp_path / f"case{index}"
@@ -898,8 +905,10 @@ def test_other_requests_including_sync_are_refused_before_the_key_is_read(
     assert calls == []
 
 
-@final
 class _CountingStick:
+    authorized: int
+    error: Exception | None
+
     def __init__(self, error: Exception | None = None) -> None:
         self.authorized = 0
         self.error = error
@@ -1422,4 +1431,186 @@ def test_the_key_child_refuses_unsafe_arguments_and_non_root(
     module = _module()
 
     assert module.read_key_stick("/dev/sdb1", "vfat", "/key") == 2
-    assert capsys.readouterr().out == "key stick arguments are refused"
+    assert capsys.readouterr().out == ""
+
+
+def test_a_failing_key_child_has_its_output_ignored(tmp_path: Path) -> None:
+    module = _module()
+    runner = _Runner({"keys/root.key": _KEY}, {}, mount_fails=True)
+    stick = _stick(module, tmp_path, runner, cmdline=_CMDLINE)
+
+    with pytest.raises(module.RefreshAuthorizationError) as caught:
+        stick.authorize()
+
+    assert str(caught.value) == "the key stick cannot be read"
+
+
+def test_the_disk_scan_and_luks_tests_are_capped_at_four_devices(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    names = tuple(f"disk{index}" for index in range(8))
+    runner = _Runner({"keys/root.key": _KEY}, dict.fromkeys(names, b"other"))
+    stick = _stick(module, tmp_path, runner, cmdline=_CMDLINE, devices=("sdb1", *names))
+
+    with pytest.raises(module.RefreshAuthorizationError, match="does not unlock"):
+        stick.authorize()
+
+    assert len(runner.stdin_copies) == 4
+    assert module.AUTHORIZATION_BUDGET_SECONDS >= 90 + 4 * 120
+
+
+def test_a_closed_machine_with_nothing_replaced_says_so_plainly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _module()
+    machine = _machine(tmp_path)
+    tools = _Tools(machine, module.RootPreparationError)
+
+    def refuse(*_arguments: object, **_keywords: object) -> None:
+        raise module.RootPreparationError("backup refused")
+
+    monkeypatch.setattr(module, "_install_refreshed_profile", refuse)
+
+    with pytest.raises(module.RootPreparationError) as caught:
+        _refresh(module, machine, tools)
+
+    assert "the runtime is closed" in str(caught.value)
+    assert (
+        "pkexec-queued /usr/libexec/omarchy-privilege/install-root.py refresh"
+        in str(caught.value)
+    )
+    assert "rebind" not in tools.calls
+
+
+def test_an_enabled_machine_with_nothing_replaced_restarts_its_intact_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _module()
+    machine = _machine(tmp_path, mode="enabled")
+    tools = _Tools(machine, module.RootPreparationError)
+
+    def refuse(*_arguments: object, **_keywords: object) -> None:
+        raise module.RootPreparationError("backup refused")
+
+    monkeypatch.setattr(module, "_install_refreshed_profile", refuse)
+
+    with pytest.raises(module.RootPreparationError) as caught:
+        _refresh(module, machine, tools)
+
+    assert tools.calls[-2:] == ["quiesce", "rebind"]
+    assert "old profile was started again" in str(caught.value)
+
+
+def test_a_backup_pruning_failure_does_not_fail_a_finished_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _module()
+    machine = _machine(tmp_path)
+    tools = _Tools(machine, module.RootPreparationError)
+
+    def refuse(*_arguments: object, **_keywords: object) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(module, "_prune_refresh_backups", refuse)
+
+    assert _refresh(module, machine, tools).profile_changed is True
+
+
+def test_a_sigterm_during_rebind_takes_the_rollback_and_finishes_the_restore(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    machine = _machine(tmp_path, mode="enabled")
+    tools = _Tools(machine, module.RootPreparationError, kill_on_rebind=True)
+    before = machine.snapshot()
+
+    def terminate(_signal: int, _frame: object) -> None:
+        raise module.RootPreparationError("the refresh was terminated")
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        with pytest.raises(module.RootPreparationError, match="terminated") as caught:
+            _refresh(module, machine, tools)
+        assert signal.getsignal(signal.SIGTERM) is terminate
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    assert machine.snapshot() == before
+    assert "were restored" in str(caught.value)
+    assert tools.calls[-2:] == ["rebind", "rebind"]
+
+
+def test_serving_installs_a_sigterm_handler_and_puts_the_old_one_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _module()
+    before = signal.getsignal(signal.SIGTERM)
+
+    @final
+    class _TermStick(_CountingStick):
+        @override
+        def authorize(self) -> None:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    reply = _serve(
+        module,
+        monkeypatch,
+        tmp_path,
+        administrator_uid=os.getuid(),
+        request=b'{"op":"refresh"}',
+        stick=_TermStick(),
+    )
+
+    assert reply == {"ok": False, "message": "the refresh was terminated"}
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_the_key_is_checked_before_the_upgrade_lock_is_taken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    module = _module()
+    stick = _CountingStick()
+    upgrades = tmp_path / "root/var/lib/omarchy-privilege/upgrades"
+    upgrades.mkdir(parents=True, mode=0o700)
+    lock = upgrades / "upgrade.lock"
+    lock.write_bytes(b"")
+    lock.chmod(0o600)
+    with lock.open("rb") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        reply = _serve(
+            module,
+            monkeypatch,
+            tmp_path,
+            administrator_uid=os.getuid(),
+            request=b'{"op":"refresh"}',
+            stick=stick,
+        )
+
+    assert stick.authorized == 1
+    assert reply == {"ok": False, "message": "an upgrade is in progress"}
+
+
+def test_key_checks_keep_ten_seconds_apart_whatever_their_outcome(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    marker = tmp_path / "failed"
+    clock = [5000.0]
+    calls: list[str] = []
+
+    def authorize() -> None:
+        calls.append("authorize")
+
+    guarded = module.rate_limited(authorize, marker, now=lambda: clock[0])
+    guarded()
+    clock[0] += 4
+    with pytest.raises(module.RefreshAuthorizationError, match="wait 10 s"):
+        guarded()
+    clock[0] += 7
+    guarded()
+
+    assert calls == ["authorize", "authorize"]
+    assert not marker.exists()

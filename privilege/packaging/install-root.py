@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -19,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -1799,15 +1800,31 @@ _REFRESH_FALLBACK: Final = (
     "run: pkexec-queued /usr/libexec/omarchy-privilege/install-root.py refresh"
 )
 _MAX_REFRESH_OUTPUT_BYTES: Final = 4 * 1024 * 1024
-# Worst case of one refresh: preview, build, quiesce, rebind, and the rebind that follows a
-# rollback. The unit's RuntimeMaxSec (2700 s) and the user command's socket and SSH timeouts
+# Worst case of one refresh: authorization, preview, build, quiesce, rebind, and the rebind
+# that follows a rollback. The unit's RuntimeMaxSec (3300 s) and the user command's socket and SSH timeouts
 # must stay above this sum.
 _COLLECT_SECONDS: Final = 300
 _BUILD_SECONDS: Final = 600
 _LIFECYCLE_SECONDS: Final = 480
-REFRESH_BUDGET_SECONDS: Final = (
-    _COLLECT_SECONDS + _BUILD_SECONDS + 3 * _LIFECYCLE_SECONDS
+# Worst-case key authorization: the stick child, then at most four disk probes and four
+# luksOpen tests.
+_KEY_CHILD_SECONDS: Final = 90
+_LUKS_TEST_SECONDS: Final = 120
+_LUKS_PROBE_SECONDS: Final = 5
+_MAX_LUKS_DEVICES: Final = 4
+_MAX_DISK_PROBES: Final = 16
+AUTHORIZATION_BUDGET_SECONDS: Final = (
+    _KEY_CHILD_SECONDS
+    + _MAX_DISK_PROBES * _LUKS_PROBE_SECONDS
+    + _MAX_LUKS_DEVICES * _LUKS_TEST_SECONDS
 )
+REFRESH_BUDGET_SECONDS: Final = (
+    AUTHORIZATION_BUDGET_SECONDS
+    + _COLLECT_SECONDS
+    + _BUILD_SECONDS
+    + 3 * _LIFECYCLE_SECONDS
+)
+_ATTEMPT_INTERVAL_SECONDS: Final = 10
 _REFRESH_BACKUPS_KEPT: Final = 3
 _REFRESH_BACKUP_PATTERN: Final = re.compile(r"refresh-[0-9]{8}T[0-9]{6}-[0-9a-f]{8}")
 _FAILURE_WINDOW_SECONDS: Final = 60
@@ -2262,29 +2279,63 @@ def _policy_generation(etc: Path) -> int:
     return generation
 
 
+@contextmanager
+def _sigterm_deferred() -> Iterator[None]:
+    """Let a restore finish even if the service is asked to stop meanwhile."""
+    try:
+        previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    except ValueError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def _rolled_back(
-    cause: RootPreparationError, runner: RefreshTools, policy: Path, backup: Path
+    cause: RootPreparationError,
+    runner: RefreshTools,
+    policy: Path,
+    backup: Path,
+    *,
+    reactivate: bool,
 ) -> RootPreparationError:
-    """Restore the previous profile files, rebind to them, and describe what is left."""
-    try:
-        if not (backup / "profile-manifest.json").exists():
-            return RootPreparationError(f"{cause}; no profile file had been replaced")
-        _restore_refreshed_profile(policy, backup)
-    except RootPreparationError as restore_error:
-        return RootPreparationError(
-            f"{cause}; restoring the previous profile failed ({restore_error});"
-            f" the originals are in {backup}"
-        )
-    try:
-        runner.lifecycle("rebind")
-    except RootPreparationError as rebind_error:
-        # The old profile no longer matches the polkit files, so this is expected to refuse.
-        note = f" ({rebind_error})"
-    else:
-        note = ""
+    """Restore the previous profile files, rebind to them, and describe what is left.
+
+    reactivate is true when this refresh closed an enabled runtime, so the intact old profile
+    should be started again.
+    """
+    with _sigterm_deferred():
+        try:
+            replaced = (backup / "profile-manifest.json").exists()
+            if replaced:
+                _restore_refreshed_profile(policy, backup)
+        except RootPreparationError as restore_error:
+            return RootPreparationError(
+                f"{cause}; restoring the previous profile failed ({restore_error});"
+                f" the originals are in {backup}"
+            )
+        if not replaced and not reactivate:
+            return RootPreparationError(
+                f"{cause}; no profile file had been replaced, but the runtime is closed."
+                f" {_REFRESH_FALLBACK}"
+            )
+        try:
+            runner.lifecycle("rebind")
+        except RootPreparationError as rebind_error:
+            # The old profile no longer matches the polkit files, so this may refuse.
+            note = f" ({rebind_error})"
+        else:
+            note = ""
+    what = (
+        "the previous profile files were restored"
+        if replaced
+        else ("no profile file had been replaced and the old profile was started again")
+    )
     return RootPreparationError(
-        f"{cause}; the previous profile files were restored and the runtime stays"
-        f" closed (maintenance, or disabled if it was){note}"
+        f"{cause}; {what} and the runtime stays closed (maintenance, or disabled if it"
+        f" was){note}"
     )
 
 
@@ -2394,9 +2445,11 @@ def refresh(
             image_sha256
         ):
             raise RootPreparationError("staged policy image differs from profile")
+        quiesced = False
         if mode == "enabled":
             try:
                 runner.lifecycle("quiesce")
+                quiesced = True
             except RootPreparationError as error:
                 raise RootPreparationError(
                     "the runtime could not be closed; committed approval jobs may be"
@@ -2409,8 +2462,11 @@ def refresh(
             _install_refreshed_profile(policy, profile, backup, required_uid)
             runner.lifecycle("rebind")
         except RootPreparationError as error:
-            raise _rolled_back(error, runner, policy, backup) from error
-        _prune_refresh_backups(staging_root, required_uid)
+            raise _rolled_back(
+                error, runner, policy, backup, reactivate=quiesced
+            ) from error
+        with suppress(OSError):
+            _prune_refresh_backups(staging_root, required_uid)
         return RefreshResult(_read_mode(state), True, _policy_generation(etc))
 
 
@@ -2699,15 +2755,11 @@ class KeyStick:
                 key_path,
             ),
             None,
-            90,
+            _KEY_CHILD_SECONDS,
         )
         if result.returncode != 0:
-            text = "".join(
-                character
-                for character in result.stdout[:200].decode("ascii", errors="replace")
-                if character.isprintable()
-            )
-            raise RefreshAuthorizationError(text or "the key stick cannot be read")
+            # Whatever the child printed is ignored: it may have held key bytes.
+            raise RefreshAuthorizationError("the key stick cannot be read")
         key = bytearray(result.stdout)
         if not 0 < len(key) <= _MAX_KEY_BYTES:
             key[:] = bytes(len(key))
@@ -2737,10 +2789,10 @@ class KeyStick:
             if link is not None and link.exists():
                 named.append(link.resolve())
         if named:
-            return named
+            return named[:_MAX_LUKS_DEVICES]
         found: list[Path] = []
         try:
-            entries = sorted(self.by_uuid.iterdir())
+            entries = sorted(self.by_uuid.iterdir())[:_MAX_DISK_PROBES]
         except OSError as error:
             raise RefreshAuthorizationError("no disks are listed") from error
         for entry in entries:
@@ -2748,11 +2800,13 @@ class KeyStick:
             if (
                 device not in found
                 and self.runner(
-                    (self.cryptsetup, "isLuks", str(device)), None, 30
+                    (self.cryptsetup, "isLuks", str(device)), None, _LUKS_PROBE_SECONDS
                 ).returncode
                 == 0
             ):
                 found.append(device)
+            if len(found) == _MAX_LUKS_DEVICES:
+                break
         return found
 
     def authorize(self) -> None:
@@ -2775,7 +2829,7 @@ class KeyStick:
                         str(device),
                     ),
                     key,
-                    120,
+                    _LUKS_TEST_SECONDS,
                 )
                 if result.returncode == 0:
                     return
@@ -2831,32 +2885,50 @@ def rate_limited(
     *,
     now: Callable[[], float] = time.time,
 ) -> Callable[[], None]:
-    """Refuse new key checks for a minute after one failed; the marker lives under /run."""
+    """Space key checks at least 10 s apart, and 60 s apart after a failure.
 
-    def guarded() -> None:
+    The records are the modification times of two root-owned files under /run: the failure
+    marker, and a sibling attempt marker touched before every check of any outcome.
+    """
+    attempt_marker = failure_marker.with_suffix(".attempt")
+
+    def age(path: Path) -> float | None:
         try:
-            age = now() - failure_marker.lstat().st_mtime
+            return now() - path.lstat().st_mtime
         except FileNotFoundError:
-            age = None
+            return None
         except OSError as error:
             raise RefreshAuthorizationError(
-                "the failure record is unreadable"
+                "the attempt record is unreadable"
             ) from error
-        if age is not None and age < _FAILURE_WINDOW_SECONDS:
+
+    def touch(path: Path) -> None:
+        descriptor = os.open(
+            path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NOFOLLOW,
+            0o600,
+        )
+        os.close(descriptor)
+        os.utime(path, (now(), now()), follow_symlinks=False)
+
+    def guarded() -> None:
+        failed = age(failure_marker)
+        if failed is not None and failed < _FAILURE_WINDOW_SECONDS:
             raise RefreshAuthorizationError(
-                f"a key check failed {int(max(age, 0))} s ago; try again after"
+                f"a key check failed {int(max(failed, 0))} s ago; try again after"
                 f" {_FAILURE_WINDOW_SECONDS} s"
             )
+        attempted = age(attempt_marker)
+        if attempted is not None and attempted < _ATTEMPT_INTERVAL_SECONDS:
+            raise RefreshAuthorizationError(
+                f"a key check ran {int(max(attempted, 0))} s ago; wait"
+                f" {_ATTEMPT_INTERVAL_SECONDS} s between checks"
+            )
+        touch(attempt_marker)
         try:
             authorize()
         except RefreshAuthorizationError:
-            descriptor = os.open(
-                failure_marker,
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NOFOLLOW,
-                0o600,
-            )
-            os.close(descriptor)
-            os.utime(failure_marker, (now(), now()), follow_symlinks=False)
+            touch(failure_marker)
             raise
         failure_marker.unlink(missing_ok=True)
 
@@ -2870,7 +2942,19 @@ def serve_refresh(
     boot_sha256: str | None = None,
     required_uid: int = 0,
 ) -> int:
-    """Answer one request on the connected socket that systemd passes as descriptor 0."""
+    """Answer one request on the connected socket that systemd passes as descriptor 0.
+
+    SIGTERM raises RootPreparationError wherever the work is, so a refresh in progress takes
+    its rollback path instead of dying between file replacements.
+    """
+
+    def terminate(_signal: int, _frame: object) -> None:
+        raise RootPreparationError("the refresh was terminated")
+
+    try:
+        previous = signal.signal(signal.SIGTERM, terminate)
+    except ValueError:
+        previous = None
     connection = socket.socket(fileno=os.dup(0))
     connection.settimeout(30)
     try:
@@ -2899,6 +2983,8 @@ def serve_refresh(
         return 1
     finally:
         connection.close()
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
     return 0
 
 
@@ -2909,9 +2995,24 @@ def _answer_locked(
     boot_sha256: str | None,
     required_uid: int,
 ) -> dict[str, object]:
-    """Take both locks before any key check, so attempts cannot pile up behind a refresh."""
+    """Hold the refresh lock across the key check; take the upgrade lock only afterwards.
+
+    The key check can take minutes and is rate limited, so it must not hold off an upgrade.
+    """
+    _, state, lock = _local_state(destination_root)
+
+    def run() -> RefreshResult:
+        with _upgrade_lock(state, required_uid):
+            return refresh(
+                destination_root=destination_root,
+                required_uid=required_uid,
+                via_socket=True,
+                locked=True,
+                boot_sha256=boot_sha256,
+            )
+
     try:
-        with _exclusive(destination_root, required_uid):
+        with _refresh_lock(lock):
             return handle_refresh_request(
                 request,
                 authorize=rate_limited(
@@ -2920,13 +3021,7 @@ def _answer_locked(
                         destination_root, "/run/omarchy-privilege-refresh.failed"
                     ),
                 ),
-                run_refresh=lambda: refresh(
-                    destination_root=destination_root,
-                    required_uid=required_uid,
-                    via_socket=True,
-                    locked=True,
-                    boot_sha256=boot_sha256,
-                ),
+                run_refresh=run,
             )
     except RootPreparationError as error:
         return {"ok": False, "message": str(error)}
@@ -2948,8 +3043,7 @@ def read_key_stick(device: str, filesystem: str, key_path: str) -> int:
         if not stick.is_block_device(Path(device)):
             raise RefreshAuthorizationError("the key stick is not a block device")
         key = stick.read_stick(Path(device), filesystem, key_path)
-    except (OSError, RefreshAuthorizationError) as error:
-        sys.stdout.buffer.write(str(error).encode("ascii", errors="replace")[:200])
+    except OSError, RefreshAuthorizationError:
         return 2
     try:
         sys.stdout.buffer.write(key)

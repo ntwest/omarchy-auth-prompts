@@ -165,6 +165,12 @@ class _SystemBackend(Protocol):
 
     def remove_boot_guard_marker(self, path: Path = ...) -> None: ...
 
+    def closed_by_boot_guard(self, path: Path = ...) -> bool: ...
+
+    def write_closed_by_boot_guard(
+        self, path: Path = ..., *, required_uid: int = ...
+    ) -> None: ...
+
     def run(self, argv: Sequence[str]) -> str: ...
 
     def start(self, unit: str) -> None: ...
@@ -262,6 +268,7 @@ class _Backend:
     mode: bytes = b"maintenance\n"
     epoch: bytes = b"1\n"
     marker: str | None = None
+    flag: bool = False
     events: list[str] = field(default_factory=list)
 
     def require_execution_context(self) -> None:
@@ -332,16 +339,19 @@ class _Backend:
         self.events.append("write-maintenance")
         self.mode = b"maintenance\n"
         self.marker = None
+        self.flag = False
 
     def write_disabled(self, _path: Path) -> None:
         self.events.append("write-disabled")
         self.mode = b"disabled\n"
         self.marker = None
+        self.flag = False
 
     def write_enabled(self, _path: Path) -> None:
         self.events.append("write-enabled")
         self.mode = b"enabled\n"
         self.marker = None
+        self.flag = False
 
     def run(self, argv: Sequence[str]) -> str:
         command = tuple(argv)
@@ -466,6 +476,12 @@ class _Backend:
     def write_boot_guard_marker(self, boot: str) -> None:
         self.events.append("write-boot-guard-marker")
         self.marker = boot
+
+    def closed_by_boot_guard(self) -> bool:
+        return self.flag
+
+    def write_closed_by_boot_guard(self) -> None:
+        self.flag = True
 
     def admission_handoff(self) -> None:
         self.events.append("admission-handoff")
@@ -2436,3 +2452,48 @@ def test_boot_guard_marker_refuses_an_unsafe_parent_and_a_bad_hash(
         backend.write_boot_guard_marker(
             "zz", parent / "marker", required_uid=os.getuid()
         )
+
+
+def test_a_second_reboot_before_any_refresh_is_still_the_boot_guards_close() -> None:
+    module = _module()
+    backend = _Backend(module, mode=b"enabled\n")
+    _lifecycle(module, backend).boot_guard()
+    assert backend.flag is True
+    backend.marker = None  # /run is empty after the next reboot
+
+    _lifecycle(module, backend).boot_guard()
+
+    assert backend.mode == b"maintenance\n"
+    assert backend.marker == backend.boot
+    assert backend.flag is True
+
+
+def test_a_manual_maintenance_followed_by_a_reboot_stays_unmarked() -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=b"enabled\n", epoch=4, generation=4)
+    backend.native_maintenance_complete = True
+    _lifecycle(module, backend).boot_guard()
+    assert backend.flag is True
+    _lifecycle(module, backend).maintenance()
+    assert backend.flag is False
+    backend.marker = None
+
+    _lifecycle(module, backend).boot_guard()
+
+    assert backend.mode == b"maintenance\n"
+    assert backend.marker is None
+    assert backend.flag is False
+
+
+def test_the_persisted_boot_guard_flag_is_private_and_checked(tmp_path: Path) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+    flag = tmp_path / "closed-by-boot-guard"
+
+    assert not backend.closed_by_boot_guard(flag)
+    backend.write_closed_by_boot_guard(flag, required_uid=os.getuid())
+
+    assert flag.stat().st_mode & 0o777 == 0o600
+    assert not backend.closed_by_boot_guard(flag)  # owned by a non-root test user
+    backend.remove_boot_guard_marker(flag)
+    assert not flag.exists()
