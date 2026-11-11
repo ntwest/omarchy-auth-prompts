@@ -1156,6 +1156,7 @@ class SystemBackend:
         )
         allowed: set[tuple[str, ...]] = {
             (_POLICY_PREPARER, "maintenance"),
+            (_POLICY_TRANSITION, "teardown"),
             preparer_prepare,
             preparer_reactivation,
             (_BROKER_CONTROL,),

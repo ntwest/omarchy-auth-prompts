@@ -2533,3 +2533,26 @@ def test_the_persisted_boot_guard_flag_is_private_and_checked(tmp_path: Path) ->
     assert not backend.closed_by_boot_guard(flag)  # owned by a non-root test user
     backend.remove_boot_guard_marker(flag)
     assert not flag.exists()
+
+
+def test_system_backend_approves_the_fixed_policy_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refresh quiesce runs this exact command through the production allowlist."""
+    module = _module()
+    calls: list[tuple[str, ...]] = []
+
+    def fake_run(
+        args: Sequence[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        calls.append(tuple(args))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    backend = module.SystemBackend()
+
+    assert backend.run(("/usr/lib/omarchy-privilege/policy-transition", "teardown")) == ""
+    assert calls == [("/usr/lib/omarchy-privilege/policy-transition", "teardown")]
+    with pytest.raises(module.LifecycleError, match="not approved"):
+        backend.run(("/usr/lib/omarchy-privilege/policy-transition", "maintenance"))
