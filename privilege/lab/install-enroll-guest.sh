@@ -128,7 +128,7 @@ main() {
     trap 'printf "%s\n" "$old_hostname" >/proc/sys/kernel/hostname' RETURN
     printf '%s\n' omarchy-main >/proc/sys/kernel/hostname
     /usr/bin/python3 -B -I "/var/lib/omarchy-privilege-staging/$candidate_hash/root/prepare-policy.py" \
-        collect --candidate-sha256 "$candidate_hash" --machine main >/run/omarchy-privilege-lab-install-enroll-inventory.json
+        collect-preview --candidate-sha256 "$candidate_hash" --machine main >/run/omarchy-privilege-lab-install-enroll-inventory.json
     validate_staged_candidate "/var/lib/omarchy-privilege-staging/$candidate_hash" "$candidate_hash" inventory-collected
     fixture_source=$(/usr/bin/python3 - /run/omarchy-privilege-lab-install-enroll-inventory.json <<'PY'
 import json
@@ -144,7 +144,7 @@ PY
     fixture_review=$(printf '%s\n' "$fixture_output" | sed -n 's/.*review_sha256=\([0-9a-f]\{64\}\).*/\1/p')
     validate_staged_candidate "/var/lib/omarchy-privilege-staging/$candidate_hash" "$candidate_hash" inventory-reviewed
     /usr/bin/python3 -B -I "/var/lib/omarchy-privilege-staging/$candidate_hash/root/build-policy-image.py" \
-        --candidate-sha256 "$candidate_hash" --source-sha256 "$fixture_source" --review-sha256 "$fixture_review" --machine main >/run/omarchy-privilege-lab-install-enroll-profile.json
+        --source-preview --candidate-sha256 "$candidate_hash" --source-sha256 "$fixture_source" --review-sha256 "$fixture_review" --machine main >/run/omarchy-privilege-lab-install-enroll-profile.json
     validate_staged_candidate "/var/lib/omarchy-privilege-staging/$candidate_hash" "$candidate_hash" profile-built
     profile_dir="/var/lib/omarchy-privilege-staging/profiles/main/$fixture_source-$fixture_review"
     manifest="$profile_dir/manifest.json"

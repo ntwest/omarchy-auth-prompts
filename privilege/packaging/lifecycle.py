@@ -54,6 +54,7 @@ _RUNTIME_MASK_ROOTS: Final = (
     Path("/run/omarchy-privilege"),
     Path("/run/omarchy-privilege/runtime-masks"),
 )
+_AUTHENTICATION_LOCK: Final = Path("/run/omarchy-privilege/authentication.lock")
 _AUTHORITY_INSTANCE: Final = Path("/run/omarchy-privilege/authority-instance-v1")
 _WITNESS_FIELDS: Final = (
     "profile_id",
@@ -825,6 +826,47 @@ class SystemBackend:
                 or not secure_ancestors(path)
             ):
                 raise LifecycleError("runtime mask directory is unsafe")
+        self._ensure_authentication_lock()
+
+    @staticmethod
+    def _ensure_authentication_lock() -> None:
+        """Recreate the empty boot-scoped lifecycle lock file that the native lock opens."""
+        try:
+            parent = os.open(
+                _AUTHENTICATION_LOCK.parent,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            )
+        except OSError as error:
+            raise LifecycleError("authentication lock parent is unavailable") from error
+        try:
+            flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW
+            try:
+                descriptor = os.open(
+                    _AUTHENTICATION_LOCK.name,
+                    flags | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                    dir_fd=parent,
+                )
+                os.fchmod(descriptor, 0o600)
+                os.fsync(descriptor)
+                os.fsync(parent)
+            except FileExistsError:
+                descriptor = os.open(_AUTHENTICATION_LOCK.name, flags, dir_fd=parent)
+            try:
+                details = os.fstat(descriptor)
+            finally:
+                os.close(descriptor)
+        except OSError as error:
+            raise LifecycleError("authentication lock is unavailable") from error
+        finally:
+            os.close(parent)
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or details.st_uid != 0
+            or details.st_nlink != 1
+            or stat.S_IMODE(details.st_mode) != 0o600
+        ):
+            raise LifecycleError("authentication lock is unsafe")
 
     def publish_rebound(self, documents: Sequence[RebindDocument]) -> Path:
         """Back up every original, then replace each file atomically with its own mode."""

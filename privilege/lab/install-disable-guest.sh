@@ -157,6 +157,7 @@ assert_rebound_enabled() {
     systemctl is-active --quiet omarchy-privilege-seat.service
     test -e /run/omarchy-privilege/authority-instance-v1
     test -e /run/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
+    test "$(stat -c '%a:%u:%g' /run/omarchy-privilege/authentication.lock)" = 600:0:0
     /usr/bin/python3 -B -I - <<'PY'
 import hashlib
 import json
@@ -219,14 +220,14 @@ postboot() {
     require_lab_guest
     require_isolated_guest
     test "$(cat /var/lib/omarchy-privilege/mode)" = disabled
-    test "$(cat /var/lib/omarchy-privilege/profile-epoch)" = 3
+    # A disabled lifecycle keeps its epoch across a reboot (stage one ended at 2).
+    test "$(cat /var/lib/omarchy-privilege/profile-epoch)" = 2
     systemctl is-enabled --quiet omarchy-privilege-boot-disable.service
     ! systemctl is-active --quiet omarchy-privilege-broker.service
     ! systemctl is-active --quiet omarchy-privilege-seat.service
     systemctl is-active --quiet polkit.service
     ! test -e /run/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
     ! findmnt --target /run/omarchy-policy-image >/dev/null 2>&1
-    test "$(stat -c '%a:%u:%g' /run/omarchy-privilege/authentication.lock)" = 600:0:0
     setpriv --reuid=1000 --regid=1000 --clear-groups -- test -r /etc/omarchy-privilege/public-enrollment-v2.json
     assert_production_wrapper_local_dispatch
     previous_boot_hash=$(cat /var/lib/omarchy-privilege-lab-install-disable-boot-id.sha256)
