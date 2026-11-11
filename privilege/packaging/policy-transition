@@ -628,6 +628,18 @@ class Transition:
         if epoch >= _MAX_EPOCH:
             raise TransitionError("profile epoch cannot advance")
         self.backend.write_atomic(self.paths.epoch, f"{epoch + 1}\n".encode("ascii"))
+        self._restore_stock_polkit()
+
+    def teardown(self) -> None:
+        """Return polkit to its stock view in maintenance without advancing the epoch.
+
+        A profile refresh replaces the reviewed image while the policy generation stays the
+        same, so the managed view must be gone before the image file changes.
+        """
+        self._maintenance_mode()
+        self._restore_stock_polkit()
+
+    def _restore_stock_polkit(self) -> None:
         with self.backend.lock(self.paths.authentication_lock):
             self.backend.remove(self.paths.dropin)
             self.backend.remove(self.paths.instance)
@@ -675,6 +687,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
             transition.activate(argv[1:])
         elif argv == ["maintenance"]:
             transition.maintenance()
+        elif argv == ["teardown"]:
+            transition.teardown()
         else:
             return 1
     except (OSError, TransitionError) as error:

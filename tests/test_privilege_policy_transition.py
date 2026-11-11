@@ -102,6 +102,8 @@ class _Transition(Protocol):
 
     def maintenance(self) -> None: ...
 
+    def teardown(self) -> None: ...
+
 
 class _PreparedActivation(Protocol):
     profile_epoch: int
@@ -636,6 +638,25 @@ def test_maintenance_disables_then_locks_and_removes_only_feature_state(
     assert backend.removed == [paths.dropin, paths.instance]
     lock_index = backend.events.index(f"lock:{paths.authentication_lock}")
     assert backend.events.index(f"write:{paths.epoch}:600:8") < lock_index
+    assert lock_index < backend.events.index(f"remove:{paths.dropin}")
+    assert backend.events.index(f"mounted:{paths.image_root}") < backend.events.index(
+        f"unmount:{paths.image_root}"
+    )
+
+
+def test_teardown_restores_stock_polkit_without_advancing_the_epoch(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    backend = _Backend()
+    paths = _paths(module, tmp_path)
+
+    module.Transition(backend, paths).teardown()
+
+    assert backend.writes[paths.mode] == b"maintenance\n"
+    assert paths.epoch not in backend.writes
+    assert backend.removed == [paths.dropin, paths.instance]
+    lock_index = backend.events.index(f"lock:{paths.authentication_lock}")
     assert lock_index < backend.events.index(f"remove:{paths.dropin}")
     assert backend.events.index(f"mounted:{paths.image_root}") < backend.events.index(
         f"unmount:{paths.image_root}"

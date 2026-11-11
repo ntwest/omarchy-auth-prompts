@@ -29,6 +29,7 @@ _BROKER_UNIT: Final = "omarchy-privilege-broker.service"
 _SEAT_UNIT: Final = "omarchy-privilege-seat.service"
 _BOOT_GUARD_UNIT: Final = "omarchy-privilege-boot-disable.service"
 _POLICY_PREPARER: Final = "/usr/libexec/omarchy-privilege/policy-image-preparer"
+_POLICY_TRANSITION: Final = "/usr/lib/omarchy-privilege/policy-transition"
 _BROKER_CONTROL: Final = "/usr/libexec/omarchy-privilege/broker-control.py"
 _SETTLER: Final = "/usr/libexec/omarchy-privilege/privilege-maintenance-settle"
 _QUIESCER: Final = "/usr/libexec/omarchy-privilege/privilege-reactivation-quiesce"
@@ -1720,13 +1721,18 @@ class Lifecycle:
         """Close an enabled runtime for a profile refresh without advancing the epoch.
 
         Returns the committed jobs that block the refresh; zero means the runtime is closed in
-        maintenance. Maintenance and disabled installations are already closed, so nothing is
-        done for them; rebind quiesces again before it reactivates.
+        maintenance with stock polkit. The managed polkit view is torn down without an epoch
+        advance before the caller replaces the reviewed image, because the cold proof can only
+        accept a prepared authority whose image file is unchanged. Disabled installations
+        already run stock polkit; rebind quiesces again before it reactivates.
         """
         self.backend.require_execution_context()
         self._validate_installed_controls()
         mode = self.backend.read(self.paths.mode)
-        if mode in (b"maintenance\n", b"disabled\n"):
+        if mode == b"disabled\n":
+            return 0
+        if mode == b"maintenance\n":
+            self._teardown_managed_polkit()
             return 0
         if mode != b"enabled\n":
             raise LifecycleError("lifecycle mode is invalid")
@@ -1744,7 +1750,12 @@ class Lifecycle:
             if quiescence.active_committed_jobs <= 0:
                 raise LifecycleError("reactivation quiesce result is invalid")
             return quiescence.active_committed_jobs
+        self._teardown_managed_polkit()
         return 0
+
+    def _teardown_managed_polkit(self) -> None:
+        if self.backend.run((_POLICY_TRANSITION, "teardown")) != "":
+            raise LifecycleError("policy teardown output is invalid")
 
     def sync_target_generations(self, generations: Mapping[str, int]) -> int:
         """Raise seat inbox route generations to the generation of each remote target.

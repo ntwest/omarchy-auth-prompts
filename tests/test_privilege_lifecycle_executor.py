@@ -2262,6 +2262,8 @@ def test_quiesce_closes_an_enabled_runtime_without_advancing_the_epoch() -> None
     events = backend.events
     assert events.index("prepare-restart") < events.index("write-maintenance")
     assert events.index("write-maintenance") < events.index("reactivation-quiesce")
+    teardown = "run:/usr/lib/omarchy-privilege/policy-transition teardown"
+    assert events.index("reactivation-quiesce") < events.index(teardown)
     assert "stop:omarchy-privilege-seat.service" in events
     assert not any(
         event.endswith("policy-image-preparer maintenance") for event in events
@@ -2279,18 +2281,28 @@ def test_quiesce_changes_nothing_while_committed_jobs_are_running() -> None:
     assert backend.mode == b"enabled\n"
     assert "write-maintenance" not in backend.events
     assert "reactivation-quiesce" not in backend.events
+    assert not any("policy-transition" in event for event in backend.events)
 
 
-@pytest.mark.parametrize("mode", [b"maintenance\n", b"disabled\n"])
-def test_quiesce_leaves_a_closed_installation_alone(mode: bytes) -> None:
+@pytest.mark.parametrize(
+    ("mode", "teardown"), [(b"maintenance\n", True), (b"disabled\n", False)]
+)
+def test_quiesce_leaves_a_closed_installation_closed(
+    mode: bytes, teardown: bool
+) -> None:
+    """Maintenance may still serve the managed view; disabled always runs stock polkit."""
     module = _module()
     backend = _rebind_backend(module, mode=mode, epoch=4, generation=4)
 
     assert _lifecycle(module, backend).quiesce() == 0
 
     assert backend.mode == mode
+    assert backend.epoch == b"4\n"
     assert "prepare-restart" not in backend.events
     assert "write-maintenance" not in backend.events
+    assert (
+        "run:/usr/lib/omarchy-privilege/policy-transition teardown" in backend.events
+    ) is teardown
 
 
 def test_quiesce_refuses_an_unknown_mode() -> None:
