@@ -35,8 +35,12 @@ struct AuthenticationSettlementEvidence final {
 class AuthenticationSettlementLedger final {
   public:
     // Prepared-authority creation calls this once while it owns the lifecycle lock. A missing
-    // ledger is never treated as evidence that no authentication occurred.
+    // ledger is never treated as evidence that no authentication occurred. An existing empty
+    // directory without its marker, left by a crash, is completed; one holding records is not.
     [[nodiscard]] static auto initialize_root_owned() -> Result<void>;
+    // True when any durable record, settled or not, binds this exact boot. A malformed record
+    // or a missing ledger refuses rather than answering false.
+    [[nodiscard]] static auto has_records_for_boot(const BootIdentity &boot) -> Result<bool>;
     [[nodiscard]] static auto write_prepared(const AuthenticationSettlementEvidence &evidence)
         -> Result<void>;
     [[nodiscard]] static auto transition(const RequestId &request_id,
@@ -65,6 +69,10 @@ struct AuthenticationSettlementTestPaths final {
 
 class AuthenticationSettlementTestAccess final {
   public:
+    [[nodiscard]] static auto initialize(const AuthenticationSettlementTestPaths &paths)
+        -> Result<void>;
+    [[nodiscard]] static auto has_records_for_boot(const AuthenticationSettlementTestPaths &paths,
+                                                   const BootIdentity &boot) -> Result<bool>;
     [[nodiscard]] static auto
     settle_cancelled_before_start(const AuthenticationSettlementTestPaths &paths,
                                   const ExecutionResult &result) -> Result<void>;

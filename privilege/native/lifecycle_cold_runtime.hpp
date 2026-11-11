@@ -173,20 +173,34 @@ struct LifecycleColdRuntimeTestBackend final {
     unsigned int unmask_calls{};
     unsigned int ownership_records{};
     bool fresh_boot_is_root{true};
-    bool fresh_boot_lock_available{true};
     bool policy_boot_matches{true};
     bool broker_running{};
     bool seat_running{};
-    bool broker_ran_this_boot{};
-    bool seat_ran_this_boot{};
+    bool broker_has_loaded_invocation{};
+    bool seat_has_loaded_invocation{};
     bool broker_mask_present{};
     bool seat_mask_present{};
     bool ownership_record_present{};
+    bool broker_record_succeeds{true};
+    bool seat_record_succeeds{true};
+    // A garbage-collected unit reads as having no loaded invocation, so these two are the
+    // independent proof that privileged work ran this boot.
+    bool outcome_boot_record_present{};
+    bool ledger_boot_record_present{};
     bool ledger_settled{true};
     bool ledger_initializable{true};
+    // Conditions that only appear once the masks exist, because `mask --runtime` does not stop a
+    // running unit: something started between the first check and the masking.
+    bool unit_starts_after_masking{};
+    bool invocation_after_masking{};
+    bool listener_after_masking{};
+    bool cgroups_nonempty_after_masking{};
+    bool outcomes_nonterminal_after_masking{};
+    bool ledger_record_after_masking{};
+    unsigned int ownership_records_live{};
     unsigned int historical_retirements{};
-    // One letter per mutation in call order (I ledger initialization, R retirement, M masks):
-    // capital when the lifecycle lock was held, lower case when it was not.
+    // One letter per call in order: I ledger initialization, M masking, U rollback, R retirement.
+    // The scripted lock is held when recovery_lock_held is set before the call.
     std::string fresh_boot_calls;
 };
 
@@ -198,6 +212,8 @@ class LifecycleColdRuntimeTestAccess final {
     [[nodiscard]] static auto establish_fresh_boot(const LifecycleSettlementStatus &status,
                                                    LifecycleColdRuntimeTestBackend &backend)
         -> Result<void>;
+    [[nodiscard]] static auto fresh_boot_ownership_directory_is_clean(std::string_view path)
+        -> bool;
     [[nodiscard]] static auto retire(const LifecycleSettlementStatus &status,
                                      LifecycleColdRuntimeTestBackend &backend) -> Result<void>;
     [[nodiscard]] static auto historical_release_state_is_safe(bool ownership_present,

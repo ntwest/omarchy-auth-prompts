@@ -10,7 +10,9 @@
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sys/poll.h>
@@ -377,11 +379,110 @@ class Descriptor final {
            check(!missing.has_value(), "missing initialized ledger refuses handoff");
 }
 
+[[nodiscard]] auto make_fixture_directory(const std::string_view suffix)
+    -> std::optional<std::filesystem::path> {
+    auto directory = std::filesystem::path{unique_directory().string() + std::string{suffix}};
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+    std::filesystem::create_directory(directory, error);
+    if (error || ::chmod(directory.c_str(), 0700U) != 0) {
+        return std::nullopt;
+    }
+    return directory;
+}
+
+[[nodiscard]] auto boot_evidence_distinguishes_current_boot_from_history() -> bool {
+    using Access = privilege::AuthenticationSettlementTestAccess;
+    const auto directory = make_fixture_directory("-boot");
+    if (!directory.has_value()) {
+        return check(false, "create boot fixture directory");
+    }
+    const privilege::AuthenticationSettlementTestPaths paths{.directory = *directory};
+    const auto current = evidence();
+    auto old_boot = current;
+    old_boot.request_id.value.fill(std::byte{6});
+    old_boot.boot.value.assign(32U, std::byte{9});
+    const auto initialized = Access::initialize(paths);
+    const auto reinitialized = Access::initialize(paths);
+    const auto empty = Access::has_records_for_boot(paths, current.boot);
+    const bool old_written =
+        Access::write_prepared(paths, old_boot).has_value() &&
+        Access::transition(paths, old_boot.request_id,
+                           privilege::AuthenticationSettlementState::authenticating)
+            .has_value() &&
+        Access::transition(paths, old_boot.request_id,
+                           privilege::AuthenticationSettlementState::settled)
+            .has_value();
+    const auto old_only = Access::has_records_for_boot(paths, current.boot);
+    const auto old_seen = Access::has_records_for_boot(paths, old_boot.boot);
+    const bool current_written = Access::write_prepared(paths, current).has_value();
+    const auto unsettled_current = Access::has_records_for_boot(paths, current.boot);
+    const auto blocked = Access::retire_historical_settled(
+        paths, current.boot, current.profile_epoch, current.policy_generation);
+    const auto preserved = Access::read_evidence(paths, old_boot.request_id);
+    const bool current_settled =
+        Access::transition(paths, current.request_id,
+                           privilege::AuthenticationSettlementState::authenticating)
+            .has_value() &&
+        Access::transition(paths, current.request_id,
+                           privilege::AuthenticationSettlementState::settled)
+            .has_value();
+    const auto retired = Access::retire_historical_settled(
+        paths, current.boot, current.profile_epoch, current.policy_generation);
+    const auto settled_current = Access::has_records_for_boot(paths, current.boot);
+    const auto kept =
+        Access::scan(paths, current.boot, current.profile_epoch, current.policy_generation);
+    std::error_code error;
+    std::filesystem::remove_all(*directory, error);
+    return check(initialized.has_value() && reinitialized.has_value(),
+                 "an empty unmarked ledger directory is completed and then idempotent") &&
+           check(empty.has_value() && !*empty, "an empty ledger holds no current-boot record") &&
+           check(old_written && old_only.has_value() && !*old_only && old_seen.has_value() &&
+                     *old_seen,
+                 "a settled old-boot record is history, not current-boot evidence") &&
+           check(current_written && unsettled_current.has_value() && *unsettled_current,
+                 "an unsettled current-boot record is current-boot evidence") &&
+           check(!blocked.has_value() && preserved.has_value() &&
+                     same_evidence(*preserved, old_boot),
+                 "an unsettled current-boot record blocks retirement without deletion") &&
+           check(current_settled && retired.has_value() && *retired == 1U &&
+                     settled_current.has_value() && *settled_current && kept.has_value() &&
+                     *kept == 1U,
+                 "retirement removes old-boot history and keeps the settled current-boot record");
+}
+
+[[nodiscard]] auto crashed_or_ambiguous_ledgers_never_initialize_silently() -> bool {
+    using Access = privilege::AuthenticationSettlementTestAccess;
+    const auto with_record = make_fixture_directory("-unmarked-record");
+    const auto malformed = make_fixture_directory("-malformed");
+    if (!with_record.has_value() || !malformed.has_value()) {
+        return check(false, "create ambiguous fixture directories");
+    }
+    const privilege::AuthenticationSettlementTestPaths record_paths{.directory = *with_record};
+    const privilege::AuthenticationSettlementTestPaths malformed_paths{.directory = *malformed};
+    const bool record_written = Access::write_prepared(record_paths, evidence()).has_value();
+    const auto refused = Access::initialize(record_paths);
+    const bool marker_absent = !std::filesystem::exists(*with_record / ".initialized-v1");
+    {
+        std::ofstream const garbage{*malformed / std::string(32U, 'a')};
+    }
+    const auto unreadable = Access::has_records_for_boot(malformed_paths, evidence().boot);
+    std::error_code error;
+    std::filesystem::remove_all(*with_record, error);
+    std::filesystem::remove_all(*malformed, error);
+    return check(record_written && !refused.has_value() && marker_absent,
+                 "an unmarked directory holding a record is never adopted as a ledger") &&
+           check(!unreadable.has_value(),
+                 "a malformed record refuses instead of reading as no current-boot evidence");
+}
+
 } // namespace
 
 auto main() -> int {
     return cancellation_before_authentication_can_settle() &&
                    transitions_are_durable_and_generation_fenced() &&
+                   boot_evidence_distinguishes_current_boot_from_history() &&
+                   crashed_or_ambiguous_ledgers_never_initialize_silently() &&
                    racing_initial_writers_preserve_one_immutable_record()
                ? 0
                : 1;

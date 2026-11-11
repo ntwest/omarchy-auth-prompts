@@ -1093,6 +1093,38 @@ lifecycle_audit_preserves_expired_terminal_evidence(const std::filesystem::path 
            settlement->active_committed_jobs == 0U && std::filesystem::exists(record);
 }
 
+// Fresh-boot establishment treats any record under the current boot as proof that privileged
+// work already ran, and a record under another boot as history.
+[[nodiscard]] auto lifecycle_counts_only_current_boot_records(const std::filesystem::path &root)
+    -> bool {
+    const std::filesystem::path count_root = root / "lifecycle-boot-count";
+    if (::mkdir(count_root.c_str(), 0700) != 0) {
+        return false;
+    }
+    const Cleanup cleanup{count_root};
+    std::ofstream const nobackup{count_root / ".nobackup"};
+    const auto id = request(47U);
+    auto store = privilege::OutcomeStore::open(count_root);
+    if (!store.has_value()) {
+        return false;
+    }
+    const auto empty = (*store)->count_current_boot_records_for_lifecycle();
+    if (!(*store)->record_prepared(id).has_value() || !(*store)->cancel(id).has_value()) {
+        return false;
+    }
+    const auto current = (*store)->count_current_boot_records_for_lifecycle();
+    store->reset();
+    if (!force_cross_boot_terminal_expiry(count_root / outcome_file_name(id))) {
+        return false;
+    }
+    const auto audited = privilege::OutcomeStore::open_audit_for_lifecycle(count_root);
+    const auto historical = audited.has_value()
+                                ? (*audited)->count_current_boot_records_for_lifecycle()
+                                : privilege::Result<std::size_t>{std::unexpected{audited.error()}};
+    return nobackup && empty.has_value() && *empty == 0U && current.has_value() && *current == 1U &&
+           historical.has_value() && *historical == 0U;
+}
+
 [[nodiscard]] auto committed_child_retention_case(const std::filesystem::path &root) -> bool {
     const std::filesystem::path retained_root = root / "committed-retained";
     if (::mkdir(retained_root.c_str(), 0700) != 0) {
@@ -1521,6 +1553,7 @@ lifecycle_audit_preserves_expired_terminal_evidence(const std::filesystem::path 
         !require(concurrent_stores_case(root), "concurrent_stores") ||
         !require(retention_case(root), "retention") ||
         !require(lifecycle_audit_preserves_expired_terminal_evidence(root), "lifecycle_audit") ||
+        !require(lifecycle_counts_only_current_boot_records(root), "lifecycle_boot_count") ||
         !require(committed_child_retention_case(root), "committed_child_retention") ||
         !require(pid_reuse_retention_case(root), "pid_reuse_retention") ||
         !require(missing_proc_retention_case(root), "missing_proc_retention") ||

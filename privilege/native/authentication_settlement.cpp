@@ -408,12 +408,13 @@ struct Record final {
     return {};
 }
 
-[[nodiscard]] auto initialized_marker_is_valid(const int directory) -> Result<void> {
+[[nodiscard]] auto initialized_marker_is_valid_for(const int directory, const uid_t owner)
+    -> Result<void> {
     const Descriptor marker{
         ::openat(directory, initialized_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
     struct stat metadata{};
     if (marker.get() < 0 || ::fstat(marker.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
-        metadata.st_uid != 0U || metadata.st_nlink != 1 ||
+        metadata.st_uid != owner || metadata.st_nlink != 1 ||
         (metadata.st_mode & 07777U) != record_mode ||
         std::cmp_not_equal(metadata.st_size, initialized_contents.size())) {
         return std::unexpected{Error::denied};
@@ -424,6 +425,10 @@ struct Record final {
                    std::string_view{contents.data(), contents.size()} == initialized_contents
                ? Result<void>{}
                : Result<void>{std::unexpected{Error::denied}};
+}
+
+[[nodiscard]] auto initialized_marker_is_valid(const int directory) -> Result<void> {
+    return initialized_marker_is_valid_for(directory, 0U);
 }
 
 [[nodiscard]] auto write_initialized_marker(const int directory) -> Result<void> {
@@ -679,6 +684,97 @@ struct Record final {
                       AuthenticationSettlementState::settled);
 }
 
+struct LedgerInspection final {
+    bool has_records{};
+    bool has_boot_record{};
+};
+
+// Reads every durable record. A malformed record refuses instead of being skipped, so an
+// unreadable file can never look like the absence of authentication on this boot.
+[[nodiscard]] auto inspect_records(const int directory, const BootIdentity &boot)
+    -> Result<LedgerInspection> {
+    if (boot.value.size() != 32U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Descriptor copy{::openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (copy.get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    DIR *const raw = ::fdopendir(copy.release());
+    if (raw == nullptr) {
+        return std::unexpected{Error::unavailable};
+    }
+    class Directory final {
+      public:
+        explicit Directory(DIR *value) noexcept : value_{value} {}
+        ~Directory() { static_cast<void>(::closedir(value_)); }
+        Directory(const Directory &) = delete;
+        auto operator=(const Directory &) -> Directory & = delete;
+
+      private:
+        DIR *value_;
+    } const opened{raw};
+    LedgerInspection inspection;
+    for (;;) {
+        const auto entry = next_directory_entry(raw);
+        if (!entry.has_value()) {
+            return std::unexpected{entry.error()};
+        }
+        if (!entry->has_value()) {
+            return inspection;
+        }
+        const std::string_view name{**entry};
+        if (name == "." || name == ".." || name == ".nobackup" || name == initialized_name) {
+            continue;
+        }
+        inspection.has_records = true;
+        const auto id = decode_hex_id(name);
+        const auto record = id.has_value() ? read_record(directory, *id)
+                                           : Result<Record>{std::unexpected{Error::denied}};
+        if (!record.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        if (record->evidence.boot.value == boot.value) {
+            inspection.has_boot_record = true;
+        }
+    }
+}
+
+// A crash between creating the directory and writing its marker leaves a directory that is
+// empty and unmarked. Only that exact state is completed; a directory holding any record
+// without a marker still refuses, because it cannot be proven to be a ledger.
+[[nodiscard]] auto initialize_ledger_directory(const int ledger, const bool created,
+                                               const uid_t marker_owner) -> Result<void> {
+    const auto lock = acquire_ledger_lock(ledger, LOCK_EX);
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    bool write_marker = created;
+    if (!created) {
+        struct stat metadata{};
+        const bool marker_absent =
+            ::fstatat(ledger, initialized_name, &metadata, AT_SYMLINK_NOFOLLOW) != 0 &&
+            errno == ENOENT;
+        if (marker_absent) {
+            const BootIdentity placeholder{.value = Bytes(32U, std::byte{})};
+            const auto inspection = inspect_records(ledger, placeholder);
+            if (!inspection.has_value() || inspection->has_records) {
+                return std::unexpected{Error::denied};
+            }
+            write_marker = true;
+        }
+    }
+    if (write_marker) {
+        const auto marker = write_initialized_marker(ledger);
+        if (!marker.has_value()) {
+            return std::unexpected{marker.error()};
+        }
+    }
+    const auto marker = initialized_marker_is_valid_for(ledger, marker_owner);
+    return marker.has_value() ? validate_existing_records(ledger)
+                              : Result<void>{std::unexpected{marker.error()}};
+}
+
 } // namespace
 
 auto AuthenticationSettlementLedger::initialize_root_owned() -> Result<void> {
@@ -697,19 +793,24 @@ auto AuthenticationSettlementLedger::initialize_root_owned() -> Result<void> {
     if (!ledger.has_value()) {
         return std::unexpected{ledger.error()};
     }
-    const auto lock = acquire_ledger_lock(ledger->get(), LOCK_EX);
-    if (!lock.has_value()) {
-        return std::unexpected{lock.error()};
+    return initialize_ledger_directory(ledger->get(), created, 0U);
+}
+
+auto AuthenticationSettlementLedger::has_records_for_boot(const BootIdentity &boot)
+    -> Result<bool> {
+    const auto parent = root_owned_directory();
+    const auto ledger = parent.has_value() ? checked_ledger_directory(parent->get(), false)
+                                           : Result<Descriptor>{std::unexpected{parent.error()}};
+    if (!ledger.has_value()) {
+        return std::unexpected{ledger.error()};
     }
-    if (created) {
-        const auto marker = write_initialized_marker(ledger->get());
-        if (!marker.has_value()) {
-            return std::unexpected{marker.error()};
-        }
+    const auto lock = acquire_ledger_lock(ledger->get(), LOCK_SH);
+    if (!lock.has_value() || !initialized_marker_is_valid(ledger->get()).has_value()) {
+        return std::unexpected{Error::denied};
     }
-    const auto marker = initialized_marker_is_valid(ledger->get());
-    return marker.has_value() ? validate_existing_records(ledger->get())
-                              : Result<void>{std::unexpected{marker.error()}};
+    const auto inspection = inspect_records(ledger->get(), boot);
+    return inspection.has_value() ? Result<bool>{inspection->has_boot_record}
+                                  : Result<bool>{std::unexpected{inspection.error()}};
 }
 
 auto AuthenticationSettlementLedger::write_prepared(
@@ -902,6 +1003,28 @@ auto AuthenticationSettlementTestAccess::retire_historical_settled(
     return lock.has_value()
                ? retire_historical_records(directory->get(), boot, profile_epoch, policy_generation)
                : Result<std::size_t>{std::unexpected{lock.error()}};
+}
+
+auto AuthenticationSettlementTestAccess::initialize(const AuthenticationSettlementTestPaths &paths)
+    -> Result<void> {
+    const auto directory = checked_test_directory(paths.directory);
+    return directory.has_value() ? initialize_ledger_directory(directory->get(), false, ::geteuid())
+                                 : Result<void>{std::unexpected{directory.error()}};
+}
+
+auto AuthenticationSettlementTestAccess::has_records_for_boot(
+    const AuthenticationSettlementTestPaths &paths, const BootIdentity &boot) -> Result<bool> {
+    const auto directory = checked_test_directory(paths.directory);
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    const auto lock = acquire_ledger_lock(directory->get(), LOCK_SH);
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    const auto inspection = inspect_records(directory->get(), boot);
+    return inspection.has_value() ? Result<bool>{inspection->has_boot_record}
+                                  : Result<bool>{std::unexpected{inspection.error()}};
 }
 #endif
 

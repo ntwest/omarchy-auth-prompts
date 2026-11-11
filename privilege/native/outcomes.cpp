@@ -1455,6 +1455,25 @@ auto OutcomeStore::validate_terminal_for_lifecycle() -> Result<LifecycleOutcomeS
     return settlement;
 }
 
+auto OutcomeStore::count_current_boot_records_for_lifecycle() -> Result<std::size_t> {
+    if (!owned_by_current_process()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current = current_times(policy_.verified_boot_identity);
+    if (!current.has_value()) {
+        return std::unexpected{current.error()};
+    }
+    const std::scoped_lock lock{mutex_};
+    const auto records = scan_records(directory_descriptor_);
+    if (!records.has_value()) {
+        return std::unexpected{records.error()};
+    }
+    return static_cast<std::size_t>(
+        std::ranges::count_if(*records, [&current](const ScannedRecord &scanned) -> bool {
+            return scanned.record.boot_identity == current->boot_identity;
+        }));
+}
+
 auto OutcomeStore::lifecycle_lock_identity() const -> Result<OutcomeStoreLockIdentity> {
     struct stat metadata{};
     if (!owned_by_current_process() || ::fstat(lock_descriptor_, &metadata) != 0 ||

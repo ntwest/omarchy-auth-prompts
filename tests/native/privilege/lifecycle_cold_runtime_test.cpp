@@ -34,7 +34,12 @@ namespace {
         .profile_epoch = 7U,
         .policy_generation = 7U,
         .active_committed_jobs = 1U,
-        .broker = {.uid = 0U, .pid = 10, .start_identity = 11U},
+        .broker =
+            {
+                .uid = 0U,
+                .pid = 10,
+                .start_identity = 11U,
+            },
     };
     const auto retired = privilege::LifecycleColdRuntimeTestAccess::retire(status, backend);
     return check(!retired.has_value() && backend.stop_calls == 0U && backend.mask_calls == 0U,
@@ -47,7 +52,12 @@ namespace {
         .profile_epoch = 8U,
         .policy_generation = 7U,
         .active_committed_jobs = 0U,
-        .broker = {.uid = 0U, .pid = 10, .start_identity = 11U},
+        .broker =
+            {
+                .uid = 0U,
+                .pid = 10,
+                .start_identity = 11U,
+            },
     };
     privilege::LifecycleColdRuntimeTestBackend backend;
     const auto recovered =
@@ -66,7 +76,12 @@ namespace {
         .profile_epoch = 8U,
         .policy_generation = 7U,
         .active_committed_jobs = 0U,
-        .broker = {.uid = 0U, .pid = 10, .start_identity = 11U},
+        .broker =
+            {
+                .uid = 0U,
+                .pid = 10,
+                .start_identity = 11U,
+            },
     };
     privilege::LifecycleColdRuntimeTestBackend authority;
     authority.maintenance_authority_matches = false;
@@ -99,7 +114,12 @@ namespace {
         .profile_epoch = 7U,
         .policy_generation = 7U,
         .active_committed_jobs = 0U,
-        .broker = {.uid = 0U, .pid = 10, .start_identity = 11U},
+        .broker =
+            {
+                .uid = 0U,
+                .pid = 10,
+                .start_identity = 11U,
+            },
     };
     const auto retired = privilege::LifecycleColdRuntimeTestAccess::retire(status, backend);
     return check(retired.has_value() && backend.mask_calls == 2U && backend.stop_calls == 2U &&
@@ -118,7 +138,12 @@ namespace {
         .profile_epoch = 7U,
         .policy_generation = 7U,
         .active_committed_jobs = 0U,
-        .broker = {.uid = 0U, .pid = 10, .start_identity = 11U},
+        .broker =
+            {
+                .uid = 0U,
+                .pid = 10,
+                .start_identity = 11U,
+            },
     };
     const auto retired = privilege::LifecycleColdRuntimeTestAccess::retire(status, backend);
     return check(!retired.has_value() && backend.mask_calls == 2U && backend.stop_calls == 2U &&
@@ -134,7 +159,12 @@ namespace {
         .profile_epoch = 7U,
         .policy_generation = 7U,
         .active_committed_jobs = 0U,
-        .broker = {.uid = 0U, .pid = 10, .start_identity = 11U},
+        .broker =
+            {
+                .uid = 0U,
+                .pid = 10,
+                .start_identity = 11U,
+            },
     };
     const auto retired = privilege::LifecycleColdRuntimeTestAccess::retire(status, backend);
     return check(!retired.has_value() && backend.mask_calls == 0U && backend.stop_calls == 0U,
@@ -149,7 +179,12 @@ namespace {
         .profile_epoch = 7U,
         .policy_generation = 7U,
         .active_committed_jobs = 0U,
-        .broker = {.uid = 0U, .pid = 10, .start_identity = 11U},
+        .broker =
+            {
+                .uid = 0U,
+                .pid = 10,
+                .start_identity = 11U,
+            },
     };
     const auto retired = privilege::LifecycleColdRuntimeTestAccess::retire(status, backend);
     return check(!retired.has_value() && backend.mask_calls == 0U && backend.stop_calls == 0U,
@@ -164,7 +199,12 @@ namespace {
         .profile_epoch = 7U,
         .policy_generation = 7U,
         .active_committed_jobs = 0U,
-        .broker = {.uid = 0U, .pid = 10, .start_identity = 11U},
+        .broker =
+            {
+                .uid = 0U,
+                .pid = 10,
+                .start_identity = 11U,
+            },
     };
     const auto retired = privilege::LifecycleColdRuntimeTestAccess::retire(status, backend);
     return check(!retired.has_value() && backend.stop_calls == 2U &&
@@ -182,7 +222,12 @@ namespace {
         .profile_epoch = 7U,
         .policy_generation = 7U,
         .active_committed_jobs = 0U,
-        .broker = {.uid = 0U, .pid = 10, .start_identity = 11U},
+        .broker =
+            {
+                .uid = 0U,
+                .pid = 10,
+                .start_identity = 11U,
+            },
     };
     const auto retired = privilege::LifecycleColdRuntimeTestAccess::retire(status, backend);
     return check(!retired.has_value() && backend.mask_calls == 2U &&
@@ -326,89 +371,319 @@ namespace {
                  "lock rejects it");
 }
 
+using Backend = privilege::LifecycleColdRuntimeTestBackend;
+using Access = privilege::LifecycleColdRuntimeTestAccess;
+
 [[nodiscard]] auto fresh_boot_status() -> privilege::LifecycleSettlementStatus {
     return {
         .boot = {.value = privilege::Bytes(32U, std::byte{1})},
         .profile_epoch = 7U,
         .policy_generation = 7U,
         .active_committed_jobs = 0U,
-        .broker = {.uid = 0U, .pid = 0, .start_identity = 0U},
+        .broker =
+            {
+                .uid = 0U,
+                .pid = 0,
+                .start_identity = 0U,
+            },
     };
 }
 
-[[nodiscard]] auto fresh_boot_succeeds_by_retiring_then_masking_under_the_lock() -> bool {
-    privilege::LifecycleColdRuntimeTestBackend backend;
-    const auto status = fresh_boot_status();
-    const auto established =
-        privilege::LifecycleColdRuntimeTestAccess::establish_fresh_boot(status, backend);
-    return check(established.has_value() && backend.fresh_boot_calls == "IRM" &&
+// The caller owns the lifecycle lock, so a scripted run starts with it held.
+[[nodiscard]] auto held_backend() -> Backend {
+    Backend backend;
+    backend.recovery_lock_held = true;
+    return backend;
+}
+
+[[nodiscard]] auto no_masks_or_records_remain(const Backend &backend) -> bool {
+    return !backend.broker_mask_present && !backend.seat_mask_present &&
+           backend.ownership_records_live == 0U;
+}
+
+[[nodiscard]] auto fresh_boot_succeeds_by_masking_rechecking_then_retiring() -> bool {
+    auto backend = held_backend();
+    const auto established = Access::establish_fresh_boot(fresh_boot_status(), backend);
+    return check(established.has_value() && backend.fresh_boot_calls == "IMR" &&
                      backend.historical_retirements == 1U && backend.mask_calls == 2U &&
-                     backend.ownership_records == 2U && !backend.recovery_lock_held &&
+                     backend.broker_mask_present && backend.seat_mask_present &&
+                     backend.ownership_records_live == 2U && backend.unmask_calls == 0U &&
                      backend.stop_calls == 0U,
-                 "a fresh boot retires settled history, then masks both units, under the lock");
+                 "a fresh boot masks both units, rechecks, then retires settled history");
 }
 
 [[nodiscard]] auto fresh_boot_refuses_each_failed_precondition_without_mutation() -> bool {
-    using Backend = privilege::LifecycleColdRuntimeTestBackend;
     struct Case final {
         const char *name;
         void (*break_it)(Backend &);
         const char *calls;
     };
     const std::vector<Case> cases{
-        {"not root", [](Backend &b) { b.fresh_boot_is_root = false; }, ""},
-        {"lock unavailable", [](Backend &b) { b.fresh_boot_lock_available = false; }, ""},
-        {"policy boot differs", [](Backend &b) { b.policy_boot_matches = false; }, ""},
+        {
+            "not root",
+            [](Backend &b) { b.fresh_boot_is_root = false; },
+            "",
+        },
+        {
+            "lifecycle lock not held",
+            [](Backend &b) { b.recovery_lock_held = false; },
+            "",
+        },
+        {
+            "policy boot differs",
+            [](Backend &b) { b.policy_boot_matches = false; },
+            "",
+        },
         {
             "mode or authority not maintenance",
             [](Backend &b) { b.maintenance_authority_matches = false; },
             "",
         },
-        {"listener present", [](Backend &b) { b.listener_absent = false; }, ""},
-        {"broker running", [](Backend &b) { b.broker_running = true; }, ""},
-        {"seat running", [](Backend &b) { b.seat_running = true; }, ""},
-        {"broker ran this boot", [](Backend &b) { b.broker_ran_this_boot = true; }, ""},
-        {"seat ran this boot", [](Backend &b) { b.seat_ran_this_boot = true; }, ""},
-        {"broker mask present", [](Backend &b) { b.broker_mask_present = true; }, ""},
-        {"seat mask present", [](Backend &b) { b.seat_mask_present = true; }, ""},
-        {"ownership record present", [](Backend &b) { b.ownership_record_present = true; }, ""},
-        {"cgroups not empty", [](Backend &b) { b.cgroups_empty = false; }, ""},
-        {"outcomes not terminal", [](Backend &b) { b.outcomes_terminal = false; }, ""},
-        {"ledger cannot initialize", [](Backend &b) { b.ledger_initializable = false; }, "I"},
-        {"ledger record unsettled", [](Backend &b) { b.ledger_settled = false; }, "IR"},
+        {
+            "listener present",
+            [](Backend &b) { b.listener_absent = false; },
+            "",
+        },
+        {
+            "broker running",
+            [](Backend &b) { b.broker_running = true; },
+            "",
+        },
+        {
+            "seat running",
+            [](Backend &b) { b.seat_running = true; },
+            "",
+        },
+        {
+            "broker invocation loaded",
+            [](Backend &b) { b.broker_has_loaded_invocation = true; },
+            "",
+        },
+        {
+            "seat invocation loaded",
+            [](Backend &b) { b.seat_has_loaded_invocation = true; },
+            "",
+        },
+        {
+            "broker mask present",
+            [](Backend &b) { b.broker_mask_present = true; },
+            "",
+        },
+        {
+            "seat mask present",
+            [](Backend &b) { b.seat_mask_present = true; },
+            "",
+        },
+        {
+            "ownership record present",
+            [](Backend &b) { b.ownership_record_present = true; },
+            "",
+        },
+        {
+            "cgroups not empty",
+            [](Backend &b) { b.cgroups_empty = false; },
+            "",
+        },
+        {
+            "outcomes not terminal",
+            [](Backend &b) { b.outcomes_terminal = false; },
+            "",
+        },
+        // A unit that ran, stopped and was garbage-collected reads as no loaded invocation. Only
+        // a current-boot record in the outcome store or the ledger shows that it ran.
+        {
+            "garbage-collected unit leaves a current-boot outcome record",
+            [](Backend &b) { b.outcome_boot_record_present = true; },
+            "",
+        },
+        {
+            "garbage-collected unit leaves a current-boot ledger record",
+            [](Backend &b) { b.ledger_boot_record_present = true; },
+            "I",
+        },
+        {
+            "ledger cannot initialize",
+            [](Backend &b) { b.ledger_initializable = false; },
+            "I",
+        },
     };
     const auto status = fresh_boot_status();
     bool all_refused = true;
     for (const Case &entry : cases) {
-        Backend backend;
+        auto backend = held_backend();
         entry.break_it(backend);
-        const auto established =
-            privilege::LifecycleColdRuntimeTestAccess::establish_fresh_boot(status, backend);
+        const auto established = Access::establish_fresh_boot(status, backend);
         all_refused =
             check(!established.has_value() && backend.mask_calls == 0U &&
-                      backend.ownership_records == 0U && backend.historical_retirements == 0U &&
-                      !backend.recovery_lock_held && backend.fresh_boot_calls == entry.calls,
+                      backend.unmask_calls == 0U && backend.historical_retirements == 0U &&
+                      backend.ownership_records == 0U && backend.ownership_records_live == 0U &&
+                      backend.fresh_boot_calls == entry.calls,
                   entry.name) &&
             all_refused;
     }
     return all_refused;
 }
 
-[[nodiscard]] auto fresh_boot_masking_failure_leaves_a_denial() -> bool {
-    privilege::LifecycleColdRuntimeTestBackend first;
-    first.broker_mask_succeeds = false;
-    privilege::LifecycleColdRuntimeTestBackend second;
-    second.seat_mask_succeeds = false;
+[[nodiscard]] auto fresh_boot_failure_after_masking_rolls_back_exactly_this_call() -> bool {
+    struct Case final {
+        const char *name;
+        void (*break_it)(Backend &);
+        const char *calls;
+    };
+    const std::vector<Case> cases{
+        {
+            "a unit starts after the masks",
+            [](Backend &b) { b.unit_starts_after_masking = true; },
+            "IMU",
+        },
+        {
+            "an invocation loads after the masks",
+            [](Backend &b) { b.invocation_after_masking = true; },
+            "IMU",
+        },
+        {
+            "a listener appears after the masks",
+            [](Backend &b) { b.listener_after_masking = true; },
+            "IMU",
+        },
+        {
+            "a cgroup fills after the masks",
+            [](Backend &b) { b.cgroups_nonempty_after_masking = true; },
+            "IMU",
+        },
+        {
+            "outcomes turn nonterminal after the masks",
+            [](Backend &b) { b.outcomes_nonterminal_after_masking = true; },
+            "IMU",
+        },
+        {
+            "a ledger record appears after the masks",
+            [](Backend &b) { b.ledger_record_after_masking = true; },
+            "IMU",
+        },
+        {
+            "an unsettled ledger record refuses retirement",
+            [](Backend &b) { b.ledger_settled = false; },
+            "IMRU",
+        },
+    };
     const auto status = fresh_boot_status();
-    const auto first_result =
-        privilege::LifecycleColdRuntimeTestAccess::establish_fresh_boot(status, first);
-    const auto second_result =
-        privilege::LifecycleColdRuntimeTestAccess::establish_fresh_boot(status, second);
-    return check(!first_result.has_value() && first.mask_calls == 1U &&
-                     first.ownership_records == 0U && !second_result.has_value() &&
-                     second.mask_calls == 2U && second.ownership_records == 1U &&
-                     second.stop_calls == 0U,
-                 "a failed mask leaves a denial and never proceeds to the next unit");
+    bool all_rolled_back = true;
+    for (const Case &entry : cases) {
+        auto backend = held_backend();
+        entry.break_it(backend);
+        const auto established = Access::establish_fresh_boot(status, backend);
+        all_rolled_back =
+            check(!established.has_value() && backend.mask_calls == 2U &&
+                      backend.unmask_calls == 2U && backend.historical_retirements == 0U &&
+                      no_masks_or_records_remain(backend) &&
+                      backend.fresh_boot_calls == entry.calls,
+                  entry.name) &&
+            all_rolled_back;
+    }
+    return all_rolled_back;
+}
+
+[[nodiscard]] auto fresh_boot_partial_masking_is_undone_and_a_retry_succeeds() -> bool {
+    struct Case final {
+        const char *name;
+        void (*break_it)(Backend &);
+        void (*repair)(Backend &);
+        unsigned int unmasks;
+    };
+    const std::vector<Case> cases{
+        {
+            "broker mask fails",
+            [](Backend &b) { b.broker_mask_succeeds = false; },
+            [](Backend &b) { b.broker_mask_succeeds = true; },
+            1U,
+        },
+        {
+            "broker record fails",
+            [](Backend &b) { b.broker_record_succeeds = false; },
+            [](Backend &b) { b.broker_record_succeeds = true; },
+            1U,
+        },
+        {
+            "seat mask fails",
+            [](Backend &b) { b.seat_mask_succeeds = false; },
+            [](Backend &b) { b.seat_mask_succeeds = true; },
+            2U,
+        },
+        {
+            "seat record fails",
+            [](Backend &b) { b.seat_record_succeeds = false; },
+            [](Backend &b) { b.seat_record_succeeds = true; },
+            2U,
+        },
+    };
+    const auto status = fresh_boot_status();
+    bool all_recover = true;
+    for (const Case &entry : cases) {
+        auto backend = held_backend();
+        entry.break_it(backend);
+        const auto failed = Access::establish_fresh_boot(status, backend);
+        const bool undone = !failed.has_value() && backend.unmask_calls == entry.unmasks &&
+                            no_masks_or_records_remain(backend) &&
+                            backend.historical_retirements == 0U;
+        entry.repair(backend);
+        backend.fresh_boot_calls.clear();
+        const auto retried = Access::establish_fresh_boot(status, backend);
+        all_recover =
+            check(undone && retried.has_value() && backend.fresh_boot_calls == "IMR" &&
+                      backend.broker_mask_present && backend.seat_mask_present &&
+                      backend.ownership_records_live == 2U && backend.historical_retirements == 1U,
+                  entry.name) &&
+            all_recover;
+    }
+    return all_recover;
+}
+
+[[nodiscard]] auto fresh_boot_ownership_directory_check_refuses_every_unsafe_shape() -> bool {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() /
+                                       ("omarchy-fresh-boot-records-" + std::to_string(::getpid()));
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    std::filesystem::create_directories(root / "clean", error);
+    if (error) {
+        return check(false, "create ownership directory fixtures");
+    }
+    {
+        std::ofstream const plain{root / "not-a-directory"};
+    }
+    std::filesystem::create_directory_symlink(root / "clean", root / "symlinked", error);
+    const bool clean = Access::fresh_boot_ownership_directory_is_clean((root / "clean").string());
+    const bool missing =
+        Access::fresh_boot_ownership_directory_is_clean((root / "missing").string());
+    const bool file =
+        Access::fresh_boot_ownership_directory_is_clean((root / "not-a-directory").string());
+    const bool symlink =
+        Access::fresh_boot_ownership_directory_is_clean((root / "symlinked").string());
+    bool records_refused = true;
+    for (const char *const name : {
+             "broker.ownership",
+             "seat.ownership",
+             "historical-release-v1",
+             "historical-transition-v1",
+         }) {
+        const auto directory = root / (std::string{"with-"} + name);
+        std::filesystem::create_directory(directory, error);
+        {
+            std::ofstream const record{directory / name};
+        }
+        records_refused =
+            check(!Access::fresh_boot_ownership_directory_is_clean(directory.string()), name) &&
+            records_refused;
+        const auto dangling = root / (std::string{"dangling-"} + name);
+        std::filesystem::create_directory(dangling, error);
+        std::filesystem::create_symlink("/nonexistent", dangling / name, error);
+        records_refused = check(!Access::fresh_boot_ownership_directory_is_clean(dangling.string()),
+                                "a dangling record symlink is still a record") &&
+                          records_refused;
+    }
+    std::filesystem::remove_all(root, error);
+    return check(clean && !missing && !file && !symlink && records_refused && !error,
+                 "only a real directory with none of the four records is clean");
 }
 
 } // namespace
@@ -427,9 +702,11 @@ auto main() -> int {
                    historical_transition_presence_distinguishes_absent_from_malformed() &&
                    historical_release_rejects_a_replaced_present_transition() &&
                    historical_transition_lock_serializes_publisher_and_release() &&
-                   fresh_boot_succeeds_by_retiring_then_masking_under_the_lock() &&
+                   fresh_boot_succeeds_by_masking_rechecking_then_retiring() &&
                    fresh_boot_refuses_each_failed_precondition_without_mutation() &&
-                   fresh_boot_masking_failure_leaves_a_denial()
+                   fresh_boot_failure_after_masking_rolls_back_exactly_this_call() &&
+                   fresh_boot_partial_masking_is_undone_and_a_retry_succeeds() &&
+                   fresh_boot_ownership_directory_check_refuses_every_unsafe_shape()
                ? 0
                : 1;
 }

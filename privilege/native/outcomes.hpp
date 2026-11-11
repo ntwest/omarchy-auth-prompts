@@ -124,6 +124,9 @@ class OutcomeStore final {
     // Lifecycle retirement validation never prunes or rewrites durable records. It scans while
     // holding this store's existing OFD lock and refuses unresolved or ambiguous work.
     [[nodiscard]] auto validate_terminal_for_lifecycle() -> Result<LifecycleOutcomeSettlement>;
+    // Counts every record, terminal or not, written under the current boot identity. Fresh-boot
+    // establishment requires zero: a record proves privileged work ran since this boot began.
+    [[nodiscard]] auto count_current_boot_records_for_lifecycle() -> Result<std::size_t>;
     // The identity is available only while this instance owns its validated OFD lock.
     [[nodiscard]] auto lifecycle_lock_identity() const -> Result<OutcomeStoreLockIdentity>;
 
