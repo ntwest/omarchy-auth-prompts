@@ -51,6 +51,8 @@ class _RefreshResult(Protocol):
 class _KeyStick(Protocol):
     def authorize(self) -> None: ...
 
+    def read_stick(self, device: Path, filesystem: str, key_path: str) -> bytearray: ...
+
 
 class _Module(Protocol):
     RootPreparationError: type[Exception]
@@ -66,6 +68,8 @@ class _Module(Protocol):
         required_uid: int,
         effective_uid: int,
         hostname: str,
+        via_socket: bool = False,
+        boot_sha256: str | None = None,
     ) -> _RefreshResult: ...
 
     def sync_target_generations(
@@ -85,10 +89,23 @@ class _Module(Protocol):
         *,
         authorize: Callable[[], None],
         run_refresh: Callable[[], _RefreshResult],
-        run_sync: Callable[[Mapping[str, int]], int],
     ) -> dict[str, object]: ...
 
-    def serve_refresh(self, *, destination_root: Path, stick: _KeyStick) -> int: ...
+    def serve_refresh(
+        self, *, destination_root: Path, stick: _KeyStick, required_uid: int
+    ) -> int: ...
+
+    def rate_limited(
+        self,
+        authorize: Callable[[], None],
+        failure_marker: Path,
+        *,
+        now: Callable[[], float],
+    ) -> Callable[[], None]: ...
+
+    def read_key_stick(self, device: str, filesystem: str, key_path: str) -> int: ...
+
+    REFRESH_BUDGET_SECONDS: int
 
     def main(self, argv: Sequence[str] | None = None) -> int: ...
 
@@ -233,6 +250,7 @@ class _Tools:
     calls: list[str] = field(default_factory=list)
     seen_during_lifecycle: list[tuple[str, bytes]] = field(default_factory=list)
     quiesce_fails: bool = False
+    rebind_failures: int = 0
     sync_output: bytes = b'{"routes_raised":1}\n'
     stdin_seen: list[bytes | None] = field(default_factory=list)
     inventory: bytes = b""
@@ -290,6 +308,9 @@ class _Tools:
             (operation, self.machine.installed("profile-manifest.json"))
         )
         if operation == "quiesce" and self.quiesce_fails:
+            raise self.error("installed lifecycle transition failed")
+        if operation == "rebind" and self.rebind_failures > 0:
+            self.rebind_failures -= 1
             raise self.error("installed lifecycle transition failed")
         if operation == "sync-target-generations":
             return self.sync_output
@@ -401,7 +422,9 @@ def test_a_runtime_that_cannot_be_closed_changes_nothing(tmp_path: Path) -> None
     tools = _Tools(machine, module.RootPreparationError, quiesce_fails=True)
     before = machine.snapshot()
 
-    with pytest.raises(module.RootPreparationError, match="nothing was changed"):
+    with pytest.raises(
+        module.RootPreparationError, match="No profile file was changed"
+    ):
         _refresh(module, machine, tools)
 
     assert machine.snapshot() == before
@@ -576,6 +599,7 @@ class _Runner:
     stdin_copies: list[bytes] = field(default_factory=list)
     stdin_objects: list[bytes | bytearray] = field(default_factory=list)
     mounted: list[Path] = field(default_factory=list)
+    child: _KeyStick | None = None
 
     def __call__(
         self, argv: Sequence[str], stdin: bytes | bytearray | None, timeout: float
@@ -585,6 +609,20 @@ class _Runner:
         assert timeout > 0
         name = Path(command[0]).name
         code = 0
+        if name == "unshare":
+            # The child process: same code, run here against the same fake commands.
+            assert self.child is not None
+            assert command[1:4] == ("--mount", "--propagation", "private")
+            options = dict(zip(command[6::2], command[7::2], strict=True))
+            try:
+                key = self.child.read_stick(
+                    Path(options["--device"]),
+                    options["--fstype"],
+                    options["--path"],
+                )
+            except Exception as error:
+                return subprocess.CompletedProcess(command, 2, str(error).encode(), b"")
+            return subprocess.CompletedProcess(command, 0, bytes(key), b"")
         if name == "mount":
             if self.mount_fails:
                 code = 32
@@ -643,13 +681,15 @@ def _stick(
         )
     mounts = tmp_path / "mnt"
     mounts.mkdir(exist_ok=True)
-    return module.KeyStick(
+    stick = module.KeyStick(
         cmdline=proc,
         by_uuid=by_uuid,
         mount_parent=mounts,
         runner=runner,
         is_block_device=_always_block,
     )
+    runner.child = stick
+    return stick
 
 
 _CMDLINE = f"root=/dev/mapper/root cryptkey=UUID={_UUID}:vfat:/keys/root.key quiet"
@@ -669,6 +709,15 @@ def test_the_key_authorizes_when_it_unlocks_the_named_root_device(
     mount = next(call for call in runner.calls if Path(call[0]).name == "mount")
     assert mount[1:5] == ("-t", "vfat", "-o", "ro,nosuid,nodev,noexec")
     assert mount[5] == str((tmp_path / "by-uuid" / _UUID).resolve())
+    unshare = next(call for call in runner.calls if Path(call[0]).name == "unshare")
+    assert unshare[0] == "/usr/bin/unshare"
+    assert unshare[1:5] == (
+        "--mount",
+        "--propagation",
+        "private",
+        "/usr/libexec/omarchy-privilege/install-root.py",
+    )
+    assert unshare[5] == "read-key-stick"
     names = [Path(call[0]).name for call in runner.calls]
     assert names.index("umount") < names.index("cryptsetup")
     assert runner.stdin_copies == [_KEY]
@@ -771,29 +820,26 @@ def _handle(
         if authorize_error is not None:
             raise authorize_error
 
-    @final
-    class _Result:
-        mode = "enabled"
-        profile_changed = True
-        generation = 5
-
-        def line(self) -> str:
-            return "refresh=enabled profile_changed=true generation=5"
-
     def run_refresh() -> _RefreshResult:
         calls.append("refresh")
         return _Result()
 
-    def run_sync(generations: Mapping[str, int]) -> int:
-        calls.append("sync:" + json.dumps(dict(generations), sort_keys=True))
-        return 2
-
     return (
         module.handle_refresh_request(
-            request, authorize=authorize, run_refresh=run_refresh, run_sync=run_sync
+            request, authorize=authorize, run_refresh=run_refresh
         ),
         calls,
     )
+
+
+@final
+class _Result:
+    mode = "enabled"
+    profile_changed = True
+    generation = 5
+
+    def line(self) -> str:
+        return "refresh=enabled profile_changed=true generation=5"
 
 
 def test_a_refresh_request_runs_only_after_authorization() -> None:
@@ -806,17 +852,6 @@ def test_a_refresh_request_runs_only_after_authorization() -> None:
         "output": "refresh=enabled profile_changed=true generation=5",
     }
     assert calls == ["authorize", "refresh"]
-
-
-def test_a_sync_request_passes_its_generations_after_authorization() -> None:
-    module = _module()
-
-    response, calls = _handle(
-        module, b'{"op":"sync","generations":{"main":4,"laptop":2}}'
-    )
-
-    assert response == {"ok": True, "output": "sync routes_raised=2"}
-    assert calls == ["authorize", 'sync:{"laptop": 2, "main": 4}']
 
 
 def test_a_refused_key_points_to_the_pkexec_command_and_runs_nothing() -> None:
@@ -848,12 +883,11 @@ def test_a_refused_key_points_to_the_pkexec_command_and_runs_nothing() -> None:
         b"[]",
         b'{"op":"other"}',
         b'{"op":"refresh","extra":1}',
+        b'{"op":"sync","generations":{"main":9}}',
         b'{"op":"sync"}',
-        b'{"op":"sync","generations":{"main":"4"}}',
-        b'{"op":"sync","generations":[1]}',
     ],
 )
-def test_malformed_requests_are_refused_before_the_key_is_read(
+def test_other_requests_including_sync_are_refused_before_the_key_is_read(
     request_bytes: bytes,
 ) -> None:
     module = _module()
@@ -865,9 +899,18 @@ def test_malformed_requests_are_refused_before_the_key_is_read(
 
 
 @final
-class _AllowStick:
+class _CountingStick:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.authorized = 0
+        self.error = error
+
     def authorize(self) -> None:
-        return None
+        self.authorized += 1
+        if self.error is not None:
+            raise self.error
+
+    def read_stick(self, device: Path, filesystem: str, key_path: str) -> bytearray:
+        raise AssertionError((device, filesystem, key_path))
 
 
 def _serve(
@@ -877,9 +920,14 @@ def _serve(
     *,
     administrator_uid: int,
     request: bytes,
+    stick: _KeyStick | None = None,
+    hold_lock: bool = False,
 ) -> dict[str, object]:
+    import fcntl
+
     root = tmp_path / "root"
     (root / "etc/omarchy-privilege").mkdir(parents=True)
+    (root / "run").mkdir()
     (root / "etc/omarchy-privilege/administrator-enrollment-v1").write_bytes(
         f"version=1\nuid={administrator_uid}\n".encode()
     )
@@ -890,7 +938,17 @@ def _serve(
 
     monkeypatch.setattr(os, "dup", fake_dup)
     client.sendall(request + b"\n")
-    assert module.serve_refresh(destination_root=root, stick=_AllowStick()) == 0
+    with (root / "run/omarchy-privilege-refresh.lock").open("wb") as held:
+        if hold_lock:
+            fcntl.flock(held, fcntl.LOCK_EX)
+        assert (
+            module.serve_refresh(
+                destination_root=root,
+                stick=_CountingStick() if stick is None else stick,
+                required_uid=os.getuid(),
+            )
+            == 0
+        )
     data = client.recv(65_536)
     client.close()
     reply: object = json.loads(data)
@@ -949,9 +1007,9 @@ def test_the_socket_is_private_to_the_administrator_and_the_service_is_per_conne
         "User=root",
         "ExecStart=/usr/libexec/omarchy-privilege/install-root.py serve-refresh",
         "StandardInput=socket",
-        "PrivateMounts=yes",
     ):
         assert line in service.splitlines()
+    assert "PrivateMounts" not in service
 
 
 def test_the_refresh_command_prints_one_line_and_reports_a_socket_failure_without_failing(
@@ -1022,3 +1080,346 @@ def test_unsupported_or_unsafe_stick_specs_are_refused(
         stick.authorize()
 
     assert not any(Path(call[0]).name == "mount" for call in runner.calls)
+
+
+def test_the_lock_is_taken_before_the_key_is_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _module()
+    stick = _CountingStick()
+
+    reply = _serve(
+        module,
+        monkeypatch,
+        tmp_path,
+        administrator_uid=os.getuid(),
+        request=b'{"op":"refresh"}',
+        stick=stick,
+        hold_lock=True,
+    )
+
+    assert reply == {"ok": False, "message": "another refresh is already running"}
+    assert stick.authorized == 0
+
+
+def test_a_failed_key_check_blocks_the_next_attempt_for_a_minute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _module()
+    stick = _CountingStick(
+        module.RefreshAuthorizationError("the key stick is not present")
+    )
+    first = _serve(
+        module,
+        monkeypatch,
+        tmp_path,
+        administrator_uid=os.getuid(),
+        request=b'{"op":"refresh"}',
+        stick=stick,
+    )
+    assert first["ok"] is False
+    assert (tmp_path / "root/run/omarchy-privilege-refresh.failed").exists()
+    assert stick.authorized == 1
+
+    second = _serve_again(module, monkeypatch, tmp_path, stick)
+
+    assert second["ok"] is False
+    assert "try again after 60 s" in str(second["message"])
+    assert "pkexec-queued" in str(second["message"])
+    assert stick.authorized == 1
+
+
+def _serve_again(
+    module: _Module,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stick: _KeyStick,
+) -> dict[str, object]:
+    root = tmp_path / "root"
+    server, client = socket.socketpair()
+
+    def fake_dup(_descriptor: int) -> int:
+        return server.detach()
+
+    monkeypatch.setattr(os, "dup", fake_dup)
+    client.sendall(b'{"op":"refresh"}\n')
+    assert (
+        module.serve_refresh(
+            destination_root=root, stick=stick, required_uid=os.getuid()
+        )
+        == 0
+    )
+    reply: object = json.loads(client.recv(65_536))
+    client.close()
+    assert _is_object(reply)
+    return reply
+
+
+def test_the_failure_window_ends_and_a_success_clears_the_record(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    marker = tmp_path / "failed"
+    clock = [1000.0]
+    outcomes = [False, True]
+    calls: list[str] = []
+
+    def authorize() -> None:
+        calls.append("authorize")
+        if not outcomes.pop(0):
+            raise module.RefreshAuthorizationError("no")
+
+    guarded = module.rate_limited(authorize, marker, now=lambda: clock[0])
+    with pytest.raises(module.RefreshAuthorizationError, match=r"^no$"):
+        guarded()
+    clock[0] += 30
+    with pytest.raises(module.RefreshAuthorizationError, match="30 s ago"):
+        guarded()
+    clock[0] += 31
+    guarded()
+
+    assert calls == ["authorize", "authorize"]
+    assert not marker.exists()
+
+
+def _write_marker(machine: _Machine, boot: str, *, mode: int = 0o600) -> None:
+    directory = machine.root / "run/omarchy-privilege"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    marker = directory / "boot-guard-maintenance"
+    marker.write_bytes(boot.encode() + b"\n")
+    marker.chmod(mode)
+
+
+_BOOT = "e" * 64
+
+
+def _socket_refresh(
+    module: _Module, machine: _Machine, tools: _Tools, boot: str = _BOOT
+) -> _RefreshResult:
+    uid = os.getuid()
+    return module.refresh(
+        tools=tools,
+        staging_root=machine.staging,
+        destination_root=machine.root,
+        required_uid=uid,
+        effective_uid=uid,
+        hostname="omarchy-main",
+        via_socket=True,
+        boot_sha256=boot,
+    )
+
+
+def test_the_socket_refreshes_an_enabled_machine(tmp_path: Path) -> None:
+    module = _module()
+    machine = _machine(tmp_path, mode="enabled")
+    tools = _Tools(machine, module.RootPreparationError)
+
+    _socket_refresh(module, machine, tools)
+
+    assert tools.calls[-1] == "rebind"
+
+
+def test_the_socket_reactivates_maintenance_only_after_this_boots_guard(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    machine = _machine(tmp_path, mode="maintenance")
+    _write_marker(machine, _BOOT)
+    tools = _Tools(machine, module.RootPreparationError)
+
+    result = _socket_refresh(module, machine, tools)
+
+    assert tools.calls[-1] == "rebind"
+    assert result.profile_changed is True
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["no-marker", "other-boot", "loose-mode", "disabled", "disabled-with-marker"],
+)
+def test_the_socket_refuses_a_machine_that_was_closed_on_purpose(
+    tmp_path: Path, case: str
+) -> None:
+    module = _module()
+    machine = _machine(
+        tmp_path, mode="disabled" if case.startswith("disabled") else "maintenance"
+    )
+    if case == "other-boot":
+        _write_marker(machine, "f" * 64)
+    elif case == "loose-mode":
+        _write_marker(machine, _BOOT, mode=0o644)
+    elif case == "disabled-with-marker":
+        _write_marker(machine, _BOOT)
+    tools = _Tools(machine, module.RootPreparationError)
+    before = machine.snapshot()
+
+    with pytest.raises(
+        module.RootPreparationError, match="closed on purpose"
+    ) as caught:
+        _socket_refresh(module, machine, tools)
+
+    assert (
+        "pkexec-queued /usr/libexec/omarchy-privilege/install-root.py refresh"
+        in str(caught.value)
+    )
+    assert tools.calls == []
+    assert machine.snapshot() == before
+
+
+@pytest.mark.parametrize("mode", ["maintenance", "disabled"])
+def test_the_direct_root_path_still_reactivates_closed_machines(
+    tmp_path: Path, mode: str
+) -> None:
+    module = _module()
+    machine = _machine(tmp_path, mode=mode)
+    tools = _Tools(machine, module.RootPreparationError)
+
+    _refresh(module, machine, tools)
+
+    assert tools.calls[-1] == "rebind"
+
+
+def test_refresh_and_sync_wait_for_a_running_upgrade(tmp_path: Path) -> None:
+    import fcntl
+
+    module = _module()
+    machine = _machine(tmp_path)
+    tools = _Tools(machine, module.RootPreparationError)
+    upgrades = machine.state / "upgrades"
+    upgrades.mkdir(mode=0o700)
+    lock = upgrades / "upgrade.lock"
+    lock.write_bytes(b"")
+    lock.chmod(0o600)
+    uid = os.getuid()
+    with lock.open("rb") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(module.RootPreparationError, match="upgrade is in progress"):
+            _refresh(module, machine, tools)
+        with pytest.raises(module.RootPreparationError, match="upgrade is in progress"):
+            module.sync_target_generations(
+                {"main": 2},
+                tools=tools,
+                staging_root=machine.staging,
+                destination_root=machine.root,
+                required_uid=uid,
+                effective_uid=uid,
+            )
+
+    assert tools.calls == []
+    _refresh(module, machine, tools)
+    assert tools.calls[-1] == "rebind"
+
+
+def test_an_unsafe_upgrade_lock_is_refused(tmp_path: Path) -> None:
+    module = _module()
+    machine = _machine(tmp_path)
+    tools = _Tools(machine, module.RootPreparationError)
+    upgrades = machine.state / "upgrades"
+    upgrades.mkdir(mode=0o700)
+    (upgrades / "upgrade.lock").write_bytes(b"")
+    (upgrades / "upgrade.lock").chmod(0o644)
+
+    with pytest.raises(module.RootPreparationError, match="upgrade lock is unsafe"):
+        _refresh(module, machine, tools)
+
+    assert tools.calls == []
+
+
+def test_a_failed_rebind_restores_the_previous_files_and_says_so(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    machine = _machine(tmp_path, mode="enabled")
+    tools = _Tools(machine, module.RootPreparationError, rebind_failures=1)
+    before = machine.snapshot()
+
+    with pytest.raises(module.RootPreparationError) as caught:
+        _refresh(module, machine, tools)
+
+    assert machine.snapshot() == before
+    assert "previous profile files were restored" in str(caught.value)
+    assert "closed" in str(caught.value)
+    assert tools.calls == ["collect", "build", "quiesce", "rebind", "rebind"]
+    assert (machine.policy / "profile.squashfs").read_bytes() == b"old-image"
+    assert list(machine.policy.glob(".*")) == []
+
+
+def test_a_rollback_whose_rebind_also_refuses_still_reports_the_restore(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    machine = _machine(tmp_path)
+    tools = _Tools(machine, module.RootPreparationError, rebind_failures=2)
+    before = machine.snapshot()
+
+    with pytest.raises(module.RootPreparationError, match="were restored"):
+        _refresh(module, machine, tools)
+
+    assert machine.snapshot() == before
+
+
+def test_a_failure_while_backing_up_replaces_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _module()
+    machine = _machine(tmp_path)
+    tools = _Tools(machine, module.RootPreparationError)
+    before = machine.snapshot()
+
+    def refuse(*_arguments: object, **_keywords: object) -> None:
+        raise module.RootPreparationError("backup refused")
+
+    monkeypatch.setattr(module, "_install_refreshed_profile", refuse)
+
+    with pytest.raises(module.RootPreparationError, match="no profile file had been"):
+        _refresh(module, machine, tools)
+
+    assert machine.snapshot() == before
+    assert "rebind" not in tools.calls
+
+
+def test_only_the_newest_three_refresh_backups_are_kept(tmp_path: Path) -> None:
+    module = _module()
+    machine = _machine(tmp_path)
+    tools = _Tools(machine, module.RootPreparationError)
+    old = [f"refresh-2026010{day}T000000-0000000{day}" for day in range(1, 6)]
+    for name in old:
+        (machine.staging / name).mkdir(mode=0o700)
+    (machine.staging / "refresh-notes").mkdir()
+    (machine.staging / "profiles-keep").mkdir()
+
+    _refresh(module, machine, tools)
+
+    remaining = sorted(path.name for path in machine.staging.glob("refresh-*"))
+    assert len(remaining) == 4  # three backups plus the unrelated refresh-notes
+    assert "refresh-notes" in remaining
+    assert old[0] not in remaining
+    assert old[-1] in remaining
+    assert (machine.staging / "profiles-keep").is_dir()
+
+
+def test_timeouts_nest_from_the_steps_to_the_unit_to_the_user_command() -> None:
+    module = _module()
+    packaging = Path(__file__).resolve().parent.parent / "privilege/packaging"
+    service = (packaging / "omarchy-privilege-refresh@.service").read_text()
+    runtime = next(
+        int(line.partition("=")[2])
+        for line in service.splitlines()
+        if line.startswith("RuntimeMaxSec=")
+    )
+    import privilege_refresh
+
+    assert runtime > module.REFRESH_BUDGET_SECONDS
+    assert runtime < privilege_refresh.SOCKET_TIMEOUT_SECONDS
+    assert (
+        privilege_refresh.SOCKET_TIMEOUT_SECONDS < privilege_refresh.SSH_TIMEOUT_SECONDS
+    )
+
+
+def test_the_key_child_refuses_unsafe_arguments_and_non_root(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module = _module()
+
+    assert module.read_key_stick("/dev/sdb1", "vfat", "/key") == 2
+    assert capsys.readouterr().out == "key stick arguments are refused"

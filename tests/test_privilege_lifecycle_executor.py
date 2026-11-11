@@ -159,6 +159,12 @@ class _SystemBackend(Protocol):
 
     def write_disabled(self, path: Path) -> None: ...
 
+    def write_boot_guard_marker(
+        self, boot: str, path: Path = ..., *, required_uid: int = ...
+    ) -> None: ...
+
+    def remove_boot_guard_marker(self, path: Path = ...) -> None: ...
+
     def run(self, argv: Sequence[str]) -> str: ...
 
     def start(self, unit: str) -> None: ...
@@ -255,6 +261,7 @@ class _Backend:
     fail: str | None = None
     mode: bytes = b"maintenance\n"
     epoch: bytes = b"1\n"
+    marker: str | None = None
     events: list[str] = field(default_factory=list)
 
     def require_execution_context(self) -> None:
@@ -324,14 +331,17 @@ class _Backend:
     def write_maintenance(self, _path: Path) -> None:
         self.events.append("write-maintenance")
         self.mode = b"maintenance\n"
+        self.marker = None
 
     def write_disabled(self, _path: Path) -> None:
         self.events.append("write-disabled")
         self.mode = b"disabled\n"
+        self.marker = None
 
     def write_enabled(self, _path: Path) -> None:
         self.events.append("write-enabled")
         self.mode = b"enabled\n"
+        self.marker = None
 
     def run(self, argv: Sequence[str]) -> str:
         command = tuple(argv)
@@ -452,6 +462,10 @@ class _Backend:
 
     def ensure_runtime_mask_root(self) -> None:
         self.events.append("ensure-runtime-mask-root")
+
+    def write_boot_guard_marker(self, boot: str) -> None:
+        self.events.append("write-boot-guard-marker")
+        self.marker = boot
 
     def admission_handoff(self) -> None:
         self.events.append("admission-handoff")
@@ -2347,3 +2361,78 @@ def test_sync_without_a_local_seat_does_nothing() -> None:
     assert _lifecycle(module, backend).sync_target_generations({"main": 9}) == 0
 
     assert "read:seat-inbox-v1.json" not in backend.events
+
+
+@pytest.mark.parametrize("mode", [b"enabled\n", b"bogus\n"])
+def test_boot_guard_marks_a_close_it_made_itself(mode: bytes) -> None:
+    module = _module()
+    backend = _Backend(module, mode=mode)
+
+    _lifecycle(module, backend).boot_guard()
+
+    assert backend.mode == b"maintenance\n"
+    assert backend.marker == backend.boot
+    assert backend.events.index("write-maintenance") < backend.events.index(
+        "write-boot-guard-marker"
+    )
+
+
+@pytest.mark.parametrize("mode", [b"maintenance\n", b"disabled\n"])
+def test_boot_guard_leaves_a_deliberate_close_unmarked(mode: bytes) -> None:
+    module = _module()
+    backend = _Backend(module, mode=mode)
+
+    _lifecycle(module, backend).boot_guard()
+
+    assert backend.mode == mode
+    assert backend.marker is None
+
+
+def test_reactivation_and_other_mode_writes_remove_the_marker() -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=b"maintenance\n", epoch=4, generation=4)
+    backend.marker = backend.boot
+
+    _lifecycle(module, backend).rebind()
+
+    assert backend.mode == b"enabled\n"
+    assert backend.marker is None
+
+
+def test_boot_guard_marker_is_private_replaced_and_removed(tmp_path: Path) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+    marker = tmp_path / "omarchy-privilege" / "boot-guard-maintenance"
+
+    backend.write_boot_guard_marker("a" * 64, marker, required_uid=os.getuid())
+    backend.write_boot_guard_marker("b" * 64, marker, required_uid=os.getuid())
+
+    assert marker.read_bytes() == b"b" * 64 + b"\n"
+    assert (marker.stat().st_mode & 0o777, marker.parent.stat().st_mode & 0o777) == (
+        0o600,
+        0o700,
+    )
+    assert [path.name for path in marker.parent.iterdir()] == [marker.name]
+    backend.remove_boot_guard_marker(marker)
+    backend.remove_boot_guard_marker(marker)
+    assert not marker.exists()
+
+
+def test_boot_guard_marker_refuses_an_unsafe_parent_and_a_bad_hash(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+    parent = tmp_path / "omarchy-privilege"
+    parent.mkdir(mode=0o755)
+    parent.chmod(0o755)
+
+    with pytest.raises(module.LifecycleError, match="parent is unsafe"):
+        backend.write_boot_guard_marker(
+            "a" * 64, parent / "marker", required_uid=os.getuid()
+        )
+    parent.chmod(0o700)
+    with pytest.raises(module.LifecycleError, match="invalid"):
+        backend.write_boot_guard_marker(
+            "zz", parent / "marker", required_uid=os.getuid()
+        )

@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -1633,7 +1633,7 @@ def _execute_runtime_lifecycle(
             stdin=None if stdin is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE if capture else None,
             check=False,
-            timeout=480,
+            timeout=_LIFECYCLE_SECONDS,
         )
         if result.returncode != 0:
             raise RootPreparationError("installed lifecycle transition failed")
@@ -1799,6 +1799,19 @@ _REFRESH_FALLBACK: Final = (
     "run: pkexec-queued /usr/libexec/omarchy-privilege/install-root.py refresh"
 )
 _MAX_REFRESH_OUTPUT_BYTES: Final = 4 * 1024 * 1024
+# Worst case of one refresh: preview, build, quiesce, rebind, and the rebind that follows a
+# rollback. The unit's RuntimeMaxSec (2700 s) and the user command's socket and SSH timeouts
+# must stay above this sum.
+_COLLECT_SECONDS: Final = 300
+_BUILD_SECONDS: Final = 600
+_LIFECYCLE_SECONDS: Final = 480
+REFRESH_BUDGET_SECONDS: Final = (
+    _COLLECT_SECONDS + _BUILD_SECONDS + 3 * _LIFECYCLE_SECONDS
+)
+_REFRESH_BACKUPS_KEPT: Final = 3
+_REFRESH_BACKUP_PATTERN: Final = re.compile(r"refresh-[0-9]{8}T[0-9]{6}-[0-9a-f]{8}")
+_FAILURE_WINDOW_SECONDS: Final = 60
+_BOOT_GUARD_MARKER: Final = "/run/omarchy-privilege/boot-guard-maintenance"
 _REFRESH_REVIEW_KEYS: Final = frozenset(
     {
         "version",
@@ -1928,7 +1941,7 @@ class _SystemRefreshTools:
                 "--machine",
                 machine,
             ),
-            600,
+            _COLLECT_SECONDS,
         )
 
     @override
@@ -1953,7 +1966,7 @@ class _SystemRefreshTools:
                 "--machine",
                 machine,
             ),
-            900,
+            _BUILD_SECONDS,
         )
 
     @override
@@ -2093,6 +2106,70 @@ def _install_refreshed_profile(
     _replace_policy_file(policy, "profile-manifest.json", manifest)
 
 
+def _restore_refreshed_profile(policy: Path, backup: Path) -> None:
+    """Put the four backed-up files back, each by atomic rename, manifest last."""
+    for name in _POLICY_FILES[:-1]:
+        if name == "profile.squashfs":
+            _replace_policy_file(policy, name, None, image=backup / name)
+        else:
+            _replace_policy_file(
+                policy,
+                name,
+                _read_path_regular(backup / name, _MAX_MANIFEST_BYTES, label=name),
+            )
+    _replace_policy_file(
+        policy,
+        "profile-manifest.json",
+        _read_path_regular(
+            backup / "profile-manifest.json", _MAX_MANIFEST_BYTES, label="backup"
+        ),
+    )
+
+
+def _prune_refresh_backups(staging_root: Path, uid: int) -> None:
+    """Keep only the newest few refresh backups; names sort by their UTC timestamp."""
+    backups = sorted(
+        (
+            entry
+            for entry in staging_root.iterdir()
+            if _REFRESH_BACKUP_PATTERN.fullmatch(entry.name)
+            and entry.is_dir()
+            and not entry.is_symlink()
+            and entry.stat().st_uid == uid
+        ),
+        key=lambda entry: entry.name,
+    )
+    for entry in backups[:-_REFRESH_BACKUPS_KEPT]:
+        shutil.rmtree(entry)
+
+
+def _require_socket_may_refresh(
+    mode: str, destination_root: Path, required_uid: int, boot_sha256: str
+) -> None:
+    """The socket reactivates only an enabled machine or one the boot guard just closed."""
+    if mode == "enabled":
+        return
+    refusal = RootPreparationError(
+        f"the socket does not reactivate a {mode} machine that was closed on purpose; "
+        + _REFRESH_FALLBACK
+    )
+    marker = _destination(destination_root, _BOOT_GUARD_MARKER)
+    try:
+        details = marker.lstat()
+        contents = _read_path_regular(marker, 128, label="boot guard marker")
+    except (OSError, RootPreparationError) as error:
+        raise refusal from error
+    if (
+        mode != "maintenance"
+        or not stat.S_ISREG(details.st_mode)
+        or details.st_uid != required_uid
+        or details.st_nlink != 1
+        or stat.S_IMODE(details.st_mode) != 0o600
+        or contents != boot_sha256.encode("ascii") + b"\n"
+    ):
+        raise refusal
+
+
 @contextmanager
 def _refresh_lock(path: Path) -> Iterator[None]:
     """Serialize refresh and sync; they must not overlap another lifecycle operation."""
@@ -2110,6 +2187,43 @@ def _refresh_lock(path: Path) -> Iterator[None]:
         yield
     finally:
         os.close(descriptor)
+
+
+@contextmanager
+def _upgrade_lock(state: Path, required_uid: int) -> Iterator[None]:
+    """Hold the upgrade coordinator's own lock file so no upgrade overlaps a refresh."""
+    path = state / "upgrades" / "upgrade.lock"
+    try:
+        descriptor = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        # No upgrade has ever run here, so there is no lock to wait for.
+        yield
+        return
+    except OSError as error:
+        raise RootPreparationError("upgrade lock is unavailable") from error
+    try:
+        details = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or stat.S_IMODE(details.st_mode) != 0o600
+            or details.st_uid != required_uid
+        ):
+            raise RootPreparationError("upgrade lock is unsafe")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise RootPreparationError("an upgrade is in progress") from error
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def _exclusive(destination_root: Path, required_uid: int) -> Iterator[None]:
+    """Take the refresh lock, then the upgrade lock; both without waiting."""
+    _, state, lock = _local_state(destination_root)
+    with _refresh_lock(lock), _upgrade_lock(state, required_uid):
+        yield
 
 
 def _require_root(required_uid: int, effective_uid: int | None) -> None:
@@ -2148,6 +2262,32 @@ def _policy_generation(etc: Path) -> int:
     return generation
 
 
+def _rolled_back(
+    cause: RootPreparationError, runner: RefreshTools, policy: Path, backup: Path
+) -> RootPreparationError:
+    """Restore the previous profile files, rebind to them, and describe what is left."""
+    try:
+        if not (backup / "profile-manifest.json").exists():
+            return RootPreparationError(f"{cause}; no profile file had been replaced")
+        _restore_refreshed_profile(policy, backup)
+    except RootPreparationError as restore_error:
+        return RootPreparationError(
+            f"{cause}; restoring the previous profile failed ({restore_error});"
+            f" the originals are in {backup}"
+        )
+    try:
+        runner.lifecycle("rebind")
+    except RootPreparationError as rebind_error:
+        # The old profile no longer matches the polkit files, so this is expected to refuse.
+        note = f" ({rebind_error})"
+    else:
+        note = ""
+    return RootPreparationError(
+        f"{cause}; the previous profile files were restored and the runtime stays"
+        f" closed (maintenance, or disabled if it was){note}"
+    )
+
+
 def refresh(
     *,
     tools: RefreshTools | None = None,
@@ -2156,19 +2296,26 @@ def refresh(
     required_uid: int = 0,
     effective_uid: int | None = None,
     hostname: str | None = None,
+    via_socket: bool = False,
+    locked: bool = False,
+    boot_sha256: str | None = None,
 ) -> RefreshResult:
     """Rebuild the profile from the current polkit files, keep the reviewed mappings, rebind.
 
     Nothing installed changes until every input is verified and the new profile is built in
-    staging. An enabled runtime is closed first without advancing the epoch; refusal while
-    approval jobs are committed changes nothing.
+    staging. An enabled runtime is closed first without advancing the epoch. If installing or
+    rebinding fails, the four profile files are restored and the runtime stays closed.
+
+    The direct root path may reactivate a maintenance or disabled machine. With via_socket the
+    machine must be enabled, or in the maintenance the boot guard wrote during this boot.
+    locked means the caller already holds the refresh and upgrade locks.
     """
     _require_root(required_uid, effective_uid)
     _require_installed(destination_root, required_uid)
-    etc, state, lock = _local_state(destination_root)
+    etc, state, _lock = _local_state(destination_root)
     policy = state / "policy"
     runner = _SystemRefreshTools(staging_root, required_uid) if tools is None else tools
-    with _refresh_lock(lock):
+    with nullcontext() if locked else _exclusive(destination_root, required_uid):
         plan = _document_object(
             _read_path_regular(
                 state / "enrollment-plan.json",
@@ -2197,6 +2344,13 @@ def refresh(
         if not (staging_root / candidate).is_dir():
             raise RootPreparationError("the enrolled candidate is not staged")
         mode = _read_mode(state)
+        if via_socket:
+            _require_socket_may_refresh(
+                mode,
+                destination_root,
+                required_uid,
+                _boot_sha256() if boot_sha256 is None else boot_sha256,
+            )
         installed = _document_object(
             _read_path_regular(
                 policy / "profile-manifest.json",
@@ -2245,17 +2399,18 @@ def refresh(
                 runner.lifecycle("quiesce")
             except RootPreparationError as error:
                 raise RootPreparationError(
-                    "the runtime could not be closed, so nothing was changed; committed"
-                    " approval jobs may be running"
+                    "the runtime could not be closed; committed approval jobs may be"
+                    " running, or the runtime may now be closed in maintenance. No profile"
+                    " file was changed; run refresh again when approvals are idle"
                 ) from error
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
-        _install_refreshed_profile(
-            policy,
-            profile,
-            staging_root / f"refresh-{stamp}-{secrets.token_hex(4)}",
-            required_uid,
-        )
-        runner.lifecycle("rebind")
+        backup = staging_root / f"refresh-{stamp}-{secrets.token_hex(4)}"
+        try:
+            _install_refreshed_profile(policy, profile, backup, required_uid)
+            runner.lifecycle("rebind")
+        except RootPreparationError as error:
+            raise _rolled_back(error, runner, policy, backup) from error
+        _prune_refresh_backups(staging_root, required_uid)
         return RefreshResult(_read_mode(state), True, _policy_generation(etc))
 
 
@@ -2281,8 +2436,7 @@ def sync_target_generations(
         ):
             raise RootPreparationError("target generations are invalid")
     runner = _SystemRefreshTools(staging_root, required_uid) if tools is None else tools
-    _, _, lock = _local_state(destination_root)
-    with _refresh_lock(lock):
+    with _exclusive(destination_root, required_uid):
         output = runner.lifecycle(
             "sync-target-generations",
             json.dumps(dict(generations), sort_keys=True, separators=(",", ":")).encode(
@@ -2382,6 +2536,8 @@ class KeyStick:
     mount_parent: Path = Path("/run")
     mount: str = "/usr/bin/mount"
     umount: str = "/usr/bin/umount"
+    unshare: str = "/usr/bin/unshare"
+    helper: str = "/usr/libexec/omarchy-privilege/install-root.py"
     cryptsetup: str = "/usr/bin/cryptsetup"
     runner: CommandRunner = _run_fixed
     is_block_device: Callable[[Path], bool] = _is_block_device
@@ -2477,9 +2633,11 @@ class KeyStick:
                 "the private mount point cannot be removed"
             ) from error
 
-    def _load_key(self, uuid: str, filesystem: str, key_path: str) -> bytearray:
-        """Mount the stick read-only on a private point, read the key, and unmount."""
-        device = self._device(uuid)
+    def read_stick(self, device: Path, filesystem: str, key_path: str) -> bytearray:
+        """Mount the stick read-only on a private point, read the key, and unmount.
+
+        Runs only inside the child that _load_key starts in its own mount namespace.
+        """
         try:
             mountpoint = Path(
                 tempfile.mkdtemp(prefix="omarchy-refresh-key.", dir=self.mount_parent)
@@ -2516,6 +2674,44 @@ class KeyStick:
         except BaseException:
             key[:] = bytes(len(key))
             raise
+        return key
+
+    def _load_key(self, spec: str, filesystem: str, key_path: str) -> bytearray:
+        """Read the key in a short-lived child with its own mount namespace.
+
+        The service itself keeps its mounts, so policy-transition mounts are never disturbed.
+        The key comes back on a pipe: never on disk and never in an argument.
+        """
+        device = self._device(spec)
+        result = self.runner(
+            (
+                self.unshare,
+                "--mount",
+                "--propagation",
+                "private",
+                self.helper,
+                "read-key-stick",
+                "--device",
+                str(device),
+                "--fstype",
+                filesystem,
+                "--path",
+                key_path,
+            ),
+            None,
+            90,
+        )
+        if result.returncode != 0:
+            text = "".join(
+                character
+                for character in result.stdout[:200].decode("ascii", errors="replace")
+                if character.isprintable()
+            )
+            raise RefreshAuthorizationError(text or "the key stick cannot be read")
+        key = bytearray(result.stdout)
+        if not 0 < len(key) <= _MAX_KEY_BYTES:
+            key[:] = bytes(len(key))
+            raise RefreshAuthorizationError("the key file has an unsafe size")
         return key
 
     def _luks_devices(self, tokens: Sequence[str]) -> list[Path]:
@@ -2611,40 +2807,68 @@ def handle_refresh_request(
     *,
     authorize: Callable[[], None],
     run_refresh: Callable[[], RefreshResult],
-    run_sync: Callable[[Mapping[str, int]], int],
 ) -> dict[str, object]:
-    """Authorize one parsed request with the key stick, run it, and describe the result."""
+    """Authorize one parsed refresh request with the key stick, run it, and describe it.
+
+    Only refresh is served here. Raising seat inbox generations stays a root-only command
+    because the socket's caller is any process of the administrator's user.
+    """
     try:
         document = _document_object(request, label="request")
-        operation = document.get("op")
-        generations = document.get("generations")
-        if operation == "refresh" and set(document) == {"op"}:
-            wanted: dict[str, int] | None = None
-        elif (
-            operation == "sync"
-            and set(document) == {"op", "generations"}
-            and _is_object(generations)
-            and all(type(value) is int for value in generations.values())
-        ):
-            wanted = {
-                key: value
-                for key, value in generations.items()
-                if isinstance(value, int)
-            }
-        else:
+        if document != {"op": "refresh"}:
             raise RootPreparationError("request is invalid")
         authorize()
-        if wanted is None:
-            return {"ok": True, "output": run_refresh().line()}
-        return {"ok": True, "output": f"sync routes_raised={run_sync(wanted)}"}
+        return {"ok": True, "output": run_refresh().line()}
     except RefreshAuthorizationError as error:
         return {"ok": False, "message": f"{error}; {_REFRESH_FALLBACK}"}
     except RootPreparationError as error:
         return {"ok": False, "message": str(error)}
 
 
+def rate_limited(
+    authorize: Callable[[], None],
+    failure_marker: Path,
+    *,
+    now: Callable[[], float] = time.time,
+) -> Callable[[], None]:
+    """Refuse new key checks for a minute after one failed; the marker lives under /run."""
+
+    def guarded() -> None:
+        try:
+            age = now() - failure_marker.lstat().st_mtime
+        except FileNotFoundError:
+            age = None
+        except OSError as error:
+            raise RefreshAuthorizationError(
+                "the failure record is unreadable"
+            ) from error
+        if age is not None and age < _FAILURE_WINDOW_SECONDS:
+            raise RefreshAuthorizationError(
+                f"a key check failed {int(max(age, 0))} s ago; try again after"
+                f" {_FAILURE_WINDOW_SECONDS} s"
+            )
+        try:
+            authorize()
+        except RefreshAuthorizationError:
+            descriptor = os.open(
+                failure_marker,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NOFOLLOW,
+                0o600,
+            )
+            os.close(descriptor)
+            os.utime(failure_marker, (now(), now()), follow_symlinks=False)
+            raise
+        failure_marker.unlink(missing_ok=True)
+
+    return guarded
+
+
 def serve_refresh(
-    *, destination_root: Path = Path("/"), stick: KeyStick | None = None
+    *,
+    destination_root: Path = Path("/"),
+    stick: KeyStick | None = None,
+    boot_sha256: str | None = None,
+    required_uid: int = 0,
 ) -> int:
     """Answer one request on the connected socket that systemd passes as descriptor 0."""
     connection = socket.socket(fileno=os.dup(0))
@@ -2666,20 +2890,72 @@ def serve_refresh(
         elif len(buffer) > _MAX_REQUEST_BYTES:
             response = {"ok": False, "message": "request is too large"}
         else:
-            connection.settimeout(1800)
-            response = handle_refresh_request(
-                buffer.strip(),
-                authorize=(KeyStick() if stick is None else stick).authorize,
-                run_refresh=lambda: refresh(destination_root=destination_root),
-                run_sync=lambda generations: sync_target_generations(
-                    generations, destination_root=destination_root
-                ),
+            response = _answer_locked(
+                buffer.strip(), destination_root, stick, boot_sha256, required_uid
             )
+        connection.settimeout(60)
         connection.sendall(json.dumps(response, separators=(",", ":")).encode() + b"\n")
     except OSError, RootPreparationError:
         return 1
     finally:
         connection.close()
+    return 0
+
+
+def _answer_locked(
+    request: bytes,
+    destination_root: Path,
+    stick: KeyStick | None,
+    boot_sha256: str | None,
+    required_uid: int,
+) -> dict[str, object]:
+    """Take both locks before any key check, so attempts cannot pile up behind a refresh."""
+    try:
+        with _exclusive(destination_root, required_uid):
+            return handle_refresh_request(
+                request,
+                authorize=rate_limited(
+                    (KeyStick() if stick is None else stick).authorize,
+                    _destination(
+                        destination_root, "/run/omarchy-privilege-refresh.failed"
+                    ),
+                ),
+                run_refresh=lambda: refresh(
+                    destination_root=destination_root,
+                    required_uid=required_uid,
+                    via_socket=True,
+                    locked=True,
+                    boot_sha256=boot_sha256,
+                ),
+            )
+    except RootPreparationError as error:
+        return {"ok": False, "message": str(error)}
+
+
+def read_key_stick(device: str, filesystem: str, key_path: str) -> int:
+    """Child entry: mount, read and unmount in this namespace; key on stdout, message on error."""
+    try:
+        if (
+            os.getuid() != 0
+            or not re.fullmatch(r"/dev/[0-9A-Za-z_./-]{1,64}", device)
+            or ".." in device.split("/")
+            or filesystem not in _CRYPTKEY_FILESYSTEMS
+            or not _KEY_PATH_PATTERN.fullmatch(key_path)
+            or ".." in key_path.split("/")
+        ):
+            raise RefreshAuthorizationError("key stick arguments are refused")
+        stick = KeyStick()
+        if not stick.is_block_device(Path(device)):
+            raise RefreshAuthorizationError("the key stick is not a block device")
+        key = stick.read_stick(Path(device), filesystem, key_path)
+    except (OSError, RefreshAuthorizationError) as error:
+        sys.stdout.buffer.write(str(error).encode("ascii", errors="replace")[:200])
+        return 2
+    try:
+        sys.stdout.buffer.write(key)
+        sys.stdout.buffer.flush()
+    finally:
+        key[:] = bytes(len(key))
     return 0
 
 
@@ -2720,6 +2996,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 command.add_argument("--" + pin, required=True)
     for name in ("refresh", "serve-refresh", "sync-target-generations"):
         subcommands.add_parser(name)
+    key_command = subcommands.add_parser("read-key-stick")
+    for option in ("device", "fstype", "path"):
+        key_command.add_argument("--" + option, required=True)
     enroll_command = subcommands.add_parser("enroll")
     enroll_command.add_argument("--candidate-sha256")
     enroll_command.add_argument("--plan-sha256")
@@ -2760,6 +3039,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
         elif arguments.command == "serve-refresh":
             return serve_refresh()
+        elif arguments.command == "read-key-stick":
+            return read_key_stick(arguments.device, arguments.fstype, arguments.path)
         elif arguments.command == "sync-target-generations":
             document = _document_object(
                 sys.stdin.buffer.read(_MAX_REQUEST_BYTES + 1),

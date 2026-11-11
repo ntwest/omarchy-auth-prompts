@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeIs
@@ -55,6 +56,9 @@ _RUNTIME_MASK_ROOTS: Final = (
     Path("/run/omarchy-privilege/runtime-masks"),
 )
 _AUTHENTICATION_LOCK: Final = Path("/run/omarchy-privilege/authentication.lock")
+# Written only when the boot guard closes an enabled install at boot; the refresh socket may
+# reactivate maintenance only while this names the current boot.
+_BOOT_GUARD_MARKER: Final = Path("/run/omarchy-privilege/boot-guard-maintenance")
 _AUTHORITY_INSTANCE: Final = Path("/run/omarchy-privilege/authority-instance-v1")
 _WITNESS_FIELDS: Final = (
     "profile_id",
@@ -303,6 +307,8 @@ class Backend(Protocol):
     def publish_rebound(self, documents: Sequence[RebindDocument]) -> Path: ...
 
     def ensure_runtime_mask_root(self) -> None: ...
+
+    def write_boot_guard_marker(self, boot: str) -> None: ...
 
 
 def secure_ancestors(path: Path) -> bool:
@@ -751,6 +757,8 @@ class SystemBackend:
             raise LifecycleError("mode parent is unavailable") from error
         if mode not in {b"maintenance\n", b"disabled\n", b"enabled\n"}:
             raise LifecycleError("lifecycle mode is invalid")
+        if path == Paths().mode:
+            self.remove_boot_guard_marker()
         contents = mode
         temporary = f".{path.name}.{os.getpid()}.{secrets.token_hex(16)}"
         created = False
@@ -784,6 +792,58 @@ class SystemBackend:
                     if active is None:
                         raise LifecycleError("temporary mode cleanup failed") from error
                     active.add_note("temporary mode cleanup failed")
+            os.close(parent)
+
+    @staticmethod
+    def remove_boot_guard_marker(path: Path = _BOOT_GUARD_MARKER) -> None:
+        """Forget that the boot guard closed this boot; any later mode write ends that claim."""
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            raise LifecycleError("boot guard marker cannot be removed") from error
+
+    @staticmethod
+    def write_boot_guard_marker(
+        boot: str, path: Path = _BOOT_GUARD_MARKER, *, required_uid: int = 0
+    ) -> None:
+        """Record the current boot hash in a root-owned 0600 file under a 0700 directory."""
+        _hex(boot, 64, label="boot identity")
+        try:
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            parent = os.open(
+                path.parent,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            )
+        except OSError as error:
+            raise LifecycleError("boot guard marker parent is unavailable") from error
+        temporary = f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}"
+        created = False
+        try:
+            details = os.fstat(parent)
+            if details.st_uid != required_uid or stat.S_IMODE(details.st_mode) != 0o700:
+                raise LifecycleError("boot guard marker parent is unsafe")
+            descriptor = os.open(
+                temporary,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=parent,
+            )
+            created = True
+            try:
+                os.fchmod(descriptor, 0o600)
+                os.write(descriptor, boot.encode("ascii") + b"\n")
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+            created = False
+            os.fsync(parent)
+        except OSError as error:
+            raise LifecycleError("boot guard marker cannot be persisted") from error
+        finally:
+            if created:
+                with suppress(OSError):
+                    os.unlink(temporary, dir_fd=parent)
             os.close(parent)
 
     def check_root_policy(self, contents: bytes) -> None:
@@ -1444,9 +1504,12 @@ class Lifecycle:
         """Keep disabled idempotent; every other boot state is closed in maintenance."""
         self.backend.require_execution_context()
         self._validate_installed_controls()
-        if self.backend.read(self.paths.mode) == b"disabled\n":
+        mode = self.backend.read(self.paths.mode)
+        if mode == b"disabled\n":
             return 0
         self.backend.write_maintenance(self.paths.mode)
+        if mode != b"maintenance\n":
+            self.backend.write_boot_guard_marker(self.backend.boot_sha256())
         return 0
 
     def reactivate(self) -> None:

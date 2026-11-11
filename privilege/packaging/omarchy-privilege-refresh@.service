@@ -9,6 +9,5 @@ StandardInput=socket
 StandardOutput=socket
 StandardError=journal
 UMask=0077
-PrivateMounts=yes
 Restart=no
-RuntimeMaxSec=30min
+RuntimeMaxSec=2700

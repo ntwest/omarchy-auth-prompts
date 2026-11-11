@@ -43,8 +43,11 @@ _MAX_REPLY_BYTES: Final = 65_536
 _REFRESH_LINE: Final = re.compile(
     r"refresh=(\w+) profile_changed=(true|false) generation=([0-9]+)"
 )
-_SOCKET_TIMEOUT_SECONDS: Final = 1800.0
-_SSH_TIMEOUT_SECONDS: Final = 2400.0
+# Above the service's RuntimeMaxSec (2700 s), which is above the sum of its step timeouts.
+SOCKET_TIMEOUT_SECONDS: Final = 2760.0
+SSH_TIMEOUT_SECONDS: Final = 3000.0
+PUBLIC_ENROLLMENT_PATH: Final = "/etc/omarchy-privilege/public-enrollment-v2.json"
+ROOT_SYNC_COMMAND: Final = "pkexec-queued /usr/libexec/omarchy-privilege/install-root.py sync-target-generations"
 
 
 class RefreshCliError(ValueError):
@@ -81,6 +84,8 @@ class Runtime(Protocol):
 
     def seat_machines(self) -> frozenset[str]: ...
 
+    def public_enrollment(self, machine: Machine) -> Reply: ...
+
 
 def _is_object(value: object) -> TypeIs[dict[str, object]]:
     return isinstance(value, dict)
@@ -102,7 +107,7 @@ class ProductionRuntime(Runtime):
         payload = json.dumps(request, separators=(",", ":")).encode() + b"\n"
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-                connection.settimeout(_SOCKET_TIMEOUT_SECONDS)
+                connection.settimeout(SOCKET_TIMEOUT_SECONDS)
                 connection.connect(str(SOCKET_PATH))
                 connection.sendall(payload)
                 connection.shutdown(socket.SHUT_WR)
@@ -127,7 +132,7 @@ class ProductionRuntime(Runtime):
                 stdin=None if stdin is not None else subprocess.DEVNULL,
                 capture_output=True,
                 check=False,
-                timeout=_SSH_TIMEOUT_SECONDS,
+                timeout=SSH_TIMEOUT_SECONDS,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             return RemoteRun(255, "", f"ssh failed: {error}")
@@ -140,6 +145,18 @@ class ProductionRuntime(Runtime):
     @override
     def seat_machines(self) -> frozenset[str]:
         return seats_from_enrollment(PUBLIC_ENROLLMENT)
+
+    @override
+    def public_enrollment(self, machine: Machine) -> Reply:
+        if HOSTNAMES.get(self.hostname()) == machine:
+            try:
+                return Reply(True, PUBLIC_ENROLLMENT.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as error:
+                return Reply(False, f"public enrollment is unreadable: {error}")
+        run = self.ssh(SSH_ALIASES[machine], f"cat {PUBLIC_ENROLLMENT_PATH}")
+        if run.returncode != 0:
+            return Reply(False, f"{machine} public enrollment is unreadable")
+        return Reply(True, run.stdout)
 
 
 def parse_socket_reply(data: bytes) -> Reply:
@@ -174,38 +191,20 @@ def seats_from_enrollment(path: Path) -> frozenset[str]:
     return frozenset(seat for seat in seats if isinstance(seat, str))
 
 
-def parse_refresh_line(text: str) -> int | None:
-    """Return the generation named by a refresh output line, or None."""
-    match = _REFRESH_LINE.search(text)
-    return None if match is None else int(match.group(3))
+def parse_refresh_line(text: str) -> tuple[str, int] | None:
+    """Return the line and generation of the one whole line that is a refresh result."""
+    for line in text.splitlines():
+        match = _REFRESH_LINE.fullmatch(line)
+        if match is not None:
+            return line, int(match.group(3))
+    return None
 
 
 def refresh_machine(runtime: Runtime, machine: Machine) -> Reply:
     """Refresh one machine: through the local socket, or over SSH for the others."""
     if HOSTNAMES.get(runtime.hostname()) == machine:
         return runtime.socket_request({"op": "refresh"})
-    return _remote(
-        runtime.ssh(SSH_ALIASES[machine], f"{REMOTE_PROGRAM} local"), machine
-    )
-
-
-def sync_machine(
-    runtime: Runtime, machine: Machine, generations: Mapping[str, int]
-) -> Reply:
-    """Tell one seat machine the generation each target now holds."""
-    if HOSTNAMES.get(runtime.hostname()) == machine:
-        return runtime.socket_request({"op": "sync", "generations": dict(generations)})
-    return _remote(
-        runtime.ssh(
-            SSH_ALIASES[machine],
-            f"{REMOTE_PROGRAM} local-sync",
-            json.dumps(dict(generations), separators=(",", ":")).encode(),
-        ),
-        machine,
-    )
-
-
-def _remote(run: RemoteRun, machine: str) -> Reply:
+    run = runtime.ssh(SSH_ALIASES[machine], f"{REMOTE_PROGRAM} local")
     if run.returncode != 0:
         detail = (run.stdout or run.stderr).strip().splitlines()
         last = detail[-1] if detail else f"ssh exited {run.returncode}"
@@ -213,63 +212,72 @@ def _remote(run: RemoteRun, machine: str) -> Reply:
     return Reply(True, run.stdout.strip())
 
 
-def run_all(runtime: Runtime, targets: Sequence[Machine]) -> tuple[int, list[str]]:
-    """Refresh every target, then sync every seat machine; return exit code and summary."""
+def run_refresh(runtime: Runtime, targets: Sequence[Machine]) -> tuple[int, list[str]]:
+    """Refresh every target in turn; one failure does not stop the others."""
     lines: list[str] = []
     failed = False
-    generations: dict[str, int] = {}
     for machine in targets:
         reply = refresh_machine(runtime, machine)
-        generation = parse_refresh_line(reply.text) if reply.ok else None
-        if generation is None:
+        parsed = parse_refresh_line(reply.text) if reply.ok else None
+        if parsed is None:
             failed = True
-            lines.append(f"{machine}: FAILED {reply.text}")
+            detail = reply.text if not reply.ok else "unexpected output"
+            lines.append(f"{machine}: FAILED {detail}")
         else:
-            generations[machine] = generation
-            lines.append(f"{machine}: {reply.text}")
-    if len(targets) > 1 and generations:
-        seats = runtime.seat_machines()
-        for machine in targets:
-            if machine not in seats or machine not in generations:
-                continue
-            reply = sync_machine(runtime, machine, generations)
-            failed = failed or not reply.ok
-            lines.append(
-                f"{machine}: {reply.text}"
-                if reply.ok
-                else f"{machine}: FAILED sync {reply.text}"
-            )
+            lines.append(f"{machine}: {parsed[0]}")
     return (1 if failed else 0), lines
 
 
-def _read_generations(stdin: bytes) -> dict[str, int]:
+def policy_generation(text: str) -> int:
+    """The generation a machine's public enrollment names; version 2 is always 1."""
     try:
-        value: object = json.loads(stdin)
+        document: object = json.loads(text)
     except ValueError as error:
-        raise RefreshCliError("generations are not JSON") from error
-    if not _is_object(value) or not value:
-        raise RefreshCliError("generations must be a JSON object")
-    result: dict[str, int] = {}
-    for machine, generation in value.items():
-        if machine not in MACHINES or type(generation) is not int or generation <= 0:
-            raise RefreshCliError("generations name unknown machines or bad numbers")
-        result[machine] = generation
-    return result
+        raise RefreshCliError("public enrollment is not JSON") from error
+    if not _is_object(document):
+        raise RefreshCliError("public enrollment is not an object")
+    version = document.get("version")
+    generation = document.get("policy_generation")
+    if version == 2 and "policy_generation" not in document:
+        return 1
+    if version == 3 and type(generation) is int and generation > 0:
+        return generation
+    raise RefreshCliError("public enrollment names no usable generation")
 
 
-def main(
-    argv: Sequence[str],
-    *,
-    runtime: Runtime | None = None,
-    stdin: bytes | None = None,
-) -> int:
-    """`privilege-refresh [all|main|laptop|basement|asus]`; `local` and `local-sync` serve SSH."""
+def sync_plan(runtime: Runtime) -> tuple[int, list[str]]:
+    """Name the root command each seat machine needs; nothing is changed or authorized here."""
+    generations: dict[str, int] = {}
+    lines: list[str] = []
+    failed = False
+    for machine in MACHINES:
+        reply = runtime.public_enrollment(machine)
+        try:
+            if not reply.ok:
+                raise RefreshCliError(reply.text)
+            generations[machine] = policy_generation(reply.text)
+        except RefreshCliError as error:
+            failed = True
+            lines.append(f"{machine}: FAILED {error}")
+    seats = runtime.seat_machines()
+    payload = json.dumps(generations, sort_keys=True, separators=(",", ":"))
+    lines.extend(
+        f"{machine}: run on {machine} as the administrator:\n"
+        f"  printf '%s' '{payload}' | {ROOT_SYNC_COMMAND}"
+        for machine in MACHINES
+        if machine in seats
+    )
+    return (1 if failed else 0), lines
+
+
+def main(argv: Sequence[str], *, runtime: Runtime | None = None) -> int:
+    """`privilege-refresh [all|main|laptop|basement|asus|sync-plan]`; `local` serves SSH."""
     parser = argparse.ArgumentParser(prog="privilege-refresh")
     parser.add_argument(
         "target",
         nargs="?",
         default="all",
-        choices=("all", *MACHINES, "local", "local-sync"),
+        choices=("all", *MACHINES, "sync-plan", "local"),
     )
     parser.add_argument(
         "--version", action="version", version=settings.release_version()
@@ -284,19 +292,12 @@ def main(
         reply = active.socket_request({"op": "refresh"})
         print(reply.text, file=sys.stdout if reply.ok else sys.stderr)
         return 0 if reply.ok else 1
-    if target == "local-sync":
-        try:
-            generations = _read_generations(
-                sys.stdin.buffer.read(4096) if stdin is None else stdin
-            )
-        except RefreshCliError as error:
-            print(f"privilege-refresh: {error}", file=sys.stderr)
-            return 2
-        reply = active.socket_request({"op": "sync", "generations": generations})
-        print(reply.text, file=sys.stdout if reply.ok else sys.stderr)
-        return 0 if reply.ok else 1
+    if target == "sync-plan":
+        code, lines = sync_plan(active)
+        print("\n".join(lines))
+        return code
     try:
-        code, lines = run_all(
+        code, lines = run_refresh(
             active, MACHINES if target == "all" else (_machine(target),)
         )
     except RefreshCliError as error:
