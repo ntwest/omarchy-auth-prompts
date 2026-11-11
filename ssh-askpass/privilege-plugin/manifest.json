@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "ntw.privilege-seat",
+  "name": "Remote root approval",
+  "version": "2.0.0",
+  "author": "ntw",
+  "description": "Contextual security key approval for one remote root command.",
+  "kinds": ["panel"],
+  "keepLoaded": true,
+  "entryPoints": {"panel": "shell.qml"}
+}

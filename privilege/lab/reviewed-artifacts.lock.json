@@ -1,0 +1,24 @@
+{
+  "artifacts": {
+    ".privilege-build/crypto/review24-production/artifacts.sha256": "c448521e65318f6208446612d376088fafc008ed17694ed34804bc5e20c5ab97",
+    ".privilege-build/crypto/review24-production/manifest.json": "53836090e85e0d60e8b3ba14501c0fe4273dd37d1dc18ca12c82627051e6e416",
+    ".privilege-build/crypto/review24-production/privilege-broker-sign": "ab14d96e87891dfeb2c73d3f9fedc060ba3885d5f2f1fc784930a89c056f5c07",
+    ".privilege-build/crypto/review24-production/privilege-verify": "34e79b6cc498e51eb28bd888ae5e9711b96ddc6cf98d901eb9617935f40a3b77",
+    ".privilege-build/crypto/review24-proof/artifacts.sha256": "60d7bcde96c63595e11e4624edc592956add2c7ed9c8be93481ff5eb5b372221",
+    ".privilege-build/crypto/review24-proof/manifest.json": "1743e9edc57a17bc1a5f4ab4e3880db6883347a3f14401308205973350f39d91",
+    ".privilege-build/crypto/review24-proof/privilege-sign": "c112fad2f9d0cd59ec4e62f21c9fb34773db1b26c7e9fd42a2dcc867c166768c",
+    ".privilege-build/crypto/review24-proof/source/regress/misc/sk-dummy/sk-dummy.so": "501ba260cc4cddcf558ec36e1ddaa4589eb056b91515488f747156d45d305e60",
+    ".privilege-build/crypto/review24-proof/source/ssh-keygen": "ade45eaf8335261c72c94583161d904d900963052dc2893f493e8549036523ae",
+    ".privilege-build/crypto/review24-proof/source/ssh-sk-helper": "fe7457ef29238960463fa6203bf47d6f91518b92149bd1dcea6ab1568a429bad",
+    ".privilege-build/native/privilege_authority_suite": "8411db595b154e158345e6775813b50b2883424d7881c2145cec4cdc804be6e3",
+    ".privilege-build/native/privilege_callback_suite": "251c2acf1c3433c397547293fbdc8ef26fd8645fd0f925661af94d132f8b9b46",
+    ".privilege-build/native/privilege_outcomes_test": "ba8b82c6b524bdc0ac7650c7e42684ef3abbabd15c2355bd825b974952bbaf0f",
+    ".privilege-build/native/privilege_pending_auth_agent": "dc4f87822656fb3c920acabd1ddfeda6e5f997f77d61fa52334c7e924431384e",
+    ".privilege-build/native/privilege_policy_suite": "606597e10237ef5722f89898e9d0fdcb93c528d5fd1e05ad185990d23ab779bf",
+    ".privilege-build/native/privilege_requester_origin_proof_test": "6146166eba7b686de68e15b36323969d32323a188c4754d01b52812ba0f159ea",
+    ".privilege-build/native/privilege_requester_status_proof_test": "82b656624fe04a751778fc600bbe9ee0edd28ce77b1a47330282fdcbff4544f7",
+    ".privilege-build/native/privilege_requester_submissions_test": "2c7ceae8f9908d8d05fe627f2d8beec8bfcba5f47155140ac7f1355e87074c09",
+    ".privilege-build/native/privilege_scope_suite": "3a3a61a7df01d7754eee36e186968c07909505e930d993b725e672f4c2b1fb6c"
+  },
+  "version": 1
+}

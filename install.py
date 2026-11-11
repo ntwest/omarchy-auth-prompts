@@ -26,7 +26,7 @@ The shell is restarted only when no authentication prompt is live.
 
 `build` stages a release without activation, installed launchers, config changes or restart.
 Both `build` and `install` accept an optional --seat-agent-bundle PATH to package the exact
-reviewed production signer and the ssh-seat-job/ssh-seat-remote launchers. Ordinary releases
+reviewed production signer and the ssh-seat-job/ssh-seat-remote/ssh-seat-session launchers. Ordinary releases
 need no agent bundle. No roster or default agent forwarding configuration is generated.
 
 The release holds a copy of this file and ~/.local/bin/omarchy-auth-prompts runs it, so status,
@@ -75,6 +75,7 @@ import procs  # noqa: E402
 import settings  # noqa: E402
 import system_apply  # noqa: E402
 import system_checks  # noqa: E402
+from privilege_install import PrivilegeBundleError, stage_privilege_bundle  # noqa: E402
 from turns import TurnList  # noqa: E402
 
 if TYPE_CHECKING:
@@ -92,7 +93,14 @@ RELEASE_FILES: list[str] = [
     "polkit-dialog/PolkitAgent.qml",
     "polkit-dialog/PolkitModel.js",
     "polkit-dialog/manifest.json",
+    "auth-ui/AuthCard.qml",
     "bin/pkexec-queued",
+    "bin/privilege-seat",
+    "bin/privilege-test-remote",
+    "bin/privilege-connection",
+    "bin/privilege-ssh",
+    "bin/privilege-ssh-entry",
+    "bin/privilege-scoped-relay",
     "bin/yk-has-cred",
     "bin/auth-turn",
     "bin/omarchy-ssh-askpass",
@@ -104,9 +112,26 @@ RELEASE_FILES: list[str] = [
     "ssh-askpass/plugin/shell.qml",
     "ssh-askpass/plugin/manifest.json",
     "ssh-askpass/plugin/AskpassModel.js",
+    "ssh-askpass/plugin/PrivilegeCard.qml",
+    "ssh-askpass/plugin/PrivilegeModel.js",
+    "ssh-askpass/privilege-plugin/shell.qml",
+    "ssh-askpass/privilege-plugin/manifest.json",
+    "ssh-askpass/privilege-plugin/TransportModel.js",
 ]
+# Copy shared card/model sources into each plugin inside an immutable release.
+PRIVILEGE_PLUGIN_SHARED: dict[str, str] = {
+    "ssh-askpass/privilege-plugin/PrivilegeCard.qml": "ssh-askpass/plugin/PrivilegeCard.qml",
+    "ssh-askpass/privilege-plugin/PrivilegeModel.js": "ssh-askpass/plugin/PrivilegeModel.js",
+    "polkit-dialog/AuthUi/AuthCard.qml": "auth-ui/AuthCard.qml",
+    "ssh-askpass/plugin/AuthUi/AuthCard.qml": "auth-ui/AuthCard.qml",
+    "ssh-askpass/privilege-plugin/AuthUi/AuthCard.qml": "auth-ui/AuthCard.qml",
+}
 # ~/.local/bin/<name> -> the release program it runs.
 LAUNCHERS: dict[str, str] = {
+    "ssh": "bin/privilege-ssh",
+    "privilege-ssh-entry": "bin/privilege-ssh-entry",
+    "privilege-connection": "bin/privilege-connection",
+    "privilege-seat": "bin/privilege-seat",
     "pkexec-queued": "bin/pkexec-queued",
     "yk-has-cred": "bin/yk-has-cred",
     "auth-turn": "bin/auth-turn",
@@ -114,16 +139,25 @@ LAUNCHERS: dict[str, str] = {
     "yk-ssh": "ssh-askpass/yk-ssh",
     "omarchy-auth-prompts": "install.py",
 }
-SEAT_LAUNCHERS: dict[str, str] = {"ssh-seat-job": "bin/ssh-seat-job", "ssh-seat-remote": "bin/ssh-seat-remote"}
+SEAT_LAUNCHERS: dict[str, str] = {"ssh-seat-job": "bin/ssh-seat-job", "ssh-seat-remote": "bin/ssh-seat-remote",
+                                  "ssh-seat-session": "bin/ssh-seat-session"}
 SEAT_MODULES = ("lib/diagnostics.py", "lib/seat_cli.py", "lib/seat_policy.py", "lib/seat_context.py",
-                "lib/seat_supervisor.py", "lib/seat_profiles.py", "lib/seat_remote.py")
+                "lib/seat_supervisor.py", "lib/seat_profiles.py", "lib/seat_remote.py",
+                "lib/seat_agent_wire.py", "lib/seat_job_runtime.py", "lib/seat_session.py",
+                "lib/seat_session_cli.py", "lib/seat_session_protocol.py", "lib/seat_session_runtime.py",
+                "lib/seat_pin.py")
 SEAT_INPUTS = ("build.sh", "upstream.lock", "start.py", "context.patch")
 SEAT_ARTIFACTS = ("omarchy-seat-agent", "ssh-sk-helper", "run-seat-agent", "manifest.json")
 # ~/.config/omarchy/plugins/<id> -> (release directory, files copied from it).
 PLUGINS: dict[str, tuple[str, list[str]]] = {
     "ntw.polkit": ("polkit-dialog", ["PolkitAgent.qml", "PolkitModel.js", "fido_locks.py",
-                                     "security-key-status.py", "pam-u2f-trace.py", "manifest.json"]),
-    "ntw.ssh-askpass": ("ssh-askpass/plugin", ["shell.qml", "manifest.json", "AskpassModel.js"]),
+                                     "security-key-status.py", "pam-u2f-trace.py", "manifest.json",
+                                     "AuthUi/AuthCard.qml"]),
+    "ntw.ssh-askpass": ("ssh-askpass/plugin", ["shell.qml", "manifest.json", "AskpassModel.js",
+                                                   "AuthUi/AuthCard.qml"]),
+    "ntw.privilege-seat": ("ssh-askpass/privilege-plugin", ["shell.qml", "manifest.json",
+                                                      "TransportModel.js", "PrivilegeCard.qml",
+                                                      "PrivilegeModel.js", "AuthUi/AuthCard.qml"]),
 }
 _INSTALL_PATHS_JS = "// Written by install.py: the installed launchers.\nvar authTurn = \"{bin}/auth-turn\"\n"
 # Plugin files generated at install, "{bin}" replaced by ~/.local/bin: plugin id -> name -> text.
@@ -371,7 +405,8 @@ def verify_release_hashes(release: Path) -> None:
         raise InstallError(f"invalid release digest manifest: {exc}") from exc
 
 
-def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path | None = None) -> Path:
+def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path | None = None,
+                  privilege_bundle: Path | None = None) -> Path:
     """Copy, byte-compile and verify the release in a staging dir, then rename it into place."""
     lay.releases.mkdir(parents=True, exist_ok=True)
     stage = lay.releases / f".stage-{version}-{os.getpid()}"
@@ -394,10 +429,20 @@ def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path 
                 dst = stage / src.relative_to(source)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
+        if "ntw.privilege-seat" in PLUGINS:
+            for destination, origin in PRIVILEGE_PLUGIN_SHARED.items():
+                target = stage / destination
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(stage / origin, target)
         (stage / "VERSION").write_text(version + "\n")
         (stage / "INSTALL.json").write_text(ReleaseSpec.current(seat=seat_bundle is not None).dump())
         if seat_bundle is not None:
             stage_seat_bundle(stage, source, seat_bundle)
+        if privilege_bundle is not None:
+            try:
+                stage_privilege_bundle(stage / "privilege/inactive", privilege_bundle)
+            except PrivilegeBundleError as exc:
+                raise InstallError(f"invalid inactive privilege bundle: {exc}") from exc
         done = subprocess.run([PYTHON, "-I", "-m", "compileall", "-q", str(stage)],
                               capture_output=True, text=True, check=False)
         if done.returncode != 0:
@@ -590,8 +635,10 @@ class Installer:
         for n, text in spec.plugin_generated.get(plugin, {}).items():
             files[n] = text.format(bin=self.lay.bin).encode()
         for n, data in files.items():
-            (tmp / n).write_bytes(data)
-            (tmp / n).chmod(0o755 if n.endswith(".py") else 0o644)
+            output = tmp / n
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(data)
+            output.chmod(0o755 if n.endswith(".py") else 0o644)
         if ours:
             self.keep_unmanaged(target)
             for f in list(self.m["files"]):
@@ -850,7 +897,8 @@ def restart_shell(out: Callable[[str], None]) -> None:
 
 
 def build(version: str, *, home: Path | None = None, source: Path = REPO,
-          seat_bundle: Path | None = None, out: Callable[[str], None] = print) -> Path:
+          seat_bundle: Path | None = None, privilege_bundle: Path | None = None,
+          out: Callable[[str], None] = print) -> Path:
     """Stage a release without current, installed launchers, configuration or shell changes."""
     lay = Layout(home or Path.home())
     guard_home(lay.home)
@@ -860,7 +908,8 @@ def build(version: str, *, home: Path | None = None, source: Path = REPO,
     if lay.current.exists() and lay.current.read_text().strip() == version:
         raise InstallError("cannot rebuild the active release; choose a new version")
     out(f"Building inactive release {version} in {lay.releases}")
-    release = build_release(lay, version, source, seat_bundle=seat_bundle)
+    release = build_release(lay, version, source, seat_bundle=seat_bundle,
+                            privilege_bundle=privilege_bundle)
     out(f"Inactive release: {release}")
     return release
 
@@ -968,6 +1017,7 @@ def uninstall(*, home: Path | None = None, ssh_config_only: bool = False, restar
     for d in m["dirs"]:
         path = Path(d)
         shutil.rmtree(path / "__pycache__", ignore_errors=True)
+        _remove_empty_dirs(path)
         try:
             path.rmdir()
         except FileNotFoundError:
@@ -1336,6 +1386,8 @@ def main(argv: list[str]) -> int:
     b = sub.add_parser("build", help="stage an inactive release; never install or restart")
     b.add_argument("--allow-dirty", action="store_true")
     b.add_argument("--seat-agent-bundle", type=Path)
+    b.add_argument("--privilege-bundle", type=Path,
+                   help="strict inactive privilege bundle; it cannot activate routing")
     args = p.parse_args(argv)
     for flag in ("dry_run", "check", "trial"):
         if getattr(args, flag, False) and not args.system:
@@ -1358,7 +1410,8 @@ def main(argv: list[str]) -> int:
                 raise InstallError(f"the working tree has uncommitted changes ({version}); "
                                    "commit them or pass --allow-dirty")
             if args.cmd == "build":
-                build(version, seat_bundle=args.seat_agent_bundle)
+                build(version, seat_bundle=args.seat_agent_bundle,
+                      privilege_bundle=args.privilege_bundle)
             else:
                 install(version, session_env=args.session_env, ssh_config=args.ssh_config,
                         seat_bundle=args.seat_agent_bundle,

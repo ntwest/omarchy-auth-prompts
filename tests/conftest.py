@@ -111,13 +111,13 @@ class FakeSystem:
 
     def process(self, pid: int, comm: str, fds: dict[str, Path | str] | None = None,
                 start_ticks: int = 100, ppid: int = 1, state: str = "S", uid: int = 1000,
-                cgroup: str = "0::/user.slice", wchan: str = "0",
+                cgroup: str = "0::/user.slice", wchan: str = "0", tty_nr: int = 0,
                 argv: list[str] | None = None, env: dict[str, str] | None = None) -> None:
         d = self.proc / str(pid)
         (d / "fd").mkdir(parents=True, exist_ok=True)
         (d / "comm").write_text(comm[:15] + "\n")
         # Field 22 (starttime) is index 19 after the ")" that ends the command name.
-        rest = [state, str(ppid)] + ["0"] * 17 + [str(start_ticks)] + ["0"] * 10
+        rest = [state, str(ppid), "0", "0", str(tty_nr)] + ["0"] * 14 + [str(start_ticks)] + ["0"] * 10
         (d / "stat").write_text(f"{pid} ({comm[:15]}) " + " ".join(rest) + "\n")
         (d / "status").write_text(f"Name:\t{comm[:15]}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
         (d / "cgroup").write_text(cgroup + "\n")

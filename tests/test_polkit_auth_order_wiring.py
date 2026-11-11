@@ -4,6 +4,7 @@ shell, so these read PolkitAgent.qml and pin what the handlers call."""
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from test_polkit_card_wiring import QML, body
 
@@ -39,7 +40,10 @@ def test_one_probe_then_one_step_then_a_new_probe() -> None:
 def test_programs_by_absolute_path_and_notices_without_a_shell() -> None:
     """Review m8: pkexec and the notifier are not looked up on the user's PATH."""
     assert "Quickshell.execDetached(PolkitModel.notifyCommand(n.urgency, n.summary, n.body))" in body("postAuthNotice")
-    assert '"pkexec"' not in QML.split("Spec v2.4/v2.6", 1)[1]
+    assert "authStepProc.command = step.command" in body("runAuthStep")
+    model = (Path(__file__).resolve().parent.parent / "polkit-dialog/PolkitModel.js").read_text()
+    assert 'var PKEXEC = "/usr/bin/pkexec"' in model
+    assert not re.search(r'command\s*:\s*\[\s*["\']pkexec["\']', QML + model)
 
 
 def test_the_pin_setting_runs_through_the_same_steps() -> None:

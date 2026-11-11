@@ -26,6 +26,8 @@ GATE_LOG_VAR = "OMARCHY_AUTH_TURN_LOG"
 
 # name: (production path, test-mode stub variable)
 TOOLS: dict[str, tuple[str, str]] = {
+    "seat-session": (str(Path(__file__).resolve().parent.parent / "bin/ssh-seat-session"),
+                     "OMARCHY_AUTH_PROMPTS_SEAT_SESSION"),
     "seat-agent": (str(Path(__file__).resolve().parent.parent / "ssh/seat-agent/production/run-seat-agent"),
                    "OMARCHY_AUTH_PROMPTS_SEAT_AGENT"),
     "seat-ssh-add": ("/usr/bin/ssh-add", "OMARCHY_AUTH_PROMPTS_SEAT_SSH_ADD"),

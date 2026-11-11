@@ -1,0 +1,23 @@
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -162,3 +162,6 @@
+ SSHKEYGEN_OBJS=	ssh-keygen.o sshsig.o ssh-pkcs11.o $(SKOBJS)
+ 
++PRIVILEGE_SIGN_OBJS= privilege-sign.o sshsig.o ssh-pkcs11.o $(SKOBJS)
++PRIVILEGE_VERIFY_OBJS= privilege-verify.o sshsig.o ssh-pkcs11.o $(SKOBJS)
++PRIVILEGE_BROKER_OBJS= privilege-broker-sign.o sshsig.o ssh-pkcs11.o $(SKOBJS)
+ SSHKEYSIGN_OBJS=ssh-keysign.o readconf.o uidswap.o $(P11OBJS) $(SKOBJS)
+@@ -244,4 +247,13 @@
+ ssh-keygen$(EXEEXT): $(LIBCOMPAT) libssh.a $(SSHKEYGEN_OBJS)
+ 	$(LD) -o $@ $(SSHKEYGEN_OBJS) $(LDFLAGS) -lssh -lopenbsd-compat $(LIBS) $(CHANNELLIBS)
+ 
++privilege-sign$(EXEEXT): $(LIBCOMPAT) libssh.a $(PRIVILEGE_SIGN_OBJS)
++	$(LD) -o $@ $(PRIVILEGE_SIGN_OBJS) $(LDFLAGS) -lssh -lopenbsd-compat $(LIBS) $(CHANNELLIBS)
++
++privilege-verify$(EXEEXT): $(LIBCOMPAT) libssh.a $(PRIVILEGE_VERIFY_OBJS)
++	$(LD) -o $@ $(PRIVILEGE_VERIFY_OBJS) $(LDFLAGS) -lssh -lopenbsd-compat $(LIBS) $(CHANNELLIBS)
++
++privilege-broker-sign$(EXEEXT): $(LIBCOMPAT) libssh.a $(PRIVILEGE_BROKER_OBJS)
++	$(LD) -o $@ $(PRIVILEGE_BROKER_OBJS) $(LDFLAGS) -lssh -lopenbsd-compat $(LIBS) $(CHANNELLIBS)
++
+ ssh-keysign$(EXEEXT): $(LIBCOMPAT) libssh.a $(SSHKEYSIGN_OBJS)

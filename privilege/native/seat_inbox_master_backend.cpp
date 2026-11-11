@@ -1,0 +1,693 @@
+#include "seat_inbox_master_backend.hpp"
+#include "seat_inbox_master_verifier.hpp"
+#include "seat_inbox_runtime.hpp"
+#include "seat_service_configuration.hpp"
+#include "types.hpp"
+#include <chrono>
+#include <cstddef>
+#include <filesystem>
+#include <map>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cmath>
+#include <cstdint>
+#include <expected>
+#include <fcntl.h>
+#include <limits>
+#include <memory>
+#include <openssl/evp.h>
+#include <optional>
+#include <poll.h>
+#include <span>
+#include <string>
+#include <string_view>
+#include <sys/poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace omarchy::privilege {
+namespace {
+
+constexpr UserId managed_uid{1'000U};
+constexpr char fixed_ssh_path[]{"/usr/bin/ssh"};
+constexpr std::size_t maximum_record_bytes{16'384U};
+[[nodiscard]] auto safe_directories(const std::filesystem::path &path, UserId owner) -> bool;
+
+class Descriptor final {
+  public:
+    explicit Descriptor(const int value = -1) noexcept : value_{value} {}
+    Descriptor(const Descriptor &) = delete;
+    auto operator=(const Descriptor &) -> Descriptor & = delete;
+    Descriptor(Descriptor &&other) noexcept : value_{std::exchange(other.value_, -1)} {}
+    auto operator=(Descriptor &&other) noexcept -> Descriptor & {
+        if (this != &other) {
+            reset(std::exchange(other.value_, -1));
+        }
+        return *this;
+    }
+    ~Descriptor() { reset(); }
+    [[nodiscard]] auto get() const noexcept -> int { return value_; }
+
+  private:
+    auto reset(const int replacement = -1) noexcept -> void {
+        if (value_ >= 0) {
+            static_cast<void>(::close(value_));
+        }
+        value_ = replacement;
+    }
+    int value_;
+};
+
+[[nodiscard]] auto hex_key(const std::array<std::byte, 32U> &value) -> std::string {
+    constexpr char digits[]{"0123456789abcdef"};
+    std::string result;
+    result.reserve(value.size() * 2U);
+    for (const std::byte byte : value) {
+        const auto number = std::to_integer<unsigned int>(byte);
+        result.push_back(digits[number >> 4U]);
+        result.push_back(digits[number & 0x0FU]);
+    }
+    return result;
+}
+
+[[nodiscard]] auto is_private_regular(const struct stat &metadata, const UserId uid,
+                                      const std::size_t maximum) -> bool {
+    return S_ISREG(metadata.st_mode) && metadata.st_uid == uid && metadata.st_size > 0 &&
+           std::cmp_less_equal(metadata.st_size, maximum) && (metadata.st_mode & 0077U) == 0;
+}
+
+[[nodiscard]] auto json_string(const std::string_view input, const std::string_view name)
+    -> std::optional<std::string> {
+    const std::string prefix = "\"" + std::string{name} + "\":\"";
+    const std::size_t begin = input.find(prefix);
+    if (begin == std::string_view::npos ||
+        input.find(prefix, begin + 1U) != std::string_view::npos) {
+        return std::nullopt;
+    }
+    const std::size_t value = begin + prefix.size();
+    const std::size_t end = input.find('"', value);
+    if (end == std::string_view::npos || input.substr(value, end - value).contains('\\')) {
+        return std::nullopt;
+    }
+    return std::string{input.substr(value, end - value)};
+}
+
+[[nodiscard]] auto json_unsigned(const std::string_view input, const std::string_view name)
+    -> std::optional<std::uint64_t> {
+    const std::string prefix = "\"" + std::string{name} + "\":";
+    const std::size_t begin = input.find(prefix);
+    if (begin == std::string_view::npos ||
+        input.find(prefix, begin + 1U) != std::string_view::npos) {
+        return std::nullopt;
+    }
+    const std::string_view rest = input.substr(begin + prefix.size());
+    const std::size_t end = rest.find_first_not_of("0123456789");
+    const std::string_view digits = rest.substr(0U, end);
+    std::uint64_t value{};
+    const auto [parsed, error] =
+        std::from_chars(digits.data(), digits.data() + digits.size(), value);
+    return !digits.empty() && error == std::errc{} && parsed == digits.data() + digits.size()
+               ? std::optional{value}
+               : std::nullopt;
+}
+
+class RootRuntimeRecords final : public SeatInboxRuntimeRecordSource {
+  public:
+    RootRuntimeRecords(std::filesystem::path base, const UserId owner) noexcept
+        : base_{std::move(base)}, owner_{owner} {}
+
+    [[nodiscard]] auto load(const SeatInboxMappedRoute &mapping)
+        -> Result<SeatInboxRuntimeRecord> override {
+        if (!safe_directories(base_ / "records", owner_)) {
+            return std::unexpected{Error::denied};
+        }
+        const std::filesystem::path path =
+            base_ / "records" / (hex_key(mapping.record_key) + ".json");
+        const Descriptor file{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+        struct stat before{};
+        if (file.get() < 0 || ::fstat(file.get(), &before) != 0 ||
+            !is_private_regular(before, owner_, maximum_record_bytes)) {
+            return std::unexpected{Error::unavailable};
+        }
+        std::array<char, maximum_record_bytes + 1U> contents{};
+        const ssize_t count = ::read(file.get(), contents.data(), contents.size());
+        struct stat after{};
+        if (count <= 0 || std::cmp_greater(count, maximum_record_bytes) ||
+            ::fstat(file.get(), &after) != 0 || after.st_dev != before.st_dev ||
+            after.st_ino != before.st_ino || after.st_ctim.tv_sec != before.st_ctim.tv_sec ||
+            after.st_ctim.tv_nsec != before.st_ctim.tv_nsec) {
+            return std::unexpected{Error::unavailable};
+        }
+        const std::string_view json{contents.data(), static_cast<std::size_t>(count)};
+        const auto version = json_unsigned(json, "version");
+        const auto plan = json_string(json, "plan");
+        const auto relative = json_string(json, "root");
+        const auto pid = json_unsigned(json, "pid");
+        const auto start = json_unsigned(json, "start");
+        const auto uid = json_unsigned(json, "uid");
+        const auto device = json_unsigned(json, "control_device");
+        const auto inode = json_unsigned(json, "control_inode");
+        const auto boot = json_string(json, "boot");
+        constexpr std::string_view deadline_prefix{"\"deadline\":"};
+        const auto deadline_position = json.find(deadline_prefix);
+        double deadline_seconds{};
+        if (deadline_position == std::string_view::npos ||
+            json.find(deadline_prefix, deadline_position + 1U) != std::string_view::npos) {
+            return std::unexpected{Error::denied};
+        }
+        const auto deadline_text = json.substr(deadline_position + deadline_prefix.size());
+        const auto [deadline_end, deadline_error] = std::from_chars(
+            deadline_text.data(), deadline_text.data() + deadline_text.size(), deadline_seconds);
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        const double now_seconds = std::chrono::duration<double>(now).count();
+        if (deadline_error != std::errc{} ||
+            deadline_end == deadline_text.data() + deadline_text.size() || *deadline_end != ',' ||
+            !std::isfinite(deadline_seconds) || deadline_seconds <= now_seconds ||
+            deadline_seconds - now_seconds > 86'400.0 ||
+            deadline_seconds >
+                std::chrono::duration<double>(std::chrono::nanoseconds::max()).count()) {
+            return std::unexpected{Error::expired};
+        }
+        const Descriptor boot_file{
+            ::open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+        std::array<char, 64U> boot_bytes{};
+        const ssize_t boot_size =
+            boot_file.get() >= 0 ? ::read(boot_file.get(), boot_bytes.data(), boot_bytes.size())
+                                 : -1;
+        if (!boot || boot_size <= 1 || std::cmp_greater(boot_size, boot_bytes.size())) {
+            return std::unexpected{Error::denied};
+        }
+        // INVARIANT: boot_size is positive and bounded by the array above; sysfs appends one
+        // newline.
+        if (*boot != std::string_view{boot_bytes.data(), static_cast<std::size_t>(boot_size - 1)}) {
+            return std::unexpected{Error::denied};
+        }
+        const std::filesystem::path root =
+            relative.has_value() ? std::filesystem::path{*relative} : std::filesystem::path{};
+        if (!version.has_value() || *version != 1U || !plan.has_value() ||
+            *plan != hex_key(mapping.record_key) || !relative.has_value() || root.is_absolute() ||
+            root.empty() || std::ranges::find(root, "..") != root.end() || !pid.has_value() ||
+            !start.has_value() || !uid.has_value() || !device.has_value() || !inode.has_value() ||
+            *uid != owner_ || *pid == 0U || *start == 0U ||
+            *pid > std::numeric_limits<ProcessId>::max()) {
+            return std::unexpected{Error::denied};
+        }
+        const std::filesystem::path absolute_root = base_ / root;
+        return SeatInboxRuntimeRecord{
+            .master =
+                {
+                    .uid = owner_,
+                    .pid = static_cast<ProcessId>(*pid),
+                    .start_identity = *start,
+                },
+            .root = absolute_root,
+            .control = absolute_root / "control",
+            .control_device = *device,
+            .control_inode = *inode,
+            // INVARIANT: finite deadline was checked against nanoseconds::max and is positive.
+            .deadline_monotonic =
+                std::chrono::nanoseconds{
+                    static_cast<std::chrono::nanoseconds::rep>(deadline_seconds * 1'000'000'000.0)},
+        };
+    }
+
+  private:
+    std::filesystem::path base_;
+    UserId owner_{};
+};
+
+[[nodiscard]] auto read_private(const std::filesystem::path &path, const UserId owner)
+    -> Result<std::string> {
+    const Descriptor file{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat before{};
+    if (file.get() < 0 || ::fstat(file.get(), &before) != 0 ||
+        !is_private_regular(before, owner, maximum_record_bytes)) {
+        return std::unexpected{Error::denied};
+    }
+    std::array<char, maximum_record_bytes + 1U> input{};
+    const ssize_t count = ::read(file.get(), input.data(), input.size());
+    struct stat after{};
+    if (count <= 0 || std::cmp_greater(count, maximum_record_bytes) ||
+        ::fstat(file.get(), &after) != 0 || before.st_dev != after.st_dev ||
+        before.st_ino != after.st_ino || before.st_size != after.st_size ||
+        before.st_ctim.tv_sec != after.st_ctim.tv_sec ||
+        before.st_ctim.tv_nsec != after.st_ctim.tv_nsec) {
+        return std::unexpected{Error::denied};
+    }
+    // INVARIANT: count is positive and fits the checked bounded buffer.
+    return std::string{input.data(), static_cast<std::size_t>(count)};
+}
+[[nodiscard]] auto safe_directories(const std::filesystem::path &path, const UserId owner) -> bool {
+    std::filesystem::path current{"/"};
+    for (const auto &part : path.relative_path()) {
+        if (part == "." || part == "..") {
+            return false;
+        }
+        current /= part;
+        struct stat metadata{};
+        if (::lstat(current.c_str(), &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
+            (metadata.st_uid != 0U && metadata.st_uid != owner) ||
+            (metadata.st_mode & 0022U) != 0U ||
+            (metadata.st_uid == owner && (metadata.st_mode & 0077U) != 0U)) {
+            return false;
+        }
+    }
+    return true;
+}
+[[nodiscard]] auto quote_path(const std::filesystem::path &path) -> std::string {
+    std::string result{"\""};
+    for (const char value : path.string()) {
+        if (value == '%') {
+            result.push_back('%');
+        }
+        if (value == '\\' || value == '"') {
+            result.push_back('\\');
+        }
+        result.push_back(value);
+    }
+    result.push_back('"');
+    return result;
+}
+[[nodiscard]] auto expected_config(const SeatInboxMappedRoute &mapping,
+                                   const SeatInboxRuntimeRecord &record) -> std::string {
+    return "Host " + mapping.host.id + "\n  HostName " + mapping.host.address +
+           "\n  HostKeyAlias " + mapping.host.id + "\n  Port " + std::to_string(mapping.host.port) +
+           "\nHost *\n  User ntw\n  StrictHostKeyChecking yes\n  UserKnownHostsFile " +
+           quote_path(record.root / "known_hosts") +
+           "\n  GlobalKnownHostsFile /dev/null\n  UpdateHostKeys no\n  VerifyHostKeyDNS no\n  "
+           "ForwardAgent no\n  ClearAllForwardings yes\n  ProxyCommand none\n  ProxyJump none\n  "
+           "ControlMaster no\n  ControlPath none\n  ControlPersist no\n  RequestTTY no\n  "
+           "PermitLocalCommand no\n  BatchMode yes\n";
+}
+[[nodiscard]] auto expected_command(const SeatInboxMappedRoute &mapping,
+                                    const SeatInboxRuntimeRecord &record) -> std::string {
+    const std::vector<std::string> arguments{
+        fixed_ssh_path,
+        "-F",
+        (record.root / "config").string(),
+        "-S",
+        record.control.string(),
+        "-o",
+        "ControlMaster=yes",
+        "-o",
+        "ControlPersist=no",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ProxyCommand=none",
+        "-o",
+        "ProxyJump=none",
+        "-o",
+        "IdentityAgent=none",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "IdentityFile=" + (record.root / "identity").string(),
+        "-o",
+        "BatchMode=no",
+        "-N",
+        mapping.host.id,
+    };
+    std::string result;
+    for (const auto &argument : arguments) {
+        result += argument;
+        result.push_back('\0');
+    }
+    return result;
+}
+using RuntimeWitness = std::array<std::pair<std::uint64_t, std::uint64_t>, 5U>;
+[[nodiscard]] auto decode_base64(const std::string_view input) -> Result<Bytes> {
+    if (input.empty() || input.size() > maximum_record_bytes || input.size() % 4U != 0U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::vector<unsigned char> encoded;
+    encoded.reserve(input.size());
+    for (const char value : input) {
+        // INVARIANT: base64 input is ASCII; conversion preserves its unsigned byte representation.
+        encoded.push_back(static_cast<unsigned char>(value));
+    }
+    std::vector<unsigned char> decoded(input.size());
+    // INVARIANT: encoded size is bounded by maximum_record_bytes, which fits int.
+    const int length =
+        EVP_DecodeBlock(decoded.data(), encoded.data(), static_cast<int>(encoded.size()));
+    const std::size_t padding = input.ends_with("==") ? 2U : input.ends_with('=') ? 1U : 0U;
+    if (length < 0 || std::cmp_less(length, padding)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    // INVARIANT: EVP returned a nonnegative length at least as large as the checked padding.
+    decoded.resize(static_cast<std::size_t>(length) - padding);
+    std::vector<unsigned char> canonical(encoded.size() + 1U);
+    // INVARIANT: decoded size is at most maximum_record_bytes and fits int.
+    const int size =
+        EVP_EncodeBlock(canonical.data(), decoded.data(), static_cast<int>(decoded.size()));
+    if (!std::cmp_equal(size, encoded.size()) ||
+        !std::ranges::equal(encoded, std::span{canonical.data(), encoded.size()})) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Bytes result;
+    result.reserve(decoded.size());
+    for (const unsigned char value : decoded) {
+        // INVARIANT: unsigned char and std::byte represent the same full byte range.
+        result.push_back(static_cast<std::byte>(value));
+    }
+    return result;
+}
+[[nodiscard]] auto key_field(const ByteView input, std::size_t &offset) -> Result<Bytes> {
+    if (offset > input.size() || input.size() - offset < 4U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::size_t size{};
+    for (unsigned int index{}; index < 4U; ++index) {
+        size = (size << 8U) | std::to_integer<unsigned int>(input[offset++]);
+    }
+    if (size > input.size() - offset) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto field = input.subspan(offset, size);
+    offset += size;
+    return Bytes{field.begin(), field.end()};
+}
+[[nodiscard]] auto ascii_is(const ByteView value, const std::string_view expected) -> bool {
+    return std::ranges::equal(
+        value, expected, {},
+        [](const std::byte byte) { return std::to_integer<unsigned char>(byte); },
+        [](const char byte) {
+            // INVARIANT: expected is a fixed ASCII marker and its characters are nonnegative.
+            return static_cast<unsigned char>(byte);
+        });
+}
+[[nodiscard]] auto private_fields_match(const ByteView private_blob, const ByteView public_blob)
+    -> bool {
+    if (private_blob.size() < 9U + public_blob.size() ||
+        !std::ranges::equal(private_blob.first(4U), private_blob.subspan(4U, 4U)) ||
+        !std::ranges::equal(private_blob.subspan(8U, public_blob.size()), public_blob)) {
+        return false;
+    }
+    std::size_t offset = 8U + public_blob.size();
+    const auto flags = std::to_integer<unsigned int>(private_blob[offset++]);
+    if ((flags & 0x05U) != 0x05U || (flags & ~0x25U) != 0U) {
+        return false;
+    }
+    const auto handle = key_field(private_blob, offset);
+    const auto reserved = key_field(private_blob, offset);
+    const auto comment = key_field(private_blob, offset);
+    if (!handle || handle->empty() || !reserved || !reserved->empty() || !comment ||
+        private_blob.size() - offset > 8U) {
+        return false;
+    }
+    for (std::size_t index{}; offset < private_blob.size(); ++offset, ++index) {
+        if (std::to_integer<std::size_t>(private_blob[offset]) != index + 1U) {
+            return false;
+        }
+    }
+    return true;
+}
+[[nodiscard]] auto handle_matches(const std::string_view raw, const std::string_view public_key)
+    -> bool {
+    constexpr std::string_view begin{"-----BEGIN OPENSSH PRIVATE KEY-----\n"};
+    constexpr std::string_view end{"-----END OPENSSH PRIVATE KEY-----\n"};
+    if (!raw.starts_with(begin) || !raw.ends_with(end)) {
+        return false;
+    }
+    const auto separator = public_key.find(' ');
+    if (separator == std::string_view::npos ||
+        (public_key.substr(0U, separator) != "sk-ssh-ed25519@openssh.com" &&
+         public_key.substr(0U, separator) != "sk-ecdsa-sha2-nistp256@openssh.com")) {
+        return false;
+    }
+    std::string encoded;
+    for (const char value : raw.substr(begin.size(), raw.size() - begin.size() - end.size())) {
+        if (value != '\n') {
+            encoded.push_back(value);
+        }
+    }
+    const auto contents = decode_base64(encoded);
+    const auto expected = decode_base64(public_key.substr(separator + 1U));
+    if (!contents || !expected || contents->size() < 15U ||
+        !ascii_is(ByteView{*contents}.first(14U), "openssh-key-v1") ||
+        (*contents)[14U] != std::byte{}) {
+        return false;
+    }
+    std::size_t offset{15U};
+    const auto cipher = key_field(*contents, offset);
+    const auto kdf = key_field(*contents, offset);
+    const auto options = key_field(*contents, offset);
+    if (!cipher || !ascii_is(*cipher, "none") || !kdf || !ascii_is(*kdf, "none") || !options ||
+        !options->empty() || contents->size() - offset < 4U) {
+        return false;
+    }
+    constexpr std::array<std::byte, 4U> one{std::byte{}, std::byte{}, std::byte{}, std::byte{1}};
+    if (!std::ranges::equal(ByteView{*contents}.subspan(offset, 4U), one)) {
+        return false;
+    }
+    offset += 4U;
+    const auto public_blob = key_field(*contents, offset);
+    const auto private_blob = key_field(*contents, offset);
+    return public_blob && private_blob && *public_blob == *expected && offset == contents->size() &&
+           private_fields_match(*private_blob, *expected);
+}
+[[nodiscard]] auto validate_master(const SeatInboxMappedRoute &mapping,
+                                   const SeatInboxRuntimeRecord &record) -> Result<RuntimeWitness> {
+    if (std::chrono::steady_clock::now().time_since_epoch() >= record.deadline_monotonic ||
+        !safe_directories(record.root, record.master.uid) ||
+        !inbox_runtime::same_process(record.master.pid, record.master.uid,
+                                     record.master.start_identity)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto config = read_private(record.root / "config", record.master.uid);
+    const auto known = read_private(record.root / "known_hosts", record.master.uid);
+    const auto identity = read_private(record.root / "identity", record.master.uid);
+    const auto enrolled_identity = read_private(mapping.host.identity_file, record.master.uid);
+    if (!config || *config != expected_config(mapping, record) || !known ||
+        *known != mapping.host.id + " " + mapping.host.public_key + "\n" || !identity ||
+        !enrolled_identity || *identity != *enrolled_identity ||
+        !handle_matches(*identity, mapping.host.security_key_public)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto installed = inbox_runtime::executable_digest(fixed_ssh_path, true);
+    const auto executable = inbox_runtime::executable_digest(
+        "/proc/" + std::to_string(record.master.pid) + "/exe", false);
+    if (!installed || !executable || *installed != *executable) {
+        return std::unexpected{Error::denied};
+    }
+    const Descriptor command{
+        ::open(("/proc/" + std::to_string(record.master.pid) + "/cmdline").c_str(),
+               O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    std::array<char, maximum_record_bytes + 1U> bytes{};
+    const ssize_t count =
+        command.get() >= 0 ? ::read(command.get(), bytes.data(), bytes.size()) : -1;
+    if (count <= 0 || std::cmp_greater(count, maximum_record_bytes)) {
+        return std::unexpected{Error::denied};
+    }
+    // INVARIANT: positive count fits the bounded command buffer.
+    if (std::string_view{bytes.data(), static_cast<std::size_t>(count)} !=
+        expected_command(mapping, record)) {
+        return std::unexpected{Error::denied};
+    }
+    RuntimeWitness result{};
+    const std::array<std::filesystem::path, 5U> paths{
+        record.root,
+        record.root / "config",
+        record.root / "known_hosts",
+        record.root / "identity",
+        record.control,
+    };
+    for (std::size_t index{}; index < paths.size(); ++index) {
+        struct stat state{};
+        if (::lstat(paths[index].c_str(), &state) != 0 || state.st_uid != record.master.uid ||
+            (state.st_mode & 0077U) != 0U ||
+            (index == 0U   ? !S_ISDIR(state.st_mode)
+             : index == 4U ? !S_ISSOCK(state.st_mode)
+                           : !S_ISREG(state.st_mode))) {
+            return std::unexpected{Error::denied};
+        }
+        // INVARIANT: Linux device and inode types are unsigned and fit the retained uint64 fields.
+        result[index] = {static_cast<std::uint64_t>(state.st_dev),
+                         static_cast<std::uint64_t>(state.st_ino)};
+    }
+    if (result.back().first != record.control_device ||
+        result.back().second != record.control_inode) {
+        return std::unexpected{Error::denied};
+    }
+    return result;
+}
+class RootMasterProcesses final : public SeatInboxMasterProcessInspector {
+  public:
+    [[nodiscard]] auto retain_and_validate(const SeatInboxMappedRoute &mapping,
+                                           const SeatInboxRuntimeRecord &record)
+        -> Result<void> override {
+        const long opened = ::syscall(SYS_pidfd_open, record.master.pid, 0U);
+        if (opened < 0 || opened > std::numeric_limits<int>::max()) {
+            return std::unexpected{Error::unavailable};
+        }
+        // INVARIANT: pidfd_open returned an owned descriptor within int range.
+        Descriptor pidfd{static_cast<int>(opened)};
+        pollfd state{.fd = pidfd.get(), .events = POLLIN, .revents = 0};
+        const auto witness = validate_master(mapping, record);
+        if (!witness || ::poll(&state, 1U, 0) != 0) {
+            return std::unexpected{Error::denied};
+        }
+        retained_.insert_or_assign(mapping.route_id.value, Retained{
+                                                               .mapping = mapping,
+                                                               .record = record,
+                                                               .pidfd = std::move(pidfd),
+                                                               .witness = *witness,
+                                                           });
+        return {};
+    }
+    [[nodiscard]] auto current(const ProcessIdentity &master) -> Result<void> override {
+        const auto entry = std::ranges::find_if(retained_, [&master](const auto &candidate) {
+            return candidate.second.record.master.pid == master.pid;
+        });
+        if (entry == retained_.end() || entry->second.record.master.uid != master.uid ||
+            entry->second.record.master.start_identity != master.start_identity) {
+            return std::unexpected{Error::denied};
+        }
+        pollfd state{.fd = entry->second.pidfd.get(), .events = POLLIN, .revents = 0};
+        const auto current = validate_master(entry->second.mapping, entry->second.record);
+        if (::poll(&state, 1U, 0) != 0 || !current || *current != entry->second.witness) {
+            return std::unexpected{Error::unavailable};
+        }
+        return {};
+    }
+
+  private:
+    struct Retained final {
+        SeatInboxMappedRoute mapping;
+        SeatInboxRuntimeRecord record;
+        Descriptor pidfd;
+        RuntimeWitness witness;
+    };
+    std::map<std::array<std::byte, 16U>, Retained> retained_;
+};
+
+class RootControlChecker final : public SeatInboxControlChecker {
+  public:
+    explicit RootControlChecker(std::unique_ptr<SeatInboxControlCommandRunner> runner) noexcept
+        : runner_{std::move(runner)} {}
+    [[nodiscard]] auto check(const SeatInboxMappedRoute &mapping,
+                             const SeatInboxRuntimeRecord &record) -> Result<void> override {
+        const auto owner = runner_->check(mapping, record);
+        return owner.has_value() && *owner == record.master.pid
+                   ? Result<void>{}
+                   : Result<void>{
+                         std::unexpected{owner.has_value() ? Error::denied : owner.error()}};
+    }
+
+  private:
+    std::unique_ptr<SeatInboxControlCommandRunner> runner_;
+};
+
+class ProductionControlRunner final : public SeatInboxControlCommandRunner {
+  public:
+    [[nodiscard]] auto check(const SeatInboxMappedRoute &mapping,
+                             const SeatInboxRuntimeRecord &record) -> Result<ProcessId> override {
+        std::array<int, 2U> pair{-1, -1};
+        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair.data()) != 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        inbox_runtime::Descriptor const output{pair[0]};
+        inbox_runtime::Descriptor child_output{pair[1]};
+        auto child =
+            inbox_runtime::spawn(fixed_ssh_path,
+                                 {
+                                     fixed_ssh_path,
+                                     "-F",
+                                     (record.root / "config").string(),
+                                     "-S",
+                                     record.control.string(),
+                                     "-oProxyCommand=/usr/bin/false",
+                                     "-oBatchMode=yes",
+                                     "-oPasswordAuthentication=no",
+                                     "-oKbdInteractiveAuthentication=no",
+                                     "-O",
+                                     "check",
+                                     mapping.host.id,
+                                 },
+                                 {{child_output.get(), 1}, {child_output.get(), 2}}, managed_uid);
+        if (!child) {
+            return std::unexpected{child.error()};
+        }
+        child_output = inbox_runtime::Descriptor{};
+        if (!child->finish(std::chrono::milliseconds{2'000})) {
+            return std::unexpected{Error::unavailable};
+        }
+        std::array<char, 4'096U> text{};
+        const ssize_t count = ::recv(output.get(), text.data(), text.size(), MSG_DONTWAIT);
+        if (count <= 0 || std::cmp_greater_equal(count, text.size())) {
+            return std::unexpected{Error::denied};
+        }
+        // INVARIANT: positive count fits the bounded output array.
+        const std::string_view reply{text.data(), static_cast<std::size_t>(count)};
+        constexpr std::string_view prefix{"Master running (pid="};
+        if (!reply.starts_with(prefix) || !reply.ends_with(")\r\n")) {
+            return std::unexpected{Error::denied};
+        }
+        const std::string_view digits =
+            reply.substr(prefix.size(), reply.size() - prefix.size() - 3U);
+        ProcessId pid{};
+        const auto [parsed, error] =
+            std::from_chars(digits.data(), digits.data() + digits.size(), pid);
+        if (digits.empty() || error != std::errc{} || parsed != digits.data() + digits.size() ||
+            pid <= 0) {
+            return std::unexpected{Error::denied};
+        }
+        return pid;
+    }
+};
+
+[[nodiscard]] auto create_backend(SeatInboxMasterBackendConfiguration configuration,
+                                  const UserId owner,
+                                  std::unique_ptr<SeatInboxControlCommandRunner> runner)
+    -> Result<SeatInboxMasterVerifierDependencies> {
+    if (configuration.runtime_base.empty() || !configuration.runtime_base.is_absolute() ||
+        configuration.mappings.empty() || !runner) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return SeatInboxMasterVerifierDependencies{
+        .records =
+            std::make_unique<RootRuntimeRecords>(std::move(configuration.runtime_base), owner),
+        .processes = std::make_unique<RootMasterProcesses>(),
+        .control = std::make_unique<RootControlChecker>(std::move(runner)),
+    };
+}
+
+} // namespace
+
+auto detail::seat_inbox_private_handle_matches_for_testing(const std::string_view raw,
+                                                           const std::string_view public_key)
+    -> bool {
+    return handle_matches(raw, public_key);
+}
+
+auto create_root_owned_seat_inbox_master_backend(SeatInboxMasterBackendConfiguration configuration)
+    -> Result<SeatInboxMasterVerifierDependencies> {
+    if (::geteuid() != 0) {
+        return std::unexpected{Error::denied};
+    }
+    return create_backend(std::move(configuration), managed_uid,
+                          std::make_unique<ProductionControlRunner>());
+}
+
+auto create_seat_inbox_master_backend_for_testing(
+    SeatInboxMasterBackendConfiguration configuration,
+    std::unique_ptr<SeatInboxControlCommandRunner> runner)
+    -> Result<SeatInboxMasterVerifierDependencies> {
+    const uid_t uid = ::getuid();
+    if (uid == 0U || uid > std::numeric_limits<UserId>::max()) {
+        return std::unexpected{Error::denied};
+    }
+    return create_backend(std::move(configuration), static_cast<UserId>(uid), std::move(runner));
+}
+
+} // namespace omarchy::privilege

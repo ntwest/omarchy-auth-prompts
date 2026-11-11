@@ -38,6 +38,32 @@ mkdir -p -m 700 "$dir" && chmod 700 "$dir" || exit 1
 lock=$dir/pkexec.lock
 wait_s=${PKEXEC_QUEUED_WAIT:-600}
 
+# Classify before taking the local authentication turn. The native broker must confirm enabled
+# scopes before this path can route them; unknown or incomplete state always refuses here.
+if [[ ${OMARCHY_AUTH_PROMPTS_TEST:-} == 1 && -n ${OMARCHY_PRIVILEGE_TEST_ROUTER:-} ]]; then
+  route_reply=$("$OMARCHY_PRIVILEGE_TEST_ROUTER" classify "$@") || route_reply=refuse
+else
+  router_lib=$(dirname "$(readlink -f "$0")")/../lib
+  route_reply=$(/usr/bin/python3 -I -c 'import sys; sys.path[:0] = [sys.argv[1], sys.argv[1] + "/../polkit-dialog"]; from privilege_ssh_entry import classify_wrapper_entry; print(classify_wrapper_entry())' "$router_lib") || route_reply=refuse
+fi
+case $route_reply in
+  local) ;;
+  remote)
+    if [[ ${OMARCHY_AUTH_PROMPTS_TEST:-} == 1 && -n ${OMARCHY_PRIVILEGE_TEST_DISPATCHER:-} ]]; then
+      exec "$OMARCHY_PRIVILEGE_TEST_DISPATCHER" "$@"
+    fi
+    router_lib=$(dirname "$(readlink -f "$0")")/../lib
+    exec /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from privilege_queued_entry import main; raise SystemExit(main(sys.argv[2:]))' "$router_lib" "$@" ;;
+  ssh)
+    if [[ ${OMARCHY_AUTH_PROMPTS_TEST:-} == 1 && -n ${OMARCHY_PRIVILEGE_TEST_SSH_DISPATCHER:-} ]]; then
+      exec "$OMARCHY_PRIVILEGE_TEST_SSH_DISPATCHER" "$@"
+    fi
+    router_lib=$(dirname "$(readlink -f "$0")")/../lib
+    exec /usr/bin/python3 -I -c 'import sys; sys.path[:0] = [sys.argv[1], sys.argv[1] + "/../polkit-dialog"]; from privilege_ssh_entry import run_ssh_root; raise SystemExit(run_ssh_root(sys.argv[2:]))' "$router_lib" "$@" ;;
+  *) echo "pkexec-queued: remote privilege scope could not be verified" >&2
+     exit 69 ;;
+esac
+
 # Take a turn in the shared queue (security-key ssh logins and other pkexec-queued callers).
 at=$(dirname "$(readlink -f "$0")")/auth-turn
 seq=""
@@ -72,4 +98,6 @@ fi
 if [[ -n $seq ]]; then
   "$at" mark "$seq" --state locked 2>/dev/null || "$at" release "$seq" 2>/dev/null
 fi
+# Optional presentation context was captured with the turn; never pass it to the command.
+unset OMARCHY_AUTH_AGENT_CONTEXT
 exec "$pkexec_bin" "$@"

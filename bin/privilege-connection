@@ -1,0 +1,19 @@
+#!/usr/bin/python3 -I
+"""Manage the finite checked SSH login shared by remote approval requests."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+
+def _main() -> int:
+    root = Path(__file__).resolve().parent.parent
+    sys.path[:0] = [str(root / name) for name in ("lib", "polkit-dialog")]
+    from privilege_connection_cli import main
+
+    return main(sys.argv[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

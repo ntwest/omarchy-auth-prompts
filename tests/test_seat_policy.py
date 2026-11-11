@@ -175,13 +175,13 @@ def test_configured_handle_rejects_encryption_and_mismatch(tmp_path: Path) -> No
     )
     with pytest.raises(ValueError, match="unencrypted"):
         key.validate_handle()
-    handle = write_sk(tmp_path / "plain", ED25519_SK, 1)
+    handle = write_sk(tmp_path / "plain", ED25519_SK, 5)
     policy.KeyPin(handle, "test", public(1, ED25519_SK), "").validate_handle()
     with pytest.raises(ValueError, match="differs"):
         policy.KeyPin(handle, "test", public(2, ED25519_SK), "").validate_handle()
 
 
-@pytest.mark.parametrize("flags", [0x01, 0x05, 0x21, 0x25])
+@pytest.mark.parametrize("flags", [0x05, 0x25])
 def test_configured_handle_accepts_touch_with_supported_flags(
     tmp_path: Path, flags: int
 ) -> None:
@@ -191,21 +191,21 @@ def test_configured_handle_accepts_touch_with_supported_flags(
     policy.KeyPin(handle, "test", public(1, ED25519_SK), "").validate_handle()
 
 
-@pytest.mark.parametrize("flags", [0x00, 0x04, 0x20, 0x41])
+@pytest.mark.parametrize("flags", [0x00, 0x01, 0x04, 0x20, 0x21, 0x41])
 def test_configured_handle_rejects_missing_touch_or_unknown_flags(
     tmp_path: Path, flags: int
 ) -> None:
     from test_sshkey import ED25519_SK, write_sk
 
     handle = write_sk(tmp_path / "handle", ED25519_SK, flags)
-    with pytest.raises(ValueError, match="require touch and use supported flags"):
+    with pytest.raises(ValueError, match="require touch and verification and use supported flags"):
         policy.KeyPin(handle, "test", public(1, ED25519_SK), "").validate_handle()
 
 
 def test_validated_handle_is_an_immutable_loading_snapshot(tmp_path: Path) -> None:
     from test_sshkey import ED25519_SK, write_sk
 
-    handle = write_sk(tmp_path / "handle", ED25519_SK, 1)
+    handle = write_sk(tmp_path / "handle", ED25519_SK, 5)
     key = policy.KeyPin(handle, "test", public(1, ED25519_SK), "")
     snapshot = key.validate_handle()
     assert snapshot == handle.read_bytes()
@@ -227,6 +227,16 @@ def test_launch_explains_signature_budget_and_session_expiry(tmp_path: Path, mon
 
     monkeypatch.setattr(type(config), "validate_local_seat", local)
     monkeypatch.setattr(SeatSupervisor, "run", run)
+    import time
+
+    from seat_agent_wire import RequesterBinding
+    from seat_policy import SeatRoster
+    from seat_session import SessionLease, SessionManager
+    lease = SessionLease("a" * 32, tmp_path / "control", tmp_path / "mux", 1, 1,
+                         time.monotonic() + 600, "b" * 64, RequesterBinding(b"", config.resolve("laptop").fingerprint))
+    def find(self: SessionManager, current: SeatRoster, on: str) -> SessionLease:
+        return lease
+    monkeypatch.setattr(SessionManager, "find", find)
     assert seat_cli.main(["--on", "laptop", "--to", "ntw@main", "--label", "copy", "--", "true"]) == 0
     output = capfd.readouterr().err
     assert "issued signatures" in output

@@ -1,0 +1,90 @@
+#pragma once
+
+#include "types.hpp"
+
+#include <cstddef>
+#include <filesystem>
+
+namespace omarchy::privilege {
+
+class LifecycleWriteLock;
+
+enum class AuthenticationSettlementState {
+    prepared,
+    authenticating,
+    settled,
+};
+
+// This is captured from the accepted scope and active broker. It has no public parser and never
+// contains caller-supplied text; the ledger's canonical encoder owns the on-disk representation.
+struct AuthenticationSettlementEvidence final {
+    RequestId request_id;
+    RouteId route_id;
+    RequestId scope_id;
+    UserId caller_uid{};
+    ProcessId caller_pid{};
+    ProcessStartIdentity caller_start_identity{};
+    CgroupIdentity caller_cgroup{};
+    ProcessId broker_pid{};
+    ProcessStartIdentity broker_start_identity{};
+    BootIdentity boot;
+    PolicyGeneration profile_epoch{};
+    PolicyGeneration policy_generation{};
+};
+
+class AuthenticationSettlementLedger final {
+  public:
+    // Prepared-authority creation calls this once while it owns the lifecycle lock. A missing
+    // ledger is never treated as evidence that no authentication occurred.
+    [[nodiscard]] static auto initialize_root_owned() -> Result<void>;
+    [[nodiscard]] static auto write_prepared(const AuthenticationSettlementEvidence &evidence)
+        -> Result<void>;
+    [[nodiscard]] static auto transition(const RequestId &request_id,
+                                         AuthenticationSettlementState state) -> Result<void>;
+    [[nodiscard]] static auto settle_cancelled_before_start(const ExecutionResult &result)
+        -> Result<void>;
+    // Returns the number of records only when every durable record is settled and bound to this
+    // exact boot and generation fence. Missing, unsafe, malformed, or unresolved evidence
+    // refuses rather than inferring an empty runtime.
+    [[nodiscard]] static auto verify_settled(const BootIdentity &boot,
+                                             PolicyGeneration profile_epoch,
+                                             PolicyGeneration policy_generation)
+        -> Result<std::size_t>;
+    // An explicit lifecycle transition may retire only records that are already terminal and
+    // bind an older boot or generation. It validates the whole ledger before deleting anything.
+    [[nodiscard]] static auto
+    retire_historical_settled(const LifecycleWriteLock &lifecycle_lock, const BootIdentity &boot,
+                              PolicyGeneration profile_epoch, PolicyGeneration policy_generation)
+        -> Result<std::size_t>;
+};
+
+#ifdef OMARCHY_PRIVILEGE_AUTHENTICATION_SETTLEMENT_TEST_HARNESS
+struct AuthenticationSettlementTestPaths final {
+    std::filesystem::path directory;
+};
+
+class AuthenticationSettlementTestAccess final {
+  public:
+    [[nodiscard]] static auto
+    settle_cancelled_before_start(const AuthenticationSettlementTestPaths &paths,
+                                  const ExecutionResult &result) -> Result<void>;
+    [[nodiscard]] static auto write_prepared(const AuthenticationSettlementTestPaths &paths,
+                                             const AuthenticationSettlementEvidence &evidence)
+        -> Result<void>;
+    [[nodiscard]] static auto transition(const AuthenticationSettlementTestPaths &paths,
+                                         const RequestId &request_id,
+                                         AuthenticationSettlementState state) -> Result<void>;
+    [[nodiscard]] static auto read_evidence(const AuthenticationSettlementTestPaths &paths,
+                                            const RequestId &request_id)
+        -> Result<AuthenticationSettlementEvidence>;
+    [[nodiscard]] static auto scan(const AuthenticationSettlementTestPaths &paths,
+                                   const BootIdentity &boot, PolicyGeneration profile_epoch,
+                                   PolicyGeneration policy_generation) -> Result<std::size_t>;
+    [[nodiscard]] static auto
+    retire_historical_settled(const AuthenticationSettlementTestPaths &paths,
+                              const BootIdentity &boot, PolicyGeneration profile_epoch,
+                              PolicyGeneration policy_generation) -> Result<std::size_t>;
+};
+#endif
+
+} // namespace omarchy::privilege

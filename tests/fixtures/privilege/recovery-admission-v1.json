@@ -1,0 +1,20 @@
+{
+  "schema": "recovery-admission-v1",
+  "request": "PRCR\\u0001",
+  "success": "PRCA\\u0001",
+  "refusal": "PRCR\\u0001\\u0002",
+  "cases": [
+    {"name": "unscoped", "admission": "admit", "polkit_called": true},
+    {"name": "non-ntw", "admission": "refuse", "polkit_called": false},
+    {"name": "active", "admission": "refuse", "polkit_called": false},
+    {"name": "expired", "admission": "refuse", "polkit_called": false},
+    {"name": "closed", "admission": "refuse", "polkit_called": false},
+    {"name": "ambiguous", "admission": "refuse", "polkit_called": false},
+    {"name": "unreadable", "admission": "refuse", "polkit_called": false},
+    {"name": "missing", "admission": "refuse", "polkit_called": false},
+    {"name": "malformed", "admission": "refuse", "polkit_called": false},
+    {"name": "cgroup-mismatch", "admission": "refuse", "polkit_called": false},
+    {"name": "pid-reuse", "admission": "refuse", "polkit_called": false},
+    {"name": "broker-down", "admission": "admit", "polkit_called": true}
+  ]
+}

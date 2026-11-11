@@ -1,0 +1,546 @@
+#include "launcher.hpp"
+#include "origin_preflight.hpp"
+#include "protocol.hpp"
+#include "types.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <type_traits>
+#include <unistd.h>
+#include <utility>
+
+namespace privilege = omarchy::privilege;
+
+namespace omarchy::privilege {
+class DirectQueuedPrecommitWatch;
+}
+
+using ThrowingObserver = std::function<void(const privilege::HeldProcessPair &)>;
+static_assert(!std::is_invocable_v<decltype(&privilege::Launcher::commit_job),
+                                   privilege::Launcher &, privilege::OwnedJob &,
+                                   const privilege::ApprovalReceipt &, ThrowingObserver>);
+
+template <typename T>
+concept PublicCommitNoticeSender =
+    requires(T &handoff, const privilege::RequestId &job) { handoff.send_committed(job); };
+static_assert(!PublicCommitNoticeSender<privilege::ProcessHandoff>);
+static_assert(std::is_trivially_copyable_v<privilege::DurableCommitNotice>);
+
+template <typename Sources>
+concept DirectQueuedWatchSources = requires(const int seat_lock_eventfd, const int root_transport,
+                                            privilege::DirectQueuedPrecommitWatch &&watch) {
+    {
+        Sources::create(seat_lock_eventfd, root_transport, std::move(watch))
+    } -> std::same_as<privilege::Result<Sources>>;
+};
+
+template <typename T>
+concept SplitCommitLauncher =
+    requires(T &launcher, privilege::OwnedJob &job, const privilege::ApprovalReceipt &receipt) {
+        {
+            launcher.begin_commit(job, receipt)
+        } -> std::same_as<privilege::Result<privilege::ExecutionResult>>;
+        {
+            launcher.poll_committed_job(job)
+        } -> std::same_as<privilege::Result<std::optional<privilege::ExecutionResult>>>;
+    };
+
+static_assert(SplitCommitLauncher<privilege::Launcher>);
+
+template <typename T>
+concept LegacyLauncherCreation =
+    requires(const privilege::AuthorityInstance &instance, const privilege::Route &route,
+             privilege::OutcomeStore &outcomes, const std::filesystem::path &enrollment) {
+        T::create(instance, route, outcomes, enrollment);
+    };
+
+template <typename T>
+concept EnrolledBrokerLauncherCreation =
+    requires(const privilege::AuthorityInstance &instance, const privilege::Route &route,
+             const privilege::MachineIdentity &requester_broker, privilege::OutcomeStore &outcomes,
+             const std::filesystem::path &enrollment) {
+        T::create(instance, route, requester_broker, outcomes, enrollment);
+    };
+
+static_assert(!LegacyLauncherCreation<privilege::Launcher>);
+static_assert(EnrolledBrokerLauncherCreation<privilege::Launcher>);
+static_assert(requires(const privilege::ChallengeV2 &challenge, const privilege::Approval &approval,
+                       const privilege::Route &route, const privilege::ByteView key,
+                       const std::chrono::steady_clock::time_point deadline) {
+    privilege::OfflineApprovalVerifier::verify(challenge, approval, key, route, deadline);
+});
+
+template <typename T>
+concept V2OnwardLauncher =
+    requires(T &launcher, const privilege::Invocation &invocation, const privilege::Scope &scope,
+             const privilege::VerifiedOriginPreflight &preflight,
+             const privilege::VerifiedRuntimeEligibility *eligibility,
+             const privilege::RequestId &request_id) {
+        launcher.prepare_onward_job(invocation, scope, preflight, eligibility);
+        launcher.approval_challenge_v2(request_id);
+        launcher.origin_proof_sidecar(request_id);
+    };
+
+static_assert(V2OnwardLauncher<privilege::Launcher>);
+static_assert(!std::is_aggregate_v<privilege::VerifiedOriginPreflight>);
+static_assert(!std::is_default_constructible_v<privilege::VerifiedOriginPreflight>);
+
+namespace {
+auto check(const bool condition, const std::string_view name) -> bool {
+    if (!condition) {
+        std::cerr << "failed: " << name << '\n';
+    }
+    return condition;
+}
+
+auto bytes(const char *text) -> privilege::Bytes {
+    privilege::Bytes result;
+    while (*text != '\0') {
+        result.push_back(static_cast<std::byte>(*text));
+        ++text;
+    }
+    return result;
+}
+
+auto valid_invocation() -> privilege::Invocation {
+    privilege::Invocation invocation;
+    invocation.argv = {bytes("/usr/bin/id"), bytes("-u")};
+    invocation.executable.path = bytes("/usr/bin/id");
+    invocation.working_directory = bytes("/");
+    invocation.environment_policy.digest.assign(32U, std::byte{0x42});
+    invocation.output_recipient.machine.pinned_key = bytes("fixture-key");
+    invocation.output_recipient.uid = 1000U;
+    return invocation;
+}
+
+auto synthetic_sk_blob() -> privilege::Bytes {
+    constexpr std::string_view hex =
+        "0000001a736b2d7373682d65643235353139406f70656e7373682e636f6d00000020"
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        "000000077373683a6e7477";
+    const auto nibble = [](const char digit) -> unsigned int {
+        if (digit >= '0' && digit <= '9') {
+            return static_cast<unsigned int>(digit - '0');
+        }
+        return static_cast<unsigned int>(digit - 'a' + 10);
+    };
+    privilege::Bytes result;
+    result.reserve(hex.size() / 2U);
+    for (std::size_t index{}; index < hex.size(); index += 2U) {
+        result.push_back(
+            static_cast<std::byte>((nibble(hex[index]) << 4U) | nibble(hex[index + 1U])));
+    }
+    return result;
+}
+
+auto wire_challenge() -> privilege::Challenge {
+    privilege::Challenge result;
+    result.protocol_version = 1U;
+    result.purpose = privilege::SignedPurpose::approval;
+    result.caller = {.uid = 1000U, .pid = 100, .start_identity = 1U};
+    result.approval_deadline = std::chrono::seconds{120};
+    result.broker_boot_identity.value = bytes("boot");
+    result.requester.pinned_key = bytes("requester");
+    result.target.pinned_key = bytes("target");
+    result.seat.pinned_key = bytes("seat");
+    result.administrator_policy.digest = bytes("1000");
+    result.invocation = valid_invocation();
+    result.invocation.executable.file_identity = bytes("1:2:3");
+    return result;
+}
+
+auto wire_challenge_v2() -> privilege::ChallengeV2 {
+    privilege::ChallengeV2 result;
+    result.protocol_version = 2U;
+    result.purpose = privilege::SignedPurpose::challenge_v2;
+    result.request_id.value[0] = std::byte{1};
+    result.target_nonce.value[0] = std::byte{2};
+    result.route_id.value[0] = std::byte{3};
+    result.policy_generation = 1U;
+    result.attested_original_caller = {.uid = 1000U, .pid = 100, .start_identity = 1U};
+    result.approval_deadline = std::chrono::seconds{120};
+    result.broker_boot_identity.value = bytes("boot");
+    result.requester.pinned_key = bytes("requester");
+    result.target.pinned_key = bytes("target");
+    result.seat.pinned_key = bytes("seat");
+    result.selected_key.value = bytes("SHA256:fixture");
+    result.administrator_policy.digest = bytes("1000");
+    result.origin_proof_binding.value.assign(32U, std::byte{0x24});
+    result.invocation = valid_invocation();
+    result.invocation.executable.file_identity = bytes("1:2:3");
+    return result;
+}
+
+auto v2_verifier_boundary_test() -> bool {
+    const auto challenge = wire_challenge_v2();
+    const auto expected = privilege::approval_record_v2_for_challenge(challenge);
+    const privilege::Route route{
+        .id = challenge.route_id,
+        .profile = {.value = bytes("fixture-profile")},
+        .requester = challenge.requester,
+        .target = challenge.target,
+        .seat = challenge.seat,
+        .selected_key = challenge.selected_key,
+        .policy_generation = challenge.policy_generation,
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+    privilege::Approval legacy_approval{};
+    legacy_approval.protocol_version = 1U;
+    legacy_approval.purpose = privilege::SignedPurpose::approval;
+    const bool v1_refused =
+        !privilege::OfflineApprovalVerifier::verify(challenge, legacy_approval, {}, route, deadline)
+             .has_value();
+    privilege::Approval v2_approval{};
+    v2_approval.protocol_version = 2U;
+    v2_approval.purpose = privilege::SignedPurpose::approval_v2;
+    v2_approval.request_id = challenge.request_id;
+    v2_approval.route_id = challenge.route_id;
+    v2_approval.nonce = challenge.target_nonce;
+    v2_approval.selected_key = challenge.selected_key;
+    v2_approval.user_present = true;
+    v2_approval.user_verified = true;
+    if (!expected.has_value()) {
+        return check(false, "PAP2 record encodes from a valid V2 challenge");
+    }
+    v2_approval.challenge_digest = expected->challenge_digest;
+    const bool missing_signature_refused =
+        !privilege::OfflineApprovalVerifier::verify(challenge, v2_approval, {}, route, deadline)
+             .has_value();
+    v2_approval.signature = bytes("not-a-signature");
+    v2_approval.user_verified = false;
+    const bool missing_uv_refused =
+        !privilege::OfflineApprovalVerifier::verify(challenge, v2_approval, {}, route, deadline)
+             .has_value();
+    return check(v1_refused, "V1 approval cannot pass V2 verifier") &&
+           check(missing_signature_refused, "unsigned PAP2 approval refused") &&
+           check(missing_uv_refused, "PAP2 approval without UV refused");
+}
+
+auto helper_response_fixtures_accept_both_approval_versions() -> bool;
+
+auto approval_verifier_boundary_tests() -> bool {
+    const privilege::Challenge unsigned_challenge{};
+    const privilege::Route unsigned_route{};
+    const privilege::Approval no_approval{};
+    const auto unsigned_receipt = privilege::OfflineApprovalVerifier::verify(
+        unsigned_challenge, no_approval, {}, unsigned_route, std::chrono::steady_clock::now());
+    return check(!unsigned_receipt.has_value(), "unsigned approval rejected") &&
+           v2_verifier_boundary_test() && helper_response_fixtures_accept_both_approval_versions();
+}
+
+auto helper_response_fixtures_accept_both_approval_versions() -> bool {
+    const auto key = bytes("fixture-key");
+    const auto frame = bytes("PAP2-record");
+    const auto response = [key, frame](const std::byte purpose) {
+        privilege::Bytes result{
+            std::byte{'P'}, std::byte{'V'},
+            std::byte{'F'}, std::byte{'Y'},
+            std::byte{1},   purpose,
+            std::byte{},    std::byte{},
+            std::byte{},    static_cast<std::byte>(key.size()),
+        };
+        result.insert(result.end(), key.begin(), key.end());
+        result.insert(result.end(), {
+                                        std::byte{},
+                                        std::byte{},
+                                        std::byte{},
+                                        static_cast<std::byte>(frame.size()),
+                                    });
+        result.insert(result.end(), frame.begin(), frame.end());
+        return result;
+    };
+    return check(privilege::OfflineApprovalVerifier::helper_response_matches_for_test(
+                     response(std::byte{4}), key, frame, std::byte{4}),
+                 "PVFY approval response accepted") &&
+           check(privilege::OfflineApprovalVerifier::helper_response_matches_for_test(
+                     response(std::byte{7}), key, frame, std::byte{7}),
+                 "PVFY approval-v2 response accepted") &&
+           check(!privilege::OfflineApprovalVerifier::helper_response_matches_for_test(
+                     response(std::byte{4}), key, frame, std::byte{7}),
+                 "PVFY purpose cannot cross approval versions");
+}
+
+auto fingerprint_wire_test() -> bool {
+    bool valid = true;
+    const auto blob = synthetic_sk_blob();
+    auto wire = wire_challenge();
+    wire.selected_key.value = blob;
+    valid = check(!privilege::encode_challenge(wire).has_value(),
+                  "binary public blob cannot be a Challenge field") &&
+            valid;
+    const auto fingerprint = privilege::fingerprint_public_key_blob(blob);
+    valid =
+        check(fingerprint.has_value() &&
+                  fingerprint->value == bytes("SHA256:c5xuPELJWLQ3sbrgTGLFLQ+mbZGgomY1mIIGeeSax78"),
+              "canonical synthetic SK fingerprint") &&
+        valid;
+    if (fingerprint.has_value()) {
+        wire.selected_key = *fingerprint;
+        valid = check(privilege::encode_challenge(wire).has_value(),
+                      "fingerprint Challenge encoding") &&
+                valid;
+        valid = check(privilege::public_key_matches_fingerprint(blob, *fingerprint) &&
+                          !privilege::public_key_matches_fingerprint(
+                              blob, {.value = bytes("SHA256:wrong")}),
+                      "wrong enrolled fingerprint refused") &&
+                valid;
+    }
+    const auto trusted = privilege::measure_executable_identity(
+        bytes("/usr/bin/id"), static_cast<privilege::UserId>(::getuid()));
+    if (trusted.has_value() && fingerprint.has_value()) {
+        valid = check(std::ranges::find(trusted->file_identity, std::byte{}) ==
+                          trusted->file_identity.end(),
+                      "executable identity contains no wire NUL") &&
+                valid;
+        wire.invocation.executable.file_identity = trusted->file_identity;
+        valid = check(privilege::encode_challenge(wire).has_value(),
+                      "measured executable identity encodes in Challenge") &&
+                valid;
+    }
+    const privilege::BootIdentity raw_boot{
+        .value =
+            {
+                std::byte{0x00}, std::byte{0xff}, std::byte{0x80}, std::byte{0x01}, std::byte{0x02},
+                std::byte{0x03}, std::byte{0x04}, std::byte{0x05}, std::byte{0x06}, std::byte{0x07},
+                std::byte{0x08}, std::byte{0x09}, std::byte{0x0a}, std::byte{0x0b}, std::byte{0x0c},
+                std::byte{0x0d}, std::byte{0x0e}, std::byte{0x0f}, std::byte{0x10}, std::byte{0x11},
+                std::byte{0x12}, std::byte{0x13}, std::byte{0x14}, std::byte{0x15}, std::byte{0x16},
+                std::byte{0x17}, std::byte{0x18}, std::byte{0x19}, std::byte{0x1a}, std::byte{0x1b},
+                std::byte{0x1c}, std::byte{0x1d},
+            },
+    };
+    wire.broker_boot_identity = raw_boot;
+    valid = check(!privilege::encode_challenge(wire).has_value(),
+                  "raw boot digest cannot be a Challenge field") &&
+            valid;
+    const auto wire_boot = privilege::canonical_wire_boot_identity(raw_boot);
+    valid = check(wire_boot.has_value(), "canonical boot digest exists") && valid;
+    if (wire_boot.has_value()) {
+        auto v2 = wire_challenge_v2();
+        v2.broker_boot_identity = *wire_boot;
+        valid = check(wire_boot->value == raw_boot.value &&
+                          privilege::encode_challenge_v2(v2).has_value(),
+                      "canonical raw boot digest encodes in ChallengeV2") &&
+                valid;
+    }
+    wire.broker_boot_identity.value =
+        bytes("0000000000000000000000000000000000000000000000000000000000000000");
+    valid = check(privilege::encode_challenge(wire).has_value(), "V1 boot identity remains text") &&
+            valid;
+    return valid;
+}
+
+auto process_handoff_test() -> bool {
+    bool valid = check(!privilege::ProcessHandoff::create(-1).has_value(),
+                       "invalid process handoff descriptor refused");
+    std::array<int, 2> pipe_descriptors{};
+    if (::pipe2(pipe_descriptors.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    valid = check(!privilege::ProcessHandoff::create(pipe_descriptors[0]).has_value(),
+                  "pipe cannot be process handoff") &&
+            valid;
+    (void)::close(pipe_descriptors[0]);
+    (void)::close(pipe_descriptors[1]);
+    std::array<int, 2> sockets{};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
+        return false;
+    }
+    auto handoff = privilege::ProcessHandoff::create(sockets[0]);
+    (void)::close(sockets[0]);
+    (void)::close(sockets[1]);
+    valid = check(handoff.has_value(), "connected seqpacket handoff accepted") && valid;
+    const int pidfd = static_cast<int>(::syscall(SYS_pidfd_open, ::getpid(), 0U));
+    const privilege::ProcessIdentity self{
+        .uid = static_cast<privilege::UserId>(::getuid()),
+        .pid = static_cast<privilege::ProcessId>(::getpid()),
+        .start_identity = 1U,
+    };
+    const privilege::HeldProcessPair pair{
+        .parent = self,
+        .child = self,
+        .parent_pidfd = pidfd,
+        .child_pidfd = pidfd,
+    };
+    const privilege::RequestId job{};
+    valid = check(pidfd >= 0 && handoff.has_value() && !handoff->send(job, pair),
+                  "closed peer refuses handoff") &&
+            valid;
+    if (pidfd >= 0) {
+        (void)::close(pidfd);
+    }
+    return valid;
+}
+
+auto precommit_sources_test() -> bool {
+    const int seat = ::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK);
+    std::array<int, 2> transport{};
+    if (seat < 0 ||
+        ::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, transport.data()) != 0) {
+        if (seat >= 0) {
+            (void)::close(seat);
+        }
+        return false;
+    }
+    auto sources = privilege::PrecommitSources::create(seat, transport[0]);
+    bool valid = check(sources.has_value() && sources->live(), "live seat and transport admitted");
+    valid = check(!privilege::PrecommitSources::create(STDIN_FILENO, transport[0]).has_value(),
+                  "non-eventfd seat refused") &&
+            valid;
+    const std::uint64_t locked = 1U;
+    valid = check(std::cmp_equal(::write(seat, &locked, sizeof(locked)), sizeof(locked)),
+                  "seat lock signaled") &&
+            valid;
+    valid = check(sources.has_value() && !sources->live(), "seat lock closes precommit window") &&
+            valid;
+    valid = check(!privilege::PrecommitSources::create(seat, transport[0]).has_value(),
+                  "already locked seat cannot bind") &&
+            valid;
+    (void)::close(seat);
+    (void)::close(transport[0]);
+    (void)::close(transport[1]);
+
+    const int fresh_seat = ::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK);
+    std::array<int, 2> disconnected{};
+    if (fresh_seat < 0 ||
+        ::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, disconnected.data()) != 0) {
+        if (fresh_seat >= 0) {
+            (void)::close(fresh_seat);
+        }
+        return false;
+    }
+    auto transport_sources = privilege::PrecommitSources::create(fresh_seat, disconnected[0]);
+    valid =
+        check(transport_sources.has_value() && transport_sources->live(), "fresh transport live") &&
+        valid;
+    (void)::close(disconnected[1]);
+    valid = check(transport_sources.has_value() && !transport_sources->live(),
+                  "peer disconnect closes precommit window") &&
+            valid;
+    valid = check(!privilege::PrecommitSources::create(fresh_seat, disconnected[0]).has_value(),
+                  "disconnected peer cannot bind") &&
+            valid;
+    (void)::close(disconnected[0]);
+    (void)::close(fresh_seat);
+    return valid;
+}
+
+auto direct_queued_watch_api_test() -> bool {
+    // Typed API RED only: no root capability or OutcomeStore is fabricated here. The later
+    // sealed-watch fixtures must use real kernel FDs and remain responsible for loss behavior.
+    return check(DirectQueuedWatchSources<privilege::PrecommitSources>,
+                 "RED: PrecommitSources must retain a sealed direct queued watch");
+}
+
+auto resource_boundary_test() -> bool {
+    const bool required_by_default =
+        check(privilege::LauncherOptions{}.controller_requirement ==
+                  privilege::LauncherOptions::ControllerRequirement::required,
+              "managed remote controllers required by default");
+    return process_handoff_test() && precommit_sources_test() && direct_queued_watch_api_test() &&
+           required_by_default;
+}
+} // namespace
+
+auto main() -> int {
+    bool valid = true;
+    valid = approval_verifier_boundary_tests() && valid;
+    valid = fingerprint_wire_test() && valid;
+    valid = resource_boundary_test() && valid;
+    auto invocation = valid_invocation();
+    valid =
+        check(privilege::validate_invocation_form(invocation).has_value(), "valid invocation") &&
+        valid;
+
+    invocation.executable.path = bytes("usr/bin/id");
+    valid = check(!privilege::validate_invocation_form(invocation).has_value(), "relative path") &&
+            valid;
+
+    invocation = valid_invocation();
+    invocation.argv.front() = bytes("/usr/bin/other");
+    valid =
+        check(!privilege::validate_invocation_form(invocation).has_value(), "argv path mismatch") &&
+        valid;
+
+    invocation = valid_invocation();
+    invocation.working_directory = bytes("/tmp");
+    valid = check(!privilege::validate_invocation_form(invocation).has_value(), "non-root cwd") &&
+            valid;
+
+    invocation = valid_invocation();
+    invocation.argv.emplace_back(privilege::Limits::maximum_argument_bytes + 1U, std::byte{'x'});
+    valid =
+        check(!privilege::validate_invocation_form(invocation).has_value(), "oversized argument") &&
+        valid;
+
+    invocation = valid_invocation();
+    invocation.argv[1].push_back(std::byte{0});
+    valid = check(!privilege::validate_invocation_form(invocation).has_value(), "NUL argument") &&
+            valid;
+
+    const auto trusted = privilege::measure_executable_identity(
+        bytes("/usr/bin/id"), static_cast<privilege::UserId>(::getuid()));
+    valid = check(trusted.has_value() && !trusted->file_identity.empty(), "trusted executable") &&
+            valid;
+
+    const std::filesystem::path writable = std::filesystem::temp_directory_path() /
+                                           ("privilege-admission-" + std::to_string(::getpid()));
+    {
+        std::ofstream output{writable};
+        output << "test";
+    }
+    const auto refused = privilege::measure_executable_identity(
+        bytes(writable.c_str()), static_cast<privilege::UserId>(::getuid()));
+    valid = check(!refused.has_value(), "requester writable path") && valid;
+    std::filesystem::remove(writable);
+
+    const auto now = std::chrono::steady_clock::time_point{std::chrono::seconds{10'000}};
+    const auto scope = now + std::chrono::seconds{100};
+    const auto deadline =
+        privilege::derive_target_deadline(now, scope.time_since_epoch(), std::chrono::seconds{120});
+    valid = check(deadline.has_value() && *deadline == scope, "absolute uptime over 600 seconds") &&
+            valid;
+    const auto short_scope = privilege::derive_target_deadline(
+        now, (now + std::chrono::seconds{45}).time_since_epoch(), std::chrono::seconds{120});
+    valid = check(short_scope.has_value() && *short_scope == now + std::chrono::seconds{45},
+                  "current route lease expiry") &&
+            valid;
+    const auto configured = privilege::derive_target_deadline(
+        now, (now + std::chrono::seconds{500}).time_since_epoch(), std::chrono::seconds{300});
+    valid = check(configured.has_value() && *configured == now + std::chrono::seconds{300},
+                  "configured pending approval timeout") &&
+            valid;
+    const auto zero_policy = privilege::derive_target_deadline(now, scope.time_since_epoch(),
+                                                               std::chrono::nanoseconds{0});
+    valid = check(!zero_policy.has_value(), "zero pending timeout") && valid;
+    const auto excessive_policy =
+        privilege::derive_target_deadline(now, scope.time_since_epoch(), std::chrono::seconds{601});
+    valid = check(!excessive_policy.has_value(), "pending timeout above cap") && valid;
+    const auto expired = privilege::derive_target_deadline(
+        now, (now - std::chrono::nanoseconds{1}).time_since_epoch(), std::chrono::seconds{120});
+    valid = check(!expired.has_value(), "expired absolute scope") && valid;
+    const auto at_boundary =
+        privilege::derive_target_deadline(now, now.time_since_epoch(), std::chrono::seconds{120});
+    valid = check(!at_boundary.has_value(), "scope expiry at exact monotonic boundary") && valid;
+    const auto one_tick = privilege::derive_target_deadline(
+        now, (now + std::chrono::nanoseconds{1}).time_since_epoch(), std::chrono::seconds{120});
+    valid = check(one_tick.has_value() && *one_tick == now + std::chrono::nanoseconds{1},
+                  "one nanosecond of scope lifetime remains") &&
+            valid;
+    return valid ? 0 : 1;
+}

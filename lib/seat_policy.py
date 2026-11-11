@@ -191,9 +191,10 @@ class KeyPin:
             ):
                 raise ValueError("invalid private handle identity")
             flags = private.take(1)[0]
-            if not flags & SK_USER_PRESENCE_REQUIRED or flags & ~SK_ALLOWED_FLAGS:
+            if (flags & (SK_USER_PRESENCE_REQUIRED | SK_USER_VERIFICATION_REQUIRED) != (SK_USER_PRESENCE_REQUIRED | SK_USER_VERIFICATION_REQUIRED)
+                    or flags & ~SK_ALLOWED_FLAGS):
                 raise ValueError(
-                    "configured handle must require touch and use supported flags"
+                    "configured handle must require touch and verification and use supported flags"
                 )
             if not private.string() or private.string() != b"":
                 raise ValueError("invalid credential handle or reserved data")

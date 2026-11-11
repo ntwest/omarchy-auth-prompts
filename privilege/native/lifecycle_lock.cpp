@@ -1,0 +1,152 @@
+#include "lifecycle_lock.hpp"
+#include "types.hpp"
+
+#include <cerrno>
+#include <expected>
+#include <fcntl.h>
+#include <filesystem>
+#include <iterator>
+#include <string_view>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#include <utility>
+
+namespace omarchy::privilege {
+namespace {
+
+constexpr std::string_view lock_directory{"/run/omarchy-privilege"};
+constexpr std::string_view lock_name{"authentication.lock"};
+
+class Descriptor final {
+  public:
+    explicit Descriptor(const int descriptor = -1) noexcept : descriptor_{descriptor} {}
+    Descriptor(const Descriptor &) = delete;
+    auto operator=(const Descriptor &) -> Descriptor & = delete;
+    Descriptor(Descriptor &&other) noexcept : descriptor_{std::exchange(other.descriptor_, -1)} {}
+    auto operator=(Descriptor &&other) noexcept -> Descriptor & {
+        if (this != &other) {
+            reset(std::exchange(other.descriptor_, -1));
+        }
+        return *this;
+    }
+    ~Descriptor() { reset(); }
+
+    [[nodiscard]] auto get() const noexcept -> int { return descriptor_; }
+    [[nodiscard]] auto release() noexcept -> int { return std::exchange(descriptor_, -1); }
+
+  private:
+    auto reset(const int replacement = -1) noexcept -> void {
+        if (descriptor_ >= 0) {
+            static_cast<void>(::close(descriptor_));
+        }
+        descriptor_ = replacement;
+    }
+
+    int descriptor_;
+};
+
+[[nodiscard]] auto directory_metadata_is_safe(const struct stat &metadata,
+                                              const uid_t expected_owner,
+                                              const bool is_lock_directory) -> bool {
+    return S_ISDIR(metadata.st_mode) && metadata.st_uid == expected_owner &&
+           (is_lock_directory ? (metadata.st_mode & 0777U) == 0700U
+                              : (metadata.st_mode & 0022U) == 0U);
+}
+
+[[nodiscard]] auto root_owned_lock_directory(Descriptor current,
+                                             const std::filesystem::path &relative_path,
+                                             const uid_t expected_owner) -> Result<Descriptor> {
+    struct stat metadata{};
+    if (::fstat(current.get(), &metadata) != 0 ||
+        !directory_metadata_is_safe(metadata, expected_owner, false)) {
+        return std::unexpected{Error::denied};
+    }
+    for (auto component = relative_path.begin(); component != relative_path.end(); ++component) {
+        Descriptor next{::openat(current.get(), component->c_str(),
+                                 O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+        const bool is_lock_directory = std::next(component) == relative_path.end();
+        if (next.get() < 0 || ::fstat(next.get(), &metadata) != 0 ||
+            !directory_metadata_is_safe(metadata, expected_owner, is_lock_directory)) {
+            return std::unexpected{Error::denied};
+        }
+        current = std::move(next);
+    }
+    return current;
+}
+
+[[nodiscard]] auto root_owned_lock_directory() -> Result<Descriptor> {
+    if (::geteuid() != 0) {
+        return std::unexpected{Error::denied};
+    }
+    Descriptor root{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (root.get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return root_owned_lock_directory(
+        std::move(root), std::filesystem::path{std::string{lock_directory}}.relative_path(), 0);
+}
+
+} // namespace
+
+LifecycleWriteLock::LifecycleWriteLock(const int descriptor) noexcept : descriptor_{descriptor} {}
+
+LifecycleWriteLock::LifecycleWriteLock(LifecycleWriteLock &&other) noexcept
+    : descriptor_{std::exchange(other.descriptor_, -1)} {}
+
+auto LifecycleWriteLock::operator=(LifecycleWriteLock &&other) noexcept -> LifecycleWriteLock & {
+    if (this != &other) {
+        if (descriptor_ >= 0) {
+            static_cast<void>(::close(descriptor_));
+        }
+        descriptor_ = std::exchange(other.descriptor_, -1);
+    }
+    return *this;
+}
+
+LifecycleWriteLock::~LifecycleWriteLock() {
+    if (descriptor_ >= 0) {
+        static_cast<void>(::close(descriptor_));
+    }
+}
+
+auto LifecycleWriteLock::valid() const noexcept -> bool { return descriptor_ >= 0; }
+
+auto acquire_lifecycle_write_lock() -> Result<LifecycleWriteLock> {
+    const auto directory = root_owned_lock_directory();
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    Descriptor lock{::openat(directory->get(), std::string{lock_name}.c_str(),
+                             O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (lock.get() < 0 || ::fstat(lock.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != 0 || metadata.st_nlink != 1 || (metadata.st_mode & 0777U) != 0600U) {
+        return std::unexpected{Error::denied};
+    }
+    while (::flock(lock.get(), LOCK_EX) != 0) {
+        if (errno != EINTR) {
+            return std::unexpected{Error::unavailable};
+        }
+    }
+    return LifecycleWriteLock{lock.release()};
+}
+
+#ifdef OMARCHY_PRIVILEGE_LIFECYCLE_LOCK_TEST_HARNESS
+auto LifecycleLockTestAccess::directory_is_safe_for_test(const std::filesystem::path &root,
+                                                         const std::filesystem::path &relative)
+    -> bool {
+    if (relative.empty() || relative.is_absolute()) {
+        return false;
+    }
+    Descriptor root_descriptor{
+        ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (root_descriptor.get() < 0) {
+        return false;
+    }
+    return root_owned_lock_directory(std::move(root_descriptor), relative, ::geteuid()).has_value();
+}
+#endif
+
+} // namespace omarchy::privilege

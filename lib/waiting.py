@@ -70,7 +70,8 @@ def wait_for_turn(tl: TurnList, seq: int, *, token: str, click: list[str], timeo
             labelled = entry["kind"] == "ssh" and ("seat_context" in entry or "outer_context" in entry)
             if labelled:
                 body = body.split("\n", 1)[0] + "\n" + entry["label"]
-            notice.update(waited, notices.waiting_summary(entry, v.place), body, body_max=2400 if labelled else 400)
+            notice.update(waited, notices.waiting_summary(entry, v.place, ahead=v.ahead), body,
+                          body_max=2400 if labelled else 400)
 
     def sleep(interval: float) -> None:
         if relay is not None:

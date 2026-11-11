@@ -42,14 +42,14 @@
     "deadline_ms": 12345678
   },
   "reply_encoding": "complete compact JSON in example field order; decision allow or deny; deadline_ms is a positive canonical decimal integer no greater than 9007199254740991; reject whitespace, signs, leading zeroes, suffixes and embedded NULs",
-  "deadline": "first allow pins the deadline for this request; later allows must match; agent checks its own clock before releasing signature",
+  "deadline": "First allow pins an immutable original job ceiling. Only pin may clamp to an unconsumed handoff deadline at most five seconds ahead and no later than that ceiling. Only touch after PIN consumption may restore exactly the original ceiling. All other phases must match the effective deadline; native checks before provider access, after signing and after terminal acknowledgement.",
   "prompt_context": "SSH_SEAT_REQUEST is an opaque lookup ID inherited by the agent's private askpass, never authoritative remote display text",
-  "pin": "never in this protocol; existing upstream request-local PIN handling remains unchanged",
+  "pin": "Combined verify-required presence-required SK sequence is confirm -> pin -> touch -> finish -> completed. Confirmation offers a one-use raw PIN on the private authenticated context socket; PIN askpass consumes it before the first notifier/provider call. No empty PIN or second provider attempt; wrong PIN needs fresh approval. PIN never appears in callback JSON.",
   "software_key_tests": "binding checks only",
   "dummy_provider_tests": "prompt sequencing and failure paths only; no proof of physical FIDO verification",
-  "terminal": "completed or failed: one-way event after notifier and request-local PIN cleanup, same immutable identity/context, no reply; release turn on terminal event or callback EOF/agent death",
+  "terminal": "Failed is one-way after cleanup. Completed requires the normal v1 allow/deny response after notifier and PIN cleanup. Supervisor rechecks current consumed handoff and cancellation before acknowledging; agent discards signature on denial, EOF or expiry. Admission ends at this acknowledgement; later cancellation cannot revoke an issued signature.",
   "terminal_timeout_ms": 100,
-  "terminal_deadline": "independent bounded cleanup send deadline, including after job expiry; no signature released after expiry",
+  "terminal_deadline": "terminal_timeout_ms bounds only the failed one-way cleanup send, including after job expiry. Completed uses the normal timeout_seconds request/reply deadline; no signature released after expiry",
   "channel_failure": "malformed or partial callback exchanges immediately poison the channel and deny further signing; agent closes it only after notifier and request-local PIN cleanup; supervisor releases resources on EOF",
   "prepare_timeout_seconds": 120,
   "prepare_timeout": "Initial queue admission only; supervisor polls cancellation and job expiry; subsequent events retain timeout_seconds"

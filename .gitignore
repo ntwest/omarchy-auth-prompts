@@ -7,3 +7,6 @@ __pycache__/
 
 # Disposable private OpenSSH proof sources and binaries.
 .seat-agent-build/
+
+# Disposable guest images, package extracts, serial logs and native build output.
+.privilege-build/

@@ -15,7 +15,7 @@ import settings
 import turns
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
     from conftest import FakeSystem
@@ -43,12 +43,14 @@ class Calls:
         self.stopped.append(pid)
 
 
-def chain(fake: FakeSystem, argv: list[str]) -> None:
+def chain(fake: FakeSystem, argv: list[str], *, tty_nr: int = 0,
+          env: Mapping[str, str] | None = None) -> None:
     """kitty > bash > ssh (pid 902) > sh > this test process, as ssh runs the Match exec."""
     fake.process(1, "systemd", ppid=0)
     fake.process(900, "kitty", ppid=1)
     fake.process(901, "bash", ppid=900)
-    fake.process(902, "ssh", ppid=901, argv=argv, start_ticks=777)
+    fake.process(902, "ssh", ppid=901, argv=argv, start_ticks=777, tty_nr=tty_nr,
+                 env=dict(env) if env is not None else None)
     fake.process(903, "sh", ppid=902)
     fake.process(os.getpid(), "auth-turn", ppid=903)
 
@@ -182,6 +184,122 @@ def test_live_control_master_takes_no_turn(fake: FakeSystem, calls: Calls, tmp_p
         assert len(tl.snapshot()) == 1
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("argv", [
+    ["ssh", "-o", "BatchMode=yes", "old-tower"],
+    ["ssh", "-oBatchMode=YES", "old-tower"],
+])
+def test_explicit_batch_mode_stops_before_turn_key_read_or_watchdog(fake: FakeSystem, calls: Calls,
+                                                                    monkeypatch: pytest.MonkeyPatch,
+                                                                    capsys: pytest.CaptureFixture[str],
+                                                                    argv: Sequence[str]) -> None:
+    chain(fake, list(argv), tty_nr=1)
+
+    def key_read_must_not_happen() -> keys.Reading | None:
+        raise AssertionError("BatchMode must stop before inspecting a security key")
+
+    monkeypatch.setattr(keys, "single_device_reading", key_read_must_not_happen)
+    tl = turns.TurnList()
+    assert run_gate(tl) == 1
+    assert calls.stopped == [902]
+    assert calls.log == ["resolve " + " ".join(argv)]
+    assert tl.snapshot() == []
+    assert capsys.readouterr().err == (
+        "auth-turn: refusing a BatchMode ssh to root@office-tower-omarchy: it cannot prompt, "
+        "open the connection with plain ssh first\n"
+    )
+
+
+def test_explicit_batch_mode_with_existing_turn_stops_nested_login(fake: FakeSystem, calls: Calls,
+                                                                   capsys: pytest.CaptureFixture[str]) -> None:
+    fake.process(1, "systemd", ppid=0)
+    fake.process(902, "ssh", ppid=1, argv=["ssh", "old-tower"], start_ticks=777)
+    fake.process(950, "ssh", ppid=902, argv=["ssh", "-oBatchMode=yes", "old-tower"], start_ticks=777,
+                 tty_nr=1)
+    fake.process(951, "sh", ppid=950)
+    fake.process(os.getpid(), "auth-turn", ppid=951)
+    tl = turns.TurnList()
+    tl.register("ssh", 902, "root@office-tower-omarchy", "kitty (pid 900)", expected_start=777)
+    assert run_gate(tl) == 1
+    assert calls.stopped == [950]
+    assert len(tl.snapshot()) == 1
+    assert "refusing a BatchMode ssh" in capsys.readouterr().err
+
+
+def test_explicit_batch_mode_with_live_control_master_is_untouched(fake: FakeSystem, calls: Calls,
+                                                                    tmp_path: Path) -> None:
+    chain(fake, ["ssh", "-oBatchMode=yes", "old-tower"], tty_nr=1)
+    sock_path = tmp_path / "cm"
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(str(sock_path))
+    server.listen(1)
+    calls.resolved = {**RESOLVED, "controlpath": str(sock_path), "controlmaster": "auto"}
+    try:
+        tl = turns.TurnList()
+        assert run_gate(tl) == 1
+    finally:
+        server.close()
+    assert calls.stopped == []
+    assert tl.snapshot() == []
+    assert not any(line.startswith("watchdog") for line in calls.log)
+
+
+def test_batch_mode_from_resolved_config_stops_with_fallback_label(fake: FakeSystem, calls: Calls,
+                                                                    capsys: pytest.CaptureFixture[str]) -> None:
+    chain(fake, ["ssh", "old-tower"], tty_nr=1)
+    calls.resolved = {"batchmode": "yes"}
+    assert run_gate(turns.TurnList()) == 1
+    assert calls.stopped == [902]
+    assert capsys.readouterr().err == (
+        "auth-turn: refusing a BatchMode ssh to ntw@old-tower: it cannot prompt, "
+        "open the connection with plain ssh first\n"
+    )
+
+
+@pytest.mark.parametrize("ssh_environment", [{}, {"SSH_ASKPASS": "/fake/askpass"}])
+def test_detached_batch_mode_queues_and_reads_the_key(fake: FakeSystem, calls: Calls,
+                                                       monkeypatch: pytest.MonkeyPatch,
+                                                       ssh_environment: Mapping[str, str]) -> None:
+    chain(fake, ["ssh", "-oBatchMode=yes", "old-tower"], env=ssh_environment)
+
+    def reading() -> keys.Reading:
+        return keys.Reading("/dev/hidraw2", 8, "/sys/usb1/1-4", "1:7")
+
+    monkeypatch.setattr(keys, "single_device_reading", reading)
+    tl = turns.TurnList()
+    assert run_gate(tl) == 1
+    [entry] = tl.snapshot()
+    assert entry["pid"] == 902
+    assert entry.get("pin_retries") == 8
+    assert calls.stopped == []
+    assert any(line.startswith("watchdog") for line in calls.log)
+
+
+@pytest.mark.parametrize(("askpass_require", "queues"), [
+    ("force", True),
+    ("FoRcE", True),
+    ("never", False),
+    ("prefer", False),
+    ("other", False),
+])
+def test_tty_batch_mode_honors_ssh_askpass_require(fake: FakeSystem, calls: Calls,
+                                                    askpass_require: str, *, queues: bool) -> None:
+    chain(fake, ["ssh", "-oBatchMode=yes", "old-tower"], tty_nr=1,
+          env={"SSH_ASKPASS_REQUIRE": askpass_require})
+    tl = turns.TurnList()
+    assert run_gate(tl) == 1
+    assert bool(tl.snapshot()) is queues
+    assert bool(calls.stopped) is not queues
+    assert any(line.startswith("watchdog") for line in calls.log) is queues
+
+
+def test_tty_batch_mode_uses_the_ssh_environment_not_the_gate_environment(fake: FakeSystem, calls: Calls,
+                                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SSH_ASKPASS_REQUIRE", "force")
+    chain(fake, ["ssh", "-oBatchMode=yes", "old-tower"], tty_nr=1)
+    assert run_gate(turns.TurnList()) == 1
+    assert calls.stopped == [902]
 
 
 def test_stale_control_socket_takes_a_turn(fake: FakeSystem, calls: Calls, tmp_path: Path) -> None:

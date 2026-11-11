@@ -1,0 +1,164 @@
+---
+kind: context
+status: active
+owner: ntw
+created: 2026-11-02
+last_verified: 2026-11-06
+---
+
+# Documentation migration decisions
+
+Completed implementation plans now yield to architecture docs. Unfinished product requirements and acceptance remain in partial plans and the intent map.
+
+## 2026-11-02 — Separate implemented behavior from product acceptance
+
+- Context: old architecture and roadmap text still described a failed Launcher output experiment after the bounded Broker-owned proof passed.
+- Decision: promote implemented remote privilege and seat-signing behavior into [remote privilege architecture](../architecture/remote-privilege.md) and [seat-signing architecture](../architecture/seat-signing.md). Keep broader plans partial and maintain the [remaining-work list](intent-map.md).
+- Rationale: component source, bounded guest evidence, narrow live evidence, complete physical acceptance, and rollout are different results.
+- Evidence: source `982306a7b43d096fc28d775c78c94888e4164117`, the [A–K proof report](../proof/2026-11-01-direct-queued-software-seat-proof.md), [archive manifest](../proof/2026-11-01-direct-queued-attempts.sha256), [October 29 live record](../_archive/handoff/2026-10-29-085836-reusable-connection-live-verified.md), completed plan checklists, source/test inspection, and the retained component-review ledger.
+- Remaining work: inbox/PICV, ordinary CLI, interactive/status composition, real SSH, onward, lifecycle fault/reboot acceptance, physical matrix, and supervised release. The separate SSH-signing physical runbook remains open.
+
+## 2026-11-02 — Retired implementation plans
+
+The seven plans below are removed from live paths after promotion. Their original bytes remain in Git at parent `7314ad4903546064934761fbcdeb7fad8f9d6522`. Inbound Markdown links now name the architecture replacement. No proof archive or machine evidence was removed.
+
+| Old path | Outcome and evidence | Superseded by | Remaining work |
+| --- | --- | --- | --- |
+| `docs/plans/2026-10-29-privilege-prepared-output.md` | Implemented. Preparation observer, factory, binding/start ordering, and signed-result-preserving cleanup are in `lib/privilege_prepared_output.py` and its tests. The coordination ledger records component review and fixes. | [Remote privilege architecture](../architecture/remote-privilege.md#output-attaches-before-approval) | Production entry/CLI composition remains in Task F. |
+| `docs/plans/2026-11-01-direct-queued-codecs.md` | Implemented. All tasks checked; native-vector and malformed/binding tests cover `lib/privilege_direct_queued_wire.py`. | [Remote privilege architecture](../architecture/remote-privilege.md#output-attaches-before-approval) | Inbox and production dispatch remain in Task F. |
+| `docs/plans/2026-11-01-direct-queued-execution-bridge.md` | Implemented. Sealed role/capability, retained exact-job ownership, native publication, liveness watch, and direct cleanup are exercised by native tests and the accepted five-guest proof. | [Remote privilege architecture](../architecture/remote-privilege.md#preparation-retains-an-exact-cancellation-owner) | Broader product and crash/reboot acceptance remain open. |
+| `docs/superpowers/plans/2026-10-28-reusable-privilege-connection.md` | Implemented. Completed checklist, checked connection manager/tests, and two distinct live approvals sharing a master in the October 29 record. | [Remote privilege architecture](../architecture/remote-privilege.md#checked-ssh-reuse-grants-no-command-authority) | No work remains in this bounded transport plan; complete product acceptance is separate. |
+| `plans/ssh-seat-signing-implementation.md` | Implemented feasibility phase. All tasks checked; exact source pins, measurements, and limits remain in the [feasibility report](../../plans/ssh-seat-signing-feasibility.md). | [Seat-signing architecture](../architecture/seat-signing.md#release-identity-includes-the-pinned-openssh-build) | Production implementation followed; physical matrix remains separate. |
+| `plans/ssh-seat-signing-production-implementation.md` | Implemented source preparation. The plan explicitly records implementation and branch/document reviews complete. Job, policy, helper, installer, and simulated tests exist; completed reuse staging supersedes the earlier staging checkpoint. | [Seat-signing architecture](../architecture/seat-signing.md) | Physical negatives, observed cards, rollout, and rollback remain in the [live runbook](../../plans/ssh-seat-signing-live-validation.md). |
+| `plans/ssh-seat-signing-reuse-implementation.md` | Implemented. Every task checked, including source review, gates, authenticated production bundle, and inactive release. Session/PIN code and tests substantiate the component. | [Seat-signing architecture](../architecture/seat-signing.md#sessions-reuse-transport-while-jobs-stay-separate) | Full physical acceptance remains in the runbook; herdr opener is deferred separately. |
+
+Removal commit: not committed. This worktree contains the reviewable migration changes.
+
+## 2026-11-02 — Retain detailed proof history and unfinished plans
+
+- Decision: retain the feasibility report, accepted proof report, immutable evidence archives, and historical handoffs. Keep the broad privilege spec, eight partial integration/component plans, and physical runbook live.
+- Rationale: exact source hashes, experiment limits, failed attempts, and unresolved contracts must remain recoverable. Retiring completed implementation checklists must not erase physical or product requirements.
+- Evidence: the [current-state digest](current-state.md), [partial delivery plan](../plans/2026-10-29-remote-privilege-parallel-delivery.md), and [physical runbook](../../plans/ssh-seat-signing-live-validation.md).
+- Remaining work: the [intent map](intent-map.md). Older authentication-policy decisions remain unresolved; this migration does not decide them.
+
+## Migration check scope
+
+The initial default docgraph index held 29 documents and reported six orphan advisories, zero blocking issues, and no legacy-unverified findings. There was no `docgraph.toml` or configured workflow. This is an evidence-based remote documentation reconciliation, not a completed repository-wide legacy-verification migration.
+
+A future full governance migration needs explicit document includes for `plans/**` and `machines/**`, plus an enabled workflow and legacy checks. The current default discovery omits those trees. This pass therefore also checks local Markdown link targets directly across the affected files. No config or enforcement policy changed.
+
+## 2026-11-02 — Keep inbox authority in root enrollment and process evidence
+
+- Decision: new runtime composition requires root-rendered public enrollment v3 with a positive policy generation. The installed filename remains `public-enrollment-v2.json` for path compatibility. Legacy v1/v2 documents still load, but cannot supply generation to the new runtime.
+- Decision: root-rendered `seat-inbox-v1.json` supplies the exact route, key, generation, broker pins, SSH host, selected public key, and connection-record locator. The root seat service independently checks live process and file evidence before issuing SIC. A user's connection record never authorizes the master.
+- Decision: the original requester retains submission, the actual turn descriptor, output readers, and receipt queries. The same frontend uses a separate bounded PIF socket and a new session nonce for each command. Neither a lost result nor detached status recovery resubmits a command.
+- Rationale: challenge bytes, cached records, display labels, and caller-selected processes cannot become authority. These decisions preserve the reviewed ownership and freshness boundaries while composing the production entry points.
+- Evidence: [enrollment renderer](../../lib/privilege_enrollment_builder.py), [root master checks](../../privilege/native/seat_inbox_master_backend.cpp), [original-requester runtime](../../lib/privilege_queued_runtime.py), and [integration plan](../plans/2026-11-02-inbox-cli-integration.md).
+
+## 2026-11-02 — Upgrade existing root enrollment before activating the full feature
+
+The owner approved building and testing the root upgrade path, followed by the full installation. Initial enrollment keeps its no-overwrite behavior. The upgrade preserves existing keys, identities, route grants, outcomes, and monotonic generations; it does not add routes or participants.
+
+The [architecture](../architecture/remote-privilege.md#root-upgrades-keep-admission-closed-during-replacement) records the implemented source contracts. The [active upgrade plan](../plans/2026-11-02-remote-privilege-root-upgrade.md) retains exact legacy compatibility guests, matched artifacts, and supervised installation as acceptance gates. An inventory capture or passing source test cannot substitute for those results.
+
+The earlier documentation migration was committed in `411946f2cc7760a61f083559292c7eeb5d64e679`. The earlier “not committed” line records its draft checkpoint; it no longer describes the current migration state. The new upgrade work remains separate from that commit and has not been deployed.
+
+## 2026-11-03 — Preserve verified authority across upgrade publication
+
+Native upgrade closure retains the original process and mount-namespace descriptors until replacement proof completes. Stale listener removal follows confirmed process and cgroup death and a locked zero-job outcome audit. Reactivation may rebuild policy at the same epoch only after native cold-runtime and owned-mask proof. Ordinary preparation cannot tear down authority.
+
+Historical runtime-mask transitions bind the approved plan, completed native receipt and evidence, old and target policy, and exact mask ownership. Cached recovery accepts only verified old or target publication bytes. Mask release remains retryable through a durable release journal. It rejects substituted or unowned masks. These choices preserve the existing admission and zero-job checks across policy publication. They do not accept an upgrade guest or authorize premature activation.
+
+The executable size limit is separately bounded at 64 MiB. Report limits remain 4 MiB. Both policy preparer invocation paths execute a retained verified file descriptor, so increasing the executable bound does not reopen pathname substitution.
+
+The isolated paired fixture uses the approved main/main/laptop topology and an anonymous QEMU socketpair. It uses no host network bridge, NAT, or listener. Actual software-key enrollment remains fixture evidence. It remains separate from PAP2, committed-job conservation, physical-key acceptance, and deployment. Phase1 transport collection alone does not prove guest success. Both guest scripts failed before publishing public facts. The [active upgrade plan](../plans/2026-11-02-remote-privilege-root-upgrade.md) keeps those gates open.
+
+## 2026-11-03 — Separate completed root-upgrade cases from paired feature acceptance
+
+The matched `819ffca0` candidate completed all 12 tested root-upgrade cases, including modern retirement and recovery publication boundaries. The earlier same-day entries retain their failed checkpoints as history. The active plan still requires actual paired PAP2 approval, positive committed-job refusal, generation mismatch and alignment, unchanged-profile reuse, final release gates, and installation.
+
+Modern retirement without a prior COLD pointer requires closed old-runtime reconciliation, the complete advance chain, strict current mask ownership, and modern cold-runtime proof. A present malformed or incorrect pointer refuses. Native code retains one opaque ownership-directory lock across cached repair, proof selection, retirement, receipt publication, and transition publication. Pointer publication and mask release use the same lock and compare the exact verified transition identity.
+
+The paired feature fixture will use the current runtime on both main and laptop. The captured legacy Broker lacks PICV, so it cannot serve the new CLI before upgrade. Legacy adoption remains covered by the separate root-upgrade matrix. The paired fixture preserves existing guest keys and routes but does not claim combined legacy paired-migration acceptance.
+
+Later phase1 guest success is supported by actual public facts and exit 0, not the transport collector alone. Its original host exit 65 remains preserved. A separate read-only revalidation binds the original serial, public facts, failed semantic record, and corrected parser source. This supplements the record without rewriting the earlier failure or granting feature acceptance.
+
+## 2026-11-03 — Accept disabled-runtime upgrade evidence without widening route claims
+
+Candidate `8422cc2a` completed all 13 tested root-upgrade cases. The added disabled case invokes the captured old lifecycle, advances counter 1 to 2 without replacing the Broker, then performs a real upgrade to 3. Stock authority is strictly pinned when no owned authority record exists. The old policy generation binds to the verified CLOSE receipt rather than an assumed equal counter.
+
+The laptop's public 37-artifact runtime inventory has its own validated matched-candidate compatibility profile. Its full-upgrade guest completed in synthetic main topology with `accepted:false`. That result establishes runtime-artifact compatibility, not the actual laptop's root state or route acceptance.
+
+All 130 candidate user artifacts match the unchanged full `fb2b2dd` release. Unchanged user bytes keep the same version. This compatibility check does not activate either user or root installation.
+
+Both screens are now confirmed available for authorized root dialogs. Main's read-only inspection found disabled mode at epoch 6; the failed and dismissed laptop inspection established no root state. Neither changed host state. Actual paired PAP2, committed-job refusal, generation mismatch, physical acceptance, and live installation remain unfinished. The expanded generation helper stopped after duration concerns; its parked unfinished tests do not establish implementation.
+
+## 2026-11-04 — Use manual deployment and restart without policy replacement
+
+The owner replaced the earlier upgrade direction with supervised manual deployment. The [simplification plan](../plans/2026-11-04-remote-privilege-simplification.md) and [operating architecture](../architecture/remote-privilege.md#manual-operation-on-main-and-the-laptop) supersede that operational choice. Earlier dated entries remain historical evidence. Do not build an upgrader or reinstall tool for normal operation.
+
+Keep the existing broker, enrollment, physical keys, checked transport, and reviewed policy. Restart preserves the policy epoch. A root-only broker check refuses busy replacement before changing mode or scopes; idle replacement closes admission before proceeding. This preserves the original caller of a committed command.
+
+The accepted live scope is main approving laptop requester/target commands with key 0407. Repeated approvals, output and exit status, cancellation, close/reopen, busy refusal, and post-restart approval passed. This does not accept the broader key/target, onward, crash/reboot, or rollback matrix.
+
+## 2026-11-06 — Consolidate delivered behavior and prioritize normal SSH
+
+- Decision: architecture owns the installed protocol, shared card, topology, artifacts, startup fixes and bounded acceptance. The [roadmap](../../plans/README.md) owns remaining delivery order; the [current state](current-state.md) is a short digest. The [checkpoint archive](../_archive/context/2026-11-06-remote-privilege-state.md) preserves prior candidate hashes and failed experiments.
+- Evidence: all four user installations verified release `20261106-turn-runtime-17c82a26ffc2`; generation-two enrollment has four targets and three approval seats. Main approved ordinary installed CLI root `id -u` requests on Legion and basement with key 0407. The final basement call returned `0`, exit zero, and left the route closed and queue empty.
+- Decision: plain SSH entry without manual `privilege-seat open` is the next product task. Automatic entry and seat selection remain unbuilt. Do not confuse an enrolled target-local request reached over SSH with onward execution through a separate requester.
+- Decision: keep optional agent context as presentation only. It is not required for authentication; full agent metadata has not been added to the remote root protocol.
+- Decision: the November 4 manual-deployment choice still supersedes the upgrade and reinstall-tool directions. Retain historical source and bounded evidence without putting those tools back on the critical path.
+- Limits: Asus live root acceptance, physical root approval from Legion/Asus, key 0406, a fresh Legion local password dialog, cached basement/Asus local UI checks, wider status/lifecycle/reboot and rollback acceptance remain open. The simplification plan remains partial for its one outstanding local password check.
+- Governance: this is a scoped migration without a configured repository-wide docgraph workflow. Unrelated historical freshness warnings remain. At preflight, the old upgrade spec lacked its required Adversarial Review record. The actual scoped documentation review is now recorded there; it supports supersession, not implementation or deployment acceptance. The historical design is retained.
+
+
+### 2026-11-07 Retired: docs/plans/2026-11-04-shared-auth-ui.md
+
+- Plan ID: `e6743f747918cd5ce57f1e2cde136f127dc720ee940089230e03641385e44da3`
+- Retired: `docs/plans/2026-11-04-shared-auth-ui.md`
+- Action: `retire_with_decision`
+- Replacement: `docs/architecture/authentication-ui.md`
+- Decision: Shared UI is implemented and promoted to architecture. Later release closes the obsolete pending-laptop checkbox.
+- Residual intent: Broader physical acceptance is in plans/README.md.
+- Retained evidence: `docs/architecture/authentication-ui.md`
+
+
+### 2026-11-07 Retired: docs/plans/2026-11-02-remote-privilege-root-upgrade.md
+
+- Plan ID: `e6743f747918cd5ce57f1e2cde136f127dc720ee940089230e03641385e44da3`
+- Retired: `docs/plans/2026-11-02-remote-privilege-root-upgrade.md`
+- Action: `retire_with_decision`
+- Replacement: `docs/architecture/remote-privilege.md`
+- Decision: Owner replaced upgrader operation with manual deployment on November4. Retain historical source/guest evidence, not an active build queue.
+- Residual intent: General recovery acceptance is in plans/README.md; further upgrader work is deferred.
+- Retained evidence: `docs/architecture/remote-privilege.md`
+
+
+### 2026-11-07 Retired: docs/plans/2026-11-03-supervised-feature-reinstall.md
+
+- Plan ID: `e6743f747918cd5ce57f1e2cde136f127dc720ee940089230e03641385e44da3`
+- Retired: `docs/plans/2026-11-03-supervised-feature-reinstall.md`
+- Action: `retire_with_decision`
+- Replacement: `docs/architecture/remote-privilege.md`
+- Decision: Owner rejected a reinstall tool and selected manual installation. This plan was not implemented.
+- Residual intent: No reinstall tooling needed for normal SSH integration.
+- Retained evidence: `docs/architecture/remote-privilege.md`
+
+
+### 2026-11-07 Retired: docs/specs/2026-11-02-remote-privilege-root-upgrade-design.md
+
+- Plan ID: `e6743f747918cd5ce57f1e2cde136f127dc720ee940089230e03641385e44da3`
+- Retired: `docs/specs/2026-11-02-remote-privilege-root-upgrade-design.md`
+- Action: `retire_with_decision`
+- Replacement: `docs/architecture/remote-privilege.md`
+- Decision: Owner manual-deployment decision supersedes this operating design. Actual scoped lifecycle review is recorded; retain historical design, source contracts and guest evidence.
+- Residual intent: No upgrader delivery prerequisite. General recovery acceptance is retained in plans/README.md.
+- Retained evidence: `docs/architecture/remote-privilege.md`
+
+### 2026-11-07 Promoted: local authentication and ordinary SSH behavior
+
+- Outcome: Present behavior promoted to `docs/architecture/local-authentication.md` and `docs/architecture/ordinary-ssh.md` on coordinator base `e8b9c37`.
+- Supersedes: The earlier checkpoint's claim that ordinary SSH entry and seat selection are unbuilt. Source entry is now installed; wider acceptance remains open. Its other authority and manual-deployment constraints still apply.
+- Rationale: C1/C2 source is implemented, and the November 7 ordinary-SSH release has bounded live acceptance. Stale roadmap and intent text must not recreate completed implementation work.
+- Retained evidence: Original C1/C2 designs, plans and reviews, ordinary-SSH design/plan, and deployment records. No new retirement or deletion occurred.
+- Remaining work: Physical and recovery acceptance remains in `plans/README.md` and `docs/context/intent-map.md`. Legacy metadata/review provenance and workflow coverage remain incomplete; see `docs/context/2026-11-07-documentation-review.md`.

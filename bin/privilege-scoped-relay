@@ -1,0 +1,18 @@
+#!/usr/bin/python3 -I
+"""privilege-scoped-relay: persistent target exchange for one scoped SSH child."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+
+def _main() -> int:
+    sys.path[:0] = [str(Path(__file__).resolve().parent.parent / "lib")]
+    from privilege_scoped_relay import main
+
+    return main()
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

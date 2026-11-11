@@ -103,7 +103,8 @@ class Lab:
                     assert isinstance(request, str)
                     self.released.append(request)
                     self.turn_owner = None
-                    continue
+                    if phase == "failed":
+                        continue
                 if phase == "prepare":
                     assert isinstance(request, str)
                     self.turn_owner = request
@@ -121,7 +122,7 @@ class Lab:
                     admitted
                     and phase != self.deny_phase
                     and time.monotonic() < self.deadline
-                    and self.budget > 0
+                    and (self.budget > 0 or phase == "completed")
                     and message["agent_start"] == self.agent_start
                     and message["agent_pid"] == self.agent_pid
                 )
@@ -133,7 +134,7 @@ class Lab:
                     "v": 1,
                     "request": "wrong" if self.wrong_id else request,
                     "decision": "allow" if permitted else "deny",
-                    "deadline_ms": int(self.deadline * 1000),
+                    "deadline_ms": int((min(self.deadline, time.monotonic() + 5) if phase == "pin" else self.deadline) * 1000),
                 }
                 with (self.path / "events").open("a") as events:
                     events.write(
@@ -266,6 +267,7 @@ def create_lab(
     dummy_no_pin: bool = False,
     notifier_delay: float = 0.0,
     confirm_delay: float = 0.0,
+    agent_preload: Path | None = None,
 ) -> Generator[Lab]:
     if os.environ.get("OMARCHY_SEAT_AGENT_LAB") != "1":
         pytest.skip("private agent integration runs with make test-seat-agent")
@@ -345,7 +347,7 @@ def create_lab(
                 "-O",
                 f"seat-fd={child.fileno()}",
             ],
-            env=env,
+            env={**env, **({"LD_PRELOAD": str(agent_preload)} if agent_preload is not None else {})},
             pass_fds=(child.fileno(),),
             stdout=log,
             stderr=log,

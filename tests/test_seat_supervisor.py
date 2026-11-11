@@ -48,14 +48,8 @@ def event(
     ).encode()
 
 
-
 def _dead_soon(pid: int) -> bool:
-    """True once pid is gone or a zombie, within 2 s.
-
-    stop() waits only for the group leader. The rest of the group has SIGKILL pending and can no
-    longer run its own code, but the kernel finishes its exit asynchronously; under load /proc can
-    still show it running for a moment.
-    """
+    """Return whether a killed child is gone or a zombie within two seconds."""
     until = time.monotonic() + 2
     while True:
         entry = procs.stat(pid)
@@ -64,6 +58,7 @@ def _dead_soon(pid: int) -> bool:
         if time.monotonic() >= until:
             return False
         time.sleep(0.01)
+
 
 def test_canonical_frames_reject_all_suffixes_and_decimal_forms() -> None:
     raw = event(hosts=("one", "two"))
@@ -116,6 +111,31 @@ def test_context_denies_missing_or_unrelated_process() -> None:
     assert store.lookup(123, 100, "b" * 32) is None
 
 
+def test_hook_session_attaches_only_optional_reported_details(tmp_path: Path) -> None:
+    from seat_request_details import RemoteRequestDetails
+
+    job = seat_policy.make_policy(
+        roster(tmp_path), "laptop", ["ntw@main"], label="copy"
+    )
+    session = HookSession(
+        job,
+        123,
+        100,
+        ContextStore(),
+        request_details=lambda: RemoteRequestDetails(321, 654, "ssh-seat-remote"),
+    )
+    session.receive(
+        event(
+            key=job.key.fingerprint,
+            hosts=(job.requester.fingerprint, job.destinations[0].host.fingerprint),
+        )
+    )
+    assert session.context is not None
+    assert session.context.agent_pid == 123
+    assert session.context.agent_start == 100
+    assert session.context.remote_details
+
+
 class AllowHooks:
     def __init__(self) -> None:
         self.phases: list[str] = []
@@ -132,9 +152,11 @@ class AllowHooks:
         self.released.append(False)
 
 
-def test_admitted_request_budget_lasts_through_terminal(tmp_path: Path) -> None:
+def test_admitted_request_budget_lasts_through_terminal(
+    tmp_path: Path, fake: FakeSystem
+) -> None:
     job = seat_policy.make_policy(
-        roster(tmp_path), "laptop", ["ntw@main"], label="copy", now=100
+        roster(tmp_path), "laptop", ["ntw@main"], label="copy"
     )
     hooks = AllowHooks()
     store = ContextStore()
@@ -148,19 +170,36 @@ def test_admitted_request_budget_lasts_through_terminal(tmp_path: Path) -> None:
             hosts=(job.requester.fingerprint, job.destinations[0].host.fingerprint),
         )
 
-    for phase in ("prepare", "confirm", "touch", "pin", "touch", "finish"):
-        assert b'"decision":"allow"' in (session.receive(packet(phase), now=101) or b"")
+    fake.process(123, "agent", start_ticks=100, uid=os.getuid())
+    for pid, start in ((124, 101), (125, 102)):
+        fake.process(
+            pid,
+            "askpass",
+            ppid=123,
+            start_ticks=start,
+            uid=os.getuid(),
+            env={"SSH_SEAT_REQUEST": "b" * 32},
+        )
+    for phase in ("prepare", "confirm", "pin", "touch", "finish"):
+        if phase == "pin":
+            assert store.handoff is not None
+            store.handoff.offer(bytearray(b"1234"), 124, 101)
+        if phase == "touch":
+            assert store.handoff is not None
+            store.handoff.claim(125, 102)
+            store.handoff.delivered()
+        assert b'"decision":"allow"' in (session.receive(packet(phase)) or b"")
     assert session.remaining == 0
     assert session.active is not None
     assert hooks.released == []
-    assert session.receive(packet("completed"), now=900) is None
+    assert b'"decision":"allow"' in (session.receive(packet("completed")) or b"")
+    assert hooks.released == []
+    session.acknowledged()
     assert session.active is None
     assert hooks.released == [True]
-    assert b'"decision":"deny"' in (
-        session.receive(packet("prepare", "c" * 32), now=102) or b""
-    )
-    assert session.receive(packet("failed", "c" * 32), now=102) is None
-    assert hooks.phases == ["prepare", "confirm", "touch", "pin", "touch", "finish"]
+    assert b'"decision":"deny"' in (session.receive(packet("prepare", "c" * 32)) or b"")
+    assert session.receive(packet("failed", "c" * 32)) is None
+    assert hooks.phases == ["prepare", "confirm", "pin", "touch", "finish", "completed"]
 
 
 def test_identity_mutation_and_wrong_user_are_rejected(tmp_path: Path) -> None:
@@ -315,7 +354,7 @@ def prepare_tools(
     job = seat_policy.make_policy(
         roster(tmp_path), "laptop", ["ntw@main"], label="copy"
     )
-    handle = write_sk(tmp_path / "handle", ED25519_SK, 1)
+    handle = write_sk(tmp_path / "handle", ED25519_SK, 5)
     identity, fingerprint, _ = seat_policy.public_identity(
         public(1, ED25519_SK), security_key=True
     )
@@ -382,7 +421,7 @@ def test_cleanup_kills_descendants_when_leader_exits(tmp_path: Path) -> None:
     marker = tmp_path / "descendant"
     script = (
         "import os,time,sys; pid=os.fork(); "
-        + '\nif pid == 0:\n open(sys.argv[1],"w").write(str(os.getpid())); time.sleep(30)\n'
+        + '\nif pid == 0:\n with open(sys.argv[1]+".tmp","w") as marker:\n  marker.write(str(os.getpid()))\n os.replace(sys.argv[1]+".tmp",sys.argv[1]); time.sleep(30)\n'
     )
     process = subprocess.Popen(
         ["/usr/bin/python3", "-I", "-c", script, str(marker)], start_new_session=True
@@ -553,7 +592,7 @@ def test_slow_context_client_cannot_delay_active_prompt_cleanup(
         'start=open("/proc/self/stat").read().rsplit(")",1)[1].split()[19]\n'
         'def exact(n):\n data=b""\n while len(data)<n: data+=channel.recv(n-len(data))\n return data\n'
         f'context={{"user_hex":"6e7477","key":{job.key.fingerprint!r},"hosts":{[job.requester.fingerprint, job.destinations[0].host.fingerprint]!r}}}\n'
-        'for phase in ("prepare","confirm","touch"):\n'
+        'for phase in ("prepare","confirm"):\n'
         ' raw=json.dumps({"v":1,"job":"'
         + "a" * 32
         + '","request":"'
@@ -594,7 +633,7 @@ def test_slow_context_client_cannot_delay_active_prompt_cleanup(
         if cancelling is not None:
             cancelling.join(timeout=3)
     assert time.monotonic() - began < 1.2
-    assert hooks.phases == ["prepare", "confirm", "touch"]
+    assert hooks.phases == ["prepare", "confirm"]
     assert hooks.released == [False]
     assert transport.process is not None
     assert transport.process.returncode is not None
@@ -604,7 +643,9 @@ def test_slow_context_client_cannot_delay_active_prompt_cleanup(
 
 
 @pytest.mark.parametrize("mode", ["cancel", "expire", "callback", "agent"])
-def test_blocking_transport_receives_live_cancellation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+def test_blocking_transport_receives_live_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
     from dataclasses import replace
 
     job = prepare_tools(tmp_path, monkeypatch)
@@ -612,12 +653,28 @@ def test_blocking_transport_receives_live_cancellation(tmp_path: Path, monkeypat
         job = replace(job, deadline=time.monotonic() + 0.2)
     if mode in ("callback", "agent"):
         agent = tmp_path / "agent-stub"
-        script = agent.read_text().replace("time.sleep(10)", "time.sleep(0.2)\n" + ('os.close(int(sys.argv[-1].split("=")[1]));time.sleep(10)' if mode == "callback" else "sys.exit(0)"))
+        script = agent.read_text().replace(
+            "time.sleep(10)",
+            "time.sleep(0.2)\n"
+            + (
+                'os.close(int(sys.argv[-1].split("=")[1]));time.sleep(10)'
+                if mode == "callback"
+                else "sys.exit(0)"
+            ),
+        )
         agent.write_text(script)
 
     class BlockingTransport(LocalTransport):
         @override
-        def start(self, policy: seat_policy.JobPolicy, command: list[str], agent_socket: Path, runtime: Path, env: Mapping[str, str], cancelled: Callable[[], bool]) -> subprocess.Popen[bytes]:
+        def start(
+            self,
+            policy: seat_policy.JobPolicy,
+            command: list[str],
+            agent_socket: Path,
+            runtime: Path,
+            env: Mapping[str, str],
+            cancelled: Callable[[], bool],
+        ) -> subprocess.Popen[bytes]:
             until = time.monotonic() + 2
             while not cancelled() and time.monotonic() < until:
                 time.sleep(0.01)
@@ -643,7 +700,9 @@ def test_blocking_transport_receives_live_cancellation(tmp_path: Path, monkeypat
 
 @pytest.mark.parametrize("mode", ["cancel", "expire", "lock", "callback", "agent"])
 @pytest.mark.parametrize("remote_exits", [False, True])
-def test_full_output_sink_does_not_block_owned_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, remote_exits: bool) -> None:
+def test_full_output_sink_does_not_block_owned_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, remote_exits: bool
+) -> None:
     from pathlib import Path
 
     import settings
@@ -653,33 +712,53 @@ def test_full_output_sink_does_not_block_owned_cleanup(tmp_path: Path, monkeypat
     # The subprocess runner uses the same isolated roster and the already generated fake handle.
     roster_path = tmp_path / "roster.json"
     data = json.loads(roster_path.read_text())
-    data["key"] = {"handle": str(job.key.handle), "label": job.key.label, "public_key": job.key.public_key}
+    data["key"] = {
+        "handle": str(job.key.handle),
+        "label": job.key.label,
+        "public_key": job.key.public_key,
+    }
     roster_path.write_text(json.dumps(data))
     reached, output_started = tmp_path / "prepared", tmp_path / "output-started"
     expiry = tmp_path / "expiry"
     lock, closed, owners = tmp_path / "lock", tmp_path / "closed", tmp_path / "owners"
-    lock.write_text('{"locked":false,"requested":false,"pending":false,"sessionLocked":false,"secure":false}')
+    lock.write_text(
+        '{"locked":false,"requested":false,"pending":false,"sessionLocked":false,"secure":false}'
+    )
     shell = tmp_path / "shell"
-    shell.write_text('#!/usr/bin/python3 -I\nimport sys\n' + f'print(open({str(lock)!r}).read() if sys.argv[1:]==["lock","status"] else \'{{"version":2,"completeContext":true,"requestCleanup":true}}\')\n' + f'if len(sys.argv)>2 and sys.argv[1:3]==["shell","summon"]: open({str(closed)!r},"w").write("closed")\n')
+    shell.write_text(
+        "#!/usr/bin/python3 -I\nimport sys\n"
+        + f'print(open({str(lock)!r}).read() if sys.argv[1:]==["lock","status"] else \'{{"version":3,"completeContext":true,"requestCleanup":true,"combinedApproval":true}}\')\n'
+        + f'if len(sys.argv)>2 and sys.argv[1:3]==["shell","summon"]: open({str(closed)!r},"w").write("closed")\n'
+    )
     shell.chmod(0o700)
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SHELL", str(shell))
     agent = tmp_path / "agent-stub"
-    agent.write_text('#!/usr/bin/python3 -I\nimport os,socket,sys,time,json,struct,signal\n'
+    agent.write_text(
+        "#!/usr/bin/python3 -I\nimport os,socket,sys,time,json,struct,signal\n"
         's=socket.socket(socket.AF_UNIX);s.bind(sys.argv[sys.argv.index("-a")+1]);s.listen()\n'
         'channel=socket.socket(fileno=int(sys.argv[-1].split("=")[1]))\n'
-        'signal.signal(signal.SIGUSR1,lambda *_:channel.close())\n'
+        "signal.signal(signal.SIGUSR1,lambda *_:channel.close())\n"
         'start=open("/proc/self/stat").read().rsplit(")",1)[1].split()[19]\n'
         'def exact(n):\n data=b""\n while len(data)<n: data+=channel.recv(n-len(data))\n return data\n'
         f'context={{"user_hex":"6e7477","key":{job.key.fingerprint!r},"hosts":{[job.requester.fingerprint, job.destinations[0].host.fingerprint]!r}}}\n'
         'for phase in ["prepare","confirm"]:\n'
-        ' raw=json.dumps({"v":1,"job":"' + 'a' * 32 + '","request":"' + 'b' * 32 + '","agent_pid":os.getpid(),"agent_start":start,"phase":phase,"context":context},separators=(",",":")).encode()\n'
+        ' raw=json.dumps({"v":1,"job":"'
+        + "a" * 32
+        + '","request":"'
+        + "b" * 32
+        + '","agent_pid":os.getpid(),"agent_start":start,"phase":phase,"context":context},separators=(",",":")).encode()\n'
         ' channel.sendall(struct.pack(">I",len(raw))+raw);reply=json.loads(exact(struct.unpack(">I",exact(4))[0]));assert reply["decision"]=="allow"\n'
-        + f'open({str(reached)!r},"w").write(str(os.getpid()))\ntime.sleep(30)\n')
+        + f'open({str(reached)!r},"w").write(str(os.getpid()))\ntime.sleep(30)\n'
+    )
     writer = (
         "import os,time; "
         + f"\nwhile not os.path.exists({str(reached)!r}): time.sleep(0.005)\n"
         + f"open({str(output_started)!r},'w').write('started')\n"
-        + ("os.write(1,b'x')\n" if remote_exits else "os.write(1,b'x'*1048576);time.sleep(30)\n")
+        + (
+            "os.write(1,b'x')\n"
+            if remote_exits
+            else "os.write(1,b'x'*1048576);time.sleep(30)\n"
+        )
     )
     library = Path(__file__).resolve().parent.parent / "lib"
     polkit = library.parent / "polkit-dialog"
@@ -700,7 +779,13 @@ def test_full_output_sink_does_not_block_owned_cleanup(tmp_path: Path, monkeypat
         + "supervisor=seat_supervisor.SeatSupervisor(Transport(),seat_supervisor.SeatHooks())\n"
         + "def trigger():\n"
         + f" while not os.path.exists({str(output_started)!r}): time.sleep(0.005)\n time.sleep(0.05)\n"
-        + {"cancel": " supervisor.cancel()\n", "expire": " expiry.touch()\n", "lock": f" open({str(lock)!r},'w').write('{{}}')\n", "callback": f" os.kill(int(open({str(reached)!r}).read()),signal.SIGUSR1)\n", "agent": f" os.kill(int(open({str(reached)!r}).read()),signal.SIGKILL)\n"}[mode]
+        + {
+            "cancel": " supervisor.cancel()\n",
+            "expire": " expiry.touch()\n",
+            "lock": f" open({str(lock)!r},'w').write('{{}}')\n",
+            "callback": f" os.kill(int(open({str(reached)!r}).read()),signal.SIGUSR1)\n",
+            "agent": f" os.kill(int(open({str(reached)!r}).read()),signal.SIGKILL)\n",
+        }[mode]
         + "threading.Thread(target=trigger,daemon=True).start()\n"
         + "try:\n result=supervisor.run(job,['true'])\nexcept RuntimeError:\n result=3\n"
         + "sys.exit(result)\n"
@@ -712,7 +797,12 @@ def test_full_output_sink_does_not_block_owned_cleanup(tmp_path: Path, monkeypat
             os.write(write_fd, b"x" * 4096)
     except BlockingIOError:
         os.set_blocking(write_fd, True)
-    child = subprocess.Popen(["/usr/bin/python3", "-I", "-c", runner], stdout=write_fd, stderr=subprocess.PIPE, start_new_session=True)
+    child = subprocess.Popen(
+        ["/usr/bin/python3", "-I", "-c", runner],
+        stdout=write_fd,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
     try:
         assert child.wait(timeout=3) == (3 if mode in ("callback", "agent") else 124)
         assert os.get_blocking(write_fd)
@@ -720,8 +810,12 @@ def test_full_output_sink_does_not_block_owned_cleanup(tmp_path: Path, monkeypat
         assert output_started.exists()
         assert closed.read_text() == "closed"
         assert TurnList().entries() == []
-        records: list[list[int]] = [json.loads(line) for line in owners.read_text().splitlines()]
-        assert len(records) >= 4  # signer, loader, transport and the separately owned relay
+        records: list[list[int]] = [
+            json.loads(line) for line in owners.read_text().splitlines()
+        ]
+        assert (
+            len(records) >= 4
+        )  # signer, loader, transport and the separately owned relay
         for pid, start in records:
             entry = procs.stat(pid)
             assert entry is None or entry.start != start or entry.state == "Z"
@@ -740,7 +834,9 @@ def test_full_output_sink_does_not_block_owned_cleanup(tmp_path: Path, monkeypat
                     os.killpg(pid, signal.SIGKILL)
 
 
-def test_agent_death_during_hook_poll_remains_explicit_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_agent_death_during_hook_poll_remains_explicit_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import seat_supervisor
 
     policy = prepare_tools(tmp_path, monkeypatch)
@@ -749,16 +845,32 @@ def test_agent_death_during_hook_poll_remains_explicit_error(tmp_path: Path, mon
     supervisor = SeatSupervisor(transport, hooks)
     original_record = OwnedProcess.record
     recorded: list[OwnedProcess] = []
-    def record(cls: type[OwnedProcess], process: subprocess.Popen[bytes]) -> OwnedProcess:
+
+    def record(
+        cls: type[OwnedProcess], process: subprocess.Popen[bytes]
+    ) -> OwnedProcess:
         owned = original_record(process)
         if not recorded:
-            hooks.context = PromptContext(policy.job_id, "b" * 32, process.pid, owned.start,
-                policy.seat.name, policy.requester.name, "ntw", policy.destinations[0].host.name,
-                policy.key.label, policy.description, policy.deadline, policy.signatures)
+            hooks.context = PromptContext(
+                policy.job_id,
+                "b" * 32,
+                process.pid,
+                owned.start,
+                policy.seat.name,
+                policy.requester.name,
+                "ntw",
+                policy.destinations[0].host.name,
+                policy.key.label,
+                policy.description,
+                policy.deadline,
+                policy.signatures,
+            )
         recorded.append(owned)
         return owned
+
     monkeypatch.setattr(OwnedProcess, "record", classmethod(record))
     injected = False
+
     def unlocked() -> bool:
         nonlocal injected
         if transport.process is not None and not injected:
@@ -770,6 +882,7 @@ def test_agent_death_during_hook_poll_remains_explicit_error(tmp_path: Path, mon
                 time.sleep(0.001)
             assert agent.exited()
         return True
+
     monkeypatch.setattr(seat_supervisor, "seat_unlocked", unlocked)
     with pytest.raises(RuntimeError, match="private seat agent exited"):
         supervisor.run(policy, ["true"])
@@ -783,19 +896,40 @@ def test_agent_death_during_hook_poll_remains_explicit_error(tmp_path: Path, mon
         assert owner.process.returncode is not None
 
 
-def test_output_preserves_final_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+def test_output_preserves_final_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
     job = prepare_tools(tmp_path, monkeypatch)
 
     class OutputTransport(LocalTransport):
         @override
-        def start(self, policy: seat_policy.JobPolicy, command: list[str], agent_socket: Path, runtime: Path, env: Mapping[str, str], cancelled: Callable[[], bool]) -> subprocess.Popen[bytes]:
-            return subprocess.Popen(["/usr/bin/python3", "-I", "-c", "import os;os.write(1,b'abc'*100000+b'FINAL-BYTES')"], stdout=subprocess.PIPE, start_new_session=True)
+        def start(
+            self,
+            policy: seat_policy.JobPolicy,
+            command: list[str],
+            agent_socket: Path,
+            runtime: Path,
+            env: Mapping[str, str],
+            cancelled: Callable[[], bool],
+        ) -> subprocess.Popen[bytes]:
+            return subprocess.Popen(
+                [
+                    "/usr/bin/python3",
+                    "-I",
+                    "-c",
+                    "import os;os.write(1,b'abc'*100000+b'FINAL-BYTES')",
+                ],
+                stdout=subprocess.PIPE,
+                start_new_session=True,
+            )
 
     assert SeatSupervisor(OutputTransport(), AllowHooks()).run(job, ["true"]) == 0
     assert capfd.readouterr().out == "abc" * 100000 + "FINAL-BYTES"
 
 
-def test_failed_diagnostic_relay_cancels_owned_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_failed_diagnostic_relay_cancels_owned_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from diagnostics import DiagnosticRelay
 
     job = prepare_tools(tmp_path, monkeypatch)
@@ -807,9 +941,18 @@ def test_failed_diagnostic_relay_cancels_owned_job(tmp_path: Path, monkeypatch: 
             self.closed_after_job: bool = False
 
         @override
-        def start(self, policy: seat_policy.JobPolicy, command: list[str], agent_socket: Path,
-                  runtime: Path, env: Mapping[str, str], cancelled: Callable[[], bool]) -> subprocess.Popen[bytes]:
-            process = super().start(policy, command, agent_socket, runtime, env, cancelled)
+        def start(
+            self,
+            policy: seat_policy.JobPolicy,
+            command: list[str],
+            agent_socket: Path,
+            runtime: Path,
+            env: Mapping[str, str],
+            cancelled: Callable[[], bool],
+        ) -> subprocess.Popen[bytes]:
+            process = super().start(
+                policy, command, agent_socket, runtime, env, cancelled
+            )
             self.relay = DiagnosticRelay()
             os.kill(self.relay.process.pid, signal.SIGKILL)
             return process

@@ -1,0 +1,102 @@
+#!/usr/bin/python3 -I
+"""Deliver one privilege-card reply only to its exact live controller socket."""
+
+from __future__ import annotations
+
+import os
+import select
+import socket
+import struct
+import sys
+from pathlib import Path
+
+_MAX_FRAME = 1 + 32 + 32 + 1_024
+_MIN_FRAME = 1 + 32 + 32
+_HEX = frozenset(b"0123456789abcdef")
+_ROOT_UID = 0
+
+
+def _start_identity(pid: int) -> int | None:
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        return int(fields[19])
+    except OSError, IndexError, ValueError:
+        return None
+
+
+def _expected_root_peer(
+    peer_credentials: tuple[int, int, int],
+    *,
+    expected_pid: int,
+    expected_start: int,
+    peer_start: int | None,
+) -> bool:
+    """Accept only the signed root listener with its exact live process identity."""
+    peer_pid, peer_uid, _ = peer_credentials
+    return (
+        peer_uid == _ROOT_UID
+        and peer_pid == expected_pid
+        and peer_start == expected_start
+    )
+
+
+def _main(argv: list[str]) -> int:
+    if len(argv) != 3 or not argv[0].startswith("@omarchy-privilege-"):
+        return 1
+    try:
+        expected_pid = int(argv[1])
+        expected_start = int(argv[2])
+    except ValueError:
+        return 1
+    if expected_pid <= 0 or expected_start <= 0:
+        return 1
+
+    if len(argv[0].encode("ascii", errors="ignore")) > 107:
+        return 1
+    reply = bytearray(_MAX_FRAME + 1)
+    try:
+        count = 0
+        while count <= _MAX_FRAME:
+            if not select.select([0], [], [], 5.0)[0]:
+                return 1
+            received = os.readv(0, [memoryview(reply)[count:]])
+            if received == 0:
+                break
+            count += received
+        if count < _MIN_FRAME or count > _MAX_FRAME:
+            return 1
+        frame = memoryview(reply)[:count]
+        if frame[0] not in (ord("A"), ord("C")):
+            return 1
+        if any(value not in _HEX for value in frame[1:_MIN_FRAME]):
+            return 1
+        if frame[0] == ord("C") and count != _MIN_FRAME:
+            return 1
+        if frame[0] == ord("A") and (
+            count == _MIN_FRAME
+            or any(value in (0, 10, 13) for value in frame[_MIN_FRAME:])
+        ):
+            return 1
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
+            connection.settimeout(0.5)
+            connection.connect("\0" + argv[0][1:])
+            credentials = struct.unpack(
+                "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            )
+            if not _expected_root_peer(
+                credentials,
+                expected_pid=expected_pid,
+                expected_start=expected_start,
+                peer_start=_start_identity(credentials[0]),
+            ):
+                return 1
+            connection.sendall(frame)
+        return 0
+    except OSError, ValueError, struct.error:
+        return 1
+    finally:
+        reply[:] = b"\0" * len(reply)
+
+
+if __name__ == "__main__":
+    sys.exit(_main(sys.argv[1:]))

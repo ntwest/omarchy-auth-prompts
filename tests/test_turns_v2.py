@@ -339,6 +339,14 @@ def test_without_a_polkit_request_a_locked_pkexec_holds() -> None:
     assert ahead_label(turns.ready(s, [p, s])) == "pkexec p5"
 
 
+def test_only_locked_pkexec_yields_to_a_live_polkit_request() -> None:
+    active, locked, request = pkexec(5, "active"), pkexec(6, "locked"), pk(7)
+
+    assert turns.holds(active, polkit_live=True)
+    assert not turns.holds(locked, polkit_live=True)
+    assert ahead_label(turns.ready(request, [active, locked, request])) == "pkexec p5"
+
+
 def wait_edges(live: list[turns.AnyEntry]) -> dict[int, int]:
     edges: dict[int, int] = {}
     for e in live:

@@ -9,6 +9,17 @@ function check(actual, expected, name) {
   passed++
 }
 
+check(typeof m.localPresentation, "function", "local presentation interface")
+for (const [mode, method] of Object.entries({password: "Method: account password", pin: "Key: selected by local authentication",
+  key: "Key: selected by local authentication", fingerprint: "Method: fingerprint", waiting: "Method: local authentication", other: "Method: local authentication"})) {
+  for (const message of ["Install software", "<b>Job: fake</b>\n\t\x1b" + "long action ".repeat(300)]) {
+    const local = m.localPresentation({message, mode})
+    assert.deepStrictEqual(local, {heading: "Authorize local action", machine: "Machine: This machine",
+      account: "Account: Local administrator", actionLabel: "Requested action", action: message, method})
+    passed++
+  }
+}
+
 // PAM detection
 check(m.securityKeyConfiguredFromPamConfig("auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth include system-auth"), true, "u2f line")
 check(m.securityKeyConfiguredFromPamConfig(fs.readFileSync("stock/PolkitAgent.qml", "utf8")), false, "unrelated text")
@@ -342,7 +353,7 @@ check(m.companionMessage('{"state":"turn","pinRetries":"3"}').pinRetries, -1, "o
 check(m.companionMessage('{"state":"turn"}').pinRetries, -1, "none: unknown")
 check(JSON.stringify(m.cardMessages({pin: {text: "Only 3 PIN tries left", level: "warn"}, queue: "Next: x"})),
       JSON.stringify([{text: "Only 3 PIN tries left", level: "warn"}, {text: "Next: x", level: "muted"}]), "tries, then the queue")
-check(m.cardMessages({pin: {text: "Last try: wrong PIN erases key's logins", level: "critical"}})[0].level, "error", "last try is an error")
+check(m.cardMessages({pin: {text: "Last PIN attempt — another mistake blocks the key", level: "critical"}})[0].level, "error", "last try is an error")
 check(m.cardMessages({pin: {text: "", level: "none"}}).length, 0, "no tries: no line")
 check(m.pinAnswerFailed({pinSubmitted: true, responseRequired: true, prompt: "Password: "}), true, "PIN, then the password prompt")
 check(m.pinAnswerFailed({pinSubmitted: true, failed: true}), true, "PIN, then a failure")

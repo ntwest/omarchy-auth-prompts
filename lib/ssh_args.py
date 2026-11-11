@@ -6,12 +6,17 @@ config); the first word after that is the remote command, whose own options are 
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
 # Options that take a value: the rest of the word (or the next word) is that value.
 VALUE_OPTS = frozenset("BbcDEeFIiJLlmOoPpQRSWw")
 STOP = frozenset("GOVQ")
 
 
-def short_circuit(argv: list[str]) -> bool:
+def short_circuit(argv: Sequence[str]) -> bool:
     args = argv[1:]
     i = 0
     destination_seen = False
@@ -32,6 +37,49 @@ def short_circuit(argv: list[str]) -> bool:
             if ch in VALUE_OPTS:
                 if j == len(letters) - 1:
                     i += 1  # the value is the next word
+                break
+        i += 1
+    return False
+
+
+def explicit_batch_mode_yes(argv: Sequence[str]) -> bool:
+    """Whether the first command-line BatchMode setting explicitly enables BatchMode.
+
+    SSH accepts options before and after the destination, until the first remote-command word.
+    As with OpenSSH config options, the first BatchMode setting wins.
+    """
+    if short_circuit(argv):
+        return False
+    args = argv[1:]
+    i = 0
+    destination_seen = False
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            return False
+        if not arg.startswith("-") or arg == "-":
+            if destination_seen:
+                return False
+            destination_seen = True
+            i += 1
+            continue
+        letters = arg[1:]
+        for j, ch in enumerate(letters):
+            if ch == "o":
+                value = (
+                    letters[j + 1 :]
+                    if j < len(letters) - 1
+                    else (args[i + 1] if i + 1 < len(args) else "")
+                )
+                key, separator, setting = value.partition("=")
+                if separator and key.lower() == "batchmode":
+                    return setting.lower() == "yes"
+                if j == len(letters) - 1:
+                    i += 1
+                break
+            if ch in VALUE_OPTS:
+                if j == len(letters) - 1:
+                    i += 1
                 break
         i += 1
     return False
