@@ -24,6 +24,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <sys/file.h>
@@ -348,7 +349,7 @@ class Descriptor final {
            });
 }
 
-[[nodiscard]] auto root_policy_sha256() -> Result<std::string> {
+[[nodiscard]] auto read_root_policy_contents() -> Result<std::string> {
     const Descriptor file{::open(policy_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
     struct stat before{};
     if (file.get() < 0 || ::fstat(file.get(), &before) != 0 || !S_ISREG(before.st_mode) ||
@@ -367,12 +368,28 @@ class Descriptor final {
         offset += static_cast<std::size_t>(count);
     }
     struct stat after{};
-    const auto digest = authority_record_digest(contents);
     if (::fstat(file.get(), &after) != 0 || before.st_dev != after.st_dev ||
-        before.st_ino != after.st_ino || before.st_size != after.st_size || !digest.has_value()) {
+        before.st_ino != after.st_ino || before.st_size != after.st_size) {
         return std::unexpected{Error::denied};
     }
-    return hex(*digest);
+    return contents;
+}
+
+[[nodiscard]] auto root_policy_sha256() -> Result<std::string> {
+    const auto contents = read_root_policy_contents();
+    if (!contents.has_value()) {
+        return std::unexpected{contents.error()};
+    }
+    const auto digest = authority_record_digest(*contents);
+    return digest.has_value() ? Result<std::string>{hex(*digest)}
+                              : Result<std::string>{std::unexpected{Error::denied}};
+}
+
+// The same admission check privilege-policy-check performs, run on the installed document.
+[[nodiscard]] auto root_policy_passes_check() -> bool {
+    const auto contents = read_root_policy_contents();
+    return contents.has_value() &&
+           parse_root_policy_document(std::as_bytes(std::span{*contents})).has_value();
 }
 
 struct RuntimeMaskIdentity final {
@@ -1280,8 +1297,7 @@ class ProductionFreshBootOperations final : public FreshBootOperations {
 enum class RecordedBinding {
     // Both records already bind the current policy; nothing to do.
     current,
-    // Unit, boot and mask identity all match; only the policy digest or an older generation or
-    // epoch differs, and neither runs ahead of the current policy.
+    // Unit, boot, mask identity, epoch and generation all match; only the policy digest differs.
     rebindable,
     // Anything else: another boot, another mask, a missing record or mask, or a record that
     // runs ahead of the current policy.
@@ -1302,12 +1318,18 @@ struct RecordedBindingExpectation final {
     -> RecordedBinding {
     if (!record.has_value() || !mask.has_value() || record->unit != expected.unit ||
         record->boot_sha256 != expected.boot_sha256 || record->device != mask->device ||
-        record->inode != mask->inode || record->epoch > expected.epoch ||
-        record->policy_generation > expected.policy_generation) {
+        record->inode != mask->inode) {
         return RecordedBinding::foreign;
     }
-    return record->policy_sha256 == expected.policy_sha256 ? RecordedBinding::current
-                                                           : RecordedBinding::rebindable;
+    if (record->policy_sha256 == expected.policy_sha256) {
+        return RecordedBinding::current;
+    }
+    // A refresh rewrites the policy but never its epoch or generation, so any difference there
+    // means a different lifecycle step produced this record.
+    return record->epoch == expected.epoch &&
+                   record->policy_generation == expected.policy_generation
+               ? RecordedBinding::rebindable
+               : RecordedBinding::foreign;
 }
 
 [[nodiscard]] auto combine_recorded_bindings(const RecordedBinding broker,
@@ -1320,17 +1342,39 @@ struct RecordedBindingExpectation final {
                : RecordedBinding::rebindable;
 }
 
+// The authority condition the cold proof accepts: either a verified prepared authority for this
+// policy generation (the managed snapshot polkit still runs until reprepare tears it down), or
+// maintenance mode on stock polkit. Shared so the repair path can never accept less or more.
+[[nodiscard]] auto cold_authority_matches(const PolicyGeneration policy_generation) -> bool {
+    const auto prepared = load_prepared_instance();
+    const bool prepared_matches = prepared.has_value() &&
+                                  verify_prepared_instance(*prepared).has_value() &&
+                                  prepared->policy_generation() == policy_generation;
+    return prepared_matches || observe_maintenance_authority().has_value();
+}
+
+// The mask identities verified while classifying the records. The rewrite uses exactly these,
+// after proving the masks have not changed since.
+struct VerifiedMasks final {
+    RuntimeMaskIdentity broker;
+    RuntimeMaskIdentity seat;
+};
+
 class RerecordOperations {
   public:
     virtual ~RerecordOperations() = default;
     [[nodiscard]] virtual auto is_root() -> bool = 0;
     [[nodiscard]] virtual auto lock_is_held() -> bool = 0;
     [[nodiscard]] virtual auto load_status() -> Result<LifecycleSettlementStatus> = 0;
-    [[nodiscard]] virtual auto maintenance_authority_matches() -> bool = 0;
+    [[nodiscard]] virtual auto authority_matches(const LifecycleSettlementStatus &status)
+        -> bool = 0;
     [[nodiscard]] virtual auto policy_digest() -> Result<std::string> = 0;
+    // The installed root policy must pass the same admission check as privilege-policy-check.
+    [[nodiscard]] virtual auto policy_passes_check() -> bool = 0;
     [[nodiscard]] virtual auto recorded_binding(const LifecycleSettlementStatus &status,
-                                                std::string_view policy_sha256)
-        -> RecordedBinding = 0;
+                                                std::string_view policy_sha256,
+                                                VerifiedMasks &masks) -> RecordedBinding = 0;
+    [[nodiscard]] virtual auto masks_still_match(const VerifiedMasks &masks) -> bool = 0;
     [[nodiscard]] virtual auto listener_is_absent() -> bool = 0;
     [[nodiscard]] virtual auto unit_is_stopped(std::string_view unit) -> bool = 0;
     [[nodiscard]] virtual auto cgroups_are_empty() -> bool = 0;
@@ -1338,7 +1382,8 @@ class RerecordOperations {
     [[nodiscard]] virtual auto no_unsettled_ledger_record() -> bool = 0;
     // Rewrites both records for the current policy, epoch and generation. Masks are untouched.
     [[nodiscard]] virtual auto rewrite_records(const LifecycleSettlementStatus &status,
-                                               std::string_view policy_sha256) -> Result<void> = 0;
+                                               std::string_view policy_sha256,
+                                               const VerifiedMasks &masks) -> Result<void> = 0;
 };
 
 [[nodiscard]] auto rerecord_denied(const std::string_view reason) -> Result<void> {
@@ -1375,18 +1420,22 @@ class RerecordOperations {
     if (!operations.lock_is_held()) {
         return rerecord_denied("lock");
     }
-    if (!operations.maintenance_authority_matches()) {
-        return rerecord_denied("maintenance");
-    }
     const auto status = operations.load_status();
     if (!status.has_value()) {
         return rerecord_denied("policy");
+    }
+    if (!operations.authority_matches(*status)) {
+        return rerecord_denied("maintenance");
     }
     const auto digest = operations.policy_digest();
     if (!digest.has_value()) {
         return rerecord_denied("policy-digest");
     }
-    const auto binding = operations.recorded_binding(*status, *digest);
+    if (!operations.policy_passes_check()) {
+        return rerecord_denied("policy-check");
+    }
+    VerifiedMasks masks{};
+    const auto binding = operations.recorded_binding(*status, *digest, masks);
     if (binding == RecordedBinding::foreign) {
         return rerecord_denied("binding");
     }
@@ -1397,7 +1446,10 @@ class RerecordOperations {
     if (!quiet.empty()) {
         return rerecord_denied(quiet);
     }
-    const auto rewritten = operations.rewrite_records(*status, *digest);
+    if (!operations.masks_still_match(masks)) {
+        return rerecord_denied("binding");
+    }
+    const auto rewritten = operations.rewrite_records(*status, *digest, masks);
     if (!rewritten.has_value()) {
         emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=rerecord-rewrite\n");
         return std::unexpected{rewritten.error()};
@@ -1448,6 +1500,29 @@ class RerecordOperations {
                                    : Result<void>{std::unexpected{Error::unavailable}};
 }
 
+// Rewrites both records for the verified masks. A failure after the first leaves that record
+// current and the second stale, which classifies as rebindable, so a retry finishes the pair.
+[[nodiscard]] auto rewrite_both_runtime_mask_records(const int directory,
+                                                     const LifecycleSettlementStatus &status,
+                                                     const std::string_view policy_sha256,
+                                                     const VerifiedMasks &masks) -> Result<void> {
+    const auto rewrite = [&](const std::string_view unit, const std::string_view role,
+                             const RuntimeMaskIdentity &mask) {
+        return rewrite_runtime_mask_record(directory, role,
+                                           RuntimeMaskOwnership{
+                                               .unit = std::string{unit},
+                                               .device = mask.device,
+                                               .inode = mask.inode,
+                                               .boot_sha256 = hex(status.boot.value),
+                                               .epoch = status.profile_epoch,
+                                               .policy_generation = status.policy_generation,
+                                               .policy_sha256 = std::string{policy_sha256},
+                                           });
+    };
+    const auto first = rewrite(broker_unit, "broker.ownership", masks.broker);
+    return first.has_value() ? rewrite(seat_unit, "seat.ownership", masks.seat) : first;
+}
+
 class ProductionRerecordOperations final : public RerecordOperations {
   public:
     explicit ProductionRerecordOperations(const LifecycleWriteLock &lock) noexcept : lock_{lock} {}
@@ -1457,20 +1532,26 @@ class ProductionRerecordOperations final : public RerecordOperations {
     auto load_status() -> Result<LifecycleSettlementStatus> override {
         return load_current_fence_status();
     }
-    auto maintenance_authority_matches() -> bool override {
-        return observe_maintenance_authority().has_value();
+    auto authority_matches(const LifecycleSettlementStatus &status) -> bool override {
+        return cold_authority_matches(status.policy_generation);
     }
     auto policy_digest() -> Result<std::string> override { return root_policy_sha256(); }
+    auto policy_passes_check() -> bool override { return root_policy_passes_check(); }
     auto recorded_binding(const LifecycleSettlementStatus &status,
-                          const std::string_view policy_sha256) -> RecordedBinding override {
+                          const std::string_view policy_sha256, VerifiedMasks &masks)
+        -> RecordedBinding override {
         const Descriptor directory{
             ::open(runtime_mask_ownership_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
         if (directory.get() < 0) {
             return RecordedBinding::foreign;
         }
         const std::string boot = hex(status.boot.value);
-        const auto classify = [&](const std::string_view unit, const std::string_view role) {
+        const auto classify = [&](const std::string_view unit, const std::string_view role,
+                                  RuntimeMaskIdentity &verified) {
             const auto [record, mask] = read_exact_record(directory.get(), unit, role);
+            if (mask.has_value()) {
+                verified = *mask;
+            }
             return classify_recorded_mask(
                 {
                     .unit = unit,
@@ -1481,8 +1562,15 @@ class ProductionRerecordOperations final : public RerecordOperations {
                 },
                 record, mask);
         };
-        return combine_recorded_bindings(classify(broker_unit, "broker.ownership"),
-                                         classify(seat_unit, "seat.ownership"));
+        const auto broker = classify(broker_unit, "broker.ownership", masks.broker);
+        return combine_recorded_bindings(broker, classify(seat_unit, "seat.ownership", masks.seat));
+    }
+    auto masks_still_match(const VerifiedMasks &masks) -> bool override {
+        const auto broker = exact_runtime_mask(broker_unit);
+        const auto seat = exact_runtime_mask(seat_unit);
+        return broker.has_value() && seat.has_value() && broker->device == masks.broker.device &&
+               broker->inode == masks.broker.inode && seat->device == masks.seat.device &&
+               seat->inode == masks.seat.inode;
     }
     auto listener_is_absent() -> bool override {
         return ::omarchy::privilege::listener_is_absent().has_value();
@@ -1500,7 +1588,8 @@ class ProductionRerecordOperations final : public RerecordOperations {
         return unsettled.has_value() && !*unsettled;
     }
     auto rewrite_records(const LifecycleSettlementStatus &status,
-                         const std::string_view policy_sha256) -> Result<void> override {
+                         const std::string_view policy_sha256, const VerifiedMasks &masks)
+        -> Result<void> override {
         if (::geteuid() != 0U || status.boot.value.size() != 32U || status.profile_epoch == 0U ||
             status.policy_generation == 0U || status.policy_generation > status.profile_epoch ||
             !lower_hex(policy_sha256, 32U)) {
@@ -1514,28 +1603,7 @@ class ProductionRerecordOperations final : public RerecordOperations {
             (metadata.st_mode & 0777U) != 0700U) {
             return std::unexpected{Error::denied};
         }
-        // Both identities are read before the first rewrite, so a record is never replaced for a
-        // mask that has since changed.
-        const auto broker = exact_runtime_mask(broker_unit);
-        const auto seat = exact_runtime_mask(seat_unit);
-        if (!broker.has_value() || !seat.has_value()) {
-            return std::unexpected{Error::denied};
-        }
-        const auto rewrite = [&](const std::string_view unit, const std::string_view role,
-                                 const RuntimeMaskIdentity &mask) {
-            return rewrite_runtime_mask_record(directory.get(), role,
-                                               RuntimeMaskOwnership{
-                                                   .unit = std::string{unit},
-                                                   .device = mask.device,
-                                                   .inode = mask.inode,
-                                                   .boot_sha256 = hex(status.boot.value),
-                                                   .epoch = status.profile_epoch,
-                                                   .policy_generation = status.policy_generation,
-                                                   .policy_sha256 = std::string{policy_sha256},
-                                               });
-        };
-        const auto first = rewrite(broker_unit, "broker.ownership", *broker);
-        return first.has_value() ? rewrite(seat_unit, "seat.ownership", *seat) : first;
+        return rewrite_both_runtime_mask_records(directory.get(), status, policy_sha256, masks);
     }
 
   private:
@@ -1735,12 +1803,16 @@ class ScriptedRerecordOperations final : public RerecordOperations {
                    ? Result<LifecycleSettlementStatus>{status_}
                    : Result<LifecycleSettlementStatus>{std::unexpected{Error::denied}};
     }
-    auto maintenance_authority_matches() -> bool override {
-        return backend_.maintenance_authority_matches;
+    auto authority_matches(const LifecycleSettlementStatus &) -> bool override {
+        return backend_.prepared_authority_matches || backend_.maintenance_authority_matches;
     }
     auto policy_digest() -> Result<std::string> override { return std::string(64U, 'b'); }
-    auto recorded_binding(const LifecycleSettlementStatus &, const std::string_view)
-        -> RecordedBinding override {
+    auto policy_passes_check() -> bool override { return backend_.policy_check_passes; }
+    auto masks_still_match(const VerifiedMasks &) -> bool override {
+        return !backend_.masks_change_before_rewrite;
+    }
+    auto recorded_binding(const LifecycleSettlementStatus &, const std::string_view,
+                          VerifiedMasks &) -> RecordedBinding override {
         switch (backend_.recorded_binding) {
         case LifecycleRecordedBindingForTest::current:
             return RecordedBinding::current;
@@ -1760,8 +1832,8 @@ class ScriptedRerecordOperations final : public RerecordOperations {
     auto no_unsettled_ledger_record() -> bool override {
         return !backend_.unsettled_ledger_record_present;
     }
-    auto rewrite_records(const LifecycleSettlementStatus &, const std::string_view)
-        -> Result<void> override {
+    auto rewrite_records(const LifecycleSettlementStatus &, const std::string_view,
+                         const VerifiedMasks &) -> Result<void> override {
         if (!backend_.rerecord_rewrite_succeeds) {
             return std::unexpected{Error::unavailable};
         }
@@ -1880,14 +1952,7 @@ auto prove_already_cold_modern_runtime() -> Result<void> {
         }
         return std::unexpected{Error::denied};
     }
-    const auto prepared = load_prepared_instance();
-    const bool prepared_matches = prepared.has_value() &&
-                                  verify_prepared_instance(*prepared).has_value() &&
-                                  prepared->policy_generation() == policy->policy_generation();
-    const auto maintenance =
-        prepared_matches ? Result<MaintenanceAuthorityObservation>{std::unexpected{Error::denied}}
-                         : observe_maintenance_authority();
-    const bool authority_is_valid = prepared_matches || maintenance.has_value();
+    const bool authority_is_valid = cold_authority_matches(policy->policy_generation());
     const bool policy_generation_is_valid =
         policy->policy_generation() != 0U && policy->policy_generation() <= *epoch;
     if (!authority_is_valid || !policy_generation_is_valid) {
@@ -2846,6 +2911,50 @@ auto LifecycleColdRuntimeTestAccess::classify_recorded_binding(
             .policy_sha256 = probe.current_policy_sha256,
         },
         record, mask)) {
+    case RecordedBinding::current:
+        return LifecycleRecordedBindingForTest::current;
+    case RecordedBinding::rebindable:
+        return LifecycleRecordedBindingForTest::rebindable;
+    case RecordedBinding::foreign:
+        break;
+    }
+    return LifecycleRecordedBindingForTest::foreign;
+}
+
+auto LifecycleColdRuntimeTestAccess::rewrite_runtime_mask_record(
+    const std::string_view directory_path, const std::string_view role,
+    const LifecycleRecordedBindingProbe &record) -> Result<void> {
+    const Descriptor directory{::open(std::string{directory_path}.c_str(),
+                                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    return directory.get() < 0 ? Result<void>{std::unexpected{Error::unavailable}}
+                               : omarchy::privilege::rewrite_runtime_mask_record(
+                                     directory.get(), role,
+                                     RuntimeMaskOwnership{
+                                         .unit = record.record_unit,
+                                         .device = record.record_device,
+                                         .inode = record.record_inode,
+                                         .boot_sha256 = record.record_boot_sha256,
+                                         .epoch = record.record_epoch,
+                                         .policy_generation = record.record_generation,
+                                         .policy_sha256 = record.record_policy_sha256,
+                                     });
+}
+
+auto LifecycleColdRuntimeTestAccess::combine_recorded_bindings(
+    const LifecycleRecordedBindingForTest broker, const LifecycleRecordedBindingForTest seat)
+    -> LifecycleRecordedBindingForTest {
+    const auto convert = [](const LifecycleRecordedBindingForTest value) {
+        switch (value) {
+        case LifecycleRecordedBindingForTest::current:
+            return RecordedBinding::current;
+        case LifecycleRecordedBindingForTest::rebindable:
+            return RecordedBinding::rebindable;
+        case LifecycleRecordedBindingForTest::foreign:
+            break;
+        }
+        return RecordedBinding::foreign;
+    };
+    switch (omarchy::privilege::combine_recorded_bindings(convert(broker), convert(seat))) {
     case RecordedBinding::current:
         return LifecycleRecordedBindingForTest::current;
     case RecordedBinding::rebindable:

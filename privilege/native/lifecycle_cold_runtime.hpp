@@ -231,6 +231,9 @@ struct LifecycleColdRuntimeTestBackend final {
     LifecycleRecordedBindingForTest recorded_binding{LifecycleRecordedBindingForTest::rebindable};
     bool unsettled_ledger_record_present{};
     bool rerecord_rewrite_succeeds{true};
+    bool policy_check_passes{true};
+    bool prepared_authority_matches{};
+    bool masks_change_before_rewrite{};
     unsigned int rerecord_rewrites{};
 };
 
@@ -245,6 +248,13 @@ class LifecycleColdRuntimeTestAccess final {
     [[nodiscard]] static auto rerecord_ownership(const LifecycleSettlementStatus &status,
                                                  LifecycleColdRuntimeTestBackend &backend)
         -> Result<void>;
+    // Replaces one record file in an unprivileged directory with the production writer.
+    [[nodiscard]] static auto
+    rewrite_runtime_mask_record(std::string_view directory_path, std::string_view role,
+                                const LifecycleRecordedBindingProbe &record) -> Result<void>;
+    [[nodiscard]] static auto combine_recorded_bindings(LifecycleRecordedBindingForTest broker,
+                                                        LifecycleRecordedBindingForTest seat)
+        -> LifecycleRecordedBindingForTest;
     [[nodiscard]] static auto classify_recorded_binding(const LifecycleRecordedBindingProbe &probe)
         -> LifecycleRecordedBindingForTest;
     [[nodiscard]] static auto fresh_boot_ownership_directory_is_clean(std::string_view path)

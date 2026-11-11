@@ -4,13 +4,17 @@
 #include "lifecycle_cold_runtime.hpp"
 #include "types.hpp"
 
+#include <csignal>
 #include <cstddef>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
+#include <string_view>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
@@ -688,13 +692,120 @@ using Access = privilege::LifecycleColdRuntimeTestAccess;
 
 using Binding = privilege::LifecycleRecordedBindingForTest;
 
+[[nodiscard]] auto read_whole_file(const std::filesystem::path &path) -> std::string {
+    std::ifstream input{path, std::ios::binary};
+    return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+}
+
+[[nodiscard]] auto record_probe(const std::string_view unit, const std::string_view digest)
+    -> privilege::LifecycleRecordedBindingProbe {
+    privilege::LifecycleRecordedBindingProbe probe;
+    probe.unit = std::string{unit};
+    probe.record_unit = std::string{unit};
+    probe.record_boot_sha256 = std::string(64U, 'a');
+    probe.record_epoch = 7U;
+    probe.record_generation = 7U;
+    probe.record_policy_sha256 = std::string{digest};
+    return probe;
+}
+
+[[nodiscard]] auto has_digest(const std::filesystem::path &path, const char digit) -> bool {
+    return read_whole_file(path).contains("policy_sha256=" + std::string(64U, digit) + "\n");
+}
+
+[[nodiscard]] auto record_rewrite_is_atomic_and_retryable() -> bool {
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / ("omarchy-rerecord-" + std::to_string(::getpid()));
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    std::filesystem::create_directories(root, error);
+    if (error) {
+        return check(false, "create rewrite fixture");
+    }
+    const std::string unit{"omarchy-privilege-broker.service"};
+    const std::string seat_unit{"omarchy-privilege-seat.service"};
+    const auto broker_file = root / "broker.ownership";
+    const auto seat_file = root / "seat.ownership";
+    const auto temporary = root / ".broker.ownership.rerecord";
+    const auto stale = [&](const std::string_view role, const std::string_view name) {
+        return Access::rewrite_runtime_mask_record(root.string(), role,
+                                                   record_probe(name, std::string(64U, 'c')));
+    };
+    const bool seeded = stale("broker.ownership", unit).has_value() &&
+                        stale("seat.ownership", seat_unit).has_value();
+    // A temporary left by a crash is replaced, never trusted.
+    {
+        std::ofstream const leftover{temporary};
+    }
+    const auto replaced = Access::rewrite_runtime_mask_record(
+        root.string(), "broker.ownership", record_probe(unit, std::string(64U, 'd')));
+    const bool replaced_ok =
+        replaced.has_value() && has_digest(broker_file, 'd') && !std::filesystem::exists(temporary);
+    // A temporary that cannot be replaced fails and leaves the old record intact.
+    std::filesystem::create_directory(temporary, error);
+    const auto blocked = Access::rewrite_runtime_mask_record(
+        root.string(), "broker.ownership", record_probe(unit, std::string(64U, 'e')));
+    const bool blocked_ok = !blocked.has_value() && has_digest(broker_file, 'd');
+    std::filesystem::remove_all(temporary, error);
+    // A write that fails part way leaves the old record intact and no temporary behind.
+    const pid_t child = ::fork();
+    if (child == 0) {
+        // SIGXFSZ is 25 on Linux; the tidy header map offers no C++ header for the macro.
+        constexpr int file_size_signal{25};
+        const bool ready = std::signal(file_size_signal, SIG_IGN) != SIG_ERR;
+        const rlimit tiny{.rlim_cur = 16U, .rlim_max = 16U};
+        const auto failed =
+            ready && ::setrlimit(RLIMIT_FSIZE, &tiny) == 0
+                ? Access::rewrite_runtime_mask_record(root.string(), "broker.ownership",
+                                                      record_probe(unit, std::string(64U, 'f')))
+                : privilege::Result<void>{};
+        _exit(failed.has_value() ? 1 : 0);
+    }
+    int status{};
+    const bool failed_in_child = child > 0 && ::waitpid(child, &status, 0) == child &&
+                                 WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    const bool write_failure_ok =
+        failed_in_child && has_digest(broker_file, 'd') && !std::filesystem::exists(temporary);
+    // Half-rewritten pair: broker current, seat stale. The pair classifies as rebindable and the
+    // retry finishes it.
+    const auto half = Access::combine_recorded_bindings(Binding::current, Binding::rebindable);
+    const bool retried =
+        Access::rewrite_runtime_mask_record(root.string(), "broker.ownership",
+                                            record_probe(unit, std::string(64U, 'g')))
+            .has_value() &&
+        Access::rewrite_runtime_mask_record(root.string(), "seat.ownership",
+                                            record_probe(seat_unit, std::string(64U, 'g')))
+            .has_value();
+    const bool pair_ok = half == Binding::rebindable && retried && has_digest(broker_file, 'g') &&
+                         has_digest(seat_file, 'g');
+    std::filesystem::remove_all(root, error);
+    return check(seeded && replaced_ok,
+                 "a leftover temporary is replaced and the record updated") &&
+           check(blocked_ok, "an unreplaceable temporary fails and keeps the old record") &&
+           check(write_failure_ok, "a failed write keeps the old record and leaves no temporary") &&
+           check(pair_ok, "a half-rewritten pair is rebindable and the retry completes it");
+}
+
 [[nodiscard]] auto rerecord_succeeds_by_rewriting_records_only() -> bool {
     auto backend = held_backend();
     const auto result = Access::rerecord_ownership(fresh_boot_status(), backend);
     auto current = held_backend();
     current.recorded_binding = Binding::current;
     const auto unchanged = Access::rerecord_ownership(fresh_boot_status(), current);
-    return check(result.has_value() && backend.rerecord_rewrites == 1U &&
+    // Polkit may still run the managed snapshot when the quiescer runs; a verified prepared
+    // authority for this generation is the same authority the cold proof accepts.
+    auto prepared = held_backend();
+    prepared.maintenance_authority_matches = false;
+    prepared.prepared_authority_matches = true;
+    const auto prepared_result = Access::rerecord_ownership(fresh_boot_status(), prepared);
+    auto neither = held_backend();
+    neither.maintenance_authority_matches = false;
+    const auto neither_result = Access::rerecord_ownership(fresh_boot_status(), neither);
+    return check(prepared_result.has_value() && prepared.rerecord_rewrites == 1U,
+                 "a verified prepared authority is accepted like maintenance mode") &&
+           check(!neither_result.has_value() && neither.rerecord_rewrites == 0U,
+                 "neither a prepared authority nor maintenance mode is refused") &&
+           check(result.has_value() && backend.rerecord_rewrites == 1U &&
                      backend.mask_calls == 0U && backend.unmask_calls == 0U &&
                      backend.stop_calls == 0U,
                  "a stale policy binding is rewritten once and no mask is touched") &&
@@ -711,6 +822,14 @@ using Binding = privilege::LifecycleRecordedBindingForTest;
         {
             "not root",
             [](Backend &b) { b.fresh_boot_is_root = false; },
+        },
+        {
+            "policy fails the root-policy check",
+            [](Backend &b) { b.policy_check_passes = false; },
+        },
+        {
+            "masks change between classification and rewrite",
+            [](Backend &b) { b.masks_change_before_rewrite = true; },
         },
         {
             "lifecycle lock not held",
@@ -802,7 +921,25 @@ using Binding = privilege::LifecycleRecordedBindingForTest;
                 p.record_epoch = 5U;
                 p.record_generation = 4U;
             },
-            Binding::rebindable,
+            Binding::foreign,
+        },
+        {
+            "an older epoch alone with a new digest",
+            [](auto &p) { p.record_epoch = 5U; },
+            Binding::foreign,
+        },
+        {
+            "an older generation alone with a new digest",
+            [](auto &p) { p.record_generation = 4U; },
+            Binding::foreign,
+        },
+        {
+            "an older generation whose digest still matches",
+            [](auto &p) {
+                p.record_generation = 4U;
+                p.record_policy_sha256 = p.current_policy_sha256;
+            },
+            Binding::current,
         },
         {
             "the digest already matches",
@@ -881,6 +1018,7 @@ auto main() -> int {
                    fresh_boot_failure_after_masking_rolls_back_exactly_this_call() &&
                    fresh_boot_partial_masking_is_undone_and_a_retry_succeeds() &&
                    fresh_boot_ownership_directory_check_refuses_every_unsafe_shape() &&
+                   record_rewrite_is_atomic_and_retryable() &&
                    rerecord_succeeds_by_rewriting_records_only() &&
                    rerecord_refuses_each_failed_precondition_without_a_record_change() &&
                    recorded_binding_classification_keeps_every_other_mismatch_foreign()
