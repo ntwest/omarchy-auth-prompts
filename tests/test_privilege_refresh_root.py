@@ -58,6 +58,8 @@ class _KeyStick(Protocol):
 class _Module(Protocol):
     RootPreparationError: type[Exception]
 
+    def ensure_runtime_polkit_targets(self, root: Path, *, required_uid: int = ...) -> None: ...
+
     def set_aside_unreferenced_frozen_sources(
         self, frozen_root: Path, *, keep: str, staging_root: Path, required_uid: int
     ) -> Path | None: ...
@@ -1714,3 +1716,17 @@ def test_unreferenced_frozen_sources_are_set_aside_before_collecting(
         )
         is None
     )
+
+
+def test_runtime_polkit_targets_are_created_empty_and_kept(tmp_path: Path) -> None:
+    module = _module()
+    (tmp_path / "run").mkdir(mode=0o755)
+
+    module.ensure_runtime_polkit_targets(tmp_path, required_uid=os.getuid())
+    module.ensure_runtime_polkit_targets(tmp_path, required_uid=os.getuid())
+
+    for name in ("actions", "rules.d"):
+        target = tmp_path / "run/polkit-1" / name
+        assert target.is_dir()
+        assert target.stat().st_mode & 0o777 == 0o755
+        assert not any(target.iterdir())

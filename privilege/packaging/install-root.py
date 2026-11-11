@@ -2353,6 +2353,39 @@ def _rolled_back(
     )
 
 
+_RUNTIME_POLKIT_TARGETS: Final = ("run/polkit-1/actions", "run/polkit-1/rules.d")
+
+
+def ensure_runtime_polkit_targets(root: Path, *, required_uid: int = 0) -> None:
+    """Create the empty /run polkit mount targets activation would create, before measuring.
+
+    Activation bind-mounts the reviewed snapshot over these paths and systemd creates them on
+    the host, while /run is empty after a boot. Creating them first keeps the measured tree
+    the same whether or not the lifecycle has activated since boot.
+    """
+    for relative in _RUNTIME_POLKIT_TARGETS:
+        target = root / relative
+        missing: list[Path] = []
+        current = target
+        while not current.exists() and not current.is_symlink():
+            missing.append(current)
+            current = current.parent
+        for directory in reversed(missing):
+            try:
+                directory.mkdir(mode=0o755)
+                directory.chmod(0o755)
+            except OSError as error:
+                raise RootPreparationError("polkit mount target cannot be created") from error
+        for component in (target, target.parent):
+            details = component.lstat()
+            if (
+                not stat.S_ISDIR(details.st_mode)
+                or details.st_uid != required_uid
+                or details.st_mode & 0o022
+            ):
+                raise RootPreparationError("polkit mount target is unsafe")
+
+
 def set_aside_unreferenced_frozen_sources(
     frozen_root: Path, *, keep: str, staging_root: Path, required_uid: int
 ) -> Path | None:
@@ -2468,10 +2501,11 @@ def refresh(
         )
         set_aside_unreferenced_frozen_sources(
             staging_root / "policy" / machine,
-            keep=str(installed.get("source_tree_sha256", "")),
+            keep="",
             staging_root=staging_root,
             required_uid=required_uid,
         )
+        ensure_runtime_polkit_targets(destination_root, required_uid=required_uid)
         inventory = runner.collect_preview(candidate, machine)
         source = _required_sha_text(
             _document_object(inventory, label="policy inventory").get(

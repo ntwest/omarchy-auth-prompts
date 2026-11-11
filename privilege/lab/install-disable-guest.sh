@@ -182,7 +182,8 @@ record_boot_hash() {
 
 postboot_rebind_from_disabled() {
     local unit=/etc/systemd/system/omarchy-privilege-lab-postboot-verify.service
-    /usr/libexec/omarchy-privilege/install-root.py rebind
+    printf '%s\n' omarchy-main >/proc/sys/kernel/hostname
+    /usr/libexec/omarchy-privilege/install-root.py refresh
     assert_rebound_enabled
     emit 'postboot_rebind_from_disabled_enables passed'
     record_boot_hash /var/lib/omarchy-privilege-lab-install-disable-boot2-id.sha256 >/dev/null
@@ -207,7 +208,8 @@ postboot_enabled_reboot() {
     ! systemctl is-active --quiet omarchy-privilege-seat.service
     assert_production_wrapper_local_dispatch
     emit 'postboot_enabled_reboot_guard_maintenance_keeps_local_dispatch passed'
-    /usr/libexec/omarchy-privilege/install-root.py rebind
+    printf '%s\n' omarchy-main >/proc/sys/kernel/hostname
+    /usr/libexec/omarchy-privilege/install-root.py refresh
     assert_rebound_enabled
     emit 'postboot_rebind_after_enabled_reboot passed'
     enabled_status=0

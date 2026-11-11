@@ -57,6 +57,13 @@ _RUNTIME_MASK_ROOTS: Final = (
     Path("/run/omarchy-privilege/runtime-masks"),
 )
 _AUTHENTICATION_LOCK: Final = Path("/run/omarchy-privilege/authentication.lock")
+# Activation bind-mounts over these and systemd creates them; /run is empty after a boot, so
+# they are created before every capture to keep the measured polkit tree stable.
+_RUNTIME_POLKIT_TARGETS: Final = (
+    Path("/run/polkit-1"),
+    Path("/run/polkit-1/actions"),
+    Path("/run/polkit-1/rules.d"),
+)
 # Written only when the boot guard closes an enabled install at boot; the refresh socket may
 # reactivate maintenance only while this names the current boot.
 _BOOT_GUARD_MARKER: Final = Path("/run/omarchy-privilege/boot-guard-maintenance")
@@ -942,6 +949,23 @@ class SystemBackend:
             ):
                 raise LifecycleError("runtime mask directory is unsafe")
         self.ensure_authentication_lock()
+        for path in _RUNTIME_POLKIT_TARGETS:
+            try:
+                path.mkdir(mode=0o755)
+            except FileExistsError:
+                pass
+            except OSError as error:
+                raise LifecycleError("polkit mount target is unavailable") from error
+            try:
+                details = os.lstat(path)
+            except OSError as error:
+                raise LifecycleError("polkit mount target is unavailable") from error
+            if (
+                not stat.S_ISDIR(details.st_mode)
+                or details.st_uid != 0
+                or details.st_mode & 0o022
+            ):
+                raise LifecycleError("polkit mount target is unsafe")
 
     @staticmethod
     def ensure_authentication_lock(
