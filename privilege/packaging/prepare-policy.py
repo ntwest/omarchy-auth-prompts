@@ -526,8 +526,14 @@ def collect(
     hostname: str | None = None,
     sources: Sequence[Path] = _SOURCES,
     measurer: Callable[[bool], str] | None = None,
+    reuse_existing: bool = False,
 ) -> Path:
-    """Collect review evidence only; this never activates or certifies policy."""
+    """Collect review evidence only; this never activates or certifies policy.
+
+    The frozen tree is named by its measured digest. With reuse_existing, an already frozen
+    tree of that digest is returned unchanged, so a repeated refresh of unchanged sources
+    needs no new freeze.
+    """
     if os.getuid() != required_uid or os.geteuid() != required_uid:
         raise PolicyPreparationError(
             "policy collection requires real and effective UID 0"
@@ -557,6 +563,8 @@ def collect(
         if not _is_sha256(before):
             raise PolicyPreparationError("native policy measurement is invalid")
         final = machine_root / before
+        if reuse_existing and (final / "inventory.json").is_file():
+            return final / "inventory.json"
         if final.exists() or final.is_symlink():
             raise PolicyPreparationError("policy source digest already exists")
         temporary = Path(tempfile.mkdtemp(prefix=f".{before}.", dir=machine_root))
@@ -827,6 +835,7 @@ def collect_preview(
                 final / "tree" / str(index) for index in range(len(_SOURCES))
             ),
             measurer=lambda _before: source_sha256,
+            reuse_existing=True,
         )
     finally:
         _remove_preview(final, required_uid=required_uid)

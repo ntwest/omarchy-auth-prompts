@@ -400,6 +400,38 @@ def test_collect_preview_injects_only_the_candidate_recovery_mapping(
     assert not (root / "policy-previews/main" / ("c" * 64)).exists()
 
 
+def test_collect_preview_reuses_an_already_frozen_tree_of_the_same_digest(
+    tmp_path: Path,
+) -> None:
+    """Refreshing unchanged sources must not fail on the tree the last freeze left."""
+    module = _module()
+    root = tmp_path / "stage"
+    root.mkdir(mode=0o700)
+    sources = _sources(tmp_path)
+    candidate = _candidate(root)
+
+    def preview(snapshot: str) -> Path:
+        return module.collect_preview(
+            candidate,
+            "main",
+            root_path=root,
+            required_uid=os.getuid(),
+            hostname="omarchy-main",
+            sources=sources,
+            live_measurer=lambda _before: "a" * 64,
+            staged_measurer=lambda _candidate, _machine, _snapshot: "d" * 64,
+            snapshot_id=snapshot,
+        )
+
+    first = preview("c" * 64)
+    report = first.read_bytes()
+    second = preview("e" * 64)
+
+    assert second == first
+    assert second.read_bytes() == report
+    assert not (root / "policy-previews/main" / ("e" * 64)).exists()
+
+
 def test_collect_preview_refuses_a_substituted_candidate_policy(tmp_path: Path) -> None:
     module = _module()
     root = tmp_path / "stage"

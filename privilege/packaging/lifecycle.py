@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeIs
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
 
 _MAX_DOCUMENT_BYTES: Final = 1_000_000
@@ -1459,8 +1459,9 @@ class Lifecycle:
         """Bind unchanged enrollment to the current epoch and boot, then reactivate.
 
         A reboot changes the boot identity and completed maintenance advances the profile epoch;
-        either leaves the root policy unable to reactivate. Only the policy generation, the boot
-        identity and local-target inbox generations change. Every other byte is retained, and
+        either leaves the root policy unable to reactivate. Only the profile id (taken from the
+        installed profile manifest), the policy generation, the boot identity and local-target
+        inbox generations change. Every other byte is retained, and
         the native policy checker must accept the result before anything is written. A disabled
         lifecycle stays disabled until every file is published. Like the other lifecycle
         operations, callers must not run it concurrently with another lifecycle operation.
@@ -1492,10 +1493,16 @@ class Lifecycle:
         policy, policy_newline = _canonical_document(policy_bytes, label="root policy")
         if policy.get("version") != 1:
             raise LifecycleError("root policy is invalid")
-        self._require_reviewed_profile(policy.get("profile"))
+        profile = self._reviewed_profile()
+        _hex(policy.get("profile"), 128, label="root policy profile")
         _rebound_generation(policy.get("policy_generation"), epoch, label="root policy")
         _hex(policy.get("boot_identity"), 64, label="root policy boot identity")
-        rebound_policy = {**policy, "policy_generation": epoch, "boot_identity": boot}
+        rebound_policy = {
+            **policy,
+            "profile": profile,
+            "policy_generation": epoch,
+            "boot_identity": boot,
+        }
         if rebound_policy != policy:
             documents.append(
                 RebindDocument(
@@ -1542,8 +1549,12 @@ class Lifecycle:
                 documents.append(inbox_document)
         return documents
 
-    def _require_reviewed_profile(self, policy_profile: object) -> None:
-        """Refuse before any write unless the policy names the reviewed pending profile."""
+    def _reviewed_profile(self) -> str:
+        """Return the installed pending profile id, or refuse before any write.
+
+        The manifest is root-owned and was written only after the profile image was built from
+        reviewed mappings, so the root policy follows it rather than the other way around.
+        """
         manifest = _document(
             self.backend.read(self.paths.manifest), label="profile manifest"
         )
@@ -1552,9 +1563,9 @@ class Lifecycle:
             manifest.get("state") != "pending-activation"
             or not _is_object(record)
             or record.get("profile") not in ("verified", "inspected")
-            or _hex(record.get("profile_id"), 128, label="profile") != policy_profile
         ):
-            raise LifecycleError("root policy does not name the reviewed profile")
+            raise LifecycleError("profile manifest is not a reviewed pending profile")
+        return _hex(record.get("profile_id"), 128, label="profile")
 
     def _rebound_inbox(
         self, epoch: int, local_routes: set[str]
@@ -1585,6 +1596,123 @@ class Lifecycle:
             inbox_bytes,
             _canonical_json(rebound, newline=inbox_newline),
         )
+
+    def quiesce(self) -> int:
+        """Close an enabled runtime for a profile refresh without advancing the epoch.
+
+        Returns the committed jobs that block the refresh; zero means the runtime is closed in
+        maintenance. Maintenance and disabled installations are already closed, so nothing is
+        done for them; rebind quiesces again before it reactivates.
+        """
+        self.backend.require_execution_context()
+        self._validate_installed_controls()
+        mode = self.backend.read(self.paths.mode)
+        if mode in (b"maintenance\n", b"disabled\n"):
+            return 0
+        if mode != b"enabled\n":
+            raise LifecycleError("lifecycle mode is invalid")
+        prepared = self.backend.prepare_restart()
+        if not prepared.replacement_ready:
+            if prepared.active_committed_jobs <= 0:
+                raise LifecycleError("restart preparation result is invalid")
+            return prepared.active_committed_jobs
+        self.backend.write_maintenance(self.paths.mode)
+        self.backend.secure_regular(self.paths.seat_unit)
+        self.backend.stop(_SEAT_UNIT)
+        self.backend.ensure_runtime_mask_root()
+        quiescence = self.backend.quiesce_for_reactivation()
+        if not quiescence.replacement_ready:
+            if quiescence.active_committed_jobs <= 0:
+                raise LifecycleError("reactivation quiesce result is invalid")
+            return quiescence.active_committed_jobs
+        return 0
+
+    def sync_target_generations(self, generations: Mapping[str, int]) -> int:
+        """Raise seat inbox route generations to the generation of each remote target.
+
+        Seats compare a challenge's target generation with the inbox route generation, so a
+        target that moved to a newer generation leaves the seats that point at it stale. Only
+        routes this machine seats for another machine change, only upward, in exact canonical
+        form with a backup. Returns the number of routes raised.
+        """
+        self.backend.require_execution_context()
+        self._validate_installed_controls()
+        if self.backend.read(self.paths.mode) not in (
+            b"enabled\n",
+            b"maintenance\n",
+            b"disabled\n",
+        ):
+            raise LifecycleError("lifecycle mode is invalid")
+        for machine, generation in generations.items():
+            if (
+                not machine
+                or type(generation) is not int
+                or not 0 < generation <= _MAX_U64
+            ):
+                raise LifecycleError("target generations are invalid")
+        public, _ = _canonical_document(
+            self.backend.read(self.paths.public), label="public enrollment"
+        )
+        local = public.get("local_machine")
+        routes = public.get("routes")
+        if not isinstance(local, str) or not _is_list(routes):
+            raise LifecycleError("public enrollment is invalid")
+        targets: dict[str, str] = {}
+        for route in routes:
+            if not _is_object(route):
+                raise LifecycleError("public enrollment is invalid")
+            route_id = route.get("route_id")
+            target = route.get("target")
+            if (
+                route.get("seat") == local
+                and target != local
+                and isinstance(route_id, str)
+                and isinstance(target, str)
+            ):
+                targets[route_id] = target
+        if not targets:
+            return 0
+        inbox_bytes = self.backend.read(self.paths.seat_inbox)
+        inbox, newline = _canonical_document(
+            inbox_bytes, label="seat inbox configuration"
+        )
+        inbox_routes = inbox.get("routes")
+        if not _is_list(inbox_routes):
+            raise LifecycleError("seat inbox configuration is invalid")
+        raised = 0
+        synced: list[object] = []
+        for route in inbox_routes:
+            if not _is_object(route):
+                raise LifecycleError("seat inbox configuration is invalid")
+            route_id = route.get("route_id")
+            current = route.get("generation")
+            wanted = (
+                generations.get(targets.get(route_id, ""))
+                if isinstance(route_id, str)
+                else None
+            )
+            if type(current) is not int or not 0 < current <= _MAX_U64:
+                raise LifecycleError("seat inbox route generation is invalid")
+            if wanted is not None and wanted > current:
+                synced.append({**route, "generation": wanted})
+                raised += 1
+            else:
+                synced.append(route)
+        if not raised:
+            return 0
+        self.backend.publish_rebound(
+            [
+                RebindDocument(
+                    self.paths.seat_inbox,
+                    inbox_bytes,
+                    _canonical_json({**inbox, "routes": synced}, newline=newline),
+                )
+            ]
+        )
+        if self.backend.active(_SEAT_UNIT):
+            self.backend.stop(_SEAT_UNIT)
+            self.backend.start(_SEAT_UNIT)
+        return raised
 
     def restart(self) -> int:
         """Replace an idle runtime without changing enrollment or policy epoch."""
@@ -1892,6 +2020,20 @@ class Lifecycle:
             primary.add_note(f"post-activation quiesce failed: {error}")
 
 
+def _read_generations() -> dict[str, int]:
+    """Read the bounded {"machine": generation} object that sync-target-generations takes."""
+    contents = sys.stdin.buffer.read(_MAX_EVIDENCE_BYTES + 1)
+    if len(contents) > _MAX_EVIDENCE_BYTES:
+        raise LifecycleError("target generations are too large")
+    document = _document(contents, label="target generations")
+    result: dict[str, int] = {}
+    for machine, generation in document.items():
+        if type(generation) is not int:
+            raise LifecycleError("target generations are invalid")
+        result[machine] = generation
+    return result
+
+
 def main(arguments: Sequence[str] | None = None) -> int:
     """Run one fixed lifecycle transition with no environment or path configuration."""
     parser = argparse.ArgumentParser(prog="omarchy-privilege-lifecycle")
@@ -1907,6 +2049,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
             "rollback",
             "recover-to-disabled",
             "rebind",
+            "quiesce",
+            "sync-target-generations",
         ),
     )
     parsed = parser.parse_args(arguments)
@@ -1918,6 +2062,27 @@ def main(arguments: Sequence[str] | None = None) -> int:
             lifecycle.reactivate()
         elif parsed.operation == "rebind":
             lifecycle.rebind()
+        elif parsed.operation == "quiesce":
+            jobs = lifecycle.quiesce()
+            print(
+                json.dumps(
+                    {"active_committed_jobs": jobs, "quiesced": jobs == 0},
+                    separators=(",", ":"),
+                )
+            )
+            if jobs:
+                return 1
+        elif parsed.operation == "sync-target-generations":
+            print(
+                json.dumps(
+                    {
+                        "routes_raised": lifecycle.sync_target_generations(
+                            _read_generations()
+                        )
+                    },
+                    separators=(",", ":"),
+                )
+            )
         elif parsed.operation == "restart":
             jobs = lifecycle.restart()
             print(

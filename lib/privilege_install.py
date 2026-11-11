@@ -138,6 +138,8 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "root_recovery_socket": "packaging/omarchy-privilege-recovery.socket",
     "root_recovery_unit": "packaging/omarchy-privilege-recovery.service",
     "root_recovery_policy": "packaging/org.omarchy.privilege.recovery.policy",
+    "root_refresh_socket": "packaging/omarchy-privilege-refresh.socket",
+    "root_refresh_unit": "packaging/omarchy-privilege-refresh@.service",
     "privilege_popup_verify": "root/privilege-popup-verify",
     "privilege_popup_reply": "root/privilege-popup-reply",
     "root_seat_popup_service": "root/privilege-seat-popup-service",
@@ -145,9 +147,11 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_seat_entrypoint": "user/bin/privilege-seat",
     "privilege_test_remote_entrypoint": "user/bin/privilege-test-remote",
     "privilege_connection_entrypoint": "user/bin/privilege-connection",
+    "privilege_refresh_entrypoint": "user/bin/privilege-refresh",
     "privilege_ssh_entrypoint": "user/bin/privilege-ssh",
     "privilege_ssh_target_entrypoint": "user/bin/privilege-ssh-entry",
     "privilege_connection": "user/lib/privilege_connection.py",
+    "privilege_refresh": "user/lib/privilege_refresh.py",
     "privilege_entry_contracts": "user/lib/privilege_entry_contracts.py",
     "privilege_entry_runtime": "user/lib/privilege_entry_runtime.py",
     "privilege_prepared_output": "user/lib/privilege_prepared_output.py",
@@ -299,6 +303,8 @@ _ROOT_PAYLOADS: Final = {
     "root_recovery_socket": "/usr/lib/systemd/system/omarchy-privilege-recovery.socket",
     "root_recovery_unit": "/usr/lib/systemd/system/omarchy-privilege-recovery.service",
     "root_recovery_policy": "/usr/share/polkit-1/actions/org.omarchy.privilege.recovery.policy",
+    "root_refresh_socket": "/usr/lib/systemd/system/omarchy-privilege-refresh.socket",
+    "root_refresh_unit": "/usr/lib/systemd/system/omarchy-privilege-refresh@.service",
     "privilege_popup_verify": "/usr/libexec/omarchy-privilege/privilege-popup-verify",
     "privilege_popup_reply": "/usr/libexec/omarchy-privilege/privilege-popup-reply",
     "root_seat_popup_service": (
@@ -345,6 +351,7 @@ _EXECUTABLE_ROLES: Final = frozenset(
         "privilege_seat_entrypoint",
         "privilege_test_remote_entrypoint",
         "privilege_connection_entrypoint",
+        "privilege_refresh_entrypoint",
     }
 )
 PRODUCTION_ARTIFACT_PAYLOADS: Final = {

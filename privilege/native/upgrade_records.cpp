@@ -141,6 +141,14 @@ constexpr std::array fixed_runtime_catalogue{
         "/usr/lib/systemd/system/omarchy-privilege-recovery.service",
     },
     UpgradeRuntimeRole{
+        "root_refresh_socket",
+        "/usr/lib/systemd/system/omarchy-privilege-refresh.socket",
+    },
+    UpgradeRuntimeRole{
+        "root_refresh_unit",
+        "/usr/lib/systemd/system/omarchy-privilege-refresh@.service",
+    },
+    UpgradeRuntimeRole{
         "root_runtime_lifecycle",
         "/usr/libexec/omarchy-privilege/lifecycle.py",
     },

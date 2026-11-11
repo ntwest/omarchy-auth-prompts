@@ -163,6 +163,8 @@ def _source_path(
         "root_recovery_socket",
         "root_recovery_unit",
         "root_recovery_policy",
+        "root_refresh_socket",
+        "root_refresh_unit",
     }:
         return source_root / "privilege/packaging" / Path(path).name
     if role in {"privilege_card", "privilege_card_model"}:

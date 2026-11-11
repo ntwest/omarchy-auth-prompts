@@ -71,6 +71,8 @@ _ROOT_PAYLOADS = {
     "root_recovery_socket": "/usr/lib/systemd/system/omarchy-privilege-recovery.socket",
     "root_recovery_unit": "/usr/lib/systemd/system/omarchy-privilege-recovery.service",
     "root_recovery_policy": "/usr/share/polkit-1/actions/org.omarchy.privilege.recovery.policy",
+    "root_refresh_socket": "/usr/lib/systemd/system/omarchy-privilege-refresh.socket",
+    "root_refresh_unit": "/usr/lib/systemd/system/omarchy-privilege-refresh@.service",
     "native_recovery_service": "/usr/libexec/omarchy-privilege/privilege-recovery-service",
     "native_recovery_client": "/usr/bin/privilege-recover",
     "native_activation_begin": (
@@ -122,6 +124,7 @@ _EXECUTABLE_ROLES = frozenset(
         "privilege_seat_entrypoint",
         "privilege_test_remote_entrypoint",
         "privilege_connection_entrypoint",
+        "privilege_refresh_entrypoint",
     }
 )
 
@@ -328,12 +331,14 @@ def _installed_privilege_payload_paths(root: Path) -> set[str]:
     assert "bin/privilege-seat" in release_files
     assert "bin/privilege-test-remote" in release_files
     assert "bin/privilege-connection" in release_files
+    assert "bin/privilege-refresh" in release_files
     assert "bin/privilege-ssh" in release_files
     assert "bin/privilege-ssh-entry" in release_files
     payload = {
         "bin/privilege-seat",
         "bin/privilege-test-remote",
         "bin/privilege-connection",
+        "bin/privilege-refresh",
         "bin/privilege-ssh",
         "bin/privilege-ssh-entry",
     }
@@ -389,6 +394,8 @@ def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> Non
         "root_recovery_socket": "packaging/omarchy-privilege-recovery.socket",
         "root_recovery_unit": "packaging/omarchy-privilege-recovery.service",
         "root_recovery_policy": "packaging/org.omarchy.privilege.recovery.policy",
+        "root_refresh_socket": "packaging/omarchy-privilege-refresh.socket",
+        "root_refresh_unit": "packaging/omarchy-privilege-refresh@.service",
         "native_protocol": "native/protocol-v2.json",
         "policy_image_preparer": "native/policy-image-preparer",
         "policy_image_manifest": "policy/profile-manifest.json",

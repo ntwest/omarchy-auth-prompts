@@ -5,21 +5,28 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import json
 import os
+import re
+import secrets
 import shutil
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, Protocol, override
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from typing import TypeIs
 
 _ROOT: Final = Path("/var/lib/omarchy-privilege-staging")
@@ -31,6 +38,8 @@ type RuntimeLifecycleOperation = Literal[
     "recover-to-disabled",
     "boot-guard",
     "rebind",
+    "quiesce",
+    "sync-target-generations",
 ]
 _RUNTIME_OPERATIONS: Final[Mapping[str, RuntimeLifecycleOperation]] = MappingProxyType(
     {
@@ -105,6 +114,8 @@ _RUNTIME_DESTINATIONS: Final = {
     "root_recovery_socket": "/usr/lib/systemd/system/omarchy-privilege-recovery.socket",
     "root_recovery_unit": "/usr/lib/systemd/system/omarchy-privilege-recovery.service",
     "root_recovery_policy": "/usr/share/polkit-1/actions/org.omarchy.privilege.recovery.policy",
+    "root_refresh_socket": "/usr/lib/systemd/system/omarchy-privilege-refresh.socket",
+    "root_refresh_unit": "/usr/lib/systemd/system/omarchy-privilege-refresh@.service",
     "privilege_popup_verify": "/usr/libexec/omarchy-privilege/privilege-popup-verify",
     "privilege_popup_reply": "/usr/libexec/omarchy-privilege/privilege-popup-reply",
     "root_seat_popup_service": "/usr/libexec/omarchy-privilege/privilege-seat-popup-service",
@@ -136,6 +147,13 @@ _RECOVERY_SERVICE_PATH: Final = Path(
 )
 _RECOVERY_POLICY_PATH: Final = Path(
     "/usr/share/polkit-1/actions/org.omarchy.privilege.recovery.policy"
+)
+_REFRESH_SOCKET_UNIT: Final = "omarchy-privilege-refresh.socket"
+_REFRESH_SOCKET_UNIT_PATH: Final = Path(
+    "/usr/lib/systemd/system/omarchy-privilege-refresh.socket"
+)
+_REFRESH_SERVICE_UNIT_PATH: Final = Path(
+    "/usr/lib/systemd/system/omarchy-privilege-refresh@.service"
 )
 _SEAT_SERVICE_CONFIGURATION: Final = (
     b"admission_open_milliseconds=2000\nmaximum_reply_milliseconds=120000\n"
@@ -912,13 +930,21 @@ def _link_profile(
 
 
 def _profile_evidence(source: Path, plan: _EnrollmentPlan) -> tuple[bytes, bytes]:
+    return _verified_evidence(
+        source, plan.profile_source_sha256, plan.profile_review_sha256
+    )
+
+
+def _verified_evidence(
+    source: Path, source_sha256: str, review_sha256: str
+) -> tuple[bytes, bytes]:
     enrollment = _read_path_regular(
         source / "policy.enrollment", _MAX_MANIFEST_BYTES, label="policy enrollment"
     )
     review = _read_path_regular(
         source / "policy.review", _MAX_MANIFEST_BYTES, label="policy review"
     )
-    if hashlib.sha256(review).hexdigest() != plan.profile_review_sha256:
+    if hashlib.sha256(review).hexdigest() != review_sha256:
         raise RootPreparationError("policy review differs from profile")
     try:
         lines = enrollment.decode("utf-8").splitlines()
@@ -927,8 +953,8 @@ def _profile_evidence(source: Path, plan: _EnrollmentPlan) -> tuple[bytes, bytes
     if (
         len(lines) < 4
         or lines[0] != "version=1"
-        or lines[1] != "source_tree_sha256=" + plan.profile_source_sha256
-        or lines[2] != "review_evidence_sha256=" + plan.profile_review_sha256
+        or lines[1] != "source_tree_sha256=" + source_sha256
+        or lines[2] != "review_evidence_sha256=" + review_sha256
         or any(
             not line.startswith("mapping=") or len(line) == len("mapping=")
             for line in lines[3:]
@@ -1559,10 +1585,8 @@ def stage(
         os.close(staging_directory)
 
 
-def _execute_runtime_lifecycle(
-    operation: RuntimeLifecycleOperation,
-) -> None:
-    marker = Path("/etc/omarchy-privilege/installed")
+def _require_installed(root: Path = Path("/"), required_uid: int = 0) -> None:
+    marker = _destination(root, "/etc/omarchy-privilege/installed")
     try:
         metadata = marker.lstat()
     except OSError as error:
@@ -1571,11 +1595,21 @@ def _execute_runtime_lifecycle(
         ) from error
     if (
         not stat.S_ISREG(metadata.st_mode)
-        or metadata.st_uid != 0
+        or metadata.st_uid != required_uid
         or metadata.st_mode & 0o022
         or _read_path_regular(marker, 128, label="installed marker") != b"installed\n"
     ):
         raise RootPreparationError("installed marker is unsafe")
+
+
+def _execute_runtime_lifecycle(
+    operation: RuntimeLifecycleOperation,
+    *,
+    stdin: bytes | None = None,
+    capture: bool = False,
+) -> bytes:
+    """Run the installed lifecycle helper; return its stdout when captured."""
+    _require_installed()
     if os.getuid() != 0 or os.geteuid() != 0:
         raise RootPreparationError("root lifecycle requires real and effective UID 0")
     helper = Path("/usr/libexec/omarchy-privilege/lifecycle.py")
@@ -1595,12 +1629,15 @@ def _execute_runtime_lifecycle(
         result = subprocess.run(
             (str(helper), operation),
             env={},
-            stdin=subprocess.DEVNULL,
+            input=stdin,
+            stdin=None if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE if capture else None,
             check=False,
             timeout=480,
         )
         if result.returncode != 0:
             raise RootPreparationError("installed lifecycle transition failed")
+        return result.stdout or b""
     except (OSError, subprocess.TimeoutExpired) as error:
         raise RootPreparationError(
             "installed lifecycle transition is unavailable"
@@ -1758,6 +1795,894 @@ def execute_upgrade(
         os.close(directory)
 
 
+_REFRESH_FALLBACK: Final = (
+    "run: pkexec-queued /usr/libexec/omarchy-privilege/install-root.py refresh"
+)
+_MAX_REFRESH_OUTPUT_BYTES: Final = 4 * 1024 * 1024
+_REFRESH_REVIEW_KEYS: Final = frozenset(
+    {
+        "version",
+        "inventory_sha256",
+        "source_tree_sha256",
+        "complete_dependency_review",
+        "no_retained_authorization",
+        "reviewed_mappings",
+    }
+)
+_POLICY_FILES: Final = (
+    "profile.squashfs",
+    "policy.enrollment",
+    "policy.review",
+    "profile-manifest.json",
+)
+_BOOLEAN_TEXT: Final = {True: "true", False: "false"}
+
+
+@dataclass(frozen=True, slots=True)
+class RefreshResult:
+    """What one refresh left behind, as the single line the user commands parse."""
+
+    mode: str
+    profile_changed: bool
+    generation: int
+
+    def line(self) -> str:
+        return (
+            f"refresh={self.mode} profile_changed={_BOOLEAN_TEXT[self.profile_changed]}"
+            f" generation={self.generation}"
+        )
+
+
+class RefreshTools(Protocol):
+    """The three things a refresh runs outside this process."""
+
+    def collect_preview(
+        self, candidate_sha256: str, machine: EnrollmentMachine
+    ) -> bytes: ...
+
+    def build_profile(
+        self,
+        candidate_sha256: str,
+        source_sha256: str,
+        review_sha256: str,
+        machine: EnrollmentMachine,
+    ) -> None: ...
+
+    def lifecycle(
+        self, operation: RuntimeLifecycleOperation, stdin: bytes | None = None
+    ) -> bytes: ...
+
+
+class _SystemRefreshTools:
+    """Run the staged candidate's own preparers and the installed lifecycle helper."""
+
+    def __init__(self, staging_root: Path, required_uid: int) -> None:
+        self._staging_root = staging_root
+        self._required_uid = required_uid
+
+    def _staged_python(
+        self,
+        candidate_sha256: str,
+        role: str,
+        arguments: Sequence[str],
+        timeout: int,
+    ) -> bytes:
+        directory = _open_enrollment_directory(
+            self._staging_root / candidate_sha256, required_uid=self._required_uid
+        )
+        try:
+            manifest = _validate_candidate(directory, candidate_sha256)
+            artifact = {item.role: item for item in manifest.artifacts}.get(role)
+            if artifact is None:
+                raise RootPreparationError("candidate lacks a required preparer")
+            descriptor = _open_candidate_regular(
+                directory, artifact.path, _MAX_ARTIFACT_BYTES
+            )
+            try:
+                metadata = os.fstat(descriptor)
+                contents = _read_limited(
+                    descriptor, _MAX_ARTIFACT_BYTES, label="staged preparer"
+                )
+                if (
+                    metadata.st_uid != self._required_uid
+                    or metadata.st_nlink != 1
+                    or stat.S_IMODE(metadata.st_mode) != 0o700
+                    or hashlib.sha256(contents).hexdigest() != artifact.sha256
+                ):
+                    raise RootPreparationError("staged preparer differs")
+                result = subprocess.run(
+                    [
+                        "/usr/bin/python3",
+                        "-I",
+                        f"/proc/self/fd/{descriptor}",
+                        *arguments,
+                    ],
+                    env={},
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    check=False,
+                    timeout=timeout,
+                    pass_fds=(descriptor,),
+                )
+            finally:
+                os.close(descriptor)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RootPreparationError("staged preparer is unavailable") from error
+        finally:
+            os.close(directory)
+        if result.returncode != 0 or len(result.stdout) > _MAX_REFRESH_OUTPUT_BYTES:
+            raise RootPreparationError(f"staged preparer {role} refused")
+        return result.stdout
+
+    @override
+    def collect_preview(
+        self, candidate_sha256: str, machine: EnrollmentMachine
+    ) -> bytes:
+        return self._staged_python(
+            candidate_sha256,
+            "root_policy_preparer",
+            (
+                "collect-preview",
+                "--candidate-sha256",
+                candidate_sha256,
+                "--machine",
+                machine,
+            ),
+            600,
+        )
+
+    @override
+    def build_profile(
+        self,
+        candidate_sha256: str,
+        source_sha256: str,
+        review_sha256: str,
+        machine: EnrollmentMachine,
+    ) -> None:
+        self._staged_python(
+            candidate_sha256,
+            "root_policy_image_builder",
+            (
+                "--source-preview",
+                "--candidate-sha256",
+                candidate_sha256,
+                "--source-sha256",
+                source_sha256,
+                "--review-sha256",
+                review_sha256,
+                "--machine",
+                machine,
+            ),
+            900,
+        )
+
+    @override
+    def lifecycle(
+        self, operation: RuntimeLifecycleOperation, stdin: bytes | None = None
+    ) -> bytes:
+        return _execute_runtime_lifecycle(operation, stdin=stdin, capture=True)
+
+
+def _canonical_review(value: dict[str, object]) -> bytes:
+    """Render review evidence exactly as the reviewer tooling does."""
+    return (
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+    )
+
+
+def _refreshed_review(
+    installed: bytes, *, inventory_sha256: str, source_sha256: str
+) -> bytes:
+    """Carry the reviewed mappings forward unchanged under the new inventory and source."""
+    document = _document_object(installed, label="installed policy review")
+    mappings = document.get("reviewed_mappings")
+    if (
+        set(document) != _REFRESH_REVIEW_KEYS
+        or document.get("version") != 1
+        or document.get("complete_dependency_review") is not True
+        or document.get("no_retained_authorization") is not True
+        or not _is_list(mappings)
+        or not mappings
+        or _canonical_review(document) != installed
+    ):
+        raise RootPreparationError("installed policy review is not canonical evidence")
+    return _canonical_review(
+        {
+            **document,
+            "inventory_sha256": inventory_sha256,
+            "source_tree_sha256": source_sha256,
+        }
+    )
+
+
+def _staged_profile(profile: Path, source_sha256: str, review_sha256: str) -> str:
+    """Validate one staged pending profile and return its policy image SHA-256."""
+    record = _document_object(
+        _read_path_regular(
+            profile / "manifest.json", _MAX_MANIFEST_BYTES, label="staged profile"
+        ),
+        label="staged profile",
+    )
+    detail = record.get("profile")
+    if (
+        record.get("state") != "pending-activation"
+        or record.get("source_tree_sha256") != source_sha256
+        or record.get("review_sha256") != review_sha256
+        or not _is_object(detail)
+        or detail.get("source_tree_sha256") != source_sha256
+        or detail.get("profile") not in ("verified", "inspected")
+    ):
+        raise RootPreparationError("staged profile differs from the refresh")
+    _required_hex(detail.get("profile_id"), 128, label="staged profile")
+    _required_sha_text(detail.get("verity_sha256"), label="staged profile")
+    return _required_sha_text(detail.get("image_sha256"), label="staged profile")
+
+
+def _publish_review(directory: Path, name: str, contents: bytes, uid: int) -> None:
+    """Write review evidence once; an existing file must already hold these bytes."""
+    _ensure_directory(directory, 0o700, uid)
+    target = directory / name
+    if target.exists() or target.is_symlink():
+        if _read_path_regular(target, _MAX_MANIFEST_BYTES, label="review evidence") != (
+            contents
+        ):
+            raise RootPreparationError("review evidence name holds different content")
+        return
+    _write_initial(target, contents, 0o600)
+
+
+def _replace_policy_file(
+    policy: Path, name: str, contents: bytes | None, *, image: Path | None = None
+) -> None:
+    """Atomically replace one installed policy file by temp file and rename."""
+    temporary = policy / f".{name}.refresh.{secrets.token_hex(8)}"
+    try:
+        if image is not None:
+            os.link(image, temporary, follow_symlinks=False)
+        elif contents is not None:
+            _write_initial(temporary, contents, 0o600)
+        else:
+            raise RootPreparationError("policy file replacement is empty")
+        temporary.replace(policy / name)
+    except OSError as error:
+        raise RootPreparationError("refreshed policy cannot be installed") from error
+    finally:
+        if temporary.exists() or temporary.is_symlink():
+            temporary.unlink()
+    descriptor = _open_enrollment_directory(policy, required_uid=os.getuid())
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _install_refreshed_profile(
+    policy: Path, profile: Path, backup: Path, uid: int
+) -> None:
+    """Back up the four installed profile files, then replace them manifest last."""
+    _ensure_directory(backup, 0o700, uid)
+    for name in _POLICY_FILES:
+        current = policy / name
+        if name == "profile.squashfs":
+            try:
+                os.link(current, backup / name, follow_symlinks=False)
+            except OSError as error:
+                raise RootPreparationError(
+                    "installed policy image cannot be backed up"
+                ) from error
+        else:
+            _write_initial(
+                backup / name,
+                _read_path_regular(current, _MAX_MANIFEST_BYTES, label=name),
+                0o600,
+            )
+    manifest = _read_path_regular(
+        profile / "manifest.json", _MAX_MANIFEST_BYTES, label="staged profile"
+    )
+    for name in _POLICY_FILES[:-1]:
+        if name == "profile.squashfs":
+            _replace_policy_file(policy, name, None, image=profile / "policy.squashfs")
+        else:
+            _replace_policy_file(
+                policy,
+                name,
+                _read_path_regular(
+                    profile / name, _MAX_MANIFEST_BYTES, label="staged profile"
+                ),
+            )
+    _replace_policy_file(policy, "profile-manifest.json", manifest)
+
+
+@contextmanager
+def _refresh_lock(path: Path) -> Iterator[None]:
+    """Serialize refresh and sync; they must not overlap another lifecycle operation."""
+    try:
+        descriptor = os.open(
+            path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600
+        )
+    except OSError as error:
+        raise RootPreparationError("refresh lock is unavailable") from error
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise RootPreparationError("another refresh is already running") from error
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _require_root(required_uid: int, effective_uid: int | None) -> None:
+    if (
+        os.getuid() != required_uid
+        or (os.geteuid() if effective_uid is None else effective_uid) != required_uid
+    ):
+        raise RootPreparationError("refresh requires real and effective UID 0")
+
+
+def _local_state(destination_root: Path) -> tuple[Path, Path, Path]:
+    return (
+        _destination(destination_root, "/etc/omarchy-privilege"),
+        _destination(destination_root, "/var/lib/omarchy-privilege"),
+        _destination(destination_root, "/run/omarchy-privilege-refresh.lock"),
+    )
+
+
+def _read_mode(state: Path) -> str:
+    mode = _read_path_regular(state / "mode", 64, label="lifecycle mode")
+    for known in ("enabled", "maintenance", "disabled"):
+        if mode == known.encode() + b"\n":
+            return known
+    raise RootPreparationError("lifecycle mode is invalid")
+
+
+def _policy_generation(etc: Path) -> int:
+    generation = _document_object(
+        _read_path_regular(
+            etc / "root-policy-v1.json", _MAX_MANIFEST_BYTES, label="root policy"
+        ),
+        label="root policy",
+    ).get("policy_generation")
+    if type(generation) is not int or not 0 < generation <= _MAX_U64:
+        raise RootPreparationError("root policy generation is invalid")
+    return generation
+
+
+def refresh(
+    *,
+    tools: RefreshTools | None = None,
+    staging_root: Path = _ROOT,
+    destination_root: Path = Path("/"),
+    required_uid: int = 0,
+    effective_uid: int | None = None,
+    hostname: str | None = None,
+) -> RefreshResult:
+    """Rebuild the profile from the current polkit files, keep the reviewed mappings, rebind.
+
+    Nothing installed changes until every input is verified and the new profile is built in
+    staging. An enabled runtime is closed first without advancing the epoch; refusal while
+    approval jobs are committed changes nothing.
+    """
+    _require_root(required_uid, effective_uid)
+    _require_installed(destination_root, required_uid)
+    etc, state, lock = _local_state(destination_root)
+    policy = state / "policy"
+    runner = _SystemRefreshTools(staging_root, required_uid) if tools is None else tools
+    with _refresh_lock(lock):
+        plan = _document_object(
+            _read_path_regular(
+                state / "enrollment-plan.json",
+                _MAX_MANIFEST_BYTES,
+                label="enrollment plan",
+            ),
+            label="enrollment plan",
+        )
+        candidate = _required_sha_text(
+            plan.get("candidate_sha256"), label="enrollment plan"
+        )
+        public = _document_object(
+            _read_path_regular(
+                etc / "public-enrollment-v2.json",
+                _MAX_MANIFEST_BYTES,
+                label="public enrollment",
+            ),
+            label="public enrollment",
+        )
+        local = public.get("local_machine")
+        machine = next((name for name in _MACHINE_HOSTNAMES if name == local), None)
+        if machine is None or _MACHINE_HOSTNAMES[machine] != (
+            os.uname().nodename if hostname is None else hostname
+        ):
+            raise RootPreparationError("enrolled machine does not match hostname")
+        if not (staging_root / candidate).is_dir():
+            raise RootPreparationError("the enrolled candidate is not staged")
+        mode = _read_mode(state)
+        installed = _document_object(
+            _read_path_regular(
+                policy / "profile-manifest.json",
+                _MAX_MANIFEST_BYTES,
+                label="installed profile",
+            ),
+            label="installed profile",
+        )
+        inventory = runner.collect_preview(candidate, machine)
+        source = _required_sha_text(
+            _document_object(inventory, label="policy inventory").get(
+                "source_tree_sha256"
+            ),
+            label="policy inventory",
+        )
+        changed = installed.get("source_tree_sha256") != source
+        if not changed:
+            if mode != "enabled":
+                runner.lifecycle("rebind")
+            return RefreshResult(_read_mode(state), False, _policy_generation(etc))
+        review = _refreshed_review(
+            _read_path_regular(
+                policy / "policy.review", _MAX_MANIFEST_BYTES, label="policy review"
+            ),
+            inventory_sha256=hashlib.sha256(inventory).hexdigest(),
+            source_sha256=source,
+        )
+        review_sha256 = hashlib.sha256(review).hexdigest()
+        _publish_review(
+            staging_root / "policy-reviews" / machine,
+            f"{review_sha256}.json",
+            review,
+            required_uid,
+        )
+        profile = staging_root / "profiles" / machine / f"{source}-{review_sha256}"
+        if not (profile / "manifest.json").exists():
+            runner.build_profile(candidate, source, review_sha256, machine)
+        image_sha256 = _staged_profile(profile, source, review_sha256)
+        _verified_evidence(profile, source, review_sha256)
+        if _hash_regular(profile / "policy.squashfs", label="staged policy image") != (
+            image_sha256
+        ):
+            raise RootPreparationError("staged policy image differs from profile")
+        if mode == "enabled":
+            try:
+                runner.lifecycle("quiesce")
+            except RootPreparationError as error:
+                raise RootPreparationError(
+                    "the runtime could not be closed, so nothing was changed; committed"
+                    " approval jobs may be running"
+                ) from error
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+        _install_refreshed_profile(
+            policy,
+            profile,
+            staging_root / f"refresh-{stamp}-{secrets.token_hex(4)}",
+            required_uid,
+        )
+        runner.lifecycle("rebind")
+        return RefreshResult(_read_mode(state), True, _policy_generation(etc))
+
+
+def sync_target_generations(
+    generations: Mapping[str, int],
+    *,
+    tools: RefreshTools | None = None,
+    staging_root: Path = _ROOT,
+    destination_root: Path = Path("/"),
+    required_uid: int = 0,
+    effective_uid: int | None = None,
+) -> int:
+    """Raise seat inbox route generations to the targets' generations; return routes raised."""
+    _require_root(required_uid, effective_uid)
+    _require_installed(destination_root, required_uid)
+    if not generations or len(generations) > 16:
+        raise RootPreparationError("target generations are invalid")
+    for machine, generation in generations.items():
+        if (
+            machine not in _MACHINE_HOSTNAMES
+            or type(generation) is not int
+            or not 0 < generation <= _MAX_U64
+        ):
+            raise RootPreparationError("target generations are invalid")
+    runner = _SystemRefreshTools(staging_root, required_uid) if tools is None else tools
+    _, _, lock = _local_state(destination_root)
+    with _refresh_lock(lock):
+        output = runner.lifecycle(
+            "sync-target-generations",
+            json.dumps(dict(generations), sort_keys=True, separators=(",", ":")).encode(
+                "ascii"
+            ),
+        )
+    raised = _document_object(output, label="sync result").get("routes_raised")
+    if type(raised) is not int or raised < 0:
+        raise RootPreparationError("sync result is invalid")
+    return raised
+
+
+def _enable_refresh_socket(destination_root: Path = Path("/")) -> None:
+    """Persist and start the refresh listener once its fixed units are installed."""
+    for path, label in (
+        (_REFRESH_SOCKET_UNIT_PATH, "refresh socket unit"),
+        (_REFRESH_SERVICE_UNIT_PATH, "refresh service unit"),
+    ):
+        _require_root_regular(
+            _destination(destination_root, str(path)), mode=0o644, label=label
+        )
+    for command in (
+        (str(_SYSTEMCTL), "daemon-reload"),
+        (str(_SYSTEMCTL), "enable", "--now", _REFRESH_SOCKET_UNIT),
+    ):
+        try:
+            completed = subprocess.run(
+                command,
+                check=False,
+                env={},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RootPreparationError(
+                "refresh socket wiring is unavailable"
+            ) from error
+        if completed.returncode != 0:
+            raise RootPreparationError("refresh socket wiring failed")
+
+
+class RefreshAuthorizationError(RootPreparationError):
+    """The disk-unlock key stick did not authorize the request."""
+
+
+type CommandRunner = Callable[
+    [Sequence[str], bytes | bytearray | None, float], subprocess.CompletedProcess[bytes]
+]
+
+
+def _run_fixed(
+    argv: Sequence[str], stdin: bytes | bytearray | None, timeout: float
+) -> subprocess.CompletedProcess[bytes]:
+    """Run one fixed argv with an empty environment, no shell and a bounded time."""
+    try:
+        return subprocess.run(
+            list(argv),
+            env={},
+            input=stdin,
+            stdin=None if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RefreshAuthorizationError("a key check command is unavailable") from error
+
+
+_CRYPTKEY_FILESYSTEMS: Final = frozenset(
+    {"vfat", "ext2", "ext3", "ext4", "exfat", "btrfs", "xfs", "f2fs"}
+)
+_UUID_PATTERN: Final = re.compile(r"[0-9A-Za-z-]{4,64}")
+_DISK_TAGS: Final = {
+    "UUID": "by-uuid",
+    "LABEL": "by-label",
+    "PARTUUID": "by-partuuid",
+    "PARTLABEL": "by-partlabel",
+}
+_TAG_VALUE_PATTERN: Final = re.compile(r"[0-9A-Za-z_.-]{1,64}")
+_KEY_PATH_PATTERN: Final = re.compile(r"/[0-9A-Za-z._@+=,-]+(?:/[0-9A-Za-z._@+=,-]+)*")
+_MAX_KEY_BYTES: Final = 32 * 1024
+
+
+def _is_block_device(path: Path) -> bool:
+    return stat.S_ISBLK(path.stat().st_mode)
+
+
+@dataclass(frozen=True, slots=True)
+class KeyStick:
+    """Where the disk-unlock key lives and the fixed commands that verify it."""
+
+    cmdline: Path = Path("/proc/cmdline")
+    by_uuid: Path = Path("/dev/disk/by-uuid")
+    mount_parent: Path = Path("/run")
+    mount: str = "/usr/bin/mount"
+    umount: str = "/usr/bin/umount"
+    cryptsetup: str = "/usr/bin/cryptsetup"
+    runner: CommandRunner = _run_fixed
+    is_block_device: Callable[[Path], bool] = _is_block_device
+
+    def _cmdline_tokens(self) -> list[str]:
+        raw = _read_path_regular(self.cmdline, 16_384, label="kernel command line")
+        return raw.decode("utf-8", errors="replace").split()
+
+    def _cryptkey(self, tokens: Sequence[str]) -> tuple[str, str, str]:
+        for token in tokens:
+            if not token.startswith("cryptkey="):
+                continue
+            fields = token.removeprefix("cryptkey=").split(":")
+            if (
+                len(fields) == 3
+                and self._tagged_link(fields[0]) is not None
+                and fields[1] in _CRYPTKEY_FILESYSTEMS
+                and _KEY_PATH_PATTERN.fullmatch(fields[2])
+                and ".." not in fields[2].split("/")
+            ):
+                return fields[0], fields[1], fields[2]
+        raise RefreshAuthorizationError("the kernel command line names no key stick")
+
+    def _tagged_link(self, spec: str) -> Path | None:
+        """Map a TAG=value device spec (UUID, LABEL, PARTUUID, PARTLABEL) to its /dev/disk link."""
+        tag, separator, value = spec.partition("=")
+        directory = _DISK_TAGS.get(tag)
+        if (
+            not separator
+            or directory is None
+            or not _TAG_VALUE_PATTERN.fullmatch(value)
+        ):
+            return None
+        return self.by_uuid.parent / directory / value
+
+    def _device(self, spec: str) -> Path:
+        link = self._tagged_link(spec)
+        if link is None:
+            raise RefreshAuthorizationError(
+                "the key stick is not named by a supported tag"
+            )
+        try:
+            device = link.resolve(strict=True)
+            if not self.is_block_device(device):
+                raise RefreshAuthorizationError("the key stick is not a block device")
+        except OSError as error:
+            raise RefreshAuthorizationError("the key stick is not present") from error
+        return device
+
+    def _read_key(self, mountpoint: Path, key_path: str) -> bytearray:
+        """Read the key without following any symlink below the mount point."""
+        components = key_path.strip("/").split("/")
+        descriptor = os.open(mountpoint, _DIRECTORY_FLAGS)
+        try:
+            for component in components[:-1]:
+                child = os.open(component, _DIRECTORY_FLAGS, dir_fd=descriptor)
+                os.close(descriptor)
+                descriptor = child
+            handle = os.open(components[-1], _REGULAR_FLAGS, dir_fd=descriptor)
+        except OSError as error:
+            raise RefreshAuthorizationError("the key file is not readable") from error
+        finally:
+            os.close(descriptor)
+        try:
+            details = os.fstat(handle)
+            if (
+                not stat.S_ISREG(details.st_mode)
+                or not 0 < details.st_size <= _MAX_KEY_BYTES
+            ):
+                raise RefreshAuthorizationError("the key file has an unsafe size")
+            key = bytearray()
+            while len(key) <= details.st_size:
+                chunk = os.read(handle, _MAX_KEY_BYTES + 1 - len(key))
+                if not chunk:
+                    break
+                key += chunk
+            if len(key) != details.st_size:
+                key[:] = bytes(len(key))
+                raise RefreshAuthorizationError("the key file changed while read")
+            return key
+        except OSError as error:
+            raise RefreshAuthorizationError("the key file is not readable") from error
+        finally:
+            os.close(handle)
+
+    def _release(self, mountpoint: Path, *, mounted: bool) -> None:
+        if mounted and self.runner((self.umount, str(mountpoint)), None, 30).returncode:
+            raise RefreshAuthorizationError("the key stick cannot be unmounted")
+        try:
+            mountpoint.rmdir()
+        except OSError as error:
+            raise RefreshAuthorizationError(
+                "the private mount point cannot be removed"
+            ) from error
+
+    def _load_key(self, uuid: str, filesystem: str, key_path: str) -> bytearray:
+        """Mount the stick read-only on a private point, read the key, and unmount."""
+        device = self._device(uuid)
+        try:
+            mountpoint = Path(
+                tempfile.mkdtemp(prefix="omarchy-refresh-key.", dir=self.mount_parent)
+            )
+        except OSError as error:
+            raise RefreshAuthorizationError("no private mount point") from error
+        mounted = False
+        try:
+            result = self.runner(
+                (
+                    self.mount,
+                    "-t",
+                    filesystem,
+                    "-o",
+                    "ro,nosuid,nodev,noexec",
+                    str(device),
+                    str(mountpoint),
+                ),
+                None,
+                30,
+            )
+            if result.returncode != 0:
+                raise RefreshAuthorizationError("the key stick cannot be mounted")
+            mounted = True
+            key = self._read_key(mountpoint, key_path)
+        except BaseException as error:
+            try:
+                self._release(mountpoint, mounted=mounted)
+            except RefreshAuthorizationError as release_error:
+                error.add_note(str(release_error))
+            raise
+        try:
+            self._release(mountpoint, mounted=mounted)
+        except BaseException:
+            key[:] = bytes(len(key))
+            raise
+        return key
+
+    def _luks_devices(self, tokens: Sequence[str]) -> list[Path]:
+        """Devices the kernel command line unlocks; else every LUKS device present.
+
+        The command line names the root device in several forms across initramfs hooks, so
+        named devices that exist are used exclusively. With none named, every LUKS device is
+        tried and one match authorizes: the stick unlocks this machine's disk.
+        """
+        named: list[Path] = []
+        for token in tokens:
+            name, _, value = token.partition("=")
+            spec = ""
+            if name == "cryptdevice":
+                spec = value.split(":", 1)[0]
+            elif name in {"rd.luks.name", "luks.name"}:
+                spec = "UUID=" + value.split("=", 1)[0].removeprefix("UUID=")
+            elif name in {"rd.luks.uuid", "luks.uuid"}:
+                spec = "UUID=" + value.removeprefix("UUID=")
+            if spec and "=" not in spec:
+                spec = "UUID=" + spec
+            link = self._tagged_link(spec) if spec else None
+            if link is not None and link.exists():
+                named.append(link.resolve())
+        if named:
+            return named
+        found: list[Path] = []
+        try:
+            entries = sorted(self.by_uuid.iterdir())
+        except OSError as error:
+            raise RefreshAuthorizationError("no disks are listed") from error
+        for entry in entries:
+            device = entry.resolve()
+            if (
+                device not in found
+                and self.runner(
+                    (self.cryptsetup, "isLuks", str(device)), None, 30
+                ).returncode
+                == 0
+            ):
+                found.append(device)
+        return found
+
+    def authorize(self) -> None:
+        """Pass only when the stick is present and its key opens an enrolled LUKS device."""
+        tokens = self._cmdline_tokens()
+        uuid, filesystem, key_path = self._cryptkey(tokens)
+        key = self._load_key(uuid, filesystem, key_path)
+        try:
+            devices = self._luks_devices(tokens)
+            if not devices:
+                raise RefreshAuthorizationError("no LUKS device was found")
+            for device in devices:
+                result = self.runner(
+                    (
+                        self.cryptsetup,
+                        "luksOpen",
+                        "--test-passphrase",
+                        "--key-file",
+                        "-",
+                        str(device),
+                    ),
+                    key,
+                    120,
+                )
+                if result.returncode == 0:
+                    return
+            raise RefreshAuthorizationError("the key does not unlock the disk")
+        finally:
+            key[:] = bytes(len(key))
+
+
+_PEER_CREDENTIALS: Final = struct.Struct("3i")
+_MAX_REQUEST_BYTES: Final = 4096
+
+
+def _administrator_uid(destination_root: Path) -> int:
+    contents = _read_path_regular(
+        _destination(
+            destination_root, "/etc/omarchy-privilege/administrator-enrollment-v1"
+        ),
+        128,
+        label="administrator enrollment",
+    )
+    match = re.fullmatch(rb"version=1\nuid=([0-9]{1,9})\n", contents)
+    if match is None:
+        raise RootPreparationError("administrator enrollment is invalid")
+    return int(match.group(1))
+
+
+def handle_refresh_request(
+    request: bytes,
+    *,
+    authorize: Callable[[], None],
+    run_refresh: Callable[[], RefreshResult],
+    run_sync: Callable[[Mapping[str, int]], int],
+) -> dict[str, object]:
+    """Authorize one parsed request with the key stick, run it, and describe the result."""
+    try:
+        document = _document_object(request, label="request")
+        operation = document.get("op")
+        generations = document.get("generations")
+        if operation == "refresh" and set(document) == {"op"}:
+            wanted: dict[str, int] | None = None
+        elif (
+            operation == "sync"
+            and set(document) == {"op", "generations"}
+            and _is_object(generations)
+            and all(type(value) is int for value in generations.values())
+        ):
+            wanted = {
+                key: value
+                for key, value in generations.items()
+                if isinstance(value, int)
+            }
+        else:
+            raise RootPreparationError("request is invalid")
+        authorize()
+        if wanted is None:
+            return {"ok": True, "output": run_refresh().line()}
+        return {"ok": True, "output": f"sync routes_raised={run_sync(wanted)}"}
+    except RefreshAuthorizationError as error:
+        return {"ok": False, "message": f"{error}; {_REFRESH_FALLBACK}"}
+    except RootPreparationError as error:
+        return {"ok": False, "message": str(error)}
+
+
+def serve_refresh(
+    *, destination_root: Path = Path("/"), stick: KeyStick | None = None
+) -> int:
+    """Answer one request on the connected socket that systemd passes as descriptor 0."""
+    connection = socket.socket(fileno=os.dup(0))
+    connection.settimeout(30)
+    try:
+        peer_uid = _PEER_CREDENTIALS.unpack(
+            connection.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, _PEER_CREDENTIALS.size
+            )
+        )[1]
+        buffer = b""
+        while b"\n" not in buffer and len(buffer) <= _MAX_REQUEST_BYTES:
+            chunk = connection.recv(_MAX_REQUEST_BYTES + 1 - len(buffer))
+            if not chunk:
+                break
+            buffer += chunk
+        if peer_uid != _administrator_uid(destination_root):
+            response: dict[str, object] = {"ok": False, "message": "caller is refused"}
+        elif len(buffer) > _MAX_REQUEST_BYTES:
+            response = {"ok": False, "message": "request is too large"}
+        else:
+            connection.settimeout(1800)
+            response = handle_refresh_request(
+                buffer.strip(),
+                authorize=(KeyStick() if stick is None else stick).authorize,
+                run_refresh=lambda: refresh(destination_root=destination_root),
+                run_sync=lambda generations: sync_target_generations(
+                    generations, destination_root=destination_root
+                ),
+            )
+        connection.sendall(json.dumps(response, separators=(",", ":")).encode() + b"\n")
+    except OSError, RootPreparationError:
+        return 1
+    finally:
+        connection.close()
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Prepare pinned input or invoke the installed fixed lifecycle helper."""
     parser = argparse.ArgumentParser(prog="omarchy-privilege-root")
@@ -1793,6 +2718,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "target-generation",
             ):
                 command.add_argument("--" + pin, required=True)
+    for name in ("refresh", "serve-refresh", "sync-target-generations"):
+        subcommands.add_parser(name)
     enroll_command = subcommands.add_parser("enroll")
     enroll_command.add_argument("--candidate-sha256")
     enroll_command.add_argument("--plan-sha256")
@@ -1812,8 +2739,39 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"omarchy-privilege-root: {error}", file=sys.stderr)
             return 2
         return 0
+    if arguments.inactive_template and arguments.command in {
+        "refresh",
+        "serve-refresh",
+        "sync-target-generations",
+    }:
+        print(
+            f"omarchy-privilege-root: inactive template accepts {arguments.command}; no root lifecycle action was performed"
+        )
+        return 0
     try:
-        if arguments.command in (
+        if arguments.command == "refresh":
+            print(refresh().line())
+            try:
+                _enable_refresh_socket()
+            except RootPreparationError as error:
+                print(
+                    f"omarchy-privilege-root: refresh socket not enabled: {error}",
+                    file=sys.stderr,
+                )
+        elif arguments.command == "serve-refresh":
+            return serve_refresh()
+        elif arguments.command == "sync-target-generations":
+            document = _document_object(
+                sys.stdin.buffer.read(_MAX_REQUEST_BYTES + 1),
+                label="target generations",
+            )
+            generations = {
+                key: value for key, value in document.items() if isinstance(value, int)
+            }
+            if len(generations) != len(document):
+                raise RootPreparationError("target generations are invalid")
+            print(f"sync routes_raised={sync_target_generations(generations)}")
+        elif arguments.command in (
             "upgrade-check",
             "upgrade-plan",
             "upgrade",

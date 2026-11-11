@@ -17,7 +17,7 @@ import privilege_router
 import pytest
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from types import ModuleType
 
 
@@ -37,6 +37,10 @@ class _Lifecycle(Protocol):
     def reactivate(self) -> None: ...
 
     def rebind(self) -> None: ...
+
+    def quiesce(self) -> int: ...
+
+    def sync_target_generations(self, generations: Mapping[str, int]) -> int: ...
 
     def restart(self) -> int: ...
 
@@ -2120,14 +2124,34 @@ def test_rebind_with_current_files_publishes_nothing_and_reactivates() -> None:
     assert backend.mode == b"enabled\n"
 
 
-def test_rebind_refuses_a_foreign_profile_before_any_write() -> None:
+def test_rebind_follows_the_installed_profile_manifest() -> None:
+    """A refreshed profile changes the manifest; the root policy follows it and nothing else."""
     module = _module()
-    backend = _rebind_backend(module, mode=b"disabled\n", epoch=4, generation=3)
+    backend = _rebind_backend(module, mode=b"maintenance\n", epoch=4, generation=4)
+    backend.boot = _OLD_BOOT
     policy = json.loads(backend.files["root-policy-v1.json"])
     policy["profile"] = "e" * 128
     backend.files["root-policy-v1.json"] = _compact(policy, newline=True)
 
-    with pytest.raises(module.LifecycleError, match="reviewed profile"):
+    _lifecycle(module, backend).rebind()
+
+    assert backend.published == ["root-policy-v1.json"]
+    assert json.loads(backend.files["root-policy-v1.json"]) == {
+        **policy,
+        "profile": backend.profile,
+    }
+    assert backend.files["root-policy-v1.json"] == _compact(
+        {**policy, "profile": backend.profile}, newline=True
+    )
+    assert backend.mode == b"enabled\n"
+
+
+def test_rebind_refuses_an_unreviewed_manifest_before_any_write() -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=b"disabled\n", epoch=4, generation=3)
+    backend.files["profile-manifest.json"] = b'{"state":"active","profile":{}}'
+
+    with pytest.raises(module.LifecycleError, match="reviewed pending profile"):
         _lifecycle(module, backend).rebind()
 
     assert "check-root-policy" not in backend.events
@@ -2190,3 +2214,136 @@ def test_authentication_lock_refuses_unsafe_files(tmp_path: Path) -> None:
     owned.chmod(0o600)
     with pytest.raises(module.LifecycleError, match="unsafe"):
         ensure(owned, required_uid=os.getuid() + 1)
+
+
+def test_quiesce_closes_an_enabled_runtime_without_advancing_the_epoch() -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=b"enabled\n", epoch=4, generation=4)
+
+    assert _lifecycle(module, backend).quiesce() == 0
+
+    assert backend.mode == b"maintenance\n"
+    assert backend.epoch == b"4\n"
+    events = backend.events
+    assert events.index("prepare-restart") < events.index("write-maintenance")
+    assert events.index("write-maintenance") < events.index("reactivation-quiesce")
+    assert "stop:omarchy-privilege-seat.service" in events
+    assert not any(
+        event.endswith("policy-image-preparer maintenance") for event in events
+    )
+    assert "publish-rebound" not in events
+
+
+def test_quiesce_changes_nothing_while_committed_jobs_are_running() -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=b"enabled\n", epoch=4, generation=4)
+    backend.quiescence = module.ReactivationQuiescence(False, 2)
+
+    assert _lifecycle(module, backend).quiesce() == 2
+
+    assert backend.mode == b"enabled\n"
+    assert "write-maintenance" not in backend.events
+    assert "reactivation-quiesce" not in backend.events
+
+
+@pytest.mark.parametrize("mode", [b"maintenance\n", b"disabled\n"])
+def test_quiesce_leaves_a_closed_installation_alone(mode: bytes) -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=mode, epoch=4, generation=4)
+
+    assert _lifecycle(module, backend).quiesce() == 0
+
+    assert backend.mode == mode
+    assert "prepare-restart" not in backend.events
+    assert "write-maintenance" not in backend.events
+
+
+def test_quiesce_refuses_an_unknown_mode() -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=b"bogus\n", epoch=4, generation=4)
+
+    with pytest.raises(module.LifecycleError, match="mode is invalid"):
+        _lifecycle(module, backend).quiesce()
+
+    assert "write-maintenance" not in backend.events
+
+
+def test_sync_raises_only_routes_seated_here_for_other_targets_and_only_upward() -> (
+    None
+):
+    module = _module()
+    backend = _rebind_backend(
+        module, mode=b"enabled\n", epoch=4, generation=4, other_route_generation=2
+    )
+    before_inbox = backend.files["seat-inbox-v1.json"]
+
+    raised = _lifecycle(module, backend).sync_target_generations(
+        {"laptop": 4, "main": 9}
+    )
+
+    assert raised == 1
+    assert backend.published == ["seat-inbox-v1.json"]
+    assert backend.files["seat-inbox-v1.json"] == before_inbox.replace(
+        f'{{"route_id":"{_ROUTE_OTHER}","generation":2}}'.encode(),
+        f'{{"route_id":"{_ROUTE_OTHER}","generation":4}}'.encode(),
+    )
+    events = backend.events
+    assert events.index("publish-rebound") < events.index(
+        "start:omarchy-privilege-seat.service"
+    )
+    assert events.index("stop:omarchy-privilege-seat.service") < events.index(
+        "start:omarchy-privilege-seat.service"
+    )
+    assert backend.mode == b"enabled\n"
+
+
+@pytest.mark.parametrize("wanted", [1, 2])
+def test_sync_never_lowers_or_rewrites_an_equal_generation(wanted: int) -> None:
+    module = _module()
+    backend = _rebind_backend(
+        module, mode=b"enabled\n", epoch=4, generation=4, other_route_generation=2
+    )
+
+    assert _lifecycle(module, backend).sync_target_generations({"laptop": wanted}) == 0
+
+    assert backend.published == []
+    assert "stop:omarchy-privilege-seat.service" not in backend.events
+
+
+def test_sync_leaves_a_stopped_seat_stopped() -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=b"maintenance\n", epoch=4, generation=4)
+    backend.services_active = False
+
+    assert _lifecycle(module, backend).sync_target_generations({"laptop": 7}) == 1
+
+    assert "start:omarchy-privilege-seat.service" not in backend.events
+
+
+@pytest.mark.parametrize(
+    "generations",
+    [{"laptop": 0}, {"laptop": -1}, {"": 3}, {"laptop": 1 << 64}],
+)
+def test_sync_refuses_invalid_generations_before_reading_the_inbox(
+    generations: dict[str, int],
+) -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=b"enabled\n", epoch=4, generation=4)
+
+    with pytest.raises(module.LifecycleError, match="invalid"):
+        _lifecycle(module, backend).sync_target_generations(generations)
+
+    assert "read:seat-inbox-v1.json" not in backend.events
+    assert backend.published == []
+
+
+def test_sync_without_a_local_seat_does_nothing() -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=b"enabled\n", epoch=4, generation=4)
+    public = json.loads(backend.files["public-enrollment-v2.json"])
+    public["routes"] = [{"route_id": _ROUTE_OTHER, "seat": "laptop", "target": "main"}]
+    backend.files["public-enrollment-v2.json"] = _compact(public, newline=True)
+
+    assert _lifecycle(module, backend).sync_target_generations({"main": 9}) == 0
+
+    assert "read:seat-inbox-v1.json" not in backend.events
