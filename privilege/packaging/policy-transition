@@ -579,7 +579,7 @@ class Transition:
                 self.backend.remove(self.paths.dropin)
                 self.backend.remove(self.paths.instance)
                 self.backend.run(("/usr/bin/systemctl", "daemon-reload"))
-                self.backend.run(("/usr/bin/systemctl", "restart", "polkit.service"))
+                self._restart_polkit()
                 if self.backend.is_mounted(self.paths.image_root):
                     self.backend.unmount(self.paths.image_root)
                 if self._polkit_package() != package_before_transition:
@@ -591,7 +591,7 @@ class Transition:
                 raise TransitionError("polkit package changed during image transition")
             self.backend.write_atomic(self.paths.dropin, self._dropin())
             self.backend.run(("/usr/bin/systemctl", "daemon-reload"))
-            self.backend.run(("/usr/bin/systemctl", "restart", "polkit.service"))
+            self._restart_polkit()
             package_after_restart = self._polkit_package()
             if package_after_restart != package_before_transition:
                 raise TransitionError("polkit package changed during restart")
@@ -651,12 +651,18 @@ class Transition:
         self._maintenance_mode()
         self._restore_stock_polkit()
 
+    def _restart_polkit(self) -> None:
+        # A refresh restarts polkit several times within seconds; clear systemd's start-rate
+        # counter first so the restart cannot be refused as attempted too often.
+        self.backend.run(("/usr/bin/systemctl", "reset-failed", "polkit.service"))
+        self.backend.run(("/usr/bin/systemctl", "restart", "polkit.service"))
+
     def _restore_stock_polkit(self) -> None:
         with self.backend.lock(self.paths.authentication_lock):
             self.backend.remove(self.paths.dropin)
             self.backend.remove(self.paths.instance)
             self.backend.run(("/usr/bin/systemctl", "daemon-reload"))
-            self.backend.run(("/usr/bin/systemctl", "restart", "polkit.service"))
+            self._restart_polkit()
             if self.backend.is_mounted(self.paths.image_root):
                 self.backend.unmount(self.paths.image_root)
         self._prepared = None

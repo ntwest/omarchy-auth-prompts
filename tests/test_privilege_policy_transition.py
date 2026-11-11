@@ -653,6 +653,8 @@ def test_teardown_restores_stock_polkit_without_advancing_the_epoch(
 
     module.Transition(backend, paths).teardown()
 
+    reset = backend.events.index("run:/usr/bin/systemctl reset-failed polkit.service")
+    assert reset < backend.events.index("run:/usr/bin/systemctl restart polkit.service")
     assert backend.writes[paths.mode] == b"maintenance\n"
     assert paths.epoch not in backend.writes
     assert backend.removed == [paths.dropin, paths.instance]
