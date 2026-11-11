@@ -38,6 +38,11 @@ _SOURCES: Final = (
     Path("/usr/share/polkit-1/actions"),
     Path("/usr/share/polkit-1/rules.d"),
 )
+# Activation bind-mounts the reviewed snapshot over every source path; systemd creates a missing
+# persistent target on the host, which would change the measured tree after the first activation.
+_PERSISTENT_MOUNT_TARGETS: Final = tuple(
+    source for source in _SOURCES if not source.is_relative_to("/run")
+)
 _HEX: Final = frozenset("0123456789abcdef")
 _MAX_REPORT_BYTES: Final = 4 * 1024 * 1024
 _MAX_NATIVE_EXECUTABLE_BYTES: Final = 64 * 1024 * 1024
@@ -828,6 +833,53 @@ def collect_preview(
     return inventory
 
 
+def ensure_persistent_mount_targets(
+    targets: Sequence[Path] = _PERSISTENT_MOUNT_TARGETS,
+    *,
+    required_uid: int = 0,
+    boundary: Path = Path("/"),
+) -> None:
+    """Create the empty mount targets activation would create, before anything is measured.
+
+    Only missing directories are created, root-owned 0755; every existing component must be a
+    real directory owned by the required user and not writable by group or others.
+    """
+
+    def require_safe_chain(path: Path) -> None:
+        for component in (path, *path.parents):
+            if component == boundary:
+                return
+            try:
+                details = component.lstat()
+            except OSError as error:
+                raise PolicyPreparationError(
+                    "policy mount target is unavailable"
+                ) from error
+            if (
+                not stat.S_ISDIR(details.st_mode)
+                or details.st_uid != required_uid
+                or details.st_mode & 0o022
+            ):
+                raise PolicyPreparationError("policy mount target is unsafe")
+
+    for target in targets:
+        missing: list[Path] = []
+        current = target
+        while not current.exists() and not current.is_symlink():
+            missing.append(current)
+            current = current.parent
+        require_safe_chain(current)
+        for directory in reversed(missing):
+            try:
+                directory.mkdir(mode=0o755)
+                directory.chmod(0o755)
+            except OSError as error:
+                raise PolicyPreparationError(
+                    "policy mount target cannot be created"
+                ) from error
+        require_safe_chain(target)
+
+
 def main(arguments: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="prepare-policy")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -839,6 +891,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     preview_parser.add_argument("--machine", choices=tuple(_MACHINES), required=True)
     parsed = parser.parse_args(arguments)
     try:
+        ensure_persistent_mount_targets()
         inventory = (
             collect_preview(parsed.candidate_sha256, parsed.machine)
             if parsed.command == "collect-preview"

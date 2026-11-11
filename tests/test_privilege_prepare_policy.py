@@ -51,6 +51,14 @@ class _Module(Protocol):
         snapshot_id: str | None = None,
     ) -> Path: ...
 
+    def ensure_persistent_mount_targets(
+        self,
+        targets: Sequence[Path] = ...,
+        *,
+        required_uid: int = ...,
+        boundary: Path = ...,
+    ) -> None: ...
+
     def main(self, arguments: Sequence[str] | None = None) -> int: ...
 
 
@@ -560,3 +568,53 @@ def test_collect_refuses_an_existing_frozen_source_tree(tmp_path: Path) -> None:
         _collect(module, root, sources)
 
     assert published.read_bytes() == expected_report
+
+
+def test_persistent_mount_targets_are_created_before_measurement(
+    tmp_path: Path,
+) -> None:
+    """Activation would create these empty targets and change the measured tree later."""
+    module = _module()
+    root = tmp_path / "root"
+    (root / "etc/polkit-1/rules.d").mkdir(parents=True, mode=0o755)
+    targets = [
+        root / "etc/polkit-1/actions",
+        root / "etc/polkit-1/rules.d",
+        root / "usr/local/share/polkit-1/actions",
+        root / "usr/local/share/polkit-1/rules.d",
+    ]
+
+    module.ensure_persistent_mount_targets(
+        targets, required_uid=os.getuid(), boundary=tmp_path
+    )
+    module.ensure_persistent_mount_targets(
+        targets, required_uid=os.getuid(), boundary=tmp_path
+    )
+
+    for target in targets:
+        assert target.is_dir()
+        assert stat.S_IMODE(target.lstat().st_mode) == 0o755
+        assert not any(target.iterdir())
+    assert stat.S_IMODE((root / "usr/local/share/polkit-1").lstat().st_mode) == 0o755
+
+
+def test_persistent_mount_targets_refuse_symlinks_and_writable_parents(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o755)
+    linked = tmp_path / "linked"
+    linked.symlink_to(elsewhere)
+    with pytest.raises(module.PolicyPreparationError, match="unsafe"):
+        module.ensure_persistent_mount_targets(
+            [linked], required_uid=os.getuid(), boundary=tmp_path
+        )
+    writable = tmp_path / "writable"
+    writable.mkdir()
+    writable.chmod(0o777)
+    with pytest.raises(module.PolicyPreparationError, match="unsafe"):
+        module.ensure_persistent_mount_targets(
+            [writable / "actions"], required_uid=os.getuid(), boundary=tmp_path
+        )
+    assert not (writable / "actions").exists()
