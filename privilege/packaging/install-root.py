@@ -1954,7 +1954,10 @@ class _SystemRefreshTools:
             candidate_sha256,
             "root_policy_preparer",
             (
-                "collect-preview",
+                # Live collection: an enrolled machine already has the candidate's recovery
+                # policy installed, so the live tree is the tree activation will capture. The
+                # preview flow exists for enrollment and is not usable with older candidates.
+                "collect",
                 "--candidate-sha256",
                 candidate_sha256,
                 "--machine",
@@ -1975,7 +1978,6 @@ class _SystemRefreshTools:
             candidate_sha256,
             "root_policy_image_builder",
             (
-                "--source-preview",
                 "--candidate-sha256",
                 candidate_sha256,
                 "--source-sha256",
