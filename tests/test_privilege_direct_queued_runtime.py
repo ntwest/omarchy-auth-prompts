@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import socket
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -158,6 +159,7 @@ def _install_leaf_runtime(
 
 def _load_driver() -> ModuleType:
     module = ModuleType("direct_queued_runtime")
+    sys.modules[module.__name__] = module
     SourceFileLoader(module.__name__, str(_DRIVER_PATH)).exec_module(module)
     return module
 

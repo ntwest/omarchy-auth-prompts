@@ -88,6 +88,7 @@ def observer() -> _Observer:
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     try:
         spec.loader.exec_module(module)
     except FileNotFoundError as error:
@@ -373,6 +374,7 @@ root = Path(sys.argv[1])
 os.mkfifo(root / "outcomes.lock", 0o600)
 spec = importlib.util.spec_from_file_location("observer", sys.argv[2])
 module = importlib.util.module_from_spec(spec)
+sys.modules["observer"] = module
 spec.loader.exec_module(module)
 original_lstat = Path.lstat
 original_fstat = os.fstat
@@ -416,6 +418,7 @@ from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("observer", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
+sys.modules["observer"] = module
 spec.loader.exec_module(module)
 @dataclass(frozen=True)
 class FixedPath:

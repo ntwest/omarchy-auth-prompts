@@ -201,6 +201,7 @@ def _load_coordinator() -> ModuleType:
     if not _COORDINATOR_PATH.is_file():
         pytest.fail("direct queued guest coordinator has not been implemented")
     module = ModuleType("direct_queued_coordinator")
+    sys.modules[module.__name__] = module
     SourceFileLoader(module.__name__, str(_COORDINATOR_PATH)).exec_module(module)
     return module
 

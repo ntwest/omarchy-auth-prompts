@@ -10,7 +10,7 @@ import sys
 from dataclasses import dataclass, field
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Protocol, TypeGuard, final, override
 
 import privilege_root_lifecycle
 import privilege_router
@@ -35,6 +35,8 @@ class _Lifecycle(Protocol):
     def boot_guard(self) -> int: ...
 
     def reactivate(self) -> None: ...
+
+    def rebind(self) -> None: ...
 
     def restart(self) -> int: ...
 
@@ -860,7 +862,9 @@ def test_disable_publishes_disabled_only_after_native_maintenance_advances_epoch
     assert "stop:omarchy-privilege-broker.service" not in backend.events
 
 
-def test_disable_uses_a_completed_native_maintenance_settlement_without_reentering_it() -> None:
+def test_disable_uses_a_completed_native_maintenance_settlement_without_reentering_it() -> (
+    None
+):
     """A fixed native recovery result already closed maintenance and must not advance again."""
     module = _module()
     backend = _Backend(
@@ -1796,3 +1800,338 @@ def test_restart_preparation_runs_through_the_fixed_command_allowlist(
             "--prepare-restart",
         )
     ]
+
+
+_OLD_BOOT = "9" * 64
+_ROUTE_MAIN = "a" * 32
+_ROUTE_OTHER = "b" * 32
+
+
+def _compact(value: object, *, newline: bool) -> bytes:
+    rendered = json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode()
+    return rendered + b"\n" if newline else rendered
+
+
+class _RebindDocument(Protocol):
+    @property
+    def path(self) -> Path: ...
+
+    @property
+    def original(self) -> bytes: ...
+
+    @property
+    def proposed(self) -> bytes: ...
+
+
+@final
+@dataclass
+class _RebindBackend(_Backend):
+    """Holds real enrollment bytes so rebind's exact rewrite can be observed."""
+
+    files: dict[str, bytes] = field(default_factory=dict)
+    checked: list[bytes] = field(default_factory=list)
+    published: list[str] = field(default_factory=list)
+    checker_ok: bool = True
+    publish_fails: bool = False
+
+    @override
+    def read(self, path: Path) -> bytes:
+        if path.name in self.files:
+            self.events.append(f"read:{path.name}")
+            return self.files[path.name]
+        return super().read(path)
+
+    def check_root_policy(self, contents: bytes) -> None:
+        self.events.append("check-root-policy")
+        self.checked.append(contents)
+        if not self.checker_ok:
+            raise self.module.LifecycleError("native root-policy check did not verify")
+
+    def publish_rebound(self, documents: Sequence[_RebindDocument]) -> Path:
+        self.events.append("publish-rebound")
+        if self.publish_fails:
+            raise self.module.LifecycleError("rebound enrollment cannot be persisted")
+        for document in documents:
+            assert self.files[document.path.name] == document.original
+            self.files[document.path.name] = document.proposed
+            self.published.append(document.path.name)
+        generation: object = json.loads(self.files["root-policy-v1.json"])[
+            "policy_generation"
+        ]
+        assert isinstance(generation, int)
+        self.root_policy_generation = generation
+        return Path("/var/lib/omarchy-privilege-staging/rebind-test")
+
+
+def _rebind_backend(
+    module: _Module,
+    *,
+    mode: bytes,
+    epoch: int,
+    generation: int,
+    boot: str = _OLD_BOOT,
+    public_version: int = 3,
+    other_route_generation: int = 2,
+) -> _RebindBackend:
+    backend = _RebindBackend(
+        module,
+        mode=mode,
+        epoch=f"{epoch}\n".encode(),
+        root_policy_generation=generation,
+        runtime_absent=False,
+        broker=module.BrokerStatus(True, True, 0),
+    )
+    policy: dict[str, object] = {
+        "boot_identity": boot,
+        "displayed_keys": [],
+        "limits": {"x": 1},
+        "policy_generation": generation,
+        "profile": backend.profile,
+        "routes": [],
+        "version": 1,
+    }
+    public: dict[str, object] = {
+        "local_machine": "main",
+        "routes": [
+            {"route_id": _ROUTE_MAIN, "seat": "main", "target": "main"},
+            {"route_id": _ROUTE_OTHER, "seat": "main", "target": "laptop"},
+        ],
+        "version": public_version,
+    }
+    if public_version == 3:
+        public["policy_generation"] = generation
+    inbox = {
+        "version": 1,
+        "runtime_base": "/run/user/1000/x",
+        "routes": [
+            {"route_id": _ROUTE_MAIN, "generation": generation},
+            {"route_id": _ROUTE_OTHER, "generation": other_route_generation},
+        ],
+    }
+    backend.files = {
+        "root-policy-v1.json": _compact(policy, newline=True),
+        "public-enrollment-v2.json": _compact(public, newline=True),
+        "seat-inbox-v1.json": _compact(inbox, newline=False),
+    }
+    return backend
+
+
+def test_rebind_after_reboot_changes_only_the_boot_identity_then_reactivates() -> None:
+    """A reboot keeps the epoch; only the stale boot hash blocks reactivation."""
+    module = _module()
+    backend = _rebind_backend(module, mode=b"maintenance\n", epoch=4, generation=4)
+    before = json.loads(backend.files["root-policy-v1.json"])
+
+    _lifecycle(module, backend).rebind()
+
+    assert backend.published == ["root-policy-v1.json"]
+    after = json.loads(backend.files["root-policy-v1.json"])
+    assert after == {**before, "boot_identity": backend.boot}
+    assert backend.files["root-policy-v1.json"].endswith(b"\n")
+    assert backend.mode == b"enabled\n"
+    events = backend.events
+    assert events.index("check-root-policy") < events.index("publish-rebound")
+    assert events.index("publish-rebound") < events.index("reactivation-quiesce")
+    assert events.index("write-enabled") < events.index("admission-handoff")
+
+
+def test_rebind_from_disabled_after_maintenance_moves_every_local_generation() -> None:
+    """Completed maintenance advanced the epoch; local route generations follow it."""
+    module = _module()
+    backend = _rebind_backend(module, mode=b"disabled\n", epoch=4, generation=3)
+    inbox_before = json.loads(backend.files["seat-inbox-v1.json"])
+    public_before = json.loads(backend.files["public-enrollment-v2.json"])
+
+    _lifecycle(module, backend).rebind()
+
+    assert backend.published == [
+        "root-policy-v1.json",
+        "public-enrollment-v2.json",
+        "seat-inbox-v1.json",
+    ]
+    policy = json.loads(backend.files["root-policy-v1.json"])
+    assert (policy["policy_generation"], policy["boot_identity"]) == (4, backend.boot)
+    assert json.loads(backend.files["public-enrollment-v2.json"]) == {
+        **public_before,
+        "policy_generation": 4,
+    }
+    inbox = json.loads(backend.files["seat-inbox-v1.json"])
+    assert inbox["routes"] == [
+        {"route_id": _ROUTE_MAIN, "generation": 4},
+        inbox_before["routes"][1],
+    ]
+    assert not backend.files["seat-inbox-v1.json"].endswith(b"\n")
+    events = backend.events
+    assert events.index("check-root-policy") < events.index("publish-rebound")
+    assert events.index("publish-rebound") < events.index("write-maintenance")
+    assert backend.mode == b"enabled\n"
+    assert not any(
+        " maintenance" in event for event in events if event.startswith("run:")
+    )
+
+
+@pytest.mark.parametrize("mode", [b"enabled\n", b"bogus\n"])
+def test_rebind_refuses_other_modes_without_writing(mode: bytes) -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=mode, epoch=4, generation=3)
+
+    with pytest.raises(module.LifecycleError, match="maintenance or disabled"):
+        _lifecycle(module, backend).rebind()
+
+    assert "publish-rebound" not in backend.events
+    assert "write-maintenance" not in backend.events
+
+
+def test_rebind_refuses_a_noncanonical_document_before_any_write() -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=b"disabled\n", epoch=4, generation=3)
+    policy = json.loads(backend.files["root-policy-v1.json"])
+    backend.files["root-policy-v1.json"] = json.dumps(policy, indent=1).encode()
+
+    with pytest.raises(module.LifecycleError, match="canonical"):
+        _lifecycle(module, backend).rebind()
+
+    assert backend.mode == b"disabled\n"
+    assert "publish-rebound" not in backend.events
+    assert "write-maintenance" not in backend.events
+
+
+@pytest.mark.parametrize(
+    ("generation", "other"),
+    [(5, 2), (0, 2)],
+)
+def test_rebind_refuses_generations_outside_the_current_epoch(
+    generation: int, other: int
+) -> None:
+    module = _module()
+    backend = _rebind_backend(
+        module,
+        mode=b"maintenance\n",
+        epoch=4,
+        generation=generation,
+        other_route_generation=other,
+    )
+
+    with pytest.raises(module.LifecycleError, match="cannot be rebound"):
+        _lifecycle(module, backend).rebind()
+
+    assert "publish-rebound" not in backend.events
+
+
+def test_rebind_leaves_everything_unchanged_when_the_native_checker_refuses() -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=b"disabled\n", epoch=4, generation=3)
+    backend.checker_ok = False
+    files = dict(backend.files)
+
+    with pytest.raises(module.LifecycleError, match="did not verify"):
+        _lifecycle(module, backend).rebind()
+
+    assert backend.files == files
+    assert backend.mode == b"disabled\n"
+    assert "write-maintenance" not in backend.events
+
+
+def test_rebind_reactivation_failure_returns_to_maintenance() -> None:
+    """A refused handoff after rebinding leaves admission closed in maintenance."""
+    module = _module()
+    backend = _rebind_backend(module, mode=b"maintenance\n", epoch=4, generation=4)
+    backend.fail = "admission-handoff"
+
+    with pytest.raises(module.LifecycleError, match="admission-handoff"):
+        _lifecycle(module, backend).rebind()
+
+    assert backend.mode == b"maintenance\n"
+    assert backend.published == ["root-policy-v1.json"]
+
+
+def test_rebind_without_a_local_seat_leaves_the_inbox_unread() -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=b"maintenance\n", epoch=4, generation=3)
+    public = json.loads(backend.files["public-enrollment-v2.json"])
+    public["routes"] = [
+        {"route_id": _ROUTE_MAIN, "seat": "laptop", "target": "main"},
+    ]
+    backend.files["public-enrollment-v2.json"] = _compact(public, newline=True)
+
+    _lifecycle(module, backend).rebind()
+
+    assert "read:seat-inbox-v1.json" not in backend.events
+    assert "seat-inbox-v1.json" not in backend.published
+
+
+def test_rebind_writes_exact_canonical_bytes() -> None:
+    """Key order, separators and the trailing newline must survive byte for byte."""
+    module = _module()
+    backend = _rebind_backend(module, mode=b"disabled\n", epoch=4, generation=3)
+    expected_policy = (
+        backend.files["root-policy-v1.json"]
+        .replace(_OLD_BOOT.encode(), backend.boot.encode())
+        .replace(b'"policy_generation":3', b'"policy_generation":4')
+    )
+    expected_public = backend.files["public-enrollment-v2.json"].replace(
+        b'"policy_generation":3', b'"policy_generation":4'
+    )
+    expected_inbox = backend.files["seat-inbox-v1.json"].replace(
+        f'{{"route_id":"{_ROUTE_MAIN}","generation":3}}'.encode(),
+        f'{{"route_id":"{_ROUTE_MAIN}","generation":4}}'.encode(),
+    )
+
+    _lifecycle(module, backend).rebind()
+
+    assert backend.files["root-policy-v1.json"] == expected_policy
+    assert backend.files["public-enrollment-v2.json"] == expected_public
+    assert backend.files["seat-inbox-v1.json"] == expected_inbox
+
+
+def test_rebind_leaves_a_version_two_public_enrollment_alone() -> None:
+    module = _module()
+    backend = _rebind_backend(
+        module, mode=b"maintenance\n", epoch=4, generation=3, public_version=2
+    )
+    public = backend.files["public-enrollment-v2.json"]
+
+    _lifecycle(module, backend).rebind()
+
+    assert backend.files["public-enrollment-v2.json"] == public
+    assert "public-enrollment-v2.json" not in backend.published
+    assert backend.mode == b"enabled\n"
+
+
+def test_rebind_with_current_files_publishes_nothing_and_reactivates() -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=b"maintenance\n", epoch=4, generation=4)
+    backend.boot = _OLD_BOOT
+
+    _lifecycle(module, backend).rebind()
+
+    assert "publish-rebound" not in backend.events
+    assert "check-root-policy" not in backend.events
+    assert backend.mode == b"enabled\n"
+
+
+def test_rebind_refuses_a_foreign_profile_before_any_write() -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=b"disabled\n", epoch=4, generation=3)
+    policy = json.loads(backend.files["root-policy-v1.json"])
+    policy["profile"] = "e" * 128
+    backend.files["root-policy-v1.json"] = _compact(policy, newline=True)
+
+    with pytest.raises(module.LifecycleError, match="reviewed profile"):
+        _lifecycle(module, backend).rebind()
+
+    assert "check-root-policy" not in backend.events
+    assert "publish-rebound" not in backend.events
+    assert backend.mode == b"disabled\n"
+
+
+def test_rebind_publish_failure_keeps_disabled() -> None:
+    module = _module()
+    backend = _rebind_backend(module, mode=b"disabled\n", epoch=4, generation=3)
+    backend.publish_fails = True
+
+    with pytest.raises(module.LifecycleError, match="cannot be persisted"):
+        _lifecycle(module, backend).rebind()
+
+    assert backend.mode == b"disabled\n"
+    assert "write-maintenance" not in backend.events

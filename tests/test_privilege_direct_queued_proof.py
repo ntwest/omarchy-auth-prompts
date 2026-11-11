@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import os
 import socket
+import sys
 from dataclasses import dataclass, field, replace
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -380,6 +381,7 @@ def _load_driver() -> ModuleType:
     if not _DRIVER_PATH.is_file():
         pytest.fail("direct queued guest-proof driver has not been implemented")
     module = ModuleType("direct_queued_proof")
+    sys.modules[module.__name__] = module
     SourceFileLoader(module.__name__, str(_DRIVER_PATH)).exec_module(module)
     return module
 

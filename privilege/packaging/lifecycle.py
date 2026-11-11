@@ -47,6 +47,9 @@ _ACTIVATION_TRANSACTION: Final = Path(
 )
 _ROOT_POLICY: Final = Path("/etc/omarchy-privilege/root-policy-v1.json")
 _PUBLIC_ENROLLMENT: Final = Path("/etc/omarchy-privilege/public-enrollment-v2.json")
+_POLICY_CHECKER: Final = "/usr/libexec/omarchy-privilege/privilege-policy-check"
+_POLICY_CHECKER_OUTPUT: Final = b"policy=verified\n"
+_REBIND_BACKUP_ROOT: Final = Path("/var/lib/omarchy-privilege-staging")
 _AUTHORITY_INSTANCE: Final = Path("/run/omarchy-privilege/authority-instance-v1")
 _WITNESS_FIELDS: Final = (
     "profile_id",
@@ -138,6 +141,10 @@ class Paths:
         return self.policy / "profile-manifest.json"
 
     @property
+    def seat_inbox(self) -> Path:
+        return self.etc / "seat-inbox-v1.json"
+
+    @property
     def broker_socket(self) -> Path:
         return self.runtime / "broker.sock"
 
@@ -226,6 +233,15 @@ class PreparedActivation:
     authority_instance_sha256: str
 
 
+@dataclass(frozen=True, slots=True)
+class RebindDocument:
+    """One root-owned enrollment file and its generation- and boot-only replacement."""
+
+    path: Path
+    original: bytes
+    proposed: bytes
+
+
 class Backend(Protocol):
     """Narrow system boundary; alternative implementations are test-only Python API inputs."""
 
@@ -276,6 +292,10 @@ class Backend(Protocol):
     def activation_transaction(self) -> ActivationTransaction: ...
 
     def admission_handoff(self) -> None: ...
+
+    def check_root_policy(self, contents: bytes) -> None: ...
+
+    def publish_rebound(self, documents: Sequence[RebindDocument]) -> Path: ...
 
 
 def secure_ancestors(path: Path) -> bool:
@@ -759,6 +779,143 @@ class SystemBackend:
                     active.add_note("temporary mode cleanup failed")
             os.close(parent)
 
+    def check_root_policy(self, contents: bytes) -> None:
+        try:
+            checked = subprocess.run(
+                (_POLICY_CHECKER,),
+                input=contents,
+                capture_output=True,
+                check=False,
+                env={},
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise LifecycleError("native root-policy check is unavailable") from error
+        if checked.returncode != 0 or checked.stdout != _POLICY_CHECKER_OUTPUT:
+            raise LifecycleError("native root-policy check did not verify")
+
+    def publish_rebound(self, documents: Sequence[RebindDocument]) -> Path:
+        """Back up every original, then replace each file atomically with its own mode."""
+        backup = self._rebind_backup_directory()
+        try:
+            backup_fd = os.open(
+                backup, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+            )
+        except OSError as error:
+            raise LifecycleError("rebind backup is unavailable") from error
+        try:
+            self._write_new(backup_fd, ".nobackup", b"", 0o600)
+            for document in documents:
+                if self.read(document.path) != document.original:
+                    raise LifecycleError("enrollment changed while rebinding")
+                self._write_new(backup_fd, document.path.name, document.original, 0o600)
+            os.fsync(backup_fd)
+        except OSError as error:
+            raise LifecycleError("rebind backup cannot be persisted") from error
+        finally:
+            os.close(backup_fd)
+        try:
+            for document in documents:
+                self._replace(document.path, document.original, document.proposed)
+        except LifecycleError as error:
+            error.add_note(f"original enrollment files are retained in {backup}")
+            raise
+        return backup
+
+    @staticmethod
+    def _rebind_backup_directory() -> Path:
+        try:
+            _REBIND_BACKUP_ROOT.mkdir(mode=0o700, exist_ok=True)
+        except OSError as error:
+            raise LifecycleError("rebind backup root is unavailable") from error
+        try:
+            details = os.lstat(_REBIND_BACKUP_ROOT)
+        except OSError as error:
+            raise LifecycleError("rebind backup root is unavailable") from error
+        if (
+            not stat.S_ISDIR(details.st_mode)
+            or details.st_uid != 0
+            or details.st_mode & 0o077
+            or not secure_ancestors(_REBIND_BACKUP_ROOT)
+        ):
+            raise LifecycleError("rebind backup root is unsafe")
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+        backup = _REBIND_BACKUP_ROOT / f"rebind-{stamp}-{secrets.token_hex(4)}"
+        try:
+            backup.mkdir(mode=0o700)
+        except OSError as error:
+            raise LifecycleError("rebind backup cannot be created") from error
+        return backup
+
+    @staticmethod
+    def _write_new(
+        directory: int,
+        name: str,
+        contents: bytes,
+        mode: int,
+        *,
+        owner: tuple[int, int] = (0, 0),
+    ) -> None:
+        descriptor = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+            mode,
+            dir_fd=directory,
+        )
+        try:
+            os.fchown(descriptor, *owner)
+            os.fchmod(descriptor, mode)
+            offset = 0
+            while offset < len(contents):
+                offset += os.write(descriptor, contents[offset:])
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def _replace(self, path: Path, original: bytes, proposed: bytes) -> None:
+        if not secure_ancestors(path):
+            raise LifecycleError("enrollment parent is unsafe")
+        previous = os.lstat(path)
+        if (
+            not stat.S_ISREG(previous.st_mode)
+            or previous.st_uid != 0
+            or previous.st_mode & 0o022
+        ):
+            raise LifecycleError("enrollment file is unsafe")
+        mode = stat.S_IMODE(previous.st_mode)
+        owner = (previous.st_uid, previous.st_gid)
+        try:
+            parent = os.open(
+                path.parent,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            )
+        except OSError as error:
+            raise LifecycleError("enrollment parent is unavailable") from error
+        temporary = f".{path.name}.rebind.{os.getpid()}.{secrets.token_hex(16)}"
+        created = False
+        try:
+            self._write_new(parent, temporary, proposed, mode, owner=owner)
+            created = True
+            if self.read(path) != original:
+                raise LifecycleError("enrollment changed while rebinding")
+            os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+            created = False
+            os.fsync(parent)
+        except OSError as error:
+            raise LifecycleError("rebound enrollment cannot be persisted") from error
+        finally:
+            if created:
+                try:
+                    os.unlink(temporary, dir_fd=parent)
+                except OSError as error:
+                    active = sys.exception()
+                    if active is None:
+                        raise LifecycleError(
+                            "temporary enrollment cleanup failed"
+                        ) from error
+                    active.add_note("temporary enrollment cleanup failed")
+            os.close(parent)
+
     def write_maintenance(self, path: Path) -> None:
         self._write_mode(path, mode=b"maintenance\n")
 
@@ -1099,6 +1256,32 @@ def _epoch(contents: bytes) -> int:
     return int(text[:-1])
 
 
+def _canonical_json(value: dict[str, object], *, newline: bool) -> bytes:
+    """Render exactly as enrollment did: compact ASCII JSON in the document's own key order."""
+    rendered = json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode(
+        "ascii"
+    )
+    return rendered + b"\n" if newline else rendered
+
+
+def _canonical_document(
+    contents: bytes, *, label: str
+) -> tuple[dict[str, object], bool]:
+    """Parse a document only if re-rendering it reproduces its bytes exactly."""
+    document = _document(contents, label=label)
+    newline = contents.endswith(b"\n")
+    if _canonical_json(document, newline=newline) != contents:
+        raise LifecycleError(f"{label} is not in its canonical enrollment form")
+    return document, newline
+
+
+def _rebound_generation(value: object, epoch: int, *, label: str) -> None:
+    if type(value) is not int or not 0 < value <= epoch:
+        raise LifecycleError(
+            f"{label} generation cannot be rebound to the current epoch"
+        )
+
+
 def _decimal(value: str, *, label: str) -> int:
     if not value.isdecimal() or (len(value) > 1 and value.startswith("0")):
         raise LifecycleError(f"{label} is invalid")
@@ -1131,9 +1314,7 @@ class Lifecycle:
         try:
             activation_attempted = True
             prepared = self._prepare_activation(activation, reactivation=False)
-            self._start_closed_runtime(
-                activation, prepared, release_owned_masks=False
-            )
+            self._start_closed_runtime(activation, prepared, release_owned_masks=False)
         except BaseException as error:
             if activation_attempted:
                 self._preserve_primary_after_activation(error)
@@ -1185,6 +1366,137 @@ class Lifecycle:
         self.backend.require_execution_context()
         activation = self._validate_reactivation()
         self._restart_runtime(activation)
+
+    def rebind(self) -> None:
+        """Bind unchanged enrollment to the current epoch and boot, then reactivate.
+
+        A reboot changes the boot identity and completed maintenance advances the profile epoch;
+        either leaves the root policy unable to reactivate. Only the policy generation, the boot
+        identity and local-target inbox generations change. Every other byte is retained, and
+        the native policy checker must accept the result before anything is written. A disabled
+        lifecycle stays disabled until every file is published. Like the other lifecycle
+        operations, callers must not run it concurrently with another lifecycle operation.
+        """
+        self.backend.require_execution_context()
+        self._validate_installed_controls()
+        mode = self.backend.read(self.paths.mode)
+        if mode not in (b"maintenance\n", b"disabled\n"):
+            raise LifecycleError("rebind requires maintenance or disabled mode")
+        epoch = _epoch(self.backend.read(self.paths.epoch))
+        if epoch <= 0:
+            raise LifecycleError("profile epoch is invalid for rebinding")
+        documents = self._rebound_documents(epoch, self.backend.boot_sha256())
+        root_policy = next(
+            (item for item in documents if item.path == self.paths.root_policy), None
+        )
+        if root_policy is not None:
+            self.backend.check_root_policy(root_policy.proposed)
+        if documents:
+            self.backend.publish_rebound(documents)
+        if mode == b"disabled\n":
+            self.backend.write_maintenance(self.paths.mode)
+        self._restart_runtime(self._validate_reactivation())
+
+    def _rebound_documents(self, epoch: int, boot: str) -> list[RebindDocument]:
+        _hex(boot, 64, label="boot identity")
+        documents: list[RebindDocument] = []
+        policy_bytes = self.backend.read(self.paths.root_policy)
+        policy, policy_newline = _canonical_document(policy_bytes, label="root policy")
+        if policy.get("version") != 1:
+            raise LifecycleError("root policy is invalid")
+        self._require_reviewed_profile(policy.get("profile"))
+        _rebound_generation(policy.get("policy_generation"), epoch, label="root policy")
+        _hex(policy.get("boot_identity"), 64, label="root policy boot identity")
+        rebound_policy = {**policy, "policy_generation": epoch, "boot_identity": boot}
+        if rebound_policy != policy:
+            documents.append(
+                RebindDocument(
+                    self.paths.root_policy,
+                    policy_bytes,
+                    _canonical_json(rebound_policy, newline=policy_newline),
+                )
+            )
+        public_bytes = self.backend.read(self.paths.public)
+        public, public_newline = _canonical_document(
+            public_bytes, label="public enrollment"
+        )
+        local = public.get("local_machine")
+        routes = public.get("routes")
+        if not isinstance(local, str) or not _is_list(routes):
+            raise LifecycleError("public enrollment is invalid")
+        if public.get("version") == 3:
+            _rebound_generation(
+                public.get("policy_generation"), epoch, label="public enrollment"
+            )
+            rebound_public = {**public, "policy_generation": epoch}
+            if rebound_public != public:
+                documents.append(
+                    RebindDocument(
+                        self.paths.public,
+                        public_bytes,
+                        _canonical_json(rebound_public, newline=public_newline),
+                    )
+                )
+        elif public.get("version") != 2:
+            raise LifecycleError("public enrollment is invalid")
+        local_routes: set[str] = set()
+        starts_seat = False
+        for route in routes:
+            if not _is_object(route):
+                raise LifecycleError("public enrollment is invalid")
+            starts_seat = starts_seat or route.get("seat") == local
+            route_id = route.get("route_id")
+            if route.get("target") == local and isinstance(route_id, str):
+                local_routes.add(route_id)
+        if starts_seat:
+            inbox_document = self._rebound_inbox(epoch, local_routes)
+            if inbox_document is not None:
+                documents.append(inbox_document)
+        return documents
+
+    def _require_reviewed_profile(self, policy_profile: object) -> None:
+        """Refuse before any write unless the policy names the reviewed pending profile."""
+        manifest = _document(
+            self.backend.read(self.paths.manifest), label="profile manifest"
+        )
+        record = manifest.get("profile")
+        if (
+            manifest.get("state") != "pending-activation"
+            or not _is_object(record)
+            or record.get("profile") not in ("verified", "inspected")
+            or _hex(record.get("profile_id"), 128, label="profile") != policy_profile
+        ):
+            raise LifecycleError("root policy does not name the reviewed profile")
+
+    def _rebound_inbox(
+        self, epoch: int, local_routes: set[str]
+    ) -> RebindDocument | None:
+        inbox_bytes = self.backend.read(self.paths.seat_inbox)
+        inbox, inbox_newline = _canonical_document(
+            inbox_bytes, label="seat inbox configuration"
+        )
+        routes = inbox.get("routes")
+        if not _is_list(routes):
+            raise LifecycleError("seat inbox configuration is invalid")
+        rebound_routes: list[object] = []
+        for route in routes:
+            if not _is_object(route):
+                raise LifecycleError("seat inbox configuration is invalid")
+            if route.get("route_id") in local_routes:
+                _rebound_generation(
+                    route.get("generation"), epoch, label="seat inbox route"
+                )
+                rebound_routes.append({**route, "generation": epoch})
+            else:
+                rebound_routes.append(route)
+        rebound = {**inbox, "routes": rebound_routes}
+        if rebound == inbox:
+            return None
+        return RebindDocument(
+            self.paths.seat_inbox,
+            inbox_bytes,
+            _canonical_json(rebound, newline=inbox_newline),
+        )
 
     def restart(self) -> int:
         """Replace an idle runtime without changing enrollment or policy epoch."""
@@ -1335,7 +1647,10 @@ class Lifecycle:
             or not settlement.authentication_settled
             or not settlement.outcomes_settled
             or settlement.active_committed_jobs < 0
-            or (settlement.native_maintenance_complete and settlement.active_committed_jobs != 0)
+            or (
+                settlement.native_maintenance_complete
+                and settlement.active_committed_jobs != 0
+            )
         ):
             raise LifecycleError("broker settlement is incomplete")
 
@@ -1502,6 +1817,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             "disable",
             "rollback",
             "recover-to-disabled",
+            "rebind",
         ),
     )
     parsed = parser.parse_args(arguments)
@@ -1511,6 +1827,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
             lifecycle.initial_activate()
         elif parsed.operation == "reactivate":
             lifecycle.reactivate()
+        elif parsed.operation == "rebind":
+            lifecycle.rebind()
         elif parsed.operation == "restart":
             jobs = lifecycle.restart()
             print(

@@ -894,7 +894,11 @@ import sys
 from pathlib import Path
 
 source = Path(sys.argv[1])
-namespace = {"__file__": str(source), "__name__": "install_root_under_test"}
+import types
+module = types.ModuleType("install_root_under_test")
+module.__file__ = str(source)
+sys.modules["install_root_under_test"] = module
+namespace = module.__dict__
 exec(compile(source.read_bytes(), str(source), "exec"), namespace)
 marker = Path("/etc/omarchy-privilege/installed")
 original_lstat = Path.lstat
@@ -947,6 +951,7 @@ def test_no_package_hook_puts_remote_privilege_into_maintenance() -> None:
         ("rollback", "rollback"),
         ("recover-to-disabled", "recover-to-disabled"),
         ("boot-guard", "boot-guard"),
+        ("rebind", "rebind"),
     ],
 )
 def test_installed_lifecycle_dispatch_is_fixed_and_argument_free(
@@ -958,7 +963,11 @@ def test_installed_lifecycle_dispatch_is_fixed_and_argument_free(
 import sys
 from pathlib import Path
 source = Path(sys.argv[1])
-namespace = {"__file__": str(source), "__name__": "root_dispatch_fixture"}
+import types
+module = types.ModuleType("root_dispatch_fixture")
+module.__file__ = str(source)
+sys.modules["root_dispatch_fixture"] = module
+namespace = module.__dict__
 exec(compile(source.read_bytes(), str(source), "exec"), namespace)
 calls = []
 namespace["_execute_runtime_lifecycle"] = calls.append
