@@ -725,6 +725,21 @@ if [[ $suite == install-disable ]]; then
     : >"$reboot_serial"
     boot_proof "$reboot_serial"
     cat "$reboot_serial" >>"$serial"
+    if [[ $(marker_count "$reboot_serial" 'postboot_rebind_reboot_requested') -eq 1 ]]; then
+        enabled_reboot_serial="$build/serial/install-disable-after-enabled-reboot.log"
+        : >"$enabled_reboot_serial"
+        boot_proof "$enabled_reboot_serial"
+        cat "$enabled_reboot_serial" >>"$serial"
+    fi
+    for marker in \
+        'postboot_rebind_from_disabled_enables passed' \
+        'postboot_enabled_reboot_guard_maintenance_keeps_local_dispatch passed' \
+        'postboot_rebind_after_enabled_reboot passed'; do
+        if [[ $(marker_count "$serial" "$marker") -ne 1 ]]; then
+            printf 'install-disable reboot and rebind did not prove required phase: %s\n' "$marker" >&2
+            exit 70
+        fi
+    done
 fi
 if [[ $suite == install-activate-diagnostic ]]; then
     printf 'install-activate-diagnostic completed without acceptance report; inspect %s\n' "$serial" >&2

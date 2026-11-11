@@ -1427,9 +1427,7 @@ class Lifecycle:
             self.backend.publish_rebound(documents)
         if mode == b"disabled\n":
             self.backend.write_maintenance(self.paths.mode)
-        activation = self._validate_reactivation()
-        self.backend.ensure_runtime_mask_root()
-        self._restart_runtime(activation)
+        self._restart_runtime(self._validate_reactivation())
 
     def _rebound_documents(self, epoch: int, boot: str) -> list[RebindDocument]:
         _hex(boot, 64, label="boot identity")
@@ -1548,6 +1546,7 @@ class Lifecycle:
 
     def _restart_runtime(self, activation: _Activation) -> int:
         self.backend.write_maintenance(self.paths.mode)
+        self.backend.ensure_runtime_mask_root()
         try:
             quiescence = self.backend.quiesce_for_reactivation()
             if not quiescence.replacement_ready:

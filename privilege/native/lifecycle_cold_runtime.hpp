@@ -172,12 +172,31 @@ struct LifecycleColdRuntimeTestBackend final {
     unsigned int outcome_checks{};
     unsigned int unmask_calls{};
     unsigned int ownership_records{};
+    bool fresh_boot_is_root{true};
+    bool fresh_boot_lock_available{true};
+    bool policy_boot_matches{true};
+    bool broker_running{};
+    bool seat_running{};
+    bool broker_ran_this_boot{};
+    bool seat_ran_this_boot{};
+    bool broker_mask_present{};
+    bool seat_mask_present{};
+    bool ownership_record_present{};
+    bool ledger_settled{true};
+    bool ledger_initializable{true};
+    unsigned int historical_retirements{};
+    // One letter per mutation in call order (I ledger initialization, R retirement, M masks):
+    // capital when the lifecycle lock was held, lower case when it was not.
+    std::string fresh_boot_calls;
 };
 
 class LifecycleColdRuntimeTestAccess final {
   public:
     [[nodiscard]] static auto recover_completed(const LifecycleSettlementStatus &status,
                                                 LifecycleColdRuntimeTestBackend &backend)
+        -> Result<void>;
+    [[nodiscard]] static auto establish_fresh_boot(const LifecycleSettlementStatus &status,
+                                                   LifecycleColdRuntimeTestBackend &backend)
         -> Result<void>;
     [[nodiscard]] static auto retire(const LifecycleSettlementStatus &status,
                                      LifecycleColdRuntimeTestBackend &backend) -> Result<void>;

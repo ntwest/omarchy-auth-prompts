@@ -442,6 +442,9 @@ class _Backend:
             authority_instance_sha256="7" * 64,
         )
 
+    def ensure_runtime_mask_root(self) -> None:
+        self.events.append("ensure-runtime-mask-root")
+
     def admission_handoff(self) -> None:
         self.events.append("admission-handoff")
         if self.fail == "admission-handoff":
@@ -1840,9 +1843,6 @@ class _RebindBackend(_Backend):
             self.events.append(f"read:{path.name}")
             return self.files[path.name]
         return super().read(path)
-
-    def ensure_runtime_mask_root(self) -> None:
-        self.events.append("ensure-runtime-mask-root")
 
     def check_root_policy(self, contents: bytes) -> None:
         self.events.append("check-root-policy")

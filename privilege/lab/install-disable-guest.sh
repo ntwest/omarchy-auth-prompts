@@ -151,6 +151,69 @@ prepare_enrollment() {
     trap - RETURN
 }
 
+assert_rebound_enabled() {
+    test "$(cat /var/lib/omarchy-privilege/mode)" = enabled
+    systemctl is-active --quiet omarchy-privilege-broker.service
+    systemctl is-active --quiet omarchy-privilege-seat.service
+    test -e /run/omarchy-privilege/authority-instance-v1
+    test -e /run/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
+    /usr/bin/python3 -B -I - <<'PY'
+import hashlib
+import json
+from pathlib import Path
+
+policy = json.loads(Path("/etc/omarchy-privilege/root-policy-v1.json").read_bytes())
+boot = hashlib.sha256(Path("/proc/sys/kernel/random/boot_id").read_bytes()).hexdigest()
+epoch = int(Path("/var/lib/omarchy-privilege/profile-epoch").read_text())
+assert policy["boot_identity"] == boot, "policy is not bound to this boot"
+assert policy["policy_generation"] == epoch, "policy generation is not the epoch"
+PY
+}
+
+record_boot_hash() {
+    local record=$1 boot_id boot_hash
+    boot_id=$(cat /proc/sys/kernel/random/boot_id)
+    [[ $boot_id =~ ^[0-9a-f-]{36}$ ]]
+    boot_hash=$(printf '%s' "$boot_id" | sha256sum | awk '{print $1}')
+    (umask 077; printf '%s\n' "$boot_hash" >"$record")
+    printf '%s\n' "$boot_hash"
+}
+
+postboot_rebind_from_disabled() {
+    local unit=/etc/systemd/system/omarchy-privilege-lab-postboot-verify.service
+    /usr/libexec/omarchy-privilege/install-root.py rebind
+    assert_rebound_enabled
+    emit 'postboot_rebind_from_disabled_enables passed'
+    record_boot_hash /var/lib/omarchy-privilege-lab-install-disable-boot2-id.sha256 >/dev/null
+    sed -i 's|--postboot$|--postboot-enabled-reboot|' "$unit"
+    grep -q -- '--postboot-enabled-reboot$' "$unit"
+    systemctl daemon-reload
+    emit 'postboot_rebind_reboot_requested'
+    sync
+    systemctl reboot
+}
+
+postboot_enabled_reboot() {
+    local previous current
+    require_lab_guest
+    require_isolated_guest
+    previous=$(cat /var/lib/omarchy-privilege-lab-install-disable-boot2-id.sha256)
+    current=$(record_boot_hash /var/lib/omarchy-privilege-lab-install-disable-boot3-id.sha256)
+    test "$previous" != "$current"
+    # The boot guard closes an enabled lifecycle on every boot; local root must still dispatch.
+    test "$(cat /var/lib/omarchy-privilege/mode)" = maintenance
+    ! systemctl is-active --quiet omarchy-privilege-broker.service
+    ! systemctl is-active --quiet omarchy-privilege-seat.service
+    assert_production_wrapper_local_dispatch
+    emit 'postboot_enabled_reboot_guard_maintenance_keeps_local_dispatch passed'
+    /usr/libexec/omarchy-privilege/install-root.py rebind
+    assert_rebound_enabled
+    assert_production_wrapper_local_dispatch
+    emit 'postboot_rebind_after_enabled_reboot passed'
+    sync
+    systemctl poweroff
+}
+
 postboot() {
     local previous_boot_hash current_boot_id current_boot_hash
     require_lab_guest
@@ -177,8 +240,7 @@ postboot() {
     emit 'postboot_guard_keeps_disabled_and_services_manual passed'
     emit 'postboot_local_classification_for_uid1000 passed'
     emit 'guest_has_no_host_directory_usb_or_network passed'
-    sync
-    systemctl poweroff
+    postboot_rebind_from_disabled
 }
 
 main() {
@@ -237,6 +299,12 @@ PY
     sync
     systemctl reboot
 }
+
+if [[ ${1:-} == --postboot-enabled-reboot ]]; then
+    trap 'emit "install_disable_postboot_enabled_reboot error line=$LINENO"; sync; systemctl poweroff' ERR
+    postboot_enabled_reboot
+    exit 0
+fi
 
 if [[ ${1:-} == --postboot ]]; then
     trap 'emit "install_disable_postboot error line=$LINENO"; sync; systemctl poweroff' ERR
