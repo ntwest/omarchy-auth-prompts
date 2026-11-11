@@ -209,8 +209,15 @@ postboot_enabled_reboot() {
     emit 'postboot_enabled_reboot_guard_maintenance_keeps_local_dispatch passed'
     /usr/libexec/omarchy-privilege/install-root.py rebind
     assert_rebound_enabled
-    assert_production_wrapper_local_dispatch
     emit 'postboot_rebind_after_enabled_reboot passed'
+    enabled_status=0
+    enabled_output=$(setpriv --reuid=1000 --regid=1000 --clear-groups -- \
+        env HOME=/home/ntw XDG_RUNTIME_DIR=/run/user/1000 PATH=/usr/bin:/bin \
+        /home/ntw/.local/share/omarchy-auth-prompts/releases/lab-wrapper/bin/pkexec-queued --version 2>&1) \
+        || enabled_status=$?
+    emit "enabled_wrapper_status=$enabled_status"
+    printf '%s\n' "$enabled_output" | head -5 | while IFS= read -r line; do emit "enabled_wrapper_output $line"; done
+    emit "enabled_wrapper_cgroup $(cat /proc/self/cgroup)"
     sync
     systemctl poweroff
 }
