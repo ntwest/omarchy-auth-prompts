@@ -229,6 +229,8 @@ refresh_after_policy_change() {
     # omarchy-power-profiles-daemon did on main; refresh must rebuild and stay enabled.
     epoch_before=$(cat /var/lib/omarchy-privilege/profile-epoch)
     before_source=$(manifest_source)
+    # The guest is enrolled as main; enrollment set the same hostname while collecting.
+    printf '%s\n' omarchy-main >/proc/sys/kernel/hostname
     printf '%s\n' \
         '<?xml version="1.0" encoding="UTF-8"?>' \
         '<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">' \
