@@ -50,6 +50,10 @@ _PUBLIC_ENROLLMENT: Final = Path("/etc/omarchy-privilege/public-enrollment-v2.js
 _POLICY_CHECKER: Final = "/usr/libexec/omarchy-privilege/privilege-policy-check"
 _POLICY_CHECKER_OUTPUT: Final = b"policy=verified\n"
 _REBIND_BACKUP_ROOT: Final = Path("/var/lib/omarchy-privilege-staging")
+_RUNTIME_MASK_ROOTS: Final = (
+    Path("/run/omarchy-privilege"),
+    Path("/run/omarchy-privilege/runtime-masks"),
+)
 _AUTHORITY_INSTANCE: Final = Path("/run/omarchy-privilege/authority-instance-v1")
 _WITNESS_FIELDS: Final = (
     "profile_id",
@@ -296,6 +300,8 @@ class Backend(Protocol):
     def check_root_policy(self, contents: bytes) -> None: ...
 
     def publish_rebound(self, documents: Sequence[RebindDocument]) -> Path: ...
+
+    def ensure_runtime_mask_root(self) -> None: ...
 
 
 def secure_ancestors(path: Path) -> bool:
@@ -793,6 +799,32 @@ class SystemBackend:
             raise LifecycleError("native root-policy check is unavailable") from error
         if checked.returncode != 0 or checked.stdout != _POLICY_CHECKER_OUTPUT:
             raise LifecycleError("native root-policy check did not verify")
+
+    def ensure_runtime_mask_root(self) -> None:
+        """Recreate the empty boot-scoped mask ownership directory that a reboot removed.
+
+        /run is cleared at boot, so no runtime mask can be owned yet; the native components
+        create the same root-owned 0700 directories on demand. An existing entry is only
+        verified, never changed.
+        """
+        for path in _RUNTIME_MASK_ROOTS:
+            try:
+                path.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            except OSError as error:
+                raise LifecycleError("runtime mask directory is unavailable") from error
+            try:
+                details = os.lstat(path)
+            except OSError as error:
+                raise LifecycleError("runtime mask directory is unavailable") from error
+            if (
+                not stat.S_ISDIR(details.st_mode)
+                or details.st_uid != 0
+                or stat.S_IMODE(details.st_mode) != 0o700
+                or not secure_ancestors(path)
+            ):
+                raise LifecycleError("runtime mask directory is unsafe")
 
     def publish_rebound(self, documents: Sequence[RebindDocument]) -> Path:
         """Back up every original, then replace each file atomically with its own mode."""
@@ -1395,7 +1427,9 @@ class Lifecycle:
             self.backend.publish_rebound(documents)
         if mode == b"disabled\n":
             self.backend.write_maintenance(self.paths.mode)
-        self._restart_runtime(self._validate_reactivation())
+        activation = self._validate_reactivation()
+        self.backend.ensure_runtime_mask_root()
+        self._restart_runtime(activation)
 
     def _rebound_documents(self, epoch: int, boot: str) -> list[RebindDocument]:
         _hex(boot, 64, label="boot identity")

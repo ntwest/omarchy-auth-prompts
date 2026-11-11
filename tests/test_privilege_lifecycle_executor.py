@@ -1841,6 +1841,9 @@ class _RebindBackend(_Backend):
             return self.files[path.name]
         return super().read(path)
 
+    def ensure_runtime_mask_root(self) -> None:
+        self.events.append("ensure-runtime-mask-root")
+
     def check_root_policy(self, contents: bytes) -> None:
         self.events.append("check-root-policy")
         self.checked.append(contents)
@@ -1931,7 +1934,10 @@ def test_rebind_after_reboot_changes_only_the_boot_identity_then_reactivates() -
     assert backend.mode == b"enabled\n"
     events = backend.events
     assert events.index("check-root-policy") < events.index("publish-rebound")
-    assert events.index("publish-rebound") < events.index("reactivation-quiesce")
+    assert events.index("publish-rebound") < events.index("ensure-runtime-mask-root")
+    assert events.index("ensure-runtime-mask-root") < events.index(
+        "reactivation-quiesce"
+    )
     assert events.index("write-enabled") < events.index("admission-handoff")
 
 
