@@ -85,7 +85,7 @@ on a cancelled flow) can re-enter `setupSession()`.
 
 ## The task
 
-1. Clone upstream into `/mnt/workspace/workspaces/quickshell` (check the 0.3.1 tag and `master`;
+1. Clone upstream into `/mnt/work/projects/quickshell` (check the 0.3.1 tag and `master`;
    the bug is present in both per the 2026-10-05 review; re-confirm on current `master`).
 2. Fix:
    - `initiateAuthentication`: enqueue; activate only when **no flow is active**
@@ -120,7 +120,7 @@ on a cancelled flow) can re-enter `setupSession()`.
 
 ## Done means
 
-- Patch on a branch in `/mnt/workspace/workspaces/quickshell`, builds clean.
+- Patch on a branch in `/mnt/work/projects/quickshell`, builds clean.
 - Regression test or reproduction script.
 - Built package plus install and rollback instructions for the user.
 - Unsent upstream report draft in this repo.
@@ -133,7 +133,7 @@ on a cancelled flow) can re-enter `setupSession()`.
 Note on the excerpt above: it shows master's code (with `92cb890`'s disconnect), not v0.3.1's.
 
 Done:
-- Upstream cloned to `/mnt/workspace/workspaces/quickshell`. Bug confirmed on master `11ca60b`.
+- Upstream cloned to `/mnt/work/projects/quickshell`. Bug confirmed on master `11ca60b`.
 - Branch `polkit-queue-fix` (one commit on master): activation is guarded in
   `activateAuthenticationRequest` (`queuedRequests.empty() || bActiveFlow` → return);
   `finishAuthenticationRequest` ignores signals not from the active flow and queues the next
@@ -149,7 +149,7 @@ Done:
   clang-tidy adds nothing over master's baseline.
 - Tag `test/sync-activation`: the earlier synchronous-activation commit, for reproducing the
   stale-header order (dialog-guard handoff).
-- Package: `/mnt/workspace/workspaces/quickshell-arch` builds pinned master `11ca60b` (git
+- Package: `/mnt/work/projects/quickshell-arch` builds pinned master `11ca60b` (git
   source) plus both patches: `quickshell-0.3.1-1.4-x86_64.pkg.tar.zst`, **installed**. `pkgver`
   stays `0.3.1` on purpose: Arch rebuilds Quickshell for Qt updates, and `0.3.1-2` / `0.3.2-1`
   must replace this build (a `0.3.1.rN` version would block them and break the shell after a
@@ -165,8 +165,8 @@ Done:
 Install / roll back (restart the shell with no `pkexec` waiting):
 
 ```sh
-pkexec-queued pacman -U /mnt/workspace/workspaces/quickshell-arch/quickshell-0.3.1-1.4-x86_64.pkg.tar.zst
-pkexec-queued pacman -U /mnt/workspace/workspaces/quickshell-arch/rollback/quickshell-0.3.1-1-x86_64.pkg.tar.zst  # official, signature verified
+pkexec-queued pacman -U /mnt/work/projects/quickshell-arch/quickshell-0.3.1-1.4-x86_64.pkg.tar.zst
+pkexec-queued pacman -U /mnt/work/projects/quickshell-arch/rollback/quickshell-0.3.1-1-x86_64.pkg.tar.zst  # official, signature verified
 omarchy-restart-shell
 ```
 

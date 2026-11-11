@@ -1,82 +1,83 @@
-# FIDO2 security keys on Omarchy: plan
+---
+kind: plan
+status: active
+last_verified: 2026-10-31
+---
 
-Status: **stub**, started 2026-09-16. Facts here were checked on the tower (Omarchy 4.0.4,
-pam-u2f 1.4.0, systemd 261); anything not checked says so.
+# Authentication roadmap
 
-The goal is security keys that work well on Omarchy for everyone, not just this tower: a key
-prompt instead of a password prompt, more than one key, a choice between convenience and real
-two-factor login, and later disk unlock. Work starts on the tower, then goes upstream.
+Local prompt serialization and delegated SSH signing are implemented. The largest remaining work is integrating the separate remote-privilege build, completing its acceptance, and building boot unlock. The old September roadmap understated C2 and omitted the privilege work.
 
-## Where things stand on the tower
+This review covers master `363c859`, coordinator `eef71f7`, connection notices `dbf0d8d`, and the machine-config records cited below. Read the [architecture](../docs/architecture.md) for component boundaries. Existing checkbox plans preserve their original task detail; unchecked boxes alone are not evidence that code is missing.
 
-- Omarchy's built-in Setup > Security > Fido2 (`omarchy-setup-security-fido2`) is live for `sudo`
-  and polkit. It wrote `auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2` to both, and
-  replaced `/etc/pam.d/polkit-1` with a bare stack that skips `system-auth`.
-- Both keys are registered, touch only, no PIN: credential 1 is `0407` (5 NFC, serial REDACTED-NFC-A),
-  credential 2 is `0406` (5C Nano, serial REDACTED-NANO-C). Verified 2026-09-16 with a silent assertion
-  per key (`fido2-assert -G -t up=false`).
-- **Two programs reaching for the key at once wedges it** (2026-09-20, reproduced in 10 s). libfido2
-  takes an exclusive `flock`; python-fido2 takes none, so `ykman` interleaves with a caller that
-  thinks it is protected. See [device-contention.md](device-contention.md).
-- The new polkit dialog runs as the plugin clone `ntw.polkit` (user-writable) since 2026-09-16,
-  with `security-key-hint = none` and `security-key-orphan-notify = on` in
-  `~/.config/omarchy/shell.toml`. Root-owned patch and pacman hook still to build.
+## Delivery status on 2026-10-31
 
-## The setups people want
+| Work | Evidence and status | Remaining gate |
+| --- | --- | --- |
+| M1: polkit key/PIN dialog | Implemented and used through release-installed user plugins. [Dialog history](dialog.md). | Root-owned dialog patch/pacman hook and upstream distribution remain undelivered. |
+| C1: shared queue and SSH gate | Implemented on master. [Plan](../docs/superpowers/plans/2026-10-05-c1-ssh-turns.md). | Preserve login, reuse and cleanup behavior through later integration. |
+| C2: polkit/key contention coordination | Implemented, including PAM waiter, companion and system installer. Legion's machine note records live C2 installation. [Plan](../docs/superpowers/plans/2026-10-06-c2-key-busy-turns.md), [fingerprint addendum](../docs/superpowers/plans/2026-10-07-c2-fingerprint-addendum.md). | Reconcile per-machine versions and outstanding physical cases; do not repeat the old claim that C2 is unbuilt. |
+| Delegated seat signing | Production implementation and simulated evidence on master. [Implementation](ssh-seat-signing-production-implementation.md), [acceptance](ssh-seat-signing-live-validation.md). | Reconcile later branch rollout records with the full seat/key/target acceptance matrix. |
+| SSH connection-pending notices | Built on `fix/ssh-connection-notices`, `dbf0d8d`; machine-config records approved activation on Oct 24. | Coordinator `748c542` already carries the same three runtime modules; retain them during integration. Ordinary requester/purpose prompt text remains a proposal. |
+| Remote privilege approval | Resumed source integration on `ssh-seat-signing-design`, based on `eef71f7`. Reviewed handoff, packaging, locking, startup, queued-reply and fresh authority-binding repairs are integrated. Five fresh lifecycle guests passed on one frozen candidate. Narrow reusable-connection path has older live evidence. | Controller/CLI/output wiring, onward delegation, remaining acceptance and release re-staging. |
+| M2: key manager and authentication profiles | [Key manager](key-manager.md), [key-only failures](key-only-failures.md), [PAM proposal](../docs/proposals/omarchy-pam-profiles.md). No complete key-management product established by this review. | Profile decisions, recovery and two-key testing, management UI/CLI and acceptance. |
+| M3: distribution and upstream | Draft investigations and reports exist. [pam-u2f](pam-u2f.md), [lock asymmetry](upstream-lock-asymmetry.md), [Quickshell handoff](../handoffs/2026-10-05-quickshell-polkit-queue-patch.md). | Verify present upstream/package state and report disposition before treating drafts as sent or patches as upstreamed. |
+| M4: boot unlock | Design and phase-1 tasks exist; no `boot/` implementation in the reviewed master or coordinator. [LUKS overview](luks.md), [build plan](../docs/superpowers/plans/2026-10-10-m4-boot-unlock.md). | Helper implementation and scratch-LUKS proof, then boot service, remote client, rehearsal and machine rollout. |
 
-| Setup | You do | Fallback | Two factors? |
-|---|---|---|---|
-| 1. Key unlocks | touch | password | no: key or password |
-| 1b. Key unlocks, PIN on | PIN, touch | password | no: the password alone still works |
-| 2a. Two-factor, no password | PIN, touch | another registered key | yes: have the key, know the PIN |
-| 2b. Two-factor, key + password | touch, password | another registered key | yes |
+## Work elsewhere that must fold in
 
-A password fallback cancels two-factor: whatever the password alone opens is only as strong as
-the password. In 2a and 2b the fallback is a second key, and the last resort is booting a
-snapshot or a live USB.
+The initial audit found the privilege coordinator 765 commits ahead of master and one master commit behind, with common ancestor `33dd196`. This is a substantial integration project. Master's `363c859` process-group cleanup test correction has now been ported into the coordinator candidate. Preserve that correction without applying it twice.
 
-## Milestones
+The archived October 29 privilege handoff (`/mnt/work/worktrees/omarchy-auth-prompts/ssh-seat-signing-design/docs/_archive/handoff/2026-10-29-190237-parallel-build-paused.md`) records the earlier checkpoint. PAHT source from `a85c039`, `0e12a45` and `cf51f79` is now ported and reviewed in the coordinator candidate. Most other listed worker outputs were already integrated. Source ports do not merge worker ancestry; inspect current diffs before selecting further commits.
 
-| | Work | Plan | Status |
-|---|---|---|---|
-| M1 | Polkit dialog understands security keys | [dialog.md](dialog.md), [dialog-live-test.md](dialog-live-test.md) | live test complete; in daily use as a user-writable plugin clone; root-owned patch next |
-| M2 | Key manager: add, name, remove, order, test keys; pick a setup; failed key checks without a password fallback | [key-manager.md](key-manager.md), [key-only-failures.md](key-only-failures.md) | stub |
-| M3 | Ship it: plugin for others, Omarchy PRs, pam-u2f `--device` | [key-manager.md](key-manager.md), [pam-u2f.md](pam-u2f.md) | stub |
-| M4 | Disk unlock (LUKS) with the same keys | [luks.md](luks.md) → [build plan](../docs/superpowers/plans/2026-10-10-m4-boot-unlock.md) | being built (2026-10-10): phase 1 (key helper) next |
-| Security | Touch at the lock screen approves hidden requests; SSH requests and the tower's keys | [security-locked-and-remote.md](security-locked-and-remote.md), [remote-ssh-auth.md](remote-ssh-auth.md) | mitigated in the dialog; upstream and Omarchy report drafted, not sent; SSH options researched, on hold |
-| Contention | Two programs on the key at once wedges its FIDO applet for ~30 s | [device-contention.md](device-contention.md), [upstream-lock-asymmetry.md](upstream-lock-asymmetry.md) | **P0–P4 done 2026-09-20**: the dialog was the cause and is fixed; openers classified by lock; the dialog says which kind; a root watcher logs overlaps; a bounded `pam_exec` waiter runs before `pam_u2f`. Upstream report drafted, not sent |
+The resumed checkpoint is recorded in `/mnt/work/worktrees/omarchy-auth-prompts/ssh-seat-signing-design/docs/handoff/2026-11-01-031846-launcher-proof-needs-broker-output.md`. Its proof limits and resume steps take precedence over the archived pause instructions.
 
-## Where each piece belongs
+Three dirty worktrees contain additional authored tracks:
 
-| Piece | Runs as | Home |
-|---|---|---|
-| Dialog | shell plugin code (QML) | tower: root-owned patch + pacman hook; others: plugin; later an Omarchy PR |
-| Key manager | terminal script, needs root | tower repo first, then a PR to `omarchy-setup-security-fido2` |
-| Device selection in `pamu2fcfg` | C | PR to Yubico/pam-u2f |
-| LUKS unlock | initramfs, Plymouth | Omarchy core: hooks and theme |
+- `auth-plugin-spec` proposes companion packaging. Reconcile its older research-only privilege claims with the current architecture before importing its text. The inputs are `docs/authentication-workflows.md` and `docs/superpowers/specs/2026-10-23-companion-authentication-design.md` in that worktree.
+- `remote-auth-bridge` holds an older Python remote-approval implementation with overlapping protocols, installer and UI. Preserve it separately rather than merging it wholesale. Its `remote-auth/README.md` describes that alternative.
+- `plan/unlock-ux-20261025` adds USB-first boot and screen-unlock policy proposals, including a ten-second USB-first bound. Its `docs/superpowers/plans/2026-10-25-screen-and-boot-unlock.md` leaves PIN decisions unresolved and contains no boot implementation.
 
-## Decisions so far
+The initial audit found 88 local branches, 88 worktrees and no stashes. On the owner's later cleanup request, the guarded tool removed four master-merged worktrees and their branches: `c1-ssh-turns`, `c2-key-busy-turns`, `c2-live-fixes` and `m4-boot-unlock`. No live herdr pane used those paths. The remaining count is 84 branches and 84 worktrees, with no stashes. Dirty worktrees remain, including the primary checkout and the earlier roadmap-reconciliation checkout.
 
-- Dialog on the tower ships as a patch to the built-in plugin, re-applied by a pacman hook, so the
-  code that sees the password stays root-owned (2026-09-14, reaffirmed 2026-09-16).
-- The dialog follows what PAM asks for (PIN prompt, password prompt, waiting) rather than guessing
-  the setup from config files, so one dialog covers all four setups.
-- Two-factor setups require at least two registered and tested keys.
-- The dialog never touches hardware to cancel a key's wait. It detects orphaned requests and other
-  programs holding the key (read-only, `/proc/locks`) and tells the user; touching the key is the
-  safe way to end an orphaned polkit wait, and is only suggested for that case (2026-09-16).
+C1 and C2 contained authored ignored review records. Their verified archives are committed in the coordinator at `7d48cb4`, under `docs/_archive/worktree-records/`, with a SHA-256 inventory. C2 live fixes contained only identified tooling caches; the old M4 worktree had no reported ignored files. No dirty or unmerged worktree was removed.
 
-## Open
+The SSH incident plan (`/mnt/work/projects/machine-configuration-omarchy-main/docs/plans/2026-10-24-basement-down-notifications.md`) records the connection-notice fix and deployment evidence. Its monitor, herdr retry, dashboard and caller-purpose proposals have separate owners and approval boundaries.
 
-- Report the lock-screen finding to Omarchy: the user decides. It goes by private email to
-  security@omarchy.org (Omarchy's policy), with GitHub private vulnerability reporting as the
-  fallback. The draft and the checklist for before sending (reproduce on the stock dialog first) are
-  in security-locked-and-remote.md, section 3. Not sent.
-- Skip pam_u2f for remote (SSH) sessions: plan in security-locked-and-remote.md. What should replace it
-  (pam_u2f manual mode, agent forwarding with pam_rssh, TOTP with touch) and five questions for the
-  user: [remote-ssh-auth.md](remote-ssh-auth.md). On hold since 2026-09-16.
+The machine boot plan (`/mnt/work/projects/machine-configuration-omarchy-main/docs/plans/2026-10-09-systemd-boot-unlock.md`) owns boot behavior and rollout. Update rollout plan 4 (`/mnt/work/projects/machine-configuration-omarchy-main/docs/plans/2026-10-29-update-rollout-plan-4-design.md`) adds follower deployment and shell-restart handling. It requires the root auth helper before PAM files that reference it. Main's unattended reboot waits on boot unlock.
 
-- Restore `system-auth` in `/etc/pam.d/polkit-1`: explained, not yet approved.
-- Which setup the tower ends on, and PIN on or off.
-- Second PIN prompt placeholder "PIN for your next key": proposed, not yet approved.
-- The key's touch timeout: about 29 s on the NFC key (T4, 2026-09-16); T3 measures it directly.
+## What to do next
+
+1. Continue Task F in the coordinator. Authentication-ledger hooks pass the native gate, including terminal-child settlement retry tests. The new guest fixture reaches successful signing, then fails at held-process stdout duplication. Bind output through the verified Broker/original-requester path and prove real Launcher/polkit settlement there. Complete native controller/inbox/freshness and ordinary CLI dispatch. Preserve the ported master cleanup correction, integrated connection notices, owner's dirty master files, and retained evidence.
+2. Complete the remaining lifecycle acceptance: concurrent handoffs, internal reply/dispatch ordering, crash/reboot recovery and live committed-job conservation. Automate the fresh-onboarding prerequisite order. Finish onward role/grant/output barriers separately. Do not add a Main → Basement SSH shortcut.
+3. Freeze the complete candidate and refresh its source, generation and release pins. Run Python, JavaScript, shell and native gates; then complete approved physical acceptance across seats, keys and targets. Keep unknown execution outcomes unknown and never replay completed requests.
+4. Reconcile machine records and release contents before another rollout. Preserve the primary checkout's unrelated work during source integration.
+5. Separately schedule M4's key-helper and scratch-LUKS proof. Reconcile its USB-first/PIN proposals, then finish the key-manager/profile and upstream tracks against explicit requirements.
+
+The owner authorized resumed source builds and subagents on October 31. Work remains isolated from live installation, shell restarts and physical authentication. Disposable VM evidence does not establish hardware acceptance or complete fresh-machine onboarding.
+
+## Evidence limits
+
+The bounded lifecycle proof passed five fresh guests on runtime source `001b200be6e988821da8af26833905c3a50b963493c62664125777bcc9742e14` and candidate `0d29c5f27c3f5003078c24e063b0a4ddb2842eed6407c3a9d02dd0e87f905b9c`. It covers real producers, preparation, closed witness/pending state, enabled-only refusal, root-peer acknowledgement, sequential duplicate refusal, three artifact-drift refusals and actual `PAHA` reply `EPIPE` recovery. Native epoch and acknowledgement remain intact; only the validated empty outcome-store lock is added. No committed job existed.
+
+That proof does not cover concurrent handoffs, internal success-reply ordering, crash/reboot or live-job outcomes. The fixture stages the approved recovery-policy artifact before capture; fresh production onboarding must still automate that order. Its native gate passed strict lint across 155 files and all 74 tests. Exact reports and raw evidence are retained under the coordinator's `.privilege-build/resume-20261031/activation-final-five/`.
+
+The later Launcher hook slice passed the native gate across 156 lint inputs and all 75 tests. Its tests cover shared production ordering and polling with real temporary ledger files, including uncertain exchanges and terminal-child settlement retry. They do not establish real guest execution or the complete original-owner protocol chain. Evidence is retained in `.privilege-build/resume-20261031/launcher-auth-ledger-report.txt` and the paired gate logs and exit files.
+
+The new `activation-handoff-launcher` fixture uses genuine production initial activation. It fences an empty broker before replacing it with a status-only component host; it does not exercise production dispatch. Four acceptance attempts and one diagnostic guest remain failed. The latest attempt signs successfully, then fails with `stdout_duplicate errno=9` before held-process startup. No accepted ledger snapshot set or Finished0 outcome exists. Output writers belong to Broker's verified queued-prepare path, so the next proof must compose that path with the original requester. Do not weaken its binding to make the component fixture pass.
+
+The fixture's final checks passed 243 focused tests. The full repository run passed 3,343 tests with 171 skips; six parent-directory checks added afterward passed in the final 121-test fixture run. Read `.privilege-build/resume-20261031/launcher-guest-acceptance-report.txt` and the frozen manifests for exact evidence. These software-key guest attempts establish no hardware, production-controller or live-job acceptance.
+
+The local installed-release marker reads `df471d8`. The privilege handoff records that baseline with a narrow live laptop path, while master still contains older pre-rollout seat documentation. This review did not run a full installed drift check or inspect root-only state on every machine. Treat dated rollout reports as evidence for their exact tests, not blanket production acceptance.
+
+The initial docgraph check reported nine dangling directory references. Replacing those directory links with inline paths cleared the dangling-reference gate; six orphan advisories remained at that check. Existing uncommitted handoffs, the Legion note and SSH mesh edits were read as working evidence and left untouched.
+
+## Older decisions still need a disposition
+
+The September roadmap left several decisions open. This review found no basis to close them:
+
+- Confirm the disposition of the private lock-screen finding. Stock-dialog reproduction was completed; the old record says the report was not sent. Confirm current-version behavior before reporting; see [locked and remote sessions](security-locked-and-remote.md).
+- Reconcile remote-session PAM handling with the newer seat and privilege designs. The earlier alternatives were on hold; see [remote authentication](remote-ssh-auth.md).
+- Decide whether and how to restore `system-auth` in polkit, choose the final authentication profile and PIN policy, and close the proposed second-key PIN placeholder. The [PAM profiles proposal](../docs/proposals/omarchy-pam-profiles.md) and [dialog plan](dialog.md) supply the earlier context.
+
+These are recorded decisions to resolve, not authorization to change live PAM or send a report.
