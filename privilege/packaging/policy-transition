@@ -410,8 +410,20 @@ class SystemBackend:
                 text=True,
                 timeout=10,
             ).stdout
+        except subprocess.TimeoutExpired as error:
+            raise TransitionError(
+                f"fixed system command timed out: {' '.join(argv)}"
+            ) from error
+        except subprocess.CalledProcessError as error:
+            detail = (error.stderr or "").strip().splitlines()
+            raise TransitionError(
+                f"fixed system command failed ({error.returncode}): {' '.join(argv)}"
+                + (f": {detail[0][:200]}" if detail else "")
+            ) from error
         except (OSError, subprocess.SubprocessError) as error:
-            raise TransitionError("fixed system command failed") from error
+            raise TransitionError(
+                f"fixed system command failed: {' '.join(argv)}"
+            ) from error
 
     def mount(self, image: Path, root: Path) -> None:
         self._require_root()
