@@ -58,7 +58,9 @@ class _KeyStick(Protocol):
 class _Module(Protocol):
     RootPreparationError: type[Exception]
 
-    def ensure_runtime_polkit_targets(self, root: Path, *, required_uid: int = ...) -> None: ...
+    def ensure_runtime_polkit_targets(
+        self, root: Path, *, required_uid: int = ...
+    ) -> None: ...
 
     def set_aside_unreferenced_frozen_sources(
         self, frozen_root: Path, *, keep: str, staging_root: Path, required_uid: int
@@ -77,6 +79,7 @@ class _Module(Protocol):
         effective_uid: int,
         hostname: str,
         via_socket: bool = False,
+        locked: bool = False,
         boot_sha256: str | None = None,
     ) -> _RefreshResult: ...
 
@@ -112,6 +115,19 @@ class _Module(Protocol):
     ) -> Callable[[], None]: ...
 
     def read_key_stick(self, device: str, filesystem: str, key_path: str) -> int: ...
+
+    RefreshPolicyRefusal: type[Exception]
+
+    def boot_refresh(
+        self,
+        *,
+        destination_root: Path,
+        stick: _KeyStick,
+        boot_sha256: str,
+        required_uid: int,
+    ) -> int: ...
+
+    def enable_boot_refresh(self, destination_root: Path = ...) -> None: ...
 
     REFRESH_BUDGET_SECONDS: int
     AUTHORIZATION_BUDGET_SECONDS: int
@@ -1730,3 +1746,250 @@ def test_runtime_polkit_targets_are_created_empty_and_kept(tmp_path: Path) -> No
         assert target.is_dir()
         assert target.stat().st_mode & 0o777 == 0o755
         assert not any(target.iterdir())
+
+
+def _boot_refresh(
+    module: _Module,
+    machine: _Machine,
+    monkeypatch: pytest.MonkeyPatch,
+    stick: _KeyStick,
+    tools: _Tools,
+) -> int:
+    uid = os.getuid()
+    real = module.refresh
+
+    def refresh_here(
+        *,
+        destination_root: Path,
+        required_uid: int,
+        via_socket: bool,
+        locked: bool,
+        boot_sha256: str | None,
+    ) -> _RefreshResult:
+        assert via_socket
+        assert locked
+        return real(
+            tools=tools,
+            staging_root=machine.staging,
+            destination_root=destination_root,
+            required_uid=required_uid,
+            effective_uid=uid,
+            hostname="omarchy-main",
+            via_socket=True,
+            locked=True,
+            boot_sha256=boot_sha256,
+        )
+
+    monkeypatch.setattr(module, "refresh", refresh_here)
+    return module.boot_refresh(
+        destination_root=machine.root, stick=stick, boot_sha256=_BOOT, required_uid=uid
+    )
+
+
+def test_boot_refresh_prints_the_refresh_line_for_an_enabled_machine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module = _module()
+    machine = _machine(tmp_path, mode="enabled")
+    stick = _CountingStick()
+    tools = _Tools(machine, module.RootPreparationError)
+
+    code = _boot_refresh(module, machine, monkeypatch, stick, tools)
+
+    assert code == 0
+    assert capsys.readouterr().out == (
+        "refresh=enabled profile_changed=true generation=4\n"
+    )
+    assert stick.authorized == 1
+    assert tools.calls[-1] == "rebind"
+
+
+def test_boot_refresh_reactivates_a_machine_the_boot_guard_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module = _module()
+    machine = _machine(tmp_path, mode="maintenance")
+    _write_marker(machine, _BOOT)
+    tools = _Tools(machine, module.RootPreparationError)
+
+    code = _boot_refresh(module, machine, monkeypatch, _CountingStick(), tools)
+
+    assert code == 0
+    assert capsys.readouterr().out.startswith(
+        "refresh=maintenance profile_changed=true"
+    )
+
+
+def test_boot_refresh_skips_quietly_when_the_stick_is_absent_or_the_key_is_wrong(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module = _module()
+    machine = _machine(tmp_path, mode="enabled")
+    tools = _Tools(machine, module.RootPreparationError)
+    stick = _CountingStick(
+        module.RefreshAuthorizationError("the key stick is not present")
+    )
+
+    code = _boot_refresh(module, machine, monkeypatch, stick, tools)
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.err == ""
+    assert captured.out.startswith(
+        "boot-refresh=skipped reason=the key stick is not present"
+    )
+    assert captured.out.count("\n") == 1
+    assert tools.calls == []
+
+
+@pytest.mark.parametrize("case", ["disabled", "deliberate-maintenance"])
+def test_boot_refresh_skips_a_machine_that_was_closed_on_purpose(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    module = _module()
+    machine = _machine(
+        tmp_path, mode="disabled" if case == "disabled" else "maintenance"
+    )
+    tools = _Tools(machine, module.RootPreparationError)
+    before = machine.snapshot()
+
+    code = _boot_refresh(module, machine, monkeypatch, _CountingStick(), tools)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert out.startswith("boot-refresh=skipped reason=")
+    assert "closed on purpose" in out
+    assert tools.calls == []
+    assert machine.snapshot() == before
+
+
+def test_boot_refresh_fails_on_an_unexpected_refresh_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module = _module()
+    machine = _machine(tmp_path, mode="enabled")
+    tools = _Tools(machine, module.RootPreparationError, rebind_failures=2)
+
+    code = _boot_refresh(module, machine, monkeypatch, _CountingStick(), tools)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert captured.err.startswith("boot-refresh=failed reason=")
+
+
+def test_boot_refresh_keeps_the_sockets_spacing_between_key_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module = _module()
+    machine = _machine(tmp_path, mode="enabled")
+    stick = _CountingStick()
+    tools = _Tools(machine, module.RootPreparationError)
+
+    assert _boot_refresh(module, machine, monkeypatch, stick, tools) == 0
+    capsys.readouterr()
+    assert _boot_refresh(module, machine, monkeypatch, stick, tools) == 0
+
+    assert "wait 10 s between checks" in capsys.readouterr().out
+    assert stick.authorized == 1
+
+
+def test_the_boot_refresh_unit_orders_after_the_guard_and_never_before_login() -> None:
+    module = _module()
+    unit = (
+        Path(__file__).resolve().parent.parent
+        / "privilege/packaging/omarchy-privilege-boot-refresh.service"
+    ).read_text()
+    lines = unit.splitlines()
+
+    for line in (
+        "ConditionPathExists=/etc/omarchy-privilege/installed",
+        "After=omarchy-privilege-boot-disable.service polkit.service",
+        "Wants=polkit.service",
+        "Type=oneshot",
+        "User=root",
+        "ExecStart=/usr/libexec/omarchy-privilege/install-root.py boot-refresh",
+        "KillMode=mixed",
+        "TimeoutStopSec=600",
+        "StandardOutput=journal",
+        "WantedBy=multi-user.target",
+    ):
+        assert line in lines
+    assert not any(line.startswith("Before=") for line in lines)
+    assert "udev-settle" not in unit
+    start = next(
+        int(line.partition("=")[2])
+        for line in lines
+        if line.startswith("TimeoutStartSec=")
+    )
+    assert start > module.REFRESH_BUDGET_SECONDS
+
+
+def test_enabling_approval_after_reboot_enables_but_does_not_start_the_unit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = _module()
+    commands: list[tuple[str, ...]] = []
+
+    def run(
+        argv: Sequence[str], **_keywords: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        commands.append(tuple(argv))
+        return subprocess.CompletedProcess(tuple(argv), 0)
+
+    def no_check(*_arguments: object, **_keywords: object) -> None:
+        return None
+
+    monkeypatch.setattr(module, "_require_root_regular", no_check, raising=False)
+    monkeypatch.setattr(subprocess, "run", run)
+
+    module.enable_boot_refresh(tmp_path)
+
+    assert commands == [
+        ("/usr/bin/systemctl", "daemon-reload"),
+        ("/usr/bin/systemctl", "enable", "omarchy-privilege-boot-refresh.service"),
+    ]
+
+
+def test_the_first_direct_refresh_also_enables_the_boot_unit_and_only_warns(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _module()
+    calls: list[str] = []
+
+    @final
+    class _Line:
+        def line(self) -> str:
+            return "refresh=enabled profile_changed=false generation=6"
+
+    def fake_refresh() -> _Line:
+        return _Line()
+
+    def socket_ok() -> None:
+        calls.append("socket")
+
+    def boot_unit_fails() -> None:
+        calls.append("boot-unit")
+        raise module.RootPreparationError("boot refresh wiring failed")
+
+    monkeypatch.setattr(module, "refresh", fake_refresh)
+    monkeypatch.setattr(module, "_enable_refresh_socket", socket_ok)
+    monkeypatch.setattr(module, "enable_boot_refresh", boot_unit_fails)
+
+    assert module.main(["refresh"]) == 0
+
+    assert calls == ["socket", "boot-unit"]
+    assert "boot refresh not enabled" in capsys.readouterr().err

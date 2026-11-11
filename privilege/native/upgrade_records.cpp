@@ -109,6 +109,10 @@ constexpr std::array fixed_runtime_catalogue{
         "/usr/lib/systemd/system/omarchy-privilege-boot-disable.service",
     },
     UpgradeRuntimeRole{
+        "root_boot_refresh_unit",
+        "/usr/lib/systemd/system/omarchy-privilege-boot-refresh.service",
+    },
+    UpgradeRuntimeRole{
         "root_broker_control",
         "/usr/libexec/omarchy-privilege/broker-control.py",
     },

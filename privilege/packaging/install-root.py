@@ -115,6 +115,7 @@ _RUNTIME_DESTINATIONS: Final = {
     "root_recovery_socket": "/usr/lib/systemd/system/omarchy-privilege-recovery.socket",
     "root_recovery_unit": "/usr/lib/systemd/system/omarchy-privilege-recovery.service",
     "root_recovery_policy": "/usr/share/polkit-1/actions/org.omarchy.privilege.recovery.policy",
+    "root_boot_refresh_unit": "/usr/lib/systemd/system/omarchy-privilege-boot-refresh.service",
     "root_refresh_socket": "/usr/lib/systemd/system/omarchy-privilege-refresh.socket",
     "root_refresh_unit": "/usr/lib/systemd/system/omarchy-privilege-refresh@.service",
     "privilege_popup_verify": "/usr/libexec/omarchy-privilege/privilege-popup-verify",
@@ -148,6 +149,10 @@ _RECOVERY_SERVICE_PATH: Final = Path(
 )
 _RECOVERY_POLICY_PATH: Final = Path(
     "/usr/share/polkit-1/actions/org.omarchy.privilege.recovery.policy"
+)
+_BOOT_REFRESH_UNIT: Final = "omarchy-privilege-boot-refresh.service"
+_BOOT_REFRESH_UNIT_PATH: Final = Path(
+    "/usr/lib/systemd/system/omarchy-privilege-boot-refresh.service"
 )
 _REFRESH_SOCKET_UNIT: Final = "omarchy-privilege-refresh.socket"
 _REFRESH_SOCKET_UNIT_PATH: Final = Path(
@@ -2178,7 +2183,7 @@ def _require_socket_may_refresh(
     """
     if mode == "enabled":
         return
-    refusal = RootPreparationError(
+    refusal = RefreshPolicyRefusal(
         f"the socket does not reactivate a {mode} machine that was closed on purpose; "
         + _REFRESH_FALLBACK
     )
@@ -2377,7 +2382,9 @@ def ensure_runtime_polkit_targets(root: Path, *, required_uid: int = 0) -> None:
                 directory.mkdir(mode=0o755)
                 directory.chmod(0o755)
             except OSError as error:
-                raise RootPreparationError("polkit mount target cannot be created") from error
+                raise RootPreparationError(
+                    "polkit mount target cannot be created"
+                ) from error
         for component in (target, target.parent):
             details = component.lstat()
             if (
@@ -2425,7 +2432,9 @@ def set_aside_unreferenced_frozen_sources(
         for entry in stale:
             entry.rename(aside / entry.name)
     except OSError as error:
-        raise RootPreparationError("frozen policy sources cannot be set aside") from error
+        raise RootPreparationError(
+            "frozen policy sources cannot be set aside"
+        ) from error
     return aside
 
 
@@ -2634,8 +2643,39 @@ def _enable_refresh_socket(destination_root: Path = Path("/")) -> None:
             raise RootPreparationError("refresh socket wiring failed")
 
 
+def enable_boot_refresh(destination_root: Path = Path("/")) -> None:
+    """Enable, without starting, the unit that reopens approval after a reboot."""
+    _require_root_regular(
+        _destination(destination_root, str(_BOOT_REFRESH_UNIT_PATH)),
+        mode=0o644,
+        label="boot refresh unit",
+    )
+    for command in (
+        (str(_SYSTEMCTL), "daemon-reload"),
+        (str(_SYSTEMCTL), "enable", _BOOT_REFRESH_UNIT),
+    ):
+        try:
+            completed = subprocess.run(
+                command,
+                check=False,
+                env={},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RootPreparationError("boot refresh wiring is unavailable") from error
+        if completed.returncode != 0:
+            raise RootPreparationError("boot refresh wiring failed")
+
+
 class RefreshAuthorizationError(RootPreparationError):
     """The disk-unlock key stick did not authorize the request."""
+
+
+class RefreshPolicyRefusal(RootPreparationError):
+    """The machine was closed on purpose, so only the direct root path may reopen it."""
 
 
 type CommandRunner = Callable[
@@ -2977,7 +3017,13 @@ def handle_refresh_request(
         authorize()
         return {"ok": True, "output": run_refresh().line()}
     except RefreshAuthorizationError as error:
-        return {"ok": False, "message": f"{error}; {_REFRESH_FALLBACK}"}
+        return {
+            "ok": False,
+            "skip": True,
+            "message": f"{error}; {_REFRESH_FALLBACK}",
+        }
+    except RefreshPolicyRefusal as error:
+        return {"ok": False, "skip": True, "message": str(error)}
     except RootPreparationError as error:
         return {"ok": False, "message": str(error)}
 
@@ -3050,14 +3096,33 @@ def serve_refresh(
     SIGTERM raises RootPreparationError wherever the work is, so a refresh in progress takes
     its rollback path instead of dying between file replacements.
     """
+    with _sigterm_as_error():
+        return _serve_connection(destination_root, stick, boot_sha256, required_uid)
 
+
+@contextmanager
+def _sigterm_as_error() -> Iterator[None]:
     def terminate(_signal: int, _frame: object) -> None:
         raise RootPreparationError("the refresh was terminated")
 
     try:
         previous = signal.signal(signal.SIGTERM, terminate)
     except ValueError:
-        previous = None
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _serve_connection(
+    destination_root: Path,
+    stick: KeyStick | None,
+    boot_sha256: str | None,
+    required_uid: int,
+) -> int:
+
     connection = socket.socket(fileno=os.dup(0))
     connection.settimeout(30)
     try:
@@ -3086,8 +3151,6 @@ def serve_refresh(
         return 1
     finally:
         connection.close()
-        if previous is not None:
-            signal.signal(signal.SIGTERM, previous)
     return 0
 
 
@@ -3128,6 +3191,38 @@ def _answer_locked(
             )
     except RootPreparationError as error:
         return {"ok": False, "message": str(error)}
+
+
+def boot_refresh(
+    *,
+    destination_root: Path = Path("/"),
+    stick: KeyStick | None = None,
+    boot_sha256: str | None = None,
+    required_uid: int = 0,
+) -> int:
+    """Reopen approval after boot under exactly the socket's authorization and policy.
+
+    Expected reasons to do nothing (no stick, wrong key, disabled, deliberate maintenance)
+    print one skip line and succeed; anything else is an error.
+    """
+    with _sigterm_as_error():
+        response = _answer_locked(
+            b'{"op":"refresh"}', destination_root, stick, boot_sha256, required_uid
+        )
+    text = (
+        response.get("output")
+        if response.get("ok") is True
+        else response.get("message")
+    )
+    line = " ".join(str(text).split())
+    if response.get("ok") is True:
+        print(line)
+        return 0
+    if response.get("skip") is True:
+        print(f"boot-refresh=skipped reason={line}")
+        return 0
+    print(f"boot-refresh=failed reason={line}", file=sys.stderr)
+    return 1
 
 
 def read_key_stick(device: str, filesystem: str, key_path: str) -> int:
@@ -3191,7 +3286,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "target-generation",
             ):
                 command.add_argument("--" + pin, required=True)
-    for name in ("refresh", "serve-refresh", "sync-target-generations"):
+    for name in ("refresh", "serve-refresh", "boot-refresh", "sync-target-generations"):
         subcommands.add_parser(name)
     key_command = subcommands.add_parser("read-key-stick")
     for option in ("device", "fstype", "path"):
@@ -3218,6 +3313,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if arguments.inactive_template and arguments.command in {
         "refresh",
         "serve-refresh",
+        "boot-refresh",
         "sync-target-generations",
     }:
         print(
@@ -3234,8 +3330,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"omarchy-privilege-root: refresh socket not enabled: {error}",
                     file=sys.stderr,
                 )
+            try:
+                enable_boot_refresh()
+            except RootPreparationError as error:
+                print(
+                    f"omarchy-privilege-root: boot refresh not enabled: {error}",
+                    file=sys.stderr,
+                )
         elif arguments.command == "serve-refresh":
             return serve_refresh()
+        elif arguments.command == "boot-refresh":
+            return boot_refresh()
         elif arguments.command == "read-key-stick":
             return read_key_stick(arguments.device, arguments.fstype, arguments.path)
         elif arguments.command == "sync-target-generations":

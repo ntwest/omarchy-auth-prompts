@@ -163,6 +163,7 @@ def _source_path(
         "root_recovery_socket",
         "root_recovery_unit",
         "root_recovery_policy",
+        "root_boot_refresh_unit",
         "root_refresh_socket",
         "root_refresh_unit",
     }:

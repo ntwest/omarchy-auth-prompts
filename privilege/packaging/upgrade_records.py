@@ -123,6 +123,7 @@ RUNTIME_DESTINATIONS: Final = {
     "root_recovery_policy": "/usr/share/polkit-1/actions/org.omarchy.privilege.recovery.policy",
     "root_recovery_socket": "/usr/lib/systemd/system/omarchy-privilege-recovery.socket",
     "root_recovery_unit": "/usr/lib/systemd/system/omarchy-privilege-recovery.service",
+    "root_boot_refresh_unit": "/usr/lib/systemd/system/omarchy-privilege-boot-refresh.service",
     "root_refresh_socket": "/usr/lib/systemd/system/omarchy-privilege-refresh.socket",
     "root_refresh_unit": "/usr/lib/systemd/system/omarchy-privilege-refresh@.service",
     "root_runtime_lifecycle": "/usr/libexec/omarchy-privilege/lifecycle.py",
