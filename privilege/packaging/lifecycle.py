@@ -1733,6 +1733,14 @@ class Lifecycle:
         if mode == b"disabled\n":
             return 0
         if mode == b"maintenance\n":
+            # An earlier attempt may have stopped at committed jobs after writing maintenance;
+            # prove the runtime cold again before the managed view is torn down.
+            self.backend.ensure_runtime_mask_root()
+            quiescence = self.backend.quiesce_for_reactivation()
+            if not quiescence.replacement_ready:
+                if quiescence.active_committed_jobs <= 0:
+                    raise LifecycleError("reactivation quiesce result is invalid")
+                return quiescence.active_committed_jobs
             self._teardown_managed_polkit()
             return 0
         if mode != b"enabled\n":

@@ -2284,6 +2284,18 @@ def test_quiesce_changes_nothing_while_committed_jobs_are_running() -> None:
     assert not any("policy-transition" in event for event in backend.events)
 
 
+def test_quiesce_retry_in_maintenance_reports_blocking_jobs_before_teardown() -> None:
+    """A retry after a blocked attempt must not tear polkit down under live jobs."""
+    module = _module()
+    backend = _rebind_backend(module, mode=b"maintenance\n", epoch=4, generation=4)
+    backend.quiescence = module.ReactivationQuiescence(False, 3)
+
+    assert _lifecycle(module, backend).quiesce() == 3
+
+    assert "reactivation-quiesce" in backend.events
+    assert not any("policy-transition" in event for event in backend.events)
+
+
 @pytest.mark.parametrize(
     ("mode", "teardown"), [(b"maintenance\n", True), (b"disabled\n", False)]
 )

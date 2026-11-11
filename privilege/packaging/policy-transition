@@ -646,7 +646,10 @@ class Transition:
         """Return polkit to its stock view in maintenance without advancing the epoch.
 
         A profile refresh replaces the reviewed image while the policy generation stays the
-        same, so the managed view must be gone before the image file changes.
+        same, so the managed view must be gone before the image file changes. Only the root
+        lifecycle calls this, after it has written maintenance and proved the broker retired;
+        unlike maintenance it does not advance the epoch, so it must not be used to close a
+        running broker.
         """
         self._maintenance_mode()
         self._restore_stock_polkit()
