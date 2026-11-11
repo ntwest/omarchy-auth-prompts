@@ -826,14 +826,20 @@ class SystemBackend:
                 or not secure_ancestors(path)
             ):
                 raise LifecycleError("runtime mask directory is unsafe")
-        self._ensure_authentication_lock()
+        self.ensure_authentication_lock()
 
     @staticmethod
-    def _ensure_authentication_lock() -> None:
-        """Recreate the empty boot-scoped lifecycle lock file that the native lock opens."""
+    def ensure_authentication_lock(
+        path: Path = _AUTHENTICATION_LOCK, *, required_uid: int = 0
+    ) -> None:
+        """Recreate the empty boot-scoped lifecycle lock file that the native lock opens.
+
+        An empty, regular, singly linked file owned by the required user with any other mode is a
+        create interrupted before its chmod, and is repaired to 0600 through its descriptor.
+        """
         try:
             parent = os.open(
-                _AUTHENTICATION_LOCK.parent,
+                path.parent,
                 os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
             )
         except OSError as error:
@@ -842,18 +848,26 @@ class SystemBackend:
             flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW
             try:
                 descriptor = os.open(
-                    _AUTHENTICATION_LOCK.name,
-                    flags | os.O_CREAT | os.O_EXCL,
-                    0o600,
-                    dir_fd=parent,
+                    path.name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent
                 )
-                os.fchmod(descriptor, 0o600)
-                os.fsync(descriptor)
-                os.fsync(parent)
+                created = True
             except FileExistsError:
-                descriptor = os.open(_AUTHENTICATION_LOCK.name, flags, dir_fd=parent)
+                descriptor = os.open(path.name, flags, dir_fd=parent)
+                created = False
             try:
                 details = os.fstat(descriptor)
+                owned_empty_file = (
+                    stat.S_ISREG(details.st_mode)
+                    and details.st_uid == required_uid
+                    and details.st_nlink == 1
+                    and details.st_size == 0
+                )
+                if owned_empty_file and stat.S_IMODE(details.st_mode) != 0o600:
+                    os.fchmod(descriptor, 0o600)
+                    details = os.fstat(descriptor)
+                if created:
+                    os.fsync(descriptor)
+                    os.fsync(parent)
             finally:
                 os.close(descriptor)
         except OSError as error:
@@ -862,7 +876,7 @@ class SystemBackend:
             os.close(parent)
         if (
             not stat.S_ISREG(details.st_mode)
-            or details.st_uid != 0
+            or details.st_uid != required_uid
             or details.st_nlink != 1
             or stat.S_IMODE(details.st_mode) != 0o600
         ):

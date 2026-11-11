@@ -841,6 +841,10 @@ def ensure_persistent_mount_targets(
 ) -> None:
     """Create the empty mount targets activation would create, before anything is measured.
 
+    Only the command-line entry runs this, so both collect commands may create these empty
+    directories on the host; Python callers of collect() and collect_preview() must call it
+    first or measure a tree that the first activation will change.
+
     Only missing directories are created, root-owned 0755; every existing component must be a
     real directory owned by the required user and not writable by group or others.
     """

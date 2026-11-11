@@ -149,6 +149,10 @@ class _PreparedActivationParser(Protocol):
 
 
 class _SystemBackend(Protocol):
+    def ensure_authentication_lock(
+        self, path: Path = ..., *, required_uid: int = ...
+    ) -> None: ...
+
     def write_disabled(self, path: Path) -> None: ...
 
     def run(self, argv: Sequence[str]) -> str: ...
@@ -2141,3 +2145,48 @@ def test_rebind_publish_failure_keeps_disabled() -> None:
 
     assert backend.mode == b"disabled\n"
     assert "write-maintenance" not in backend.events
+
+
+def test_authentication_lock_is_created_reused_and_repaired(tmp_path: Path) -> None:
+    module = _module()
+    ensure = module.SystemBackend().ensure_authentication_lock
+    lock = tmp_path / "authentication.lock"
+
+    ensure(lock, required_uid=os.getuid())
+    ensure(lock, required_uid=os.getuid())
+    assert (lock.stat().st_mode & 0o777, lock.stat().st_size) == (0o600, 0)
+
+    lock.chmod(0o640)
+    ensure(lock, required_uid=os.getuid())
+    assert lock.stat().st_mode & 0o777 == 0o600
+
+
+def test_authentication_lock_refuses_unsafe_files(tmp_path: Path) -> None:
+    module = _module()
+    ensure = module.SystemBackend().ensure_authentication_lock
+    target = tmp_path / "target"
+    target.write_bytes(b"")
+    target.chmod(0o600)
+
+    linked = tmp_path / "symlink.lock"
+    linked.symlink_to(target)
+    with pytest.raises(module.LifecycleError):
+        ensure(linked, required_uid=os.getuid())
+
+    hardlinked = tmp_path / "hardlink.lock"
+    os.link(target, hardlinked)
+    with pytest.raises(module.LifecycleError, match="unsafe"):
+        ensure(hardlinked, required_uid=os.getuid())
+
+    nonempty = tmp_path / "nonempty.lock"
+    nonempty.write_bytes(b"x")
+    nonempty.chmod(0o644)
+    with pytest.raises(module.LifecycleError, match="unsafe"):
+        ensure(nonempty, required_uid=os.getuid())
+    assert nonempty.stat().st_mode & 0o777 == 0o644
+
+    owned = tmp_path / "owned.lock"
+    owned.write_bytes(b"")
+    owned.chmod(0o600)
+    with pytest.raises(module.LifecycleError, match="unsafe"):
+        ensure(owned, required_uid=os.getuid() + 1)
