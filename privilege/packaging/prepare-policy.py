@@ -38,11 +38,10 @@ _SOURCES: Final = (
     Path("/usr/share/polkit-1/actions"),
     Path("/usr/share/polkit-1/rules.d"),
 )
-# Activation bind-mounts the reviewed snapshot over every source path; systemd creates a missing
-# persistent target on the host, which would change the measured tree after the first activation.
-_PERSISTENT_MOUNT_TARGETS: Final = tuple(
-    source for source in _SOURCES if not source.is_relative_to("/run")
-)
+# Activation bind-mounts the reviewed snapshot over every source path and systemd creates any
+# missing target on the host; /run is empty after a boot. Creating every target first keeps the
+# measured tree the same before and after activation and across reboots.
+_PERSISTENT_MOUNT_TARGETS: Final = _SOURCES
 _HEX: Final = frozenset("0123456789abcdef")
 _MAX_REPORT_BYTES: Final = 4 * 1024 * 1024
 _MAX_NATIVE_EXECUTABLE_BYTES: Final = 64 * 1024 * 1024
