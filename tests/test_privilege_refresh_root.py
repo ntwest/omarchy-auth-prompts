@@ -57,6 +57,11 @@ class _KeyStick(Protocol):
 
 class _Module(Protocol):
     RootPreparationError: type[Exception]
+
+    def set_aside_unreferenced_frozen_sources(
+        self, frozen_root: Path, *, keep: str, staging_root: Path, required_uid: int
+    ) -> Path | None: ...
+
     RefreshAuthorizationError: type[Exception]
     KeyStick: Callable[..., _KeyStick]
 
@@ -1681,3 +1686,31 @@ def test_the_fallback_scan_has_no_entry_cap_and_skips_non_luks_by_type(
     assert len(blkid) >= 31
     assert blkid[0][1:5] == ("-o", "value", "-s", "TYPE")
     assert len(runner.stdin_copies) == 1
+
+
+def test_unreferenced_frozen_sources_are_set_aside_before_collecting(
+    tmp_path: Path,
+) -> None:
+    """A tree left by a failed refresh must not block the enrolled collector's retry."""
+    module = _module()
+    frozen = tmp_path / "policy" / "main"
+    keep, stale = "a" * 64, "b" * 64
+    for name in (keep, stale, "not-a-digest"):
+        (frozen / name).mkdir(parents=True, mode=0o700)
+    (frozen / stale / "inventory.json").write_text("{}")
+
+    aside = module.set_aside_unreferenced_frozen_sources(
+        frozen, keep=keep, staging_root=tmp_path, required_uid=os.getuid()
+    )
+
+    assert aside is not None
+    assert sorted(entry.name for entry in frozen.iterdir()) == [keep, "not-a-digest"]
+    assert (aside / stale / "inventory.json").read_text() == "{}"
+    assert (aside / ".nobackup").exists()
+    assert aside.stat().st_mode & 0o777 == 0o700
+    assert (
+        module.set_aside_unreferenced_frozen_sources(
+            frozen, keep=keep, staging_root=tmp_path, required_uid=os.getuid()
+        )
+        is None
+    )

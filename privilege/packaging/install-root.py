@@ -2353,6 +2353,47 @@ def _rolled_back(
     )
 
 
+def set_aside_unreferenced_frozen_sources(
+    frozen_root: Path, *, keep: str, staging_root: Path, required_uid: int
+) -> Path | None:
+    """Move frozen source trees no installed profile references out of the collector's way.
+
+    An enrolled candidate's collector refuses to freeze a source digest twice, so a tree left
+    by an earlier failed refresh would block every retry. Only 64-hex directories other than
+    the installed profile's source are moved, into a new private directory beside them.
+    """
+    try:
+        entries = sorted(frozen_root.iterdir())
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise RootPreparationError("frozen policy sources are unavailable") from error
+    stale = [
+        entry
+        for entry in entries
+        if _is_sha256(entry.name)
+        and entry.name != keep
+        and entry.is_dir()
+        and not entry.is_symlink()
+    ]
+    if not stale:
+        return None
+    for entry in stale:
+        details = entry.lstat()
+        if details.st_uid != required_uid or details.st_mode & 0o022:
+            raise RootPreparationError("a frozen policy source is unsafe")
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+    aside = staging_root / f"refresh-frozen-{stamp}-{secrets.token_hex(4)}"
+    try:
+        aside.mkdir(mode=0o700)
+        (aside / ".nobackup").touch(mode=0o600)
+        for entry in stale:
+            entry.rename(aside / entry.name)
+    except OSError as error:
+        raise RootPreparationError("frozen policy sources cannot be set aside") from error
+    return aside
+
+
 def refresh(
     *,
     tools: RefreshTools | None = None,
@@ -2424,6 +2465,12 @@ def refresh(
                 label="installed profile",
             ),
             label="installed profile",
+        )
+        set_aside_unreferenced_frozen_sources(
+            staging_root / "policy" / machine,
+            keep=str(installed.get("source_tree_sha256", "")),
+            staging_root=staging_root,
+            required_uid=required_uid,
         )
         inventory = runner.collect_preview(candidate, machine)
         source = _required_sha_text(
