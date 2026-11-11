@@ -111,7 +111,6 @@ RUNTIME_DESTINATIONS: Final = {
     "native_seat_inbox_relay": "/usr/libexec/omarchy-privilege/privilege-seat-inbox-relay",
     "native_upgrade_guard": "/usr/libexec/omarchy-privilege/privilege-upgrade-guard",
     "policy_image_preparer": "/usr/libexec/omarchy-privilege/policy-image-preparer",
-    "policy_maintenance_hook": "/usr/share/libalpm/hooks/privilege-policy-maintenance.hook",
     "policy_transition": "/usr/lib/omarchy-privilege/policy-transition",
     "privilege_popup_reply": "/usr/libexec/omarchy-privilege/privilege-popup-reply",
     "privilege_popup_verify": "/usr/libexec/omarchy-privilege/privilege-popup-verify",

@@ -141,7 +141,6 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_popup_verify": "root/privilege-popup-verify",
     "privilege_popup_reply": "root/privilege-popup-reply",
     "root_seat_popup_service": "root/privilege-seat-popup-service",
-    "policy_maintenance_hook": "packaging/privilege-policy-maintenance.hook",
     "policy_transition": "packaging/policy-transition",
     "privilege_seat_entrypoint": "user/bin/privilege-seat",
     "privilege_test_remote_entrypoint": "user/bin/privilege-test-remote",
@@ -304,9 +303,6 @@ _ROOT_PAYLOADS: Final = {
     "privilege_popup_reply": "/usr/libexec/omarchy-privilege/privilege-popup-reply",
     "root_seat_popup_service": (
         "/usr/libexec/omarchy-privilege/privilege-seat-popup-service"
-    ),
-    "policy_maintenance_hook": (
-        "/usr/share/libalpm/hooks/privilege-policy-maintenance.hook"
     ),
     "policy_transition": "/usr/lib/omarchy-privilege/policy-transition",
 }

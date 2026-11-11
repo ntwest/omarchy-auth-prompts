@@ -93,10 +93,6 @@ constexpr std::array fixed_runtime_catalogue{
         "/usr/libexec/omarchy-privilege/policy-image-preparer",
     },
     UpgradeRuntimeRole{
-        "policy_maintenance_hook",
-        "/usr/share/libalpm/hooks/privilege-policy-maintenance.hook",
-    },
-    UpgradeRuntimeRole{
         "policy_transition",
         "/usr/lib/omarchy-privilege/policy-transition",
     },

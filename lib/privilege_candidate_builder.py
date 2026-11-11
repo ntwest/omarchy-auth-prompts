@@ -156,8 +156,6 @@ def _source_path(
         return source_root / "privilege/packaging/lifecycle.py"
     if path == "packaging/policy-transition":
         return source_root / "privilege/packaging/policy-transition"
-    if path == "packaging/privilege-policy-maintenance.hook":
-        return source_root / "privilege/packaging/privilege-policy-maintenance.hook"
     if role in {
         "root_broker_unit",
         "root_seat_unit",

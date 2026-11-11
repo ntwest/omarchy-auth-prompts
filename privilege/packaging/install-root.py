@@ -103,7 +103,6 @@ _RUNTIME_DESTINATIONS: Final = {
     "root_recovery_socket": "/usr/lib/systemd/system/omarchy-privilege-recovery.socket",
     "root_recovery_unit": "/usr/lib/systemd/system/omarchy-privilege-recovery.service",
     "root_recovery_policy": "/usr/share/polkit-1/actions/org.omarchy.privilege.recovery.policy",
-    "policy_maintenance_hook": "/usr/share/libalpm/hooks/privilege-policy-maintenance.hook",
     "privilege_popup_verify": "/usr/libexec/omarchy-privilege/privilege-popup-verify",
     "privilege_popup_reply": "/usr/libexec/omarchy-privilege/privilege-popup-reply",
     "root_seat_popup_service": "/usr/libexec/omarchy-privilege/privilege-seat-popup-service",
