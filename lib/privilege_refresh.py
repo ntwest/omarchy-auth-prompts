@@ -43,9 +43,9 @@ _MAX_REPLY_BYTES: Final = 65_536
 _REFRESH_LINE: Final = re.compile(
     r"refresh=(\w+) profile_changed=(true|false) generation=([0-9]+)"
 )
-# Above the service's RuntimeMaxSec (3300 s), which is above the sum of its step timeouts.
-SOCKET_TIMEOUT_SECONDS: Final = 3360.0
-SSH_TIMEOUT_SECONDS: Final = 3600.0
+# Above the service's RuntimeMaxSec plus TimeoutStopSec (3300 s + 600 s), which is above the sum of its step timeouts.
+SOCKET_TIMEOUT_SECONDS: Final = 3960.0
+SSH_TIMEOUT_SECONDS: Final = 4200.0
 PUBLIC_ENROLLMENT_PATH: Final = "/etc/omarchy-privilege/public-enrollment-v2.json"
 ROOT_SYNC_COMMAND: Final = "pkexec-queued /usr/libexec/omarchy-privilege/install-root.py sync-target-generations"
 

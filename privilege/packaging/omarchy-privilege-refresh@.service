@@ -11,3 +11,5 @@ StandardError=journal
 UMask=0077
 Restart=no
 RuntimeMaxSec=3300
+KillMode=mixed
+TimeoutStopSec=600

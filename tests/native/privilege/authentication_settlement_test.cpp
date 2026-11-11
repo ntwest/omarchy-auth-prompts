@@ -405,6 +405,7 @@ class Descriptor final {
     const auto initialized = Access::initialize(paths);
     const auto reinitialized = Access::initialize(paths);
     const auto empty = Access::has_records_for_boot(paths, current.boot);
+    const auto empty_unsettled = Access::has_unsettled_records(paths);
     const bool old_written =
         Access::write_prepared(paths, old_boot).has_value() &&
         Access::transition(paths, old_boot.request_id,
@@ -414,9 +415,11 @@ class Descriptor final {
                            privilege::AuthenticationSettlementState::settled)
             .has_value();
     const auto old_only = Access::has_records_for_boot(paths, current.boot);
+    const auto old_unsettled = Access::has_unsettled_records(paths);
     const auto old_seen = Access::has_records_for_boot(paths, old_boot.boot);
     const bool current_written = Access::write_prepared(paths, current).has_value();
     const auto unsettled_current = Access::has_records_for_boot(paths, current.boot);
+    const auto pending_unsettled = Access::has_unsettled_records(paths);
     const auto blocked = Access::retire_historical_settled(
         paths, current.boot, current.profile_epoch, current.policy_generation);
     const auto preserved = Access::read_evidence(paths, old_boot.request_id);
@@ -430,6 +433,7 @@ class Descriptor final {
     const auto retired = Access::retire_historical_settled(
         paths, current.boot, current.profile_epoch, current.policy_generation);
     const auto settled_current = Access::has_records_for_boot(paths, current.boot);
+    const auto settled_unsettled = Access::has_unsettled_records(paths);
     const auto kept =
         Access::scan(paths, current.boot, current.profile_epoch, current.policy_generation);
     std::error_code error;
@@ -445,6 +449,10 @@ class Descriptor final {
            check(!blocked.has_value() && preserved.has_value() &&
                      same_evidence(*preserved, old_boot),
                  "an unsettled current-boot record blocks retirement without deletion") &&
+           check(empty_unsettled.has_value() && !*empty_unsettled && old_unsettled.has_value() &&
+                     !*old_unsettled && pending_unsettled.has_value() && *pending_unsettled &&
+                     settled_unsettled.has_value() && !*settled_unsettled,
+                 "only prepared or authenticating records count as unsettled") &&
            check(current_settled && retired.has_value() && *retired == 1U &&
                      settled_current.has_value() && *settled_current && kept.has_value() &&
                      *kept == 1U,

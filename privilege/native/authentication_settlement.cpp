@@ -687,6 +687,7 @@ struct Record final {
 struct LedgerInspection final {
     bool has_records{};
     bool has_boot_record{};
+    bool has_unsettled_record{};
 };
 
 // Reads every durable record. A malformed record refuses instead of being skipped, so an
@@ -736,6 +737,9 @@ struct LedgerInspection final {
         }
         if (record->evidence.boot.value == boot.value) {
             inspection.has_boot_record = true;
+        }
+        if (record->state != AuthenticationSettlementState::settled) {
+            inspection.has_unsettled_record = true;
         }
     }
 }
@@ -810,6 +814,23 @@ auto AuthenticationSettlementLedger::has_records_for_boot(const BootIdentity &bo
     }
     const auto inspection = inspect_records(ledger->get(), boot);
     return inspection.has_value() ? Result<bool>{inspection->has_boot_record}
+                                  : Result<bool>{std::unexpected{inspection.error()}};
+}
+
+auto AuthenticationSettlementLedger::has_unsettled_records() -> Result<bool> {
+    const auto parent = root_owned_directory();
+    const auto ledger = parent.has_value() ? checked_ledger_directory(parent->get(), false)
+                                           : Result<Descriptor>{std::unexpected{parent.error()}};
+    if (!ledger.has_value()) {
+        return std::unexpected{ledger.error()};
+    }
+    const auto lock = acquire_ledger_lock(ledger->get(), LOCK_SH);
+    if (!lock.has_value() || !initialized_marker_is_valid(ledger->get()).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const BootIdentity placeholder{.value = Bytes(32U, std::byte{})};
+    const auto inspection = inspect_records(ledger->get(), placeholder);
+    return inspection.has_value() ? Result<bool>{inspection->has_unsettled_record}
                                   : Result<bool>{std::unexpected{inspection.error()}};
 }
 
@@ -1010,6 +1031,22 @@ auto AuthenticationSettlementTestAccess::initialize(const AuthenticationSettleme
     const auto directory = checked_test_directory(paths.directory);
     return directory.has_value() ? initialize_ledger_directory(directory->get(), false, ::geteuid())
                                  : Result<void>{std::unexpected{directory.error()}};
+}
+
+auto AuthenticationSettlementTestAccess::has_unsettled_records(
+    const AuthenticationSettlementTestPaths &paths) -> Result<bool> {
+    const auto directory = checked_test_directory(paths.directory);
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    const auto lock = acquire_ledger_lock(directory->get(), LOCK_SH);
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    const BootIdentity placeholder{.value = Bytes(32U, std::byte{})};
+    const auto inspection = inspect_records(directory->get(), placeholder);
+    return inspection.has_value() ? Result<bool>{inspection->has_unsettled_record}
+                                  : Result<bool>{std::unexpected{inspection.error()}};
 }
 
 auto AuthenticationSettlementTestAccess::has_records_for_boot(

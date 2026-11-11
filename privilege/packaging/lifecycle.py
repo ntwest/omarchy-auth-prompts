@@ -812,13 +812,22 @@ class SystemBackend:
 
     @staticmethod
     def write_boot_guard_marker(
-        boot: str, path: Path = _BOOT_GUARD_MARKER, *, required_uid: int = 0
+        boot: str,
+        path: Path = _BOOT_GUARD_MARKER,
+        *,
+        required_uid: int = 0,
+        mode_path: Path | None = None,
     ) -> None:
-        """Record the current boot hash in a root-owned 0600 file under a 0700 directory."""
+        """Bind the boot hash to the exact mode file just written (device, inode, mtime)."""
         _hex(boot, 64, label="boot identity")
+        try:
+            covered = os.lstat(Paths().mode if mode_path is None else mode_path)
+        except OSError as error:
+            raise LifecycleError("mode file is unavailable") from error
+        record = f"{boot} {covered.st_dev} {covered.st_ino} {covered.st_mtime_ns}\n"
         SystemBackend._write_private(
             path,
-            boot.encode("ascii") + b"\n",
+            record.encode("ascii"),
             required_uid=required_uid,
             parent_mode=0o700,
         )

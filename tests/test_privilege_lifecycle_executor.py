@@ -160,7 +160,12 @@ class _SystemBackend(Protocol):
     def write_disabled(self, path: Path) -> None: ...
 
     def write_boot_guard_marker(
-        self, boot: str, path: Path = ..., *, required_uid: int = ...
+        self,
+        boot: str,
+        path: Path = ...,
+        *,
+        required_uid: int = ...,
+        mode_path: Path | None = ...,
     ) -> None: ...
 
     def remove_boot_guard_marker(self, path: Path = ...) -> None: ...
@@ -2420,10 +2425,20 @@ def test_boot_guard_marker_is_private_replaced_and_removed(tmp_path: Path) -> No
     backend = module.SystemBackend()
     marker = tmp_path / "omarchy-privilege" / "boot-guard-maintenance"
 
-    backend.write_boot_guard_marker("a" * 64, marker, required_uid=os.getuid())
-    backend.write_boot_guard_marker("b" * 64, marker, required_uid=os.getuid())
+    mode_file = tmp_path / "mode"
+    mode_file.write_bytes(b"maintenance\n")
+    covered = mode_file.stat()
+    for boot in ("a" * 64, "b" * 64):
+        backend.write_boot_guard_marker(
+            boot, marker, required_uid=os.getuid(), mode_path=mode_file
+        )
 
-    assert marker.read_bytes() == b"b" * 64 + b"\n"
+    assert (
+        marker.read_bytes()
+        == (
+            f"{'b' * 64} {covered.st_dev} {covered.st_ino} {covered.st_mtime_ns}\n"
+        ).encode()
+    )
     assert (marker.stat().st_mode & 0o777, marker.parent.stat().st_mode & 0o777) == (
         0o600,
         0o700,
@@ -2442,15 +2457,24 @@ def test_boot_guard_marker_refuses_an_unsafe_parent_and_a_bad_hash(
     parent = tmp_path / "omarchy-privilege"
     parent.mkdir(mode=0o755)
     parent.chmod(0o755)
+    mode_file = tmp_path / "mode"
+    mode_file.write_bytes(b"maintenance\n")
 
     with pytest.raises(module.LifecycleError, match="parent is unsafe"):
         backend.write_boot_guard_marker(
-            "a" * 64, parent / "marker", required_uid=os.getuid()
+            "a" * 64, parent / "marker", required_uid=os.getuid(), mode_path=mode_file
         )
     parent.chmod(0o700)
     with pytest.raises(module.LifecycleError, match="invalid"):
         backend.write_boot_guard_marker(
-            "zz", parent / "marker", required_uid=os.getuid()
+            "zz", parent / "marker", required_uid=os.getuid(), mode_path=mode_file
+        )
+    with pytest.raises(module.LifecycleError, match="mode file is unavailable"):
+        backend.write_boot_guard_marker(
+            "a" * 64,
+            parent / "marker",
+            required_uid=os.getuid(),
+            mode_path=tmp_path / "absent",
         )
 
 

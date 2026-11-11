@@ -1811,11 +1811,13 @@ _LIFECYCLE_SECONDS: Final = 480
 _KEY_CHILD_SECONDS: Final = 90
 _LUKS_TEST_SECONDS: Final = 120
 _LUKS_PROBE_SECONDS: Final = 5
+# The fallback scan reads each disk's type with blkid and stops after this long.
+_DISK_SCAN_SECONDS: Final = 60
 _MAX_LUKS_DEVICES: Final = 4
-_MAX_DISK_PROBES: Final = 16
 AUTHORIZATION_BUDGET_SECONDS: Final = (
     _KEY_CHILD_SECONDS
-    + _MAX_DISK_PROBES * _LUKS_PROBE_SECONDS
+    + _DISK_SCAN_SECONDS
+    + _LUKS_PROBE_SECONDS
     + _MAX_LUKS_DEVICES * _LUKS_TEST_SECONDS
 )
 REFRESH_BUDGET_SECONDS: Final = (
@@ -2161,9 +2163,17 @@ def _prune_refresh_backups(staging_root: Path, uid: int) -> None:
 
 
 def _require_socket_may_refresh(
-    mode: str, destination_root: Path, required_uid: int, boot_sha256: str
+    mode: str,
+    destination_root: Path,
+    required_uid: int,
+    boot_sha256: str,
+    mode_file: Path,
 ) -> None:
-    """The socket reactivates only an enabled machine or one the boot guard just closed."""
+    """The socket reactivates only an enabled machine or one the boot guard just closed.
+
+    The marker names the exact mode file the boot guard wrote (device, inode and mtime), so any
+    later writer of that file invalidates it.
+    """
     if mode == "enabled":
         return
     refusal = RootPreparationError(
@@ -2173,7 +2183,8 @@ def _require_socket_may_refresh(
     marker = _destination(destination_root, _BOOT_GUARD_MARKER)
     try:
         details = marker.lstat()
-        contents = _read_path_regular(marker, 128, label="boot guard marker")
+        contents = _read_path_regular(marker, 256, label="boot guard marker")
+        covered = mode_file.lstat()
     except (OSError, RootPreparationError) as error:
         raise refusal from error
     if (
@@ -2182,7 +2193,10 @@ def _require_socket_may_refresh(
         or details.st_uid != required_uid
         or details.st_nlink != 1
         or stat.S_IMODE(details.st_mode) != 0o600
-        or contents != boot_sha256.encode("ascii") + b"\n"
+        or contents
+        != (
+            f"{boot_sha256} {covered.st_dev} {covered.st_ino} {covered.st_mtime_ns}\n"
+        ).encode("ascii")
     ):
         raise refusal
 
@@ -2401,6 +2415,7 @@ def refresh(
                 destination_root,
                 required_uid,
                 _boot_sha256() if boot_sha256 is None else boot_sha256,
+                state / "mode",
             )
         installed = _document_object(
             _read_path_regular(
@@ -2595,6 +2610,7 @@ class KeyStick:
     unshare: str = "/usr/bin/unshare"
     helper: str = "/usr/libexec/omarchy-privilege/install-root.py"
     cryptsetup: str = "/usr/bin/cryptsetup"
+    blkid: str = "/usr/bin/blkid"
     runner: CommandRunner = _run_fixed
     is_block_device: Callable[[Path], bool] = _is_block_device
 
@@ -2792,18 +2808,22 @@ class KeyStick:
             return named[:_MAX_LUKS_DEVICES]
         found: list[Path] = []
         try:
-            entries = sorted(self.by_uuid.iterdir())[:_MAX_DISK_PROBES]
+            entries = sorted(self.by_uuid.iterdir())
         except OSError as error:
             raise RefreshAuthorizationError("no disks are listed") from error
+        deadline = time.monotonic() + _DISK_SCAN_SECONDS
         for entry in entries:
+            if time.monotonic() > deadline:
+                break
             device = entry.resolve()
-            if (
-                device not in found
-                and self.runner(
-                    (self.cryptsetup, "isLuks", str(device)), None, _LUKS_PROBE_SECONDS
-                ).returncode
-                == 0
-            ):
+            if device in found:
+                continue
+            probe = self.runner(
+                (self.blkid, "-o", "value", "-s", "TYPE", str(device)),
+                None,
+                _LUKS_PROBE_SECONDS,
+            )
+            if probe.returncode == 0 and probe.stdout.strip() == b"crypto_LUKS":
                 found.append(device)
             if len(found) == _MAX_LUKS_DEVICES:
                 break
@@ -2913,15 +2933,15 @@ def rate_limited(
 
     def guarded() -> None:
         failed = age(failure_marker)
-        if failed is not None and failed < _FAILURE_WINDOW_SECONDS:
+        if failed is not None and 0 <= failed < _FAILURE_WINDOW_SECONDS:
             raise RefreshAuthorizationError(
-                f"a key check failed {int(max(failed, 0))} s ago; try again after"
+                f"a key check failed {int(failed)} s ago; try again after"
                 f" {_FAILURE_WINDOW_SECONDS} s"
             )
         attempted = age(attempt_marker)
-        if attempted is not None and attempted < _ATTEMPT_INTERVAL_SECONDS:
+        if attempted is not None and 0 <= attempted < _ATTEMPT_INTERVAL_SECONDS:
             raise RefreshAuthorizationError(
-                f"a key check ran {int(max(attempted, 0))} s ago; wait"
+                f"a key check ran {int(attempted)} s ago; wait"
                 f" {_ATTEMPT_INTERVAL_SECONDS} s between checks"
             )
         touch(attempt_marker)

@@ -686,6 +686,180 @@ using Access = privilege::LifecycleColdRuntimeTestAccess;
                  "only a real directory with none of the four records is clean");
 }
 
+using Binding = privilege::LifecycleRecordedBindingForTest;
+
+[[nodiscard]] auto rerecord_succeeds_by_rewriting_records_only() -> bool {
+    auto backend = held_backend();
+    const auto result = Access::rerecord_ownership(fresh_boot_status(), backend);
+    auto current = held_backend();
+    current.recorded_binding = Binding::current;
+    const auto unchanged = Access::rerecord_ownership(fresh_boot_status(), current);
+    return check(result.has_value() && backend.rerecord_rewrites == 1U &&
+                     backend.mask_calls == 0U && backend.unmask_calls == 0U &&
+                     backend.stop_calls == 0U,
+                 "a stale policy binding is rewritten once and no mask is touched") &&
+           check(unchanged.has_value() && current.rerecord_rewrites == 0U,
+                 "records that already bind the current policy are left alone");
+}
+
+[[nodiscard]] auto rerecord_refuses_each_failed_precondition_without_a_record_change() -> bool {
+    struct Case final {
+        const char *name;
+        void (*break_it)(Backend &);
+    };
+    const std::vector<Case> cases{
+        {
+            "not root",
+            [](Backend &b) { b.fresh_boot_is_root = false; },
+        },
+        {
+            "lifecycle lock not held",
+            [](Backend &b) { b.recovery_lock_held = false; },
+        },
+        {
+            "policy boot differs",
+            [](Backend &b) { b.policy_boot_matches = false; },
+        },
+        {
+            "mode or authority not maintenance",
+            [](Backend &b) { b.maintenance_authority_matches = false; },
+        },
+        {
+            "foreign or mismatched masks",
+            [](Backend &b) { b.recorded_binding = Binding::foreign; },
+        },
+        {
+            "listener present",
+            [](Backend &b) { b.listener_absent = false; },
+        },
+        {
+            "broker running",
+            [](Backend &b) { b.broker_running = true; },
+        },
+        {
+            "seat running",
+            [](Backend &b) { b.seat_running = true; },
+        },
+        {
+            "cgroups not empty",
+            [](Backend &b) { b.cgroups_empty = false; },
+        },
+        {
+            "outcomes not terminal",
+            [](Backend &b) { b.outcomes_terminal = false; },
+        },
+        {
+            "unsettled ledger record",
+            [](Backend &b) { b.unsettled_ledger_record_present = true; },
+        },
+        {
+            "rewrite fails",
+            [](Backend &b) { b.rerecord_rewrite_succeeds = false; },
+        },
+    };
+    bool all_refused = true;
+    for (const Case &entry : cases) {
+        auto backend = held_backend();
+        entry.break_it(backend);
+        const auto result = Access::rerecord_ownership(fresh_boot_status(), backend);
+        all_refused = check(!result.has_value() && backend.rerecord_rewrites == 0U &&
+                                backend.mask_calls == 0U && backend.unmask_calls == 0U,
+                            entry.name) &&
+                      all_refused;
+    }
+    return all_refused;
+}
+
+[[nodiscard]] auto recorded_binding_classification_keeps_every_other_mismatch_foreign() -> bool {
+    const auto base = [] -> privilege::LifecycleRecordedBindingProbe {
+        return {
+            .unit = "omarchy-privilege-broker.service",
+            .record_unit = "omarchy-privilege-broker.service",
+            .record_boot_sha256 = std::string(64U, 'a'),
+            .record_epoch = 7U,
+            .record_generation = 7U,
+            .record_policy_sha256 = std::string(64U, 'c'),
+            .current_boot_sha256 = std::string(64U, 'a'),
+            .epoch = 7U,
+            .generation = 7U,
+            .current_policy_sha256 = std::string(64U, 'd'),
+        };
+    };
+    struct Case final {
+        const char *name;
+        void (*change)(privilege::LifecycleRecordedBindingProbe &);
+        Binding expected;
+    };
+    const std::vector<Case> cases{
+        {
+            "only the policy digest differs",
+            [](auto &) {},
+            Binding::rebindable,
+        },
+        {
+            "an older generation and epoch with a new digest",
+            [](auto &p) {
+                p.record_epoch = 5U;
+                p.record_generation = 4U;
+            },
+            Binding::rebindable,
+        },
+        {
+            "the digest already matches",
+            [](auto &p) { p.record_policy_sha256 = p.current_policy_sha256; },
+            Binding::current,
+        },
+        {
+            "another boot",
+            [](auto &p) { p.record_boot_sha256 = std::string(64U, 'e'); },
+            Binding::foreign,
+        },
+        {
+            "another unit",
+            [](auto &p) { p.record_unit = "omarchy-privilege-seat.service"; },
+            Binding::foreign,
+        },
+        {
+            "another mask device",
+            [](auto &p) { p.mask_device = 9U; },
+            Binding::foreign,
+        },
+        {
+            "another mask inode",
+            [](auto &p) { p.mask_inode = 9U; },
+            Binding::foreign,
+        },
+        {
+            "a missing mask",
+            [](auto &p) { p.mask_present = false; },
+            Binding::foreign,
+        },
+        {
+            "a missing record",
+            [](auto &p) { p.record_present = false; },
+            Binding::foreign,
+        },
+        {
+            "a generation that runs ahead",
+            [](auto &p) { p.record_generation = 8U; },
+            Binding::foreign,
+        },
+        {
+            "an epoch that runs ahead",
+            [](auto &p) { p.record_epoch = 8U; },
+            Binding::foreign,
+        },
+    };
+    bool all_match = true;
+    for (const Case &entry : cases) {
+        auto probe = base();
+        entry.change(probe);
+        all_match = check(Access::classify_recorded_binding(probe) == entry.expected, entry.name) &&
+                    all_match;
+    }
+    return all_match;
+}
+
 } // namespace
 
 auto main() -> int {
@@ -706,7 +880,10 @@ auto main() -> int {
                    fresh_boot_refuses_each_failed_precondition_without_mutation() &&
                    fresh_boot_failure_after_masking_rolls_back_exactly_this_call() &&
                    fresh_boot_partial_masking_is_undone_and_a_retry_succeeds() &&
-                   fresh_boot_ownership_directory_check_refuses_every_unsafe_shape()
+                   fresh_boot_ownership_directory_check_refuses_every_unsafe_shape() &&
+                   rerecord_succeeds_by_rewriting_records_only() &&
+                   rerecord_refuses_each_failed_precondition_without_a_record_change() &&
+                   recorded_binding_classification_keeps_every_other_mismatch_foreign()
                ? 0
                : 1;
 }

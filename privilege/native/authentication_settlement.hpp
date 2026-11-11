@@ -41,6 +41,9 @@ class AuthenticationSettlementLedger final {
     // True when any durable record, settled or not, binds this exact boot. A malformed record
     // or a missing ledger refuses rather than answering false.
     [[nodiscard]] static auto has_records_for_boot(const BootIdentity &boot) -> Result<bool>;
+    // True when any durable record is prepared or authenticating, whatever its boot. A malformed
+    // record or a missing ledger refuses rather than answering false.
+    [[nodiscard]] static auto has_unsettled_records() -> Result<bool>;
     [[nodiscard]] static auto write_prepared(const AuthenticationSettlementEvidence &evidence)
         -> Result<void>;
     [[nodiscard]] static auto transition(const RequestId &request_id,
@@ -71,6 +74,8 @@ class AuthenticationSettlementTestAccess final {
   public:
     [[nodiscard]] static auto initialize(const AuthenticationSettlementTestPaths &paths)
         -> Result<void>;
+    [[nodiscard]] static auto has_unsettled_records(const AuthenticationSettlementTestPaths &paths)
+        -> Result<bool>;
     [[nodiscard]] static auto has_records_for_boot(const AuthenticationSettlementTestPaths &paths,
                                                    const BootIdentity &boot) -> Result<bool>;
     [[nodiscard]] static auto

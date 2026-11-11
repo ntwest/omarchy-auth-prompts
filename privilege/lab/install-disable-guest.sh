@@ -218,8 +218,42 @@ postboot_enabled_reboot() {
     emit "enabled_wrapper_status=$enabled_status"
     printf '%s\n' "$enabled_output" | head -5 | while IFS= read -r line; do emit "enabled_wrapper_output $line"; done
     emit "enabled_wrapper_cgroup $(cat /proc/self/cgroup)"
+    refresh_after_policy_change
     sync
     systemctl poweroff
+}
+
+refresh_after_policy_change() {
+    local before_source after_source epoch_before output
+    # A package update that adds a polkit action changes the measured tree, like
+    # omarchy-power-profiles-daemon did on main; refresh must rebuild and stay enabled.
+    epoch_before=$(cat /var/lib/omarchy-privilege/profile-epoch)
+    before_source=$(manifest_source)
+    printf '%s\n' \
+        '<?xml version="1.0" encoding="UTF-8"?>' \
+        '<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">' \
+        '<policyconfig><action id="org.omarchy.lab.refresh"><description>lab refresh</description><message>lab refresh</message>' \
+        '<defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults></action></policyconfig>' \
+        >/usr/share/polkit-1/actions/org.omarchy.lab.refresh.policy
+    chmod 0644 /usr/share/polkit-1/actions/org.omarchy.lab.refresh.policy
+    output=$(/usr/libexec/omarchy-privilege/install-root.py refresh)
+    emit "refresh_changed_output $output"
+    printf '%s\n' "$output" | grep -qxE 'refresh=enabled profile_changed=true generation=[0-9]+'
+    assert_rebound_enabled
+    after_source=$(manifest_source)
+    test "$before_source" != "$after_source"
+    test "$(cat /var/lib/omarchy-privilege/profile-epoch)" = "$epoch_before"
+    emit 'postboot_refresh_rebuilds_profile_and_stays_enabled passed'
+    output=$(/usr/libexec/omarchy-privilege/install-root.py refresh)
+    emit "refresh_unchanged_output $output"
+    printf '%s\n' "$output" | grep -qxE 'refresh=enabled profile_changed=false generation=[0-9]+'
+    assert_rebound_enabled
+    test "$(manifest_source)" = "$after_source"
+    emit 'postboot_refresh_unchanged_is_a_no_op passed'
+}
+
+manifest_source() {
+    /usr/bin/python3 -B -I -c 'import json; print(json.load(open("/var/lib/omarchy-privilege/policy/profile-manifest.json"))["source_tree_sha256"])'
 }
 
 postboot() {

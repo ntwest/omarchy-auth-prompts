@@ -143,6 +143,32 @@ historical_runtime_mask_transition_is_present(const HistoricalRuntimeMaskTransit
     const std::optional<HistoricalRuntimeMaskTransition> &historical_transition) -> Result<void>;
 
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_COLD_RUNTIME_TEST_HARNESS
+enum class LifecycleRecordedBindingForTest {
+    current,
+    rebindable,
+    foreign,
+};
+
+// Every input of the ownership-record classifier, so the harness can vary one at a time.
+struct LifecycleRecordedBindingProbe final {
+    std::string unit;
+    std::string record_unit;
+    std::uint64_t record_device{1U};
+    std::uint64_t record_inode{2U};
+    std::string record_boot_sha256;
+    PolicyGeneration record_epoch{};
+    PolicyGeneration record_generation{};
+    std::string record_policy_sha256;
+    bool record_present{true};
+    bool mask_present{true};
+    std::uint64_t mask_device{1U};
+    std::uint64_t mask_inode{2U};
+    std::string current_boot_sha256;
+    PolicyGeneration epoch{};
+    PolicyGeneration generation{};
+    std::string current_policy_sha256;
+};
+
 struct LifecycleColdRuntimeTestBackend final {
     bool maintenance_authority_matches{true};
     bool maintenance_status_matches{true};
@@ -202,6 +228,10 @@ struct LifecycleColdRuntimeTestBackend final {
     // One letter per call in order: I ledger initialization, M masking, U rollback, R retirement.
     // The scripted lock is held when recovery_lock_held is set before the call.
     std::string fresh_boot_calls;
+    LifecycleRecordedBindingForTest recorded_binding{LifecycleRecordedBindingForTest::rebindable};
+    bool unsettled_ledger_record_present{};
+    bool rerecord_rewrite_succeeds{true};
+    unsigned int rerecord_rewrites{};
 };
 
 class LifecycleColdRuntimeTestAccess final {
@@ -212,6 +242,11 @@ class LifecycleColdRuntimeTestAccess final {
     [[nodiscard]] static auto establish_fresh_boot(const LifecycleSettlementStatus &status,
                                                    LifecycleColdRuntimeTestBackend &backend)
         -> Result<void>;
+    [[nodiscard]] static auto rerecord_ownership(const LifecycleSettlementStatus &status,
+                                                 LifecycleColdRuntimeTestBackend &backend)
+        -> Result<void>;
+    [[nodiscard]] static auto classify_recorded_binding(const LifecycleRecordedBindingProbe &probe)
+        -> LifecycleRecordedBindingForTest;
     [[nodiscard]] static auto fresh_boot_ownership_directory_is_clean(std::string_view path)
         -> bool;
     [[nodiscard]] static auto retire(const LifecycleSettlementStatus &status,

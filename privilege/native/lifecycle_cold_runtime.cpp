@@ -959,6 +959,22 @@ struct PinnedModernServices final {
                : Result<void>{std::unexpected{Error::denied}};
 }
 
+[[nodiscard]] auto load_current_fence_status() -> Result<LifecycleSettlementStatus> {
+    const auto policy = RootPolicy::load_root_owned(std::filesystem::path{policy_path});
+    const auto epoch = current_profile_epoch();
+    const auto boot = current_boot_identity();
+    if (!policy.has_value() || !epoch.has_value() || !boot.has_value() ||
+        boot->value.size() != 32U || policy->boot_identity().value != boot->value ||
+        policy->policy_generation() == 0U || policy->policy_generation() > *epoch) {
+        return std::unexpected{Error::denied};
+    }
+    LifecycleSettlementStatus status{};
+    status.boot = *boot;
+    status.profile_epoch = *epoch;
+    status.policy_generation = policy->policy_generation();
+    return status;
+}
+
 // A fresh boot has no ownership records because no Broker ran and retired this boot. Each
 // question below is a separate operation so the harness can script it and the production
 // implementation can answer it from live state. The caller holds the lifecycle write lock for
@@ -1157,19 +1173,7 @@ class ProductionFreshBootOperations final : public FreshBootOperations {
     auto is_root() -> bool override { return ::getuid() == 0U && ::geteuid() == 0U; }
     auto lock_is_held() -> bool override { return lock_.valid(); }
     auto load_status() -> Result<LifecycleSettlementStatus> override {
-        const auto policy = RootPolicy::load_root_owned(std::filesystem::path{policy_path});
-        const auto epoch = current_profile_epoch();
-        const auto boot = current_boot_identity();
-        if (!policy.has_value() || !epoch.has_value() || !boot.has_value() ||
-            boot->value.size() != 32U || policy->boot_identity().value != boot->value ||
-            policy->policy_generation() == 0U || policy->policy_generation() > *epoch) {
-            return std::unexpected{Error::denied};
-        }
-        LifecycleSettlementStatus status{};
-        status.boot = *boot;
-        status.profile_epoch = *epoch;
-        status.policy_generation = policy->policy_generation();
-        return status;
+        return load_current_fence_status();
     }
     // observe_maintenance_authority() also requires the root-owned mode file to read exactly
     // "maintenance\n", stock polkit and no managed mounts.
@@ -1268,6 +1272,303 @@ class ProductionFreshBootOperations final : public FreshBootOperations {
     -> Result<void> {
     ProductionFreshBootOperations operations{lock};
     return establish_fresh_boot(operations);
+}
+
+// A policy refresh rewrites the root policy after a lifecycle step has already masked both units
+// and recorded their ownership against the old policy digest. The masks themselves still prove
+// the units were retired by this lifecycle, so only the recorded policy binding is stale.
+enum class RecordedBinding {
+    // Both records already bind the current policy; nothing to do.
+    current,
+    // Unit, boot and mask identity all match; only the policy digest or an older generation or
+    // epoch differs, and neither runs ahead of the current policy.
+    rebindable,
+    // Anything else: another boot, another mask, a missing record or mask, or a record that
+    // runs ahead of the current policy.
+    foreign,
+};
+
+struct RecordedBindingExpectation final {
+    std::string_view unit;
+    std::string_view boot_sha256;
+    PolicyGeneration epoch{};
+    PolicyGeneration policy_generation{};
+    std::string_view policy_sha256;
+};
+
+[[nodiscard]] auto classify_recorded_mask(const RecordedBindingExpectation &expected,
+                                          const std::optional<RuntimeMaskOwnership> &record,
+                                          const Result<RuntimeMaskIdentity> &mask)
+    -> RecordedBinding {
+    if (!record.has_value() || !mask.has_value() || record->unit != expected.unit ||
+        record->boot_sha256 != expected.boot_sha256 || record->device != mask->device ||
+        record->inode != mask->inode || record->epoch > expected.epoch ||
+        record->policy_generation > expected.policy_generation) {
+        return RecordedBinding::foreign;
+    }
+    return record->policy_sha256 == expected.policy_sha256 ? RecordedBinding::current
+                                                           : RecordedBinding::rebindable;
+}
+
+[[nodiscard]] auto combine_recorded_bindings(const RecordedBinding broker,
+                                             const RecordedBinding seat) -> RecordedBinding {
+    if (broker == RecordedBinding::foreign || seat == RecordedBinding::foreign) {
+        return RecordedBinding::foreign;
+    }
+    return broker == RecordedBinding::current && seat == RecordedBinding::current
+               ? RecordedBinding::current
+               : RecordedBinding::rebindable;
+}
+
+class RerecordOperations {
+  public:
+    virtual ~RerecordOperations() = default;
+    [[nodiscard]] virtual auto is_root() -> bool = 0;
+    [[nodiscard]] virtual auto lock_is_held() -> bool = 0;
+    [[nodiscard]] virtual auto load_status() -> Result<LifecycleSettlementStatus> = 0;
+    [[nodiscard]] virtual auto maintenance_authority_matches() -> bool = 0;
+    [[nodiscard]] virtual auto policy_digest() -> Result<std::string> = 0;
+    [[nodiscard]] virtual auto recorded_binding(const LifecycleSettlementStatus &status,
+                                                std::string_view policy_sha256)
+        -> RecordedBinding = 0;
+    [[nodiscard]] virtual auto listener_is_absent() -> bool = 0;
+    [[nodiscard]] virtual auto unit_is_stopped(std::string_view unit) -> bool = 0;
+    [[nodiscard]] virtual auto cgroups_are_empty() -> bool = 0;
+    [[nodiscard]] virtual auto outcomes_are_terminal() -> bool = 0;
+    [[nodiscard]] virtual auto no_unsettled_ledger_record() -> bool = 0;
+    // Rewrites both records for the current policy, epoch and generation. Masks are untouched.
+    [[nodiscard]] virtual auto rewrite_records(const LifecycleSettlementStatus &status,
+                                               std::string_view policy_sha256) -> Result<void> = 0;
+};
+
+[[nodiscard]] auto rerecord_denied(const std::string_view reason) -> Result<void> {
+    emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=rerecord-");
+    emit_cold_diagnostic(reason);
+    emit_cold_diagnostic("\n");
+    return std::unexpected{Error::denied};
+}
+
+[[nodiscard]] auto rerecord_runtime_not_quiet(RerecordOperations &operations) -> std::string_view {
+    if (!operations.listener_is_absent()) {
+        return "listener";
+    }
+    if (!operations.unit_is_stopped(broker_unit) || !operations.unit_is_stopped(seat_unit)) {
+        return "unit-running";
+    }
+    if (!operations.cgroups_are_empty()) {
+        return "cgroups";
+    }
+    if (!operations.outcomes_are_terminal()) {
+        return "outcomes";
+    }
+    return operations.no_unsettled_ledger_record() ? std::string_view{}
+                                                   : std::string_view{"ledger-unsettled"};
+}
+
+// Every proof precedes the first rewrite. The caller holds the lifecycle write lock through the
+// ordinary cold proof that follows, so no other lifecycle step can interleave.
+[[nodiscard]] auto rerecord_ownership_for_current_policy(RerecordOperations &operations)
+    -> Result<void> {
+    if (!operations.is_root()) {
+        return rerecord_denied("uid");
+    }
+    if (!operations.lock_is_held()) {
+        return rerecord_denied("lock");
+    }
+    if (!operations.maintenance_authority_matches()) {
+        return rerecord_denied("maintenance");
+    }
+    const auto status = operations.load_status();
+    if (!status.has_value()) {
+        return rerecord_denied("policy");
+    }
+    const auto digest = operations.policy_digest();
+    if (!digest.has_value()) {
+        return rerecord_denied("policy-digest");
+    }
+    const auto binding = operations.recorded_binding(*status, *digest);
+    if (binding == RecordedBinding::foreign) {
+        return rerecord_denied("binding");
+    }
+    if (binding == RecordedBinding::current) {
+        return {};
+    }
+    const auto quiet = rerecord_runtime_not_quiet(operations);
+    if (!quiet.empty()) {
+        return rerecord_denied(quiet);
+    }
+    const auto rewritten = operations.rewrite_records(*status, *digest);
+    if (!rewritten.has_value()) {
+        emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=rerecord-rewrite\n");
+        return std::unexpected{rewritten.error()};
+    }
+    return {};
+}
+
+[[nodiscard]] auto read_exact_record(const int directory, const std::string_view unit,
+                                     const std::string_view role)
+    -> std::pair<std::optional<RuntimeMaskOwnership>, Result<RuntimeMaskIdentity>> {
+    auto record = read_runtime_mask_ownership(directory, role);
+    return {record.has_value() ? std::move(*record) : std::nullopt, exact_runtime_mask(unit)};
+}
+
+// Replaces one record atomically: a complete temporary file is synced, renamed over the old
+// record, and the directory is synced. The caller holds the lifecycle lock, so a leftover
+// temporary from a crash is the only possible occupant of the temporary name.
+[[nodiscard]] auto rewrite_runtime_mask_record(const int directory, const std::string_view role,
+                                               const RuntimeMaskOwnership &ownership)
+    -> Result<void> {
+    const std::string temporary{"." + std::string{role} + ".rerecord"};
+    const std::string contents{ownership_contents(ownership)};
+    (void)::unlinkat(directory, temporary.c_str(), 0);
+    const Descriptor file{::openat(directory, temporary.c_str(),
+                                   O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600U)};
+    if (file.get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    std::size_t offset{};
+    while (offset < contents.size()) {
+        const ssize_t count =
+            ::write(file.get(), contents.data() + offset, contents.size() - offset);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            (void)::unlinkat(directory, temporary.c_str(), 0);
+            return std::unexpected{Error::unavailable};
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+    if (::fsync(file.get()) != 0 || ::syscall(SYS_renameat2, directory, temporary.c_str(),
+                                              directory, std::string{role}.c_str(), 0U) != 0) {
+        (void)::unlinkat(directory, temporary.c_str(), 0);
+        return std::unexpected{Error::unavailable};
+    }
+    return ::fsync(directory) == 0 ? Result<void>{}
+                                   : Result<void>{std::unexpected{Error::unavailable}};
+}
+
+class ProductionRerecordOperations final : public RerecordOperations {
+  public:
+    explicit ProductionRerecordOperations(const LifecycleWriteLock &lock) noexcept : lock_{lock} {}
+
+    auto is_root() -> bool override { return ::getuid() == 0U && ::geteuid() == 0U; }
+    auto lock_is_held() -> bool override { return lock_.valid(); }
+    auto load_status() -> Result<LifecycleSettlementStatus> override {
+        return load_current_fence_status();
+    }
+    auto maintenance_authority_matches() -> bool override {
+        return observe_maintenance_authority().has_value();
+    }
+    auto policy_digest() -> Result<std::string> override { return root_policy_sha256(); }
+    auto recorded_binding(const LifecycleSettlementStatus &status,
+                          const std::string_view policy_sha256) -> RecordedBinding override {
+        const Descriptor directory{
+            ::open(runtime_mask_ownership_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+        if (directory.get() < 0) {
+            return RecordedBinding::foreign;
+        }
+        const std::string boot = hex(status.boot.value);
+        const auto classify = [&](const std::string_view unit, const std::string_view role) {
+            const auto [record, mask] = read_exact_record(directory.get(), unit, role);
+            return classify_recorded_mask(
+                {
+                    .unit = unit,
+                    .boot_sha256 = boot,
+                    .epoch = status.profile_epoch,
+                    .policy_generation = status.policy_generation,
+                    .policy_sha256 = policy_sha256,
+                },
+                record, mask);
+        };
+        return combine_recorded_bindings(classify(broker_unit, "broker.ownership"),
+                                         classify(seat_unit, "seat.ownership"));
+    }
+    auto listener_is_absent() -> bool override {
+        return ::omarchy::privilege::listener_is_absent().has_value();
+    }
+    auto unit_is_stopped(const std::string_view unit) -> bool override {
+        const auto pid = systemctl_main_pid(unit);
+        return pid.has_value() && *pid == 0;
+    }
+    auto cgroups_are_empty() -> bool override { return managed_cgroups_are_empty(); }
+    auto outcomes_are_terminal() -> bool override {
+        return audited_terminal_outcomes().has_value();
+    }
+    auto no_unsettled_ledger_record() -> bool override {
+        const auto unsettled = AuthenticationSettlementLedger::has_unsettled_records();
+        return unsettled.has_value() && !*unsettled;
+    }
+    auto rewrite_records(const LifecycleSettlementStatus &status,
+                         const std::string_view policy_sha256) -> Result<void> override {
+        if (::geteuid() != 0U || status.boot.value.size() != 32U || status.profile_epoch == 0U ||
+            status.policy_generation == 0U || status.policy_generation > status.profile_epoch ||
+            !lower_hex(policy_sha256, 32U)) {
+            return std::unexpected{Error::denied};
+        }
+        const Descriptor directory{
+            ::open(runtime_mask_ownership_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+        struct stat metadata{};
+        if (directory.get() < 0 || ::fstat(directory.get(), &metadata) != 0 ||
+            !S_ISDIR(metadata.st_mode) || metadata.st_uid != 0U ||
+            (metadata.st_mode & 0777U) != 0700U) {
+            return std::unexpected{Error::denied};
+        }
+        // Both identities are read before the first rewrite, so a record is never replaced for a
+        // mask that has since changed.
+        const auto broker = exact_runtime_mask(broker_unit);
+        const auto seat = exact_runtime_mask(seat_unit);
+        if (!broker.has_value() || !seat.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        const auto rewrite = [&](const std::string_view unit, const std::string_view role,
+                                 const RuntimeMaskIdentity &mask) {
+            return rewrite_runtime_mask_record(directory.get(), role,
+                                               RuntimeMaskOwnership{
+                                                   .unit = std::string{unit},
+                                                   .device = mask.device,
+                                                   .inode = mask.inode,
+                                                   .boot_sha256 = hex(status.boot.value),
+                                                   .epoch = status.profile_epoch,
+                                                   .policy_generation = status.policy_generation,
+                                                   .policy_sha256 = std::string{policy_sha256},
+                                               });
+        };
+        const auto first = rewrite(broker_unit, "broker.ownership", *broker);
+        return first.has_value() ? rewrite(seat_unit, "seat.ownership", *seat) : first;
+    }
+
+  private:
+    const LifecycleWriteLock &lock_;
+};
+
+[[nodiscard]] auto rerecord_runtime_mask_ownership(const LifecycleWriteLock &lock) -> Result<void> {
+    ProductionRerecordOperations operations{lock};
+    return rerecord_ownership_for_current_policy(operations);
+}
+
+// With no historical transition, the ownership directory decides the route. No records means no
+// Broker retired this boot, so a proven fresh boot establishes the cold state. Both records means
+// a lifecycle step already masked the units; only a stale policy binding is repaired. One record
+// is never repaired or established: the ordinary proof refuses it.
+[[nodiscard]] auto prepare_ownership_for_reactivation(const int directory,
+                                                      std::optional<LifecycleWriteLock> &lock)
+    -> Result<void> {
+    const bool fresh = runtime_mask_records_are_absent(directory);
+    const bool recorded = !ownership_entry_is_absent(directory, "broker.ownership") &&
+                          !ownership_entry_is_absent(directory, "seat.ownership");
+    if (!fresh && !recorded) {
+        return {};
+    }
+    auto acquired = acquire_lifecycle_write_lock();
+    if (!acquired.has_value()) {
+        emit_cold_diagnostic(fresh ? "OMARCHY_LIFECYCLE_COLD stage=fresh-boot-lock\n"
+                                   : "OMARCHY_LIFECYCLE_COLD stage=rerecord-lock\n");
+        return std::unexpected{acquired.error()};
+    }
+    lock.emplace(std::move(*acquired));
+    return fresh ? establish_fresh_boot_cold_runtime(*lock)
+                 : rerecord_runtime_mask_ownership(*lock);
 }
 
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_COLD_RUNTIME_TEST_HARNESS
@@ -1420,6 +1721,59 @@ class ScriptedFreshBootOperations final : public FreshBootOperations {
     bool seat_masked_{};
     unsigned int written_{};
 };
+
+class ScriptedRerecordOperations final : public RerecordOperations {
+  public:
+    ScriptedRerecordOperations(const LifecycleSettlementStatus &value,
+                               LifecycleColdRuntimeTestBackend &script)
+        : status_{value}, backend_{script} {}
+
+    auto is_root() -> bool override { return backend_.fresh_boot_is_root; }
+    auto lock_is_held() -> bool override { return backend_.recovery_lock_held; }
+    auto load_status() -> Result<LifecycleSettlementStatus> override {
+        return backend_.policy_boot_matches
+                   ? Result<LifecycleSettlementStatus>{status_}
+                   : Result<LifecycleSettlementStatus>{std::unexpected{Error::denied}};
+    }
+    auto maintenance_authority_matches() -> bool override {
+        return backend_.maintenance_authority_matches;
+    }
+    auto policy_digest() -> Result<std::string> override { return std::string(64U, 'b'); }
+    auto recorded_binding(const LifecycleSettlementStatus &, const std::string_view)
+        -> RecordedBinding override {
+        switch (backend_.recorded_binding) {
+        case LifecycleRecordedBindingForTest::current:
+            return RecordedBinding::current;
+        case LifecycleRecordedBindingForTest::rebindable:
+            return RecordedBinding::rebindable;
+        case LifecycleRecordedBindingForTest::foreign:
+            break;
+        }
+        return RecordedBinding::foreign;
+    }
+    auto listener_is_absent() -> bool override { return backend_.listener_absent; }
+    auto unit_is_stopped(const std::string_view unit) -> bool override {
+        return !(unit == broker_unit ? backend_.broker_running : backend_.seat_running);
+    }
+    auto cgroups_are_empty() -> bool override { return backend_.cgroups_empty; }
+    auto outcomes_are_terminal() -> bool override { return backend_.outcomes_terminal; }
+    auto no_unsettled_ledger_record() -> bool override {
+        return !backend_.unsettled_ledger_record_present;
+    }
+    auto rewrite_records(const LifecycleSettlementStatus &, const std::string_view)
+        -> Result<void> override {
+        if (!backend_.rerecord_rewrite_succeeds) {
+            return std::unexpected{Error::unavailable};
+        }
+        ++backend_.rerecord_rewrites;
+        return {};
+    }
+
+  private:
+    const LifecycleSettlementStatus &status_;
+    LifecycleColdRuntimeTestBackend &backend_;
+};
+
 #endif
 
 } // namespace
@@ -2186,22 +2540,13 @@ auto prove_reactivation_cold_runtime() -> Result<std::optional<HistoricalRuntime
                    : Result<std::optional<HistoricalRuntimeMaskTransition>>{
                          std::unexpected{transition.error()}};
     }
-    // No Broker retired this boot. Establish the cold state only on a proven fresh boot, and keep
-    // the lifecycle lock through the cold proof and the final race check. Nothing on that path
-    // acquires the lock again: the completed-maintenance recovery already runs the same proof
-    // under it.
-    std::optional<LifecycleWriteLock> fresh_boot_lock;
-    if (runtime_mask_records_are_absent(directory.get())) {
-        auto lock = acquire_lifecycle_write_lock();
-        if (!lock.has_value()) {
-            emit_cold_diagnostic("OMARCHY_LIFECYCLE_COLD stage=fresh-boot-lock\n");
-            return std::unexpected{lock.error()};
-        }
-        fresh_boot_lock.emplace(std::move(*lock));
-        const auto established = establish_fresh_boot_cold_runtime(*fresh_boot_lock);
-        if (!established.has_value()) {
-            return std::unexpected{established.error()};
-        }
+    // The lifecycle lock is kept through the cold proof and the final race check. Nothing on
+    // these paths acquires it again: the completed-maintenance recovery already runs the same
+    // proof under it.
+    std::optional<LifecycleWriteLock> reactivation_lock;
+    const auto prepared = prepare_ownership_for_reactivation(directory.get(), reactivation_lock);
+    if (!prepared.has_value()) {
+        return std::unexpected{prepared.error()};
     }
     const auto current = prove_already_cold_modern_runtime();
     if (!current.has_value()) {
@@ -2464,6 +2809,51 @@ auto LifecycleColdRuntimeTestAccess::establish_fresh_boot(const LifecycleSettlem
     -> Result<void> {
     ScriptedFreshBootOperations operations{status, backend};
     return omarchy::privilege::establish_fresh_boot(operations);
+}
+
+auto LifecycleColdRuntimeTestAccess::rerecord_ownership(const LifecycleSettlementStatus &status,
+                                                        LifecycleColdRuntimeTestBackend &backend)
+    -> Result<void> {
+    ScriptedRerecordOperations operations{status, backend};
+    return rerecord_ownership_for_current_policy(operations);
+}
+
+auto LifecycleColdRuntimeTestAccess::classify_recorded_binding(
+    const LifecycleRecordedBindingProbe &probe) -> LifecycleRecordedBindingForTest {
+    const std::optional<RuntimeMaskOwnership> record =
+        probe.record_present ? std::optional<RuntimeMaskOwnership>{RuntimeMaskOwnership{
+                                   .unit = probe.record_unit,
+                                   .device = probe.record_device,
+                                   .inode = probe.record_inode,
+                                   .boot_sha256 = probe.record_boot_sha256,
+                                   .epoch = probe.record_epoch,
+                                   .policy_generation = probe.record_generation,
+                                   .policy_sha256 = probe.record_policy_sha256,
+                               }}
+                             : std::nullopt;
+    const Result<RuntimeMaskIdentity> mask =
+        probe.mask_present ? Result<RuntimeMaskIdentity>{RuntimeMaskIdentity{
+                                 .device = probe.mask_device,
+                                 .inode = probe.mask_inode,
+                             }}
+                           : Result<RuntimeMaskIdentity>{std::unexpected{Error::denied}};
+    switch (classify_recorded_mask(
+        {
+            .unit = probe.unit,
+            .boot_sha256 = probe.current_boot_sha256,
+            .epoch = probe.epoch,
+            .policy_generation = probe.generation,
+            .policy_sha256 = probe.current_policy_sha256,
+        },
+        record, mask)) {
+    case RecordedBinding::current:
+        return LifecycleRecordedBindingForTest::current;
+    case RecordedBinding::rebindable:
+        return LifecycleRecordedBindingForTest::rebindable;
+    case RecordedBinding::foreign:
+        break;
+    }
+    return LifecycleRecordedBindingForTest::foreign;
 }
 
 auto LifecycleColdRuntimeTestAccess::fresh_boot_ownership_directory_is_clean(

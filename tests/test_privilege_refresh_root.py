@@ -650,8 +650,11 @@ class _Runner:
                     shutil.rmtree(child)
                 else:
                     child.unlink()
-        elif command[1] == "isLuks":
-            code = 0 if Path(command[2]).name in self.luks else 1
+        elif name == "blkid":
+            kind = (
+                b"crypto_LUKS\n" if Path(command[-1]).name in self.luks else b"ext4\n"
+            )
+            return subprocess.CompletedProcess(command, 0, kind, b"")
         elif command[1] == "luksOpen":
             assert stdin is not None
             self.stdin_objects.append(stdin)
@@ -731,7 +734,7 @@ def test_the_key_authorizes_when_it_unlocks_the_named_root_device(
     assert all(byte == 0 for stdin in runner.stdin_objects for byte in stdin)
     assert all(_KEY.decode("latin-1") not in " ".join(call) for call in runner.calls)
     assert not list((tmp_path / "mnt").iterdir())
-    assert not any(call[1:2] == ("isLuks",) for call in runner.calls)
+    assert not any(Path(call[0]).name == "blkid" for call in runner.calls)
 
 
 def test_without_a_named_device_every_luks_device_is_tried(tmp_path: Path) -> None:
@@ -1019,6 +1022,8 @@ def test_the_socket_is_private_to_the_administrator_and_the_service_is_per_conne
     ):
         assert line in service.splitlines()
     assert "PrivateMounts" not in service
+    assert "KillMode=mixed" in service.splitlines()
+    assert "TimeoutStopSec=600" in service.splitlines()
 
 
 def test_the_refresh_command_prints_one_line_and_reports_a_socket_failure_without_failing(
@@ -1072,7 +1077,7 @@ def test_a_labelled_stick_and_partuuid_root_device_are_resolved(tmp_path: Path) 
     assert mount[5] == str((tmp_path / "dev" / "sdb1").resolve())
     opened = [call[-1] for call in runner.calls if call[1:2] == ("luksOpen",)]
     assert opened == [str((tmp_path / "dev" / "nvme0n1p2").resolve())]
-    assert not any(call[1:2] == ("isLuks",) for call in runner.calls)
+    assert not any(Path(call[0]).name == "blkid" for call in runner.calls)
 
 
 @pytest.mark.parametrize(
@@ -1195,7 +1200,10 @@ def _write_marker(machine: _Machine, boot: str, *, mode: int = 0o600) -> None:
     directory = machine.root / "run/omarchy-privilege"
     directory.mkdir(mode=0o700, exist_ok=True)
     marker = directory / "boot-guard-maintenance"
-    marker.write_bytes(boot.encode() + b"\n")
+    covered = (machine.state / "mode").stat()
+    marker.write_bytes(
+        f"{boot} {covered.st_dev} {covered.st_ino} {covered.st_mtime_ns}\n".encode()
+    )
     marker.chmod(mode)
 
 
@@ -1418,8 +1426,13 @@ def test_timeouts_nest_from_the_steps_to_the_unit_to_the_user_command() -> None:
     )
     import privilege_refresh
 
+    stop = next(
+        int(line.partition("=")[2])
+        for line in service.splitlines()
+        if line.startswith("TimeoutStopSec=")
+    )
     assert runtime > module.REFRESH_BUDGET_SECONDS
-    assert runtime < privilege_refresh.SOCKET_TIMEOUT_SECONDS
+    assert runtime + stop < privilege_refresh.SOCKET_TIMEOUT_SECONDS
     assert (
         privilege_refresh.SOCKET_TIMEOUT_SECONDS < privilege_refresh.SSH_TIMEOUT_SECONDS
     )
@@ -1614,3 +1627,57 @@ def test_key_checks_keep_ten_seconds_apart_whatever_their_outcome(
 
     assert calls == ["authorize", "authorize"]
     assert not marker.exists()
+
+
+def test_a_marker_for_a_rewritten_mode_file_no_longer_counts(tmp_path: Path) -> None:
+    module = _module()
+    for rewrite in ("same-inode-new-mtime", "replaced-file"):
+        machine = _machine(tmp_path / rewrite, mode="maintenance")
+        _write_marker(machine, _BOOT)
+        mode_file = machine.state / "mode"
+        if rewrite == "replaced-file":
+            replacement = machine.state / "mode.new"
+            replacement.write_bytes(b"maintenance\n")
+            replacement.replace(mode_file)
+        else:
+            stamp = mode_file.stat().st_mtime_ns + 5_000_000_000
+            os.utime(mode_file, ns=(stamp, stamp))
+        tools = _Tools(machine, module.RootPreparationError)
+
+        with pytest.raises(module.RootPreparationError, match="closed on purpose"):
+            _socket_refresh(module, machine, tools)
+
+        assert tools.calls == []
+
+
+def test_a_clock_that_ran_backwards_never_blocks_a_key_check(tmp_path: Path) -> None:
+    module = _module()
+    marker = tmp_path / "failed"
+    marker.write_bytes(b"")
+    marker.with_suffix(".attempt").write_bytes(b"")
+    stamp = marker.stat().st_mtime
+    calls: list[str] = []
+
+    def authorize() -> None:
+        calls.append("authorize")
+
+    guarded = module.rate_limited(authorize, marker, now=lambda: stamp - 500)
+    guarded()
+
+    assert calls == ["authorize"]
+
+
+def test_the_fallback_scan_has_no_entry_cap_and_skips_non_luks_by_type(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    names = (*(f"plain{index}" for index in range(30)), "target")
+    runner = _Runner({"keys/root.key": _KEY}, {"target": _KEY})
+    stick = _stick(module, tmp_path, runner, cmdline=_CMDLINE, devices=("sdb1", *names))
+
+    stick.authorize()
+
+    blkid = [call for call in runner.calls if Path(call[0]).name == "blkid"]
+    assert len(blkid) >= 31
+    assert blkid[0][1:5] == ("-o", "value", "-s", "TYPE")
+    assert len(runner.stdin_copies) == 1

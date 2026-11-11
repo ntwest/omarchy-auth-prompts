@@ -734,7 +734,9 @@ if [[ $suite == install-disable ]]; then
     for marker in \
         'postboot_rebind_from_disabled_enables passed' \
         'postboot_enabled_reboot_guard_maintenance_keeps_local_dispatch passed' \
-        'postboot_rebind_after_enabled_reboot passed'; do
+        'postboot_rebind_after_enabled_reboot passed' \
+        'postboot_refresh_rebuilds_profile_and_stays_enabled passed' \
+        'postboot_refresh_unchanged_is_a_no_op passed'; do
         if [[ $(marker_count "$serial" "$marker") -ne 1 ]]; then
             printf 'install-disable reboot and rebind did not prove required phase: %s\n' "$marker" >&2
             exit 70
