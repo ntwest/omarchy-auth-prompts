@@ -6,7 +6,7 @@ help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN{FS=":.*?## "}{printf "  %-12s %s\n",$$1,$$2}'
 
 gate: ## Lint + typecheck (strict)
-	uv sync --quiet
+	uv sync --python /usr/bin/python3 --quiet
 	uvx ruff check
 	uvx basedpyright
 
@@ -17,7 +17,10 @@ test-py: export OMARCHY_AUTH_PROMPTS_TEST := 1
 PYTEST_WORKERS ?= 4
 
 test-py: ## pytest with four workers by default (timing tests share one worker)
-	uv run pytest -q -n $(PYTEST_WORKERS) --dist loadgroup
+	@tmp=$$(mktemp -d /tmp/x.XXXXXX) || exit; \
+	trap 'rm -rf -- "$$tmp"' EXIT; \
+	touch "$$tmp/.nobackup" || exit; \
+	TMPDIR="$$tmp" uv run --python /usr/bin/python3 pytest -q -n $(PYTEST_WORKERS) --dist loadgroup --basetemp="$$tmp/p"
 
 test-js: ## The dialogs' JS model tests
 	node tests/test-auth-presentation.js
@@ -33,7 +36,10 @@ test-shell: ## pkexec-queued against a fake pkexec
 
 test-serial: export OMARCHY_AUTH_PROMPTS_TEST := 1
 test-serial: test-js test-shell ## Like test, but pytest in one process (for debugging)
-	uv run pytest -q
+	@tmp=$$(mktemp -d /tmp/x.XXXXXX) || exit; \
+	trap 'rm -rf -- "$$tmp"' EXIT; \
+	touch "$$tmp/.nobackup" || exit; \
+	TMPDIR="$$tmp" uv run --python /usr/bin/python3 pytest -q --basetemp="$$tmp/p"
 
 install: ## Install the committed tree as a release (ARGS="--session-env" etc.)
 	/usr/bin/python3 -I install.py install $(ARGS)

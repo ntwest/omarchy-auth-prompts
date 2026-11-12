@@ -716,6 +716,9 @@ def test_crypto_guest_rejects_unlisted_seed_and_installed_python(tmp_path: Path)
 def test_crypto_stage_mapping_binds_every_current_source_copy(tmp_path: Path) -> None:
     """The full pinned OpenSSH and Task 4 source copies must match the frozen manifest."""
     repository = Path(__file__).resolve().parent.parent
+    source_root = repository / ".seat-agent-build/upstream/openssh-10.6p1"
+    if not source_root.is_dir():
+        pytest.skip("authenticated OpenSSH crypto source is not staged")
     (tmp_path / ".nobackup").touch()
     script = (
         'source "$1"; lab_init_crypto_paths; '

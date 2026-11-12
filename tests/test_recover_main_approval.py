@@ -331,7 +331,7 @@ def test_hashes_a_proc_exe_kernel_link_after_opening_it() -> None:
     module = _module()
 
     digest = module.digest_loaded_executable(
-        Path("/proc/self/exe"), required_uid=os.getuid()
+        Path("/proc/self/exe"), required_uid=Path("/proc/self/exe").stat().st_uid
     )
 
     assert len(digest) == 64

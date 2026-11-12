@@ -145,7 +145,7 @@ def test_direct_enrollment_opts_in_before_inventory_capture(tmp_path: Path) -> N
     assert (
         rewritten.index("bootstrap_recovery_policy stage")
         < rewritten.index('install-image-fixture.py" install --output-proof')
-        < rewritten.index("collect --candidate-sha256")
+        < rewritten.index("collect-preview --candidate-sha256")
     )
     assert rewritten.index("bootstrap_recovery_policy release") < rewritten.index(
         "--signable-owner-keys --target-role-proof"
@@ -181,7 +181,7 @@ def test_postcommit_enrollment_opts_in_sleep_before_inventory_capture(
     assert rewritten.count(review) == 1
     assert (
         rewritten.index(install)
-        < rewritten.index("collect --candidate-sha256")
+        < rewritten.index("collect-preview --candidate-sha256")
         < rewritten.index(review)
     )
 

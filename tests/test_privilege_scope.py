@@ -86,6 +86,8 @@ def test_crypto_recipe_digest_uses_stable_relative_names(tmp_path: Path) -> None
 def test_helper_checksums_verify_only_their_own_directory(tmp_path: Path) -> None:
     """A copied checksum file must reject a changed local verifier."""
     source = REPO / ".privilege-build/crypto/review24-production"
+    if not source.is_dir():
+        pytest.skip("reviewed production helper is unavailable")
     destination = tmp_path / "copied-build"
     destination.mkdir()
     for name in (
@@ -378,6 +380,9 @@ def test_scope_serial_rejects_forged_child_stdout(tmp_path: Path) -> None:
 
 def test_one_request_rejects_stale_task4_production_artifact() -> None:
     """A self-consistent old build must not enter the one-request seed."""
+    reviewed = REPO / ".privilege-build/crypto/review24-production"
+    if not reviewed.is_dir():
+        pytest.skip("reviewed production helper is unavailable")
     command = 'source "$1"; lab_verify_task4_production "$2" "$3"'
     stale = subprocess.run(
         ["bash", "-c", command, "bash", str(PROVENANCE), str(REPO), "production"],
