@@ -78,6 +78,37 @@ tower's installed copy keeps working), `fido-contention-watch.py` (root service,
 `research/` and `live-test/` (one-off tools). The pytest suite runs the helpers against a fake
 `/sys`, `/dev` and `/proc` tree (`tests/conftest.py`); nothing opens a security key.
 
+## Touch-only non-root SSH on main and Legion
+
+Since 2026-11-12, `ntw` uses separate `ssh:ntw-touch` credentials for main ↔ Legion
+and both clients → basement. Either enrolled key works on either client. Main
+refuses root SSH. The separate Legion and basement root paths keep their existing
+PIN-required credentials. Asus is excluded.
+
+The public user configuration is saved in `ssh/touch-only/<hostname>/`.
+The original `ssh/authorized_keys` is the PIN-required list and must not replace
+these current user snapshots. Each client keeps both private key handles at
+`~/.ssh/id_ed25519_sk_ntw_touch_0406` and `_0407`, mode `600`. Handles are not in Git.
+
+Run these commands from this checkout on the target machine:
+
+```bash
+/usr/bin/python3 -I ssh/install_touch_ssh.py --check
+/usr/bin/python3 -I ssh/install_touch_ssh.py --apply
+```
+
+The installer checks the current hostname, handle files and public key fingerprints
+before restoring user files. It does not change root files or restart `sshd`. The
+handles cannot be recovered from these non-resident credentials if their files are
+lost. The target needs the checkout's snapshot files as well as the installer.
+
+`desktop-ssh laptop`, `desktop-ssh main` and `desktop-ssh basement` use ordinary
+SSH aliases with the desktop prompt environment. That wrapper and its installer
+are maintained in the main configuration repo's `ssh/` directory. The files
+survive reboot; desktop prompts need a logged-in graphical session. Fresh logins
+passed in all four requested directions and main ↔ Legion passed after swapping
+keys. A post-reboot login test has not been run.
+
 ## Optional reusable seat-signing sessions
 
 The optional seat-signing feature reuses a private SSH connection to the requesting machine.

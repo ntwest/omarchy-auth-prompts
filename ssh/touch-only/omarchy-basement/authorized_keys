@@ -1,0 +1,9 @@
+verify-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIICRFnIZH/0BnCHW1EPQbLOU3e5uL4OWC/NlsnyMt01fAAAACXNzaDp0b3dlcg== 0406 (laptop key) to tower
+verify-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIKfMlohhoOikjVUz1VOdxJeEiksGCn3f+jE//hER/8AWAAAACXNzaDp0b3dlcg== 0407 to tower
+verify-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIMlTnSA9CSv1nTqOm5/v3tg01AmL8RFLaNZUXuUrrTJEAAAABHNzaDo= ntw@omarchy-main-yk1
+verify-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAILyY+j6bY1V3Huu8yhunxqDZSdFOlMlHAMCFm1QHxdqLAAAABHNzaDo= ntw@omarchy-main-yk2
+verify-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICOLfb8sDuYqE/H0ERmDpaRCLkGql1pgt1OEtSS/LEV9AAAAB3NzaDpudHc= ntw@yk-0407
+verify-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIFeaWb7JplXw887WzS6P6buVRlvnqoYjpmlWe+eb5yLXAAAAB3NzaDpudHc= ntw@yk-0406
+from="100.64.0.10",restrict,command="/usr/bin/python3 -I /usr/local/libexec/vault-systemd-collect" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINjmlxIIPNI0rApT2C72BCzTD1hICXFX/E8Bk/yXU4jW vault-systemd-dashboard
+sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIL56ygkifLT4C+WY3bpaQzgiqrin4kB/xI4XZKmuEtNKAAAADXNzaDpudHctdG91Y2g= ntw-touch-0407
+sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIIWjdxJDLGSXLg6xfkO9loUqpE4slP6EQ8Y+QQcqyl4MAAAADXNzaDpudHctdG91Y2g= ntw-touch-0406

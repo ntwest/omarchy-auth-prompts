@@ -1,0 +1,46 @@
+# omarchy-auth-prompts (install.py): ssh logins take turns; Tag no-auth-turn above opts out
+Include /home/ntw/.ssh/omarchy-auth-prompts.conf
+
+
+# SSH between the three machines: ssh:ntw keys, one per YubiKey (omarchy-auth-prompts plans/ssh-mesh-design.md).
+Host omarchy-main main
+    HostName omarchy-main
+    HostKeyAlias omarchy-main
+    User ntw
+    IdentitiesOnly yes
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%k:%p
+    ControlPersist 8h
+Host omarchy-basement basement
+    HostName omarchy-basement
+    HostKeyAlias office-tower-omarchy
+    User ntw
+    IdentitiesOnly yes
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%k:%p
+    ControlPersist 8h
+Host localhost
+    HostKeyAlias omarchy-legion-laptop
+    IdentitiesOnly yes
+Match user ntw host omarchy-main,omarchy-basement,localhost exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_touch_0406 ~/.ssh/cm-%r@%k:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_touch_0406
+Match user root host omarchy-main,omarchy-basement,localhost exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0406 ~/.ssh/cm-%r@%k:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_0406
+Match user ntw host omarchy-main,omarchy-basement,localhost exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_touch_0407 ~/.ssh/cm-%r@%k:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_touch_0407
+
+Match user root host omarchy-main,omarchy-basement,localhost exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0407 ~/.ssh/cm-%r@%k:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_0407
+
+Host asus-l203m omarchy-asus-l203m
+    HostName omarchy-asus-l203m
+    HostKeyAlias omarchy-asus-l203m.local
+    User ntw
+    IdentitiesOnly yes
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%k:%p
+    ControlPersist 24h
+Match host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0406 ~/.ssh/cm-%r@%k:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_0406
+Match host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0407 ~/.ssh/cm-%r@%k:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_0407
