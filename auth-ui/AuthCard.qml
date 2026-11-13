@@ -66,7 +66,8 @@ FocusScope {
     function requesterSummary() {
         if (requestKind === "SSH") return title === "SSH" ? "SSH" : "SSH " + title
         var value = processIdentity()
-        if (!requestKind || !value) return requestKind === "pkexec" ? "pkexec" : title
+        if (!value) return requestKind === "pkexec" && !title.trim() ? "Authorize" : title
+        if (!requestKind) return title
         var name = String(value.requester || value.program).replace(/\s*\(pid\b.*$/, "").trim()
         name = name.charAt(0).toUpperCase() + name.slice(1)
         return name + " · " + requestKind

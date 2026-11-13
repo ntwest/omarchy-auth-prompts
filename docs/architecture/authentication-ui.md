@@ -14,7 +14,7 @@ Local Polkit, SSH askpass and remote root approval use one compact card. The can
 
 The title identifies the requesting process and operation, such as “Codex · pkexec” or “SSH ntw@Main”. It is not limited to installing software. The adapter receives the actual requested action or command. Optional agent-provided names do not choose the trusted process summary.
 
-Local Polkit cards also keep the requested action visible below the title. A missing process identity can leave a generic title, but it must not hide the action being authorized in Details.
+When the requesting process is missing, the title is the operation from the action, such as “Manage system service or unit files”. A known process keeps a title such as “Codex · pkexec”. The full action stays visible in Details. An empty action uses “Authorize”.
 
 The compact card has no Cancel or Approve buttons. Escape cancels. Enter submits only when the current controller state accepts keyboard input. Key touch continues through the existing authentication controller. Touch and biometric states use the icon. Critical warnings and verified remote commands remain visible.
 

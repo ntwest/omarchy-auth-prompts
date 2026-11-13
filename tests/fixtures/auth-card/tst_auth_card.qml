@@ -77,6 +77,16 @@ TestCase {
         card.requestKind = "pkexec"
         card.requestingProcess = {pid:123,start:456,program:"pkexec",requester:"codex (pid 789) in codex",agentContext:{agent:"Unverified name"}}
         compare(card.summary, "Codex · pkexec")
+        card.requestingProcess = null
+        card.title = "Manage system service or unit files"
+        compare(card.summary, "Manage system service or unit files")
+        card.title = "   "
+        compare(card.summary, "Authorize")
+        card.title = "Manage system service or unit files"
+        card.requestingProcess = {reportedBy: "Laptop"}
+        compare(card.summary, "Manage system service or unit files")
+        card.requestingProcess = {pid:123,start:456,program:"pkexec",requester:"codex (pid 789) in codex"}
+        compare(card.summary, "Codex · pkexec")
         var small = card.implicitWidth
         card.detailsExpanded = true
         verify(card.implicitWidth > small)

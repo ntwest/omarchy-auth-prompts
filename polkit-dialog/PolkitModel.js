@@ -304,6 +304,33 @@ function authorizationLabel(message) {
   return match ? "Authorize running '" + match[1] + "'" : text
 }
 
+// Heading when the requesting process is unknown. The operation comes from the action text.
+var ACTION_LEAD = /^(?:Authentication is (?:needed|required) to|Privileges are required to|System policy prevents)\s+/i
+
+function shortenTitle(phrase) {
+  var limit = 120
+  if (phrase.length <= limit) return phrase
+  var cut = phrase.slice(0, limit)
+  var space = cut.lastIndexOf(" ")
+  if (space >= 40) cut = cut.slice(0, space)
+  return cut.replace(/[.,;:\s]+$/, "") + "…"
+}
+
+function displayTitle(message) {
+  var text = flattenText(message)
+  if (!text || text === "Authorize local action") return "Authorize"
+  var labeled = authorizationLabel(text)
+  if (labeled !== text) return shortenTitle(labeled)
+  var authenticate = text.match(/^To (.+), you need to authenticate\.?$/i)
+  var phrase = authenticate ? authenticate[1] : text.replace(/\.+$/, "").replace(ACTION_LEAD, "")
+      .replace(/^(?:Authentication is (?:needed|required) to|Privileges are required to|System policy prevents)$/i, "")
+  phrase = phrase.replace(/\.+$/, "").trim()
+  if (!phrase) return "Authorize"
+  if (phrase.charAt(0) !== phrase.charAt(0).toUpperCase())
+    phrase = phrase.charAt(0).toUpperCase() + phrase.slice(1)
+  return shortenTitle(phrase)
+}
+
 // Preview (contact sheets, design checks): the card drawn from a described state, never from a
 // real request, and it takes no input. The PREVIEW tag can be left off only on the plain
 // backdrop, which exists for screenshots. The backdrop is a theme-coloured window of
@@ -524,6 +551,7 @@ if (typeof module !== "undefined") {
     lineCount: lineCount,
     longestLine: longestLine,
     authorizationLabel: authorizationLabel,
+    displayTitle: displayTitle,
     cardMessages: cardMessages,
     shouldBegin: shouldBegin,
     previewOptions: previewOptions,
@@ -730,7 +758,7 @@ function presentation(options) {
   var messages = o.messages || []
   var warnings = [], details = [], status = ""
   var originalAction = String(context.action || "Authorize local action")
-  var title = "Authorize"
+  var title = displayTitle(originalAction)
   details.push({text:"Requested action: " + originalAction})
   for (var i = 0; i < messages.length; i++) {
     var item = messages[i]

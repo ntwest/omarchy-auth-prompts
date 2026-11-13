@@ -441,4 +441,35 @@ check(m.companionStateAfter("starting", "waiting", false), "waiting", "not appea
 check(m.companionStateAfter("waiting", "waiting", true), "turn", "appeared while waiting: no longer waiting")
 check(m.companionStateAfter("waiting", "turn", true), "turn", "appeared: turn accepted")
 check(vis({holding: false, companion: m.companionStateAfter("starting", "waiting", true)}), true, "never vanishes once appeared")
+
+// A prompt with no requesting process titles the operation, not the word pkexec.
+check(m.displayTitle("Authentication is required to manage system service or unit files."),
+  "Manage system service or unit files", "systemd unit files")
+check(m.displayTitle("Authentication is needed to run `/usr/bin/true' as the super user"),
+  "Authorize running '/usr/bin/true'", "pkexec run form")
+check(m.displayTitle("Authentication is required to run '/bin/true' as user ntw"),
+  "Authorize running '/bin/true'", "pkexec run form, required")
+check(m.displayTitle("Privileges are required to switch power profiles."),
+  "Switch power profiles", "privileges prefix")
+check(m.displayTitle("System policy prevents reloading NetworkManager"),
+  "Reloading NetworkManager", "system policy prefix")
+check(m.displayTitle("To modify an AppArmor security profile, you need to authenticate."),
+  "Modify an AppArmor security profile", "authenticate suffix")
+check(m.displayTitle("Install software"), "Install software", "already an operation")
+check(m.displayTitle("Authentication is required to install software. <b>literal action</b>"),
+  "Install software. <b>literal action</b>", "markup stays literal")
+check(m.displayTitle("Authentication is required to\nmanage files."), "Manage files", "newlines collapse")
+check(m.displayTitle("Authentication is required to manage\u2028system\u2029files\u0085now."),
+  "Manage system files now", "Unicode line separators collapse")
+check(m.displayTitle(""), "Authorize", "empty action")
+check(m.displayTitle("   "), "Authorize", "blank action")
+check(m.displayTitle("Authorize local action"), "Authorize", "placeholder action")
+check(m.displayTitle("Authentication is required to."), "Authorize", "prefix with no operation")
+const longOperation = "Authentication is required to " + "word ".repeat(40)
+const shortened = m.displayTitle(longOperation)
+check(shortened.length <= 121, true, "long operation stays one heading")
+check(shortened.endsWith("…"), true, "long operation marks the cut")
+check(shortened.includes(" word"), true, "long operation keeps a whole word")
+check(m.presentation({context: {action: "Authentication is required to manage system service or unit files."}, mode: "key", messages: []}).title,
+  "Manage system service or unit files", "presentation title is the operation")
 console.log(passed + " model tests pass")
