@@ -12,7 +12,14 @@ namespace detail {
 [[nodiscard]] auto seat_inbox_private_handle_matches_for_testing(std::string_view raw,
                                                                  std::string_view public_key)
     -> bool;
-}
+[[nodiscard]] auto seat_inbox_record_control_for_testing(std::string_view record,
+                                                         const std::filesystem::path &root)
+    -> Result<std::filesystem::path>;
+[[nodiscard]] auto
+seat_inbox_borrowed_peer_matches_for_testing(const SeatInboxRuntimeRecord &record) -> bool;
+[[nodiscard]] auto seat_inbox_borrowed_directory_mode_for_testing(std::uint32_t mode, UserId owner,
+                                                                  UserId expected) -> bool;
+} // namespace detail
 
 class SeatInboxControlCommandRunner {
   public:

@@ -198,6 +198,7 @@ def test_release_packages_a_versioned_connection_launcher() -> None:
         "connection-test", home=Path(os.environ["HOME"]), out=lambda _line: None
     )
     assert (release / "lib/privilege_connection.py").is_file()
+    assert (release / "lib/privilege_borrowed_ssh.py").is_file()
     program = release / "bin/privilege-connection"
     result = subprocess.run(
         ("/usr/bin/python3", "-I", str(program), "--version"),

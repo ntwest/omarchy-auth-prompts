@@ -14,7 +14,7 @@ last_verified: 2026-11-13
 
 **Architecture:** The SSH launcher borrows the configured ordinary control master and adds one session-specific reverse forwarding. A transport provider checks that connection without authenticating or reconnecting. Existing broker routes and signed root authorization remain independent of the SSH login credential.
 
-**Tech Stack:** System OpenSSH, Python standard library, existing Bash desktop helper and pytest.
+**Tech Stack:** System OpenSSH, C++23, Python standard library, existing Bash desktop helper and pytest.
 
 **Spec:** [Unified SSH design](../specs/2026-11-13-unified-ssh-touch-design.md).
 
@@ -36,7 +36,7 @@ last_verified: 2026-11-13
 
 ## Task 1: Borrow the ordinary connection
 
-**Files:** `lib/privilege_ssh_client.py`, `lib/privilege_ssh.py`, a separate borrowed-provider module if needed, and `tests/test_privilege_ssh_client.py`.
+**Files:** `lib/privilege_ssh_client.py`, `lib/privilege_ssh.py`, a separate borrowed-provider module if needed, `privilege/native/seat_inbox_master_backend.cpp`, its header, `privilege/native/seat_inbox_master_verifier.hpp`, and corresponding Python and native tests.
 
 **Interfaces:** The client resolves ordinary SSH hostname, port and control path. A borrowed connection carries the checked control socket and process lifetime. It exposes the existing no-auth passenger operations without claiming exclusive ownership of the ordinary master.
 
@@ -44,6 +44,8 @@ last_verified: 2026-11-13
 - [ ] Run the new tests and confirm the existing implementation fails them.
 - [ ] Replace forced enrollment identity and disabled sharing with normal configuration. Add and cancel the unique reverse forwarding with OpenSSH control operations.
 - [ ] Bind a borrowed transport to checked runtime witnesses. Refuse missing, changed or expired transports without authentication fallback.
+- [ ] Write version-two records with `transport:"borrowed"` and absolute `borrowed_control`. Keep version-one parsing and verification unchanged. Add native checks for non-writable path parents, private socket permissions, matching socket device/inode, kernel peer user, installed SSH executable, process start identity and fixed no-authentication control check. Bind the live master descriptor to the unique listening socket in the kernel table, including inherited listeners after a fork.
+- [ ] Test malformed borrowed records, socket replacement, non-SSH peers and expired records. Run the full native format, strict build, clang-tidy and test gate before commit.
 - [ ] Run scoped tests and a local software-key OpenSSH test proving reuse and forwarding cleanup.
 
 ## Task 2: Use the borrowed connection throughout root approval

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import select
 import signal
@@ -15,7 +16,7 @@ import tempfile
 from dataclasses import dataclass, field, replace
 from fcntl import LOCK_EX, LOCK_NB, LOCK_UN, flock
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import privilege_connection
 import pytest
@@ -538,6 +539,96 @@ def test_status_expiry_is_read_only_and_ensure_reconnects_for_short_command(
     assert expired.state == "expired"
     assert provider.opened == [10, 3600]
     assert lease.deadline_monotonic == 3710.0
+
+
+def test_expired_borrowed_master_refuses_to_bind_a_replacement_master(
+    tmp_path: Path,
+) -> None:
+    """A session record never silently moves root approval to a later master."""
+    clock = _Clock()
+    control = Path("/home/ntw/.ssh/cm-ntw@basement:22")
+
+    @dataclass
+    class BorrowedProvider(_Provider):
+        @override
+        def open_connection(
+            self, *, plan: PrivateRoutePlan, lifetime_seconds: int
+        ) -> PrivilegeSshLease:
+            lease = super().open_connection(
+                plan=plan, lifetime_seconds=lifetime_seconds
+            )
+            return replace(lease, paths=replace(lease.paths, control=control))
+
+    provider = BorrowedProvider(tmp_path / "runtime", clock, [], [], [])
+    inspector = _Inspector()
+    manager = privilege_connection.ManagedMasterProvider(
+        selected_route=_selected_route(),
+        askpass="/usr/bin/askpass",
+        transport="borrowed",
+        borrowed_control=control,
+        provider=provider,
+        runtime_root=tmp_path / "runtime",
+        clock=clock,
+        uid=1000,
+        boot_id=lambda: "boot-1",
+        inspector=inspector,
+        validator=lambda plan, lease: None,
+        witnesser=_witnesses,
+        cleanup=_cleanup,
+    )
+    plan = PrivateRoutePlan.from_selected_route(_selected_route())
+
+    manager.connect(lifetime_seconds=10)
+    record_path = privilege_connection.RuntimeConnectionStore(
+        tmp_path / "runtime"
+    ).record_path(manager.cache_key)
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["version"] == 2
+    assert record["transport"] == "borrowed"
+    assert record["borrowed_control"] == str(control)
+    clock.value = 110.0
+
+    with pytest.raises(
+        privilege_connection.ConnectionError, match="did not open"
+    ):
+        manager.ensure(plan=plan, lifetime_seconds=120)
+
+    assert provider.opened == [10]
+    assert provider.closed == []
+
+
+def test_borrowed_provider_preserves_a_v1_private_record_for_explicit_cleanup(
+    tmp_path: Path,
+) -> None:
+    """A new borrowed provider never deletes or rebinds an old private master."""
+    clock = _Clock()
+    private_provider = _Provider(tmp_path / "runtime", clock, [], [], [])
+    private = _manager(tmp_path, clock, private_provider, _selected_route())
+    private.connect()
+    borrowed_provider = _Provider(tmp_path / "runtime", clock, [], [], [])
+    borrowed = privilege_connection.ManagedMasterProvider(
+        selected_route=_selected_route(),
+        askpass="/usr/bin/askpass",
+        transport="borrowed",
+        borrowed_control=Path("/home/ntw/.ssh/cm-ntw@basement:22"),
+        provider=borrowed_provider,
+        runtime_root=tmp_path / "runtime",
+        clock=clock,
+        uid=1000,
+        boot_id=lambda: "boot-1",
+        inspector=_Inspector(),
+        validator=lambda plan, lease: None,
+        witnesser=_witnesses,
+        cleanup=_cleanup,
+    )
+
+    status = borrowed.status()
+
+    assert status.state == "unavailable"
+    assert borrowed_provider.opened == []
+    assert privilege_connection.RuntimeConnectionStore(tmp_path / "runtime").record_path(
+        private.cache_key
+    ).exists()
 
 
 def test_short_remaining_connection_refuses_without_silent_renewal(

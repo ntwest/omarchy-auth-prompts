@@ -152,6 +152,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_ssh_entrypoint": "user/bin/privilege-ssh",
     "privilege_ssh_target_entrypoint": "user/bin/privilege-ssh-entry",
     "privilege_connection": "user/lib/privilege_connection.py",
+    "privilege_borrowed_ssh": "user/lib/privilege_borrowed_ssh.py",
     "privilege_refresh": "user/lib/privilege_refresh.py",
     "privilege_entry_contracts": "user/lib/privilege_entry_contracts.py",
     "privilege_entry_runtime": "user/lib/privilege_entry_runtime.py",

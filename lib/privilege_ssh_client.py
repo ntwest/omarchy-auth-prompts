@@ -30,11 +30,36 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from typing import Literal
 
+    from privilege_borrowed_ssh import BorrowedMasterProvider
     from privilege_cli import PrivilegeCLIResponse
+    from privilege_cli_runtime import ProductionPrivilegeRuntime
+    from privilege_connection import ConnectionStatus
+    from privilege_enrollment import SelectedRoute
 
 
 _MAX_COMMAND_BYTES = 4 * 1024
 _REMOTE_HELPER = "/home/ntw/.local/bin/privilege-ssh-entry"
+_FORWARD_WATCHER = (
+    "import os,subprocess,sys,time\n"
+    "fd=int(sys.argv[1]); status=sys.argv[2]; pid=int(sys.argv[3]); start=int(sys.argv[4]); command=sys.argv[5:]\n"
+    "signal=os.read(fd,1); os.close(fd)\n"
+    "def live():\n"
+    "  try: values=open('/proc/%d/stat'%pid,encoding='ascii').read().rsplit(')',1)[1].split(); return len(values)>19 and values[0] not in ('Z','X') and values[19].isdigit() and int(values[19])==start\n"
+    "  except (OSError,IndexError): return False\n"
+    "if signal==b'':\n"
+    "  for _ in range(160):\n"
+    "    if not live(): break\n"
+    "    time.sleep(.1)\n"
+    "  else: fd=os.open(status,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_CLOEXEC,0o600); os.write(fd,b'forward owner remained live\\n'); os.close(fd); raise SystemExit(1)\n"
+    "clean=signal==b'0'\n"
+    "if clean: raise SystemExit(0)\n"
+    "for _ in range(3):\n"
+    "  try: result=subprocess.run(command,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5,check=False)\n"
+    "  except (OSError,subprocess.TimeoutExpired): result=None\n"
+    "  if result is not None and result.returncode==0: raise SystemExit(0)\n"
+    "  time.sleep(.1)\n"
+    "fd=os.open(status,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_CLOEXEC,0o600); os.write(fd,b'forward cleanup failed\\n'); os.close(fd)\n"
+)
 
 
 class _ControlCoordinator(Protocol):
@@ -55,6 +80,41 @@ class _ControlCoordinator(Protocol):
         ...
 
 
+class _StatusMaster(Protocol):
+    def status(self) -> ConnectionStatus:
+        """Return a checked existing master without opening one."""
+        ...
+
+
+def _sterile_control_argv(control_path: Path) -> tuple[str, ...]:
+    """Use a known no-auth control client after ordinary config chose the socket."""
+    return (
+        "/usr/bin/ssh",
+        "-F",
+        "/dev/null",
+        "-S",
+        str(control_path),
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "PubkeyAuthentication=no",
+        "-o",
+        "PasswordAuthentication=no",
+        "-o",
+        "KbdInteractiveAuthentication=no",
+        "-o",
+        "HostbasedAuthentication=no",
+        "-o",
+        "GSSAPIAuthentication=no",
+        "-o",
+        "IdentityAgent=none",
+        "-o",
+        "ProxyCommand=/usr/bin/false",
+        "-o",
+        "ProxyJump=none",
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ParsedSSHCommand:
     """The deliberately small ordinary-SSH subset eligible for session routing."""
@@ -67,10 +127,22 @@ class ParsedSSHCommand:
 
 @dataclass(frozen=True, slots=True)
 class ResolvedSession:
-    """The advisory hint plus the root-enrolled key for this local carrier only."""
+    """The advisory hint and configured ordinary SSH master for one login."""
 
     hint: SessionHint
-    identity_file: Path
+    host: str
+    control_path: Path
+    selected_route: SelectedRoute | None = None
+
+    def __post_init__(self) -> None:
+        if not self.host or self.host.startswith("-"):
+            raise SSHSessionError("ordinary SSH control endpoint is invalid")
+        if (
+            not self.control_path.is_absolute()
+            or ".." in self.control_path.parts
+            or "\0" in str(self.control_path)
+        ):
+            raise SSHSessionError("ordinary SSH control endpoint is invalid")
 
 
 def parse_supported_ssh(argv: Sequence[str]) -> ParsedSSHCommand | None:
@@ -168,16 +240,57 @@ def carrier_argv(
     command: ParsedSSHCommand,
     *,
     hint: SessionHint,
-    identity_file: Path,
+    control_path: Path,
+    stdin_isatty: bool,
+) -> tuple[str, ...]:
+    """Build one no-auth passenger through an existing ordinary master."""
+    if (
+        not control_path.is_absolute()
+        or ".." in control_path.parts
+        or hint.control_socket != target_control_socket(hint.session_nonce)
+    ):
+        raise SSHSessionError("ordinary SSH control endpoint is invalid")
+    remote_command = render_remote_command(command.command)
+    tty = command.tty_mode == "force" or (
+        command.tty_mode == "default" and not command.command and stdin_isatty
+    )
+    argv: list[str] = [
+        *_sterile_control_argv(control_path),
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ClearAllForwardings=no",
+    ]
+    argv.append("-tt" if tty else "-T")
+    if command.port is not None:
+        argv.extend(("-p", str(command.port)))
+    argv.extend(
+        (
+            "-l",
+            "ntw",
+            command.host,
+            _REMOTE_HELPER,
+            "login",
+            "--session",
+            encode_hint(hint),
+        )
+    )
+    if remote_command is not None:
+        argv.extend(("--command", remote_command))
+    return tuple(argv)
+
+
+def cold_carrier_argv(
+    command: ParsedSSHCommand,
+    *,
+    hint: SessionHint,
     source_socket: Path,
     stdin_isatty: bool,
 ) -> tuple[str, ...]:
-    """Build one independent carrier with one private reverse control forward."""
+    """Build the first ordinary login, preserving its configured authentication."""
     if (
         not source_socket.is_absolute()
         or ".." in source_socket.parts
-        or not identity_file.is_absolute()
-        or ".." in identity_file.parts
         or hint.control_socket != target_control_socket(hint.session_nonce)
     ):
         raise SSHSessionError("ordinary SSH control endpoint is invalid")
@@ -188,21 +301,9 @@ def carrier_argv(
     argv: list[str] = [
         "/usr/bin/ssh",
         "-o",
-        "ControlMaster=no",
-        "-o",
-        "ControlPath=none",
-        "-o",
-        "ControlPersist=no",
-        "-o",
-        "ForwardAgent=no",
-        "-o",
-        "ClearAllForwardings=no",
+        "ControlMaster=auto",
         "-o",
         "ExitOnForwardFailure=yes",
-        "-o",
-        "IdentitiesOnly=yes",
-        "-i",
-        str(identity_file),
         "-R",
         f"{hint.control_socket}:{source_socket}",
     ]
@@ -225,6 +326,60 @@ def carrier_argv(
     return tuple(argv)
 
 
+def forward_argv(
+    *, host: str, hint: SessionHint, control_path: Path, source_socket: Path
+) -> tuple[str, ...]:
+    """Add this login's one reverse endpoint to a checked ordinary master."""
+    return _forward_control_argv(
+        operation="forward",
+        host=host,
+        hint=hint,
+        control_path=control_path,
+        source_socket=source_socket,
+    )
+
+
+def cancel_forward_argv(
+    *, host: str, hint: SessionHint, control_path: Path, source_socket: Path
+) -> tuple[str, ...]:
+    """Cancel only this login's reverse endpoint on an ordinary master."""
+    return _forward_control_argv(
+        operation="cancel",
+        host=host,
+        hint=hint,
+        control_path=control_path,
+        source_socket=source_socket,
+    )
+
+
+def _forward_control_argv(
+    *,
+    operation: Literal["forward", "cancel"],
+    host: str,
+    hint: SessionHint,
+    control_path: Path,
+    source_socket: Path,
+) -> tuple[str, ...]:
+    if (
+        not host
+        or host.startswith("-")
+        or not control_path.is_absolute()
+        or ".." in control_path.parts
+        or not source_socket.is_absolute()
+        or ".." in source_socket.parts
+        or hint.control_socket != target_control_socket(hint.session_nonce)
+    ):
+        raise SSHSessionError("ordinary SSH control endpoint is invalid")
+    return (
+        *_sterile_control_argv(control_path),
+        "-O",
+        operation,
+        "-R",
+        f"{hint.control_socket}:{source_socket}",
+        host,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Route only recognized, enrolled ordinary SSH calls through the fixed helper."""
     arguments = tuple(sys.argv[1:] if argv is None else argv)
@@ -232,19 +387,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     if parsed is not None:
         resolved = _resolve_session(parsed)
         if resolved is not None:
-            coordinator = SourceRouteCoordinator(resolved.hint)
+            session_runtime = _BoundOrdinarySession(resolved)
+            coordinator = SourceRouteCoordinator(
+                resolved.hint,
+                runtime_request=session_runtime.request,
+                status_matches=session_runtime.completion_matches,
+            )
             with PrivateControlListener(resolved.hint, coordinator) as listener:
-                completed = subprocess.run(
-                    carrier_argv(
-                        parsed,
-                        hint=resolved.hint,
-                        identity_file=resolved.identity_file,
-                        source_socket=listener.path,
-                        stdin_isatty=sys.stdin.isatty(),
-                    ),
-                    check=False,
+                if _control_master_available(resolved):
+                    return run_existing_carrier(
+                        parsed, resolved=resolved, source_socket=listener.path
+                    )
+                return _run_cold_carrier(
+                    parsed, resolved=resolved, source_socket=listener.path
                 )
-                return completed.returncode
     try:
         completed = subprocess.run(("/usr/bin/ssh", *arguments), check=False)
     except OSError:
@@ -461,6 +617,66 @@ class SourceRouteCoordinator:
             self._close_claimed_route()
 
 
+@dataclass(slots=True)
+class _BoundOrdinarySession:
+    """Keep all source-side route operations on one exact ordinary master."""
+
+    resolved: ResolvedSession
+    _provider: BorrowedMasterProvider | None = field(init=False, default=None)
+    _runtime: ProductionPrivilegeRuntime | None = field(init=False, default=None)
+
+    def request(self, arguments: tuple[str, ...]) -> PrivilegeCLIResponse:
+        from privilege_cli import parse_request
+
+        runtime = self._runtime_for_session()
+        response = runtime.request(parse_request(arguments))
+        if arguments[0] == "close" and response.exit_status == 0:
+            self._provider_for_selected().release()
+        return response
+
+    def completion_matches(
+        self, hint: SessionHint, observation: CompletionObservation
+    ) -> bool:
+        return _completion_matches_status(
+            hint,
+            observation,
+            provider_factory=self._provider_for,
+        )
+
+    def _runtime_for_session(self) -> ProductionPrivilegeRuntime:
+        if self._runtime is None:
+            from privilege_cli_runtime import ProductionPrivilegeRuntime
+
+            self._runtime = ProductionPrivilegeRuntime(
+                master_provider_factory=self._provider_for
+            )
+        return self._runtime
+
+    def _provider_for_selected(self) -> BorrowedMasterProvider:
+        if self._provider is None:
+            if self.resolved.selected_route is None:
+                raise TransportError("ordinary SSH route is unavailable")
+            from privilege_borrowed_ssh import BorrowedMasterProvider
+
+            self._provider = BorrowedMasterProvider(
+                selected_route=self.resolved.selected_route,
+                control_path=self.resolved.control_path,
+            )
+        return self._provider
+
+    def _provider_for(self, selected: SelectedRoute) -> BorrowedMasterProvider:
+        from privilege_transport import PrivateRoutePlan
+
+        expected = self.resolved.selected_route
+        if (
+            expected is None
+            or PrivateRoutePlan.from_selected_route(selected)
+            != PrivateRoutePlan.from_selected_route(expected)
+        ):
+            raise TransportError("ordinary SSH route differs from enrolled session")
+        return self._provider_for_selected()
+
+
 def _port(text: str) -> int | None:
     if not text.isascii() or not text.isdecimal():
         return None
@@ -493,13 +709,19 @@ def _resolve_session(command: ParsedSSHCommand) -> ResolvedSession | None:
     values: dict[str, str] = {}
     for line in configured.stdout.splitlines():
         key, separator, value = line.partition(" ")
-        if separator and key in {"hostname", "port"} and key not in values:
+        if (
+            separator
+            and key in {"hostname", "port", "controlpath"}
+            and key not in values
+        ):
             values[key] = value
     hostname = values.get("hostname")
     port = _port(values.get("port", ""))
+    control_path = _control_path(values.get("controlpath"))
     if (
         hostname is None
         or port is None
+        or control_path is None
         or (command.port is not None and command.port != port)
     ):
         return None
@@ -518,7 +740,7 @@ def _resolve_session(command: ParsedSSHCommand) -> ResolvedSession | None:
             if selected.host.address == hostname and selected.host.port == port:
                 session_nonce = os.urandom(32)
                 return ResolvedSession(
-                    hint=SessionHint(
+                    SessionHint(
                         seat=enrollment.local_machine,
                         target=target,
                         key_label=key_label,
@@ -527,11 +749,214 @@ def _resolve_session(command: ParsedSSHCommand) -> ResolvedSession | None:
                         session_nonce=session_nonce,
                         control_socket=target_control_socket(session_nonce),
                     ),
-                    identity_file=selected.host.identity_file,
+                    host=command.host,
+                    control_path=control_path,
+                    selected_route=selected,
                 )
     except EnrollmentError, OSError, ValueError:
         return None
     return None
+
+
+def _control_path(value: str | None) -> Path | None:
+    if value is None or value == "none":
+        return None
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts or "\0" in value:
+        return None
+    return path
+
+
+def _control_master_available(resolved: ResolvedSession) -> bool:
+    try:
+        return (
+            subprocess.run(
+                (
+                    *_sterile_control_argv(resolved.control_path),
+                    "-O",
+                    "check",
+                    resolved.host,
+                ),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).returncode
+            == 0
+        )
+    except OSError:
+        return False
+
+
+def run_existing_carrier(
+    command: ParsedSSHCommand, *, resolved: ResolvedSession, source_socket: Path
+) -> int:
+    forward = forward_argv(
+        host=resolved.host,
+        hint=resolved.hint,
+        control_path=resolved.control_path,
+        source_socket=source_socket,
+    )
+    try:
+        opened = subprocess.run(forward, check=False)
+    except OSError:
+        return 127
+    if opened.returncode != 0:
+        return opened.returncode
+    try:
+        watcher = ForwardCleanupWatcher.start(resolved, source_socket)
+    except SSHSessionError:
+        if not _cancel_forward(resolved, source_socket):
+            sys.stderr.write("privilege SSH forward cleanup failed after watcher startup\n")
+        raise
+    try:
+        return subprocess.run(
+            carrier_argv(
+                command,
+                hint=resolved.hint,
+                control_path=resolved.control_path,
+                stdin_isatty=sys.stdin.isatty(),
+            ),
+            check=False,
+        ).returncode
+    except OSError:
+        return 127
+    finally:
+        watcher.finish(_cancel_forward(resolved, source_socket))
+
+
+def _run_cold_carrier(
+    command: ParsedSSHCommand, *, resolved: ResolvedSession, source_socket: Path
+) -> int:
+    argv = cold_carrier_argv(
+        command,
+        hint=resolved.hint,
+        source_socket=source_socket,
+        stdin_isatty=sys.stdin.isatty(),
+    )
+    watcher = ForwardCleanupWatcher.start(resolved, source_socket)
+    try:
+        return subprocess.run(argv, check=False).returncode
+    except OSError:
+        return 127
+    finally:
+        watcher.finish(_cancel_forward(resolved, source_socket))
+
+
+def _cancel_forward(resolved: ResolvedSession, source_socket: Path) -> bool:
+    try:
+        result = subprocess.run(
+            cancel_forward_argv(
+                host=resolved.host,
+                hint=resolved.hint,
+                control_path=resolved.control_path,
+                source_socket=source_socket,
+            ),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return False
+    return result.returncode == 0
+
+
+@dataclass(slots=True)
+class ForwardCleanupWatcher:
+    """Cancel only one nonce-bound forward when the carrier owner disappears."""
+
+    writer: int
+    child: subprocess.Popen[bytes]
+
+    @classmethod
+    def start(
+        cls,
+        resolved: ResolvedSession,
+        source_socket: Path,
+        *,
+        owner_pid: int | None = None,
+        owner_start: int | None = None,
+    ) -> ForwardCleanupWatcher:
+        owner = os.getpid() if owner_pid is None else owner_pid
+        start = process_start(owner) if owner_start is None else owner_start
+        if owner <= 0 or start <= 0:
+            raise SSHSessionError("privilege SSH watcher owner is unavailable")
+        try:
+            reader, writer = os.pipe2(os.O_CLOEXEC)
+        except OSError as error:
+            raise SSHSessionError("privilege SSH forward watcher is unavailable") from error
+        status = source_socket.parent / "forward-cleanup-status"
+        try:
+            child = subprocess.Popen(
+                (
+                    "/usr/bin/python3",
+                    "-I",
+                    "-c",
+                    _FORWARD_WATCHER,
+                    str(reader),
+                    str(status),
+                    str(owner),
+                    str(start),
+                    *cancel_forward_argv(
+                        host=resolved.host,
+                        hint=resolved.hint,
+                        control_path=resolved.control_path,
+                        source_socket=source_socket,
+                    ),
+                ),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                pass_fds=(reader,),
+                start_new_session=True,
+            )
+        except (OSError, ValueError) as error:
+            try:
+                os.close(writer)
+            except OSError as cleanup_error:
+                error.add_note(f"watcher pipe cleanup failed: {cleanup_error}")
+            raise SSHSessionError("privilege SSH forward watcher is unavailable") from error
+        finally:
+            os.close(reader)
+        return cls(writer, child)
+
+    def finish(self, cancelled: bool) -> None:
+        try:
+            if cancelled:
+                os.write(self.writer, b"0")
+            else:
+                os.write(self.writer, b"1")
+                sys.stderr.write("privilege SSH forward cleanup will continue in background\n")
+        except OSError:
+            if not cancelled:
+                sys.stderr.write("privilege SSH forward watcher could not be signalled\n")
+        finally:
+            try:
+                os.close(self.writer)
+            except OSError:
+                if not cancelled:
+                    sys.stderr.write("privilege SSH forward watcher pipe could not close\n")
+        try:
+            self.child.wait(timeout=16)
+        except subprocess.TimeoutExpired:
+            sys.stderr.write("privilege SSH forward cleanup is still pending\n")
+
+
+def process_start(pid: int) -> int:
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text(encoding="ascii").rsplit(
+            ")", maxsplit=1
+        )
+    except (OSError, UnicodeDecodeError) as error:
+        raise SSHSessionError("privilege SSH watcher owner is unavailable") from error
+    if len(fields) != 2:
+        raise SSHSessionError("privilege SSH watcher owner is unavailable")
+    values = fields[1].split()
+    if len(values) < 20 or not values[19].isdigit() or int(values[19]) <= 0:
+        raise SSHSessionError("privilege SSH watcher owner is unavailable")
+    return int(values[19])
 
 
 def acquire_route_lock(
@@ -589,7 +1014,10 @@ def _production_runtime_request(arguments: tuple[str, ...]) -> PrivilegeCLIRespo
 
 
 def _completion_matches_status(
-    hint: SessionHint, observation: CompletionObservation
+    hint: SessionHint,
+    observation: CompletionObservation,
+    *,
+    provider_factory: Callable[[SelectedRoute], _StatusMaster] | None = None,
 ) -> bool:
     """Compare a report to a signed native record without parsing display text."""
     if observation.request_id is None:
@@ -612,7 +1040,12 @@ def _completion_matches_status(
         parsed = parse_request(
             ("status", "--on", hint.target, "--request", observation.request_id.hex())
         )
-        context = ProductionStatusResolver().resolve(parsed)
+        resolver = (
+            ProductionStatusResolver()
+            if provider_factory is None
+            else ProductionStatusResolver(provider_factory=provider_factory)
+        )
+        context = resolver.resolve(parsed)
         if context.enrollment.route_id != hint.route_id:
             return False
         verifier = StatusRecoveryVerifier(

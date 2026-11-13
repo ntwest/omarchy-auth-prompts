@@ -40,7 +40,8 @@ DEFAULT_CONNECTION_LIFETIME_SECONDS = 3_600
 MAX_CONNECTION_LIFETIME_SECONDS = MAX_LIFETIME_SECONDS
 _COMMAND_LIFETIME_LIMIT_SECONDS = 600
 _MAX_RECORD_BYTES = 16 * 1024
-_RECORD_VERSION = 1
+_PRIVATE_RECORD_VERSION = 1
+_BORROWED_RECORD_VERSION = 2
 
 
 class ConnectionError(ValueError):
@@ -85,6 +86,7 @@ class _MasterProvider(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class _StoredConnection:
+    transport: Literal["private", "borrowed"]
     plan_digest: str
     boot_id: str
     root_relative: str
@@ -93,6 +95,7 @@ class _StoredConnection:
     control_device: int
     control_inode: int
     witnesses: tuple[RuntimeEntry, ...]
+    borrowed_control: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,6 +260,8 @@ class ManagedMasterProvider:
         *,
         selected_route: SelectedRoute,
         askpass: str,
+        transport: Literal["private", "borrowed"] = "private",
+        borrowed_control: Path | None = None,
         provider: _MasterProvider | None = None,
         store: RuntimeConnectionStore | None = None,
         runtime_root: Path | None = None,
@@ -272,7 +277,19 @@ class ManagedMasterProvider:
     ) -> None:
         if not askpass.startswith("/"):
             raise ConnectionError("contextual SSH askpass path must be absolute")
+        if transport == "borrowed":
+            if (
+                borrowed_control is None
+                or not borrowed_control.is_absolute()
+                or ".." in borrowed_control.parts
+                or "\0" in str(borrowed_control)
+            ):
+                raise ConnectionError("borrowed SSH control path is invalid")
+        elif borrowed_control is not None:
+            raise ConnectionError("private SSH connection has a borrowed control path")
         self._selected_route = selected_route
+        self._transport: Literal["private", "borrowed"] = transport
+        self._borrowed_control = borrowed_control
         self._plan = PrivateRoutePlan.from_selected_route(selected_route)
         self._clock = clock
         self._uid = os.getuid() if uid is None else uid
@@ -316,6 +333,12 @@ class ManagedMasterProvider:
             if record is not None:
                 status = self._status_for_record(record)
                 if status.state == "connected":
+                    return status
+                if self._transport == "borrowed":
+                    if status.state in {"expired", "disconnected"}:
+                        self._retire(record, status)
+                        self._store.remove(self._key)
+                        return ConnectionStatus("disconnected", 0, None)
                     return status
                 if (
                     status.state == "unavailable"
@@ -378,13 +401,18 @@ class ManagedMasterProvider:
                 return status
             if status.state != "connected" or status.lease is None:
                 return status
-            try:
-                self._provider.close_connection(plan=self._plan, lease=status.lease)
-            except (PrivateMasterProviderError, ValueError) as error:
-                return ConnectionStatus("unavailable", 0, None, str(error))
+            if record.transport == "private":
+                try:
+                    self._provider.close_connection(plan=self._plan, lease=status.lease)
+                except (PrivateMasterProviderError, ValueError) as error:
+                    return ConnectionStatus("unavailable", 0, None, str(error))
             try:
                 self._runtime_cleanup(
-                    status.lease, record, self._confirm_stopped(status.lease)
+                    status.lease,
+                    record,
+                    self._confirm_stopped(status.lease)
+                    if record.transport == "private"
+                    else False,
                 )
             except ConnectionError as error:
                 return ConnectionStatus("unavailable", 0, None, str(error))
@@ -549,7 +577,10 @@ class ManagedMasterProvider:
             part in {"", ".", ".."} for part in relative.parts
         ):
             raise ConnectionError("opened SSH runtime path is unsafe")
+        if self._transport == "borrowed" and lease.paths.control != self._borrowed_control:
+            raise ConnectionError("borrowed SSH control path changed before recording")
         return _StoredConnection(
+            transport=self._transport,
             plan_digest=self._key,
             boot_id=self._boot_identity(),
             root_relative=str(relative),
@@ -558,11 +589,16 @@ class ManagedMasterProvider:
             control_device=lease.control_device,
             control_inode=lease.control_inode,
             witnesses=self._witnesser(lease),
+            borrowed_control=(
+                str(self._borrowed_control) if self._transport == "borrowed" else None
+            ),
         )
 
     def _lease_from_record(self, record: _StoredConnection) -> PrivilegeSshLease:
         if record.plan_digest != self._key:
             raise ConnectionError("retained SSH connection enrollment changed")
+        if record.transport != self._transport:
+            raise ConnectionError("retained SSH connection transport differs")
         if record.boot_id != self._boot_identity():
             raise ConnectionError("retained SSH connection belongs to another boot")
         relative = Path(record.root_relative)
@@ -573,12 +609,17 @@ class ManagedMasterProvider:
         ):
             raise ConnectionError("retained SSH connection path is unsafe")
         root = self._runtime_root / relative
+        control = (
+            root / "control"
+            if record.transport == "private"
+            else Path(record.borrowed_control or "")
+        )
         paths = PrivilegeSshPaths(
             root=root,
             config=root / "config",
             known_hosts=root / "known_hosts",
             identity=root / "identity",
-            control=root / "control",
+            control=control,
         )
         return PrivilegeSshLease(
             paths=paths,
@@ -666,6 +707,9 @@ class ManagedMasterProvider:
 
     def _retire(self, record: _StoredConnection, status: ConnectionStatus) -> None:
         lease = self._lease_from_record(record)
+        if record.transport == "borrowed":
+            self._runtime_cleanup(lease, record, False)
+            return
         if status.state == "expired":
             try:
                 owner = self._inspector.inspect_process(record.owner.pid)
@@ -731,6 +775,31 @@ class ManagedMasterProvider:
             if entry is not None
         ):
             raise ConnectionError("retained SSH runtime cleanup identity changed")
+        if record.transport == "borrowed":
+            if observed[4] is None:
+                raise ConnectionError("borrowed SSH control socket is unavailable")
+            try:
+                children = {entry.name for entry in os.scandir(lease.paths.root)}
+            except OSError as error:
+                raise ConnectionError(
+                    "retained SSH runtime cleanup cannot inspect files"
+                ) from error
+            if children != {"config", "known_hosts", "identity", ".nobackup"}:
+                raise ConnectionError("retained SSH runtime cleanup found unknown files")
+            try:
+                for path in (
+                    lease.paths.config,
+                    lease.paths.known_hosts,
+                    lease.paths.identity,
+                    lease.paths.root / ".nobackup",
+                ):
+                    path.unlink()
+                lease.paths.root.rmdir()
+            except OSError as error:
+                raise ConnectionError(
+                    "retained SSH runtime cleanup could not remove verified files"
+                ) from error
+            return
         try:
             children = {entry.name for entry in os.scandir(lease.paths.root)}
         except OSError as error:
@@ -809,7 +878,11 @@ def _write_all(descriptor: int, payload: bytes) -> None:
 
 def _encode_record(record: _StoredConnection) -> bytes:
     value = {
-        "version": _RECORD_VERSION,
+        "version": (
+            _PRIVATE_RECORD_VERSION
+            if record.transport == "private"
+            else _BORROWED_RECORD_VERSION
+        ),
         "plan": record.plan_digest,
         "boot": record.boot_id,
         "root": record.root_relative,
@@ -824,6 +897,11 @@ def _encode_record(record: _StoredConnection) -> bytes:
             for entry in record.witnesses
         ),
     }
+    if record.transport == "borrowed":
+        if record.borrowed_control is None:
+            raise ConnectionError("borrowed SSH connection lacks its control path")
+        value["transport"] = "borrowed"
+        value["borrowed_control"] = record.borrowed_control
     payload = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
     if len(payload) > _MAX_RECORD_BYTES:
         raise ConnectionError("retained SSH connection record is too large")
@@ -831,7 +909,9 @@ def _encode_record(record: _StoredConnection) -> bytes:
 
 
 def _decode_record(value: object) -> _StoredConnection:
-    if not isinstance(value, _JsonObject) or set(value.values) != {
+    if not isinstance(value, _JsonObject):
+        raise ConnectionError("retained SSH connection record is malformed")
+    private_fields = {
         "version",
         "plan",
         "boot",
@@ -843,7 +923,10 @@ def _decode_record(value: object) -> _StoredConnection:
         "control_device",
         "control_inode",
         "witnesses",
-    }:
+    }
+    borrowed_fields = private_fields | {"transport", "borrowed_control"}
+    fields = set(value.values)
+    if fields != private_fields and fields != borrowed_fields:
         raise ConnectionError("retained SSH connection record is malformed")
     version = value.values["version"]
     plan = value.values["plan"]
@@ -856,8 +939,26 @@ def _decode_record(value: object) -> _StoredConnection:
     device = _positive_integer(value.values["control_device"])
     inode = _positive_integer(value.values["control_inode"])
     witnesses = _decode_witnesses(value.values["witnesses"])
+    transport: Literal["private", "borrowed"] = "private"
+    borrowed_control: str | None = None
+    if fields == borrowed_fields:
+        transport_value = value.values["transport"]
+        control_value = value.values["borrowed_control"]
+        if (
+            version != _BORROWED_RECORD_VERSION
+            or transport_value != "borrowed"
+            or not isinstance(control_value, str)
+            or not control_value
+            or "\0" in control_value
+        ):
+            raise ConnectionError("retained SSH connection record is malformed")
+        control_path = Path(control_value)
+        if not control_path.is_absolute() or ".." in control_path.parts:
+            raise ConnectionError("retained SSH connection record is malformed")
+        transport = "borrowed"
+        borrowed_control = control_value
     if (
-        version != _RECORD_VERSION
+        (transport == "private" and version != _PRIVATE_RECORD_VERSION)
         or not isinstance(plan, str)
         or len(plan) != 64
         or not isinstance(boot, str)
@@ -873,6 +974,7 @@ def _decode_record(value: object) -> _StoredConnection:
     if witnesses is None:
         raise ConnectionError("retained SSH connection record is malformed")
     return _StoredConnection(
+        transport=transport,
         plan_digest=plan,
         boot_id=boot,
         root_relative=root,
@@ -881,6 +983,7 @@ def _decode_record(value: object) -> _StoredConnection:
         control_device=device,
         control_inode=inode,
         witnesses=witnesses,
+        borrowed_control=borrowed_control,
     )
 
 

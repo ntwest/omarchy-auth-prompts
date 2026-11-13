@@ -10,17 +10,21 @@
 
 #include <algorithm>
 #include <array>
+#include <asm-generic/socket.h>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <expected>
 #include <fcntl.h>
+#include <fstream>
+#include <istream>
 #include <limits>
 #include <memory>
 #include <openssl/evp.h>
 #include <optional>
 #include <poll.h>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/poll.h>
@@ -28,6 +32,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <system_error>
 #include <unistd.h>
 #include <utility>
@@ -39,7 +44,8 @@ namespace {
 constexpr UserId managed_uid{1'000U};
 constexpr char fixed_ssh_path[]{"/usr/bin/ssh"};
 constexpr std::size_t maximum_record_bytes{16'384U};
-[[nodiscard]] auto safe_directories(const std::filesystem::path &path, UserId owner) -> bool;
+[[nodiscard]] auto safe_directories(const std::filesystem::path &path, UserId owner,
+                                    bool require_private = true) -> bool;
 
 class Descriptor final {
   public:
@@ -119,6 +125,104 @@ class Descriptor final {
                : std::nullopt;
 }
 
+[[nodiscard]] auto record_control(const std::string_view json, const std::filesystem::path &root)
+    -> Result<std::filesystem::path> {
+    const auto version = json_unsigned(json, "version");
+    if (version == 1U) {
+        return root / "control";
+    }
+    const auto transport = json_string(json, "transport");
+    const auto control = json_string(json, "borrowed_control");
+    if (version != 2U || !transport || *transport != "borrowed" || !control || control->empty() ||
+        control->contains('\0') || control->size() >= sizeof(sockaddr_un::sun_path)) {
+        return std::unexpected{Error::denied};
+    }
+    std::filesystem::path path{*control};
+    if (!path.is_absolute() || std::ranges::find(path, "..") != path.end() ||
+        std::ranges::find(path, ".") != path.end()) {
+        return std::unexpected{Error::denied};
+    }
+    return path;
+}
+
+[[nodiscard]] auto listening_socket_inode(const std::string &path) -> std::optional<std::string> {
+    std::ifstream sockets{"/proc/net/unix"};
+    std::optional<std::string> found;
+    std::string line;
+    std::size_t bytes{};
+    constexpr std::size_t maximum_bytes{2'097'152U};
+    while (std::getline(sockets, line)) {
+        if (line.size() > maximum_bytes - bytes) {
+            return std::nullopt;
+        }
+        bytes += line.size();
+        std::istringstream fields{line};
+        std::array<std::string, 7U> prefix;
+        bool complete = true;
+        for (auto &field : prefix) {
+            if (!(fields >> field)) {
+                complete = false;
+                break;
+            }
+        }
+        std::string name;
+        if (!complete || !std::getline(fields >> std::ws, name) || name != path ||
+            prefix[3] != "00010000" || prefix[4] != "0001") {
+            continue;
+        }
+        std::uint64_t inode{};
+        const auto &number = prefix[6];
+        const auto [end, error] =
+            std::from_chars(number.data(), number.data() + number.size(), inode);
+        if (found || error != std::errc{} || end != number.data() + number.size() || inode == 0U) {
+            return std::nullopt;
+        }
+        found = "socket:[" + std::to_string(inode) + "]";
+    }
+    return sockets.eof() ? found : std::nullopt;
+}
+
+[[nodiscard]] auto master_owns_listener(const SeatInboxRuntimeRecord &record) -> bool {
+    const auto socket = listening_socket_inode(record.control.string());
+    if (!socket) {
+        return false;
+    }
+    std::error_code error;
+    std::filesystem::directory_iterator entry{"/proc/" + std::to_string(record.master.pid) + "/fd",
+                                              error};
+    const std::filesystem::directory_iterator end;
+    std::size_t count{};
+    while (!error && entry != end && count < 4096U) {
+        std::error_code link_error;
+        const auto target = std::filesystem::read_symlink(entry->path(), link_error);
+        if (!link_error && target.native() == *socket) {
+            return true;
+        }
+        ++count;
+        entry.increment(error);
+    }
+    return false;
+}
+
+[[nodiscard]] auto borrowed_peer_matches(const SeatInboxRuntimeRecord &record) -> bool {
+    const auto path = record.control.string();
+    sockaddr_un address{};
+    if (path.empty() || path.size() >= sizeof(address.sun_path) || path.contains('\0')) {
+        return false;
+    }
+    address.sun_family = AF_UNIX;
+    std::ranges::copy(path, address.sun_path);
+    const Descriptor socket{::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)};
+    if (socket.get() < 0 || ::connect(socket.get(), reinterpret_cast<const sockaddr *>(&address),
+                                      sizeof(address)) != 0) {
+        return false;
+    }
+    ucred peer{};
+    socklen_t size{sizeof(peer)};
+    return ::getsockopt(socket.get(), SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0 &&
+           size == sizeof(peer) && peer.uid == record.master.uid && master_owns_listener(record);
+}
+
 class RootRuntimeRecords final : public SeatInboxRuntimeRecordSource {
   public:
     RootRuntimeRecords(std::filesystem::path base, const UserId owner) noexcept
@@ -171,7 +275,7 @@ class RootRuntimeRecords final : public SeatInboxRuntimeRecordSource {
         if (deadline_error != std::errc{} ||
             deadline_end == deadline_text.data() + deadline_text.size() || *deadline_end != ',' ||
             !std::isfinite(deadline_seconds) || deadline_seconds <= now_seconds ||
-            deadline_seconds - now_seconds > 86'400.0 ||
+            deadline_seconds - now_seconds > (version == 2U ? 600.0 : 86'400.0) ||
             deadline_seconds >
                 std::chrono::duration<double>(std::chrono::nanoseconds::max()).count()) {
             return std::unexpected{Error::expired};
@@ -192,7 +296,7 @@ class RootRuntimeRecords final : public SeatInboxRuntimeRecordSource {
         }
         const std::filesystem::path root =
             relative.has_value() ? std::filesystem::path{*relative} : std::filesystem::path{};
-        if (!version.has_value() || *version != 1U || !plan.has_value() ||
+        if (!version.has_value() || (*version != 1U && *version != 2U) || !plan.has_value() ||
             *plan != hex_key(mapping.record_key) || !relative.has_value() || root.is_absolute() ||
             root.empty() || std::ranges::find(root, "..") != root.end() || !pid.has_value() ||
             !start.has_value() || !uid.has_value() || !device.has_value() || !inode.has_value() ||
@@ -201,6 +305,10 @@ class RootRuntimeRecords final : public SeatInboxRuntimeRecordSource {
             return std::unexpected{Error::denied};
         }
         const std::filesystem::path absolute_root = base_ / root;
+        const auto control = record_control(json, absolute_root);
+        if (!control) {
+            return std::unexpected{control.error()};
+        }
         return SeatInboxRuntimeRecord{
             .master =
                 {
@@ -209,13 +317,14 @@ class RootRuntimeRecords final : public SeatInboxRuntimeRecordSource {
                     .start_identity = *start,
                 },
             .root = absolute_root,
-            .control = absolute_root / "control",
+            .control = *control,
             .control_device = *device,
             .control_inode = *inode,
             // INVARIANT: finite deadline was checked against nanoseconds::max and is positive.
             .deadline_monotonic =
                 std::chrono::nanoseconds{
                     static_cast<std::chrono::nanoseconds::rep>(deadline_seconds * 1'000'000'000.0)},
+            .borrowed = *version == 2U,
         };
     }
 
@@ -245,7 +354,14 @@ class RootRuntimeRecords final : public SeatInboxRuntimeRecordSource {
     // INVARIANT: count is positive and fits the checked bounded buffer.
     return std::string{input.data(), static_cast<std::size_t>(count)};
 }
-[[nodiscard]] auto safe_directories(const std::filesystem::path &path, const UserId owner) -> bool {
+[[nodiscard]] auto safe_directory_mode(const std::uint32_t mode, const UserId owner,
+                                       const UserId expected, const bool require_private) -> bool {
+    return S_ISDIR(mode) && (owner == 0U || owner == expected) && (mode & 0022U) == 0U &&
+           (!require_private || owner != expected || (mode & 0077U) == 0U);
+}
+
+[[nodiscard]] auto safe_directories(const std::filesystem::path &path, const UserId owner,
+                                    const bool require_private) -> bool {
     std::filesystem::path current{"/"};
     for (const auto &part : path.relative_path()) {
         if (part == "." || part == "..") {
@@ -253,10 +369,8 @@ class RootRuntimeRecords final : public SeatInboxRuntimeRecordSource {
         }
         current /= part;
         struct stat metadata{};
-        if (::lstat(current.c_str(), &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
-            (metadata.st_uid != 0U && metadata.st_uid != owner) ||
-            (metadata.st_mode & 0022U) != 0U ||
-            (metadata.st_uid == owner && (metadata.st_mode & 0077U) != 0U)) {
+        if (::lstat(current.c_str(), &metadata) != 0 ||
+            !safe_directory_mode(metadata.st_mode, metadata.st_uid, owner, require_private)) {
             return false;
         }
     }
@@ -460,6 +574,8 @@ using RuntimeWitness = std::array<std::pair<std::uint64_t, std::uint64_t>, 5U>;
                                    const SeatInboxRuntimeRecord &record) -> Result<RuntimeWitness> {
     if (std::chrono::steady_clock::now().time_since_epoch() >= record.deadline_monotonic ||
         !safe_directories(record.root, record.master.uid) ||
+        (record.borrowed &&
+         !safe_directories(record.control.parent_path(), record.master.uid, false)) ||
         !inbox_runtime::same_process(record.master.pid, record.master.uid,
                                      record.master.start_identity)) {
         return std::unexpected{Error::denied};
@@ -490,8 +606,8 @@ using RuntimeWitness = std::array<std::pair<std::uint64_t, std::uint64_t>, 5U>;
         return std::unexpected{Error::denied};
     }
     // INVARIANT: positive count fits the bounded command buffer.
-    if (std::string_view{bytes.data(), static_cast<std::size_t>(count)} !=
-        expected_command(mapping, record)) {
+    if (!record.borrowed && std::string_view{bytes.data(), static_cast<std::size_t>(count)} !=
+                                expected_command(mapping, record)) {
         return std::unexpected{Error::denied};
     }
     RuntimeWitness result{};
@@ -506,6 +622,7 @@ using RuntimeWitness = std::array<std::pair<std::uint64_t, std::uint64_t>, 5U>;
         struct stat state{};
         if (::lstat(paths[index].c_str(), &state) != 0 || state.st_uid != record.master.uid ||
             (state.st_mode & 0077U) != 0U ||
+            (record.borrowed && index == 4U && (state.st_mode & 0777U) != 0600U) ||
             (index == 0U   ? !S_ISDIR(state.st_mode)
              : index == 4U ? !S_ISSOCK(state.st_mode)
                            : !S_ISREG(state.st_mode))) {
@@ -516,7 +633,8 @@ using RuntimeWitness = std::array<std::pair<std::uint64_t, std::uint64_t>, 5U>;
                          static_cast<std::uint64_t>(state.st_ino)};
     }
     if (result.back().first != record.control_device ||
-        result.back().second != record.control_inode) {
+        result.back().second != record.control_inode ||
+        (record.borrowed && !borrowed_peer_matches(record))) {
         return std::unexpected{Error::denied};
     }
     return result;
@@ -668,6 +786,23 @@ auto detail::seat_inbox_private_handle_matches_for_testing(const std::string_vie
                                                            const std::string_view public_key)
     -> bool {
     return handle_matches(raw, public_key);
+}
+
+auto detail::seat_inbox_record_control_for_testing(const std::string_view record,
+                                                   const std::filesystem::path &root)
+    -> Result<std::filesystem::path> {
+    return record_control(record, root);
+}
+
+auto detail::seat_inbox_borrowed_peer_matches_for_testing(const SeatInboxRuntimeRecord &record)
+    -> bool {
+    return borrowed_peer_matches(record);
+}
+
+auto detail::seat_inbox_borrowed_directory_mode_for_testing(const std::uint32_t mode,
+                                                            const UserId owner,
+                                                            const UserId expected) -> bool {
+    return safe_directory_mode(mode, owner, expected, false);
 }
 
 auto create_root_owned_seat_inbox_master_backend(SeatInboxMasterBackendConfiguration configuration)

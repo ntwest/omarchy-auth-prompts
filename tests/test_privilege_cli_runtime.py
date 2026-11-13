@@ -213,7 +213,7 @@ def test_each_remote_command_requires_a_ready_scope_controller(
 ) -> None:
     import privilege_cli_runtime as runtime_module
     from privilege_connection import ConnectionStatus
-    from privilege_enrollment import load_root_owned
+    from privilege_enrollment import SelectedRoute, load_root_owned
     from privilege_enrollment_builder import render_enrollment
     from privilege_inbox_management import InboxManagementError, InboxState
     from privilege_route_client import RouteLease
@@ -247,6 +247,21 @@ def test_each_remote_command_requires_a_ready_scope_controller(
             ]
 
     class Provider:
+        def ensure(
+            self, *, plan: object, lifetime_seconds: int
+        ) -> PrivilegeSshLease:
+            del plan, lifetime_seconds
+            return lease
+
+        def verify(
+            self,
+            *,
+            plan: object,
+            lease: PrivilegeSshLease,
+            minimum_lifetime_seconds: int,
+        ) -> None:
+            del plan, lease, minimum_lifetime_seconds
+
         def status(self) -> ConnectionStatus:
             return ConnectionStatus("connected", 60, lease)
 
@@ -262,7 +277,7 @@ def test_each_remote_command_requires_a_ready_scope_controller(
     def routes() -> Routes:
         return Routes()
 
-    def provider(_selected: object) -> Provider:
+    def provider(_selected: SelectedRoute) -> Provider:
         return Provider()
 
     def remote_entry(*_args: object) -> PrivilegeCLIResponse:
@@ -272,11 +287,11 @@ def test_each_remote_command_requires_a_ready_scope_controller(
     monkeypatch.setattr(
         runtime_module.ProductionPrivilegeRuntime, "_routes", staticmethod(routes)
     )
-    monkeypatch.setattr(runtime_module, "_provider", provider)
     monkeypatch.setattr(runtime_module, "InboxManagementClient", Inbox)
     monkeypatch.setattr(runtime_module, "run_remote_entry", remote_entry)
     runtime = runtime_module.ProductionPrivilegeRuntime(
-        enrollment_loader=lambda: enrollment
+        enrollment_loader=lambda: enrollment,
+        master_provider_factory=provider,
     )
     request = parse_request(("run", "--on", "main", "--", "/usr/bin/true"))
     if inbox_refuses:

@@ -17,6 +17,7 @@ struct SeatInboxRuntimeRecord final {
     std::uint64_t control_device{};
     std::uint64_t control_inode{};
     std::chrono::nanoseconds deadline_monotonic{};
+    bool borrowed{};
 };
 
 class SeatInboxRuntimeRecordSource {

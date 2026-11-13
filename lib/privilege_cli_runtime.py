@@ -31,6 +31,26 @@ from privilege_status_runtime import DetachedStatusRuntime
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from privilege_connection import ConnectionStatus
+    from privilege_ssh import PrivilegeSshLease
+    from privilege_transport import PrivateRoutePlan
+
+
+class _ExistingMaster(Protocol):
+    def ensure(
+        self, *, plan: PrivateRoutePlan, lifetime_seconds: int
+    ) -> PrivilegeSshLease: ...
+
+    def verify(
+        self,
+        *,
+        plan: PrivateRoutePlan,
+        lease: PrivilegeSshLease,
+        minimum_lifetime_seconds: int,
+    ) -> None: ...
+
+    def status(self) -> ConnectionStatus: ...
+
 
 class _StatusRuntime(Protocol):
     def request(self, request: ParsedRequest) -> PrivilegeCLIResponse: ...
@@ -67,8 +87,10 @@ class ProductionPrivilegeRuntime:
             [], PrivilegeEnrollment
         ] = load_production_enrollment,
         status_runtime: _StatusRuntime | None = None,
+        master_provider_factory: Callable[[SelectedRoute], _ExistingMaster] = _provider,
     ) -> None:
         self._enrollment_loader = enrollment_loader
+        self._master_provider_factory = master_provider_factory
         self._status = (
             DetachedStatusRuntime() if status_runtime is None else status_runtime
         )
@@ -210,7 +232,7 @@ class ProductionPrivilegeRuntime:
         if len(matches) != 1:
             raise TransportUnavailable("command requires one existing enrolled route")
         selected = matches[0]
-        status = _provider(selected).status()
+        status = self._master_provider_factory(selected).status()
         if status.state != "connected" or status.lease is None:
             raise TransportUnavailable(
                 "command requires its existing private SSH connection"
@@ -232,7 +254,8 @@ class ProductionPrivilegeRuntime:
         if any(item.route_id == selected.route_id for item in operations.list_routes()):
             raise TransportUnavailable("route already exists; close it before opening")
         client = ProductionPrivilegeClient(
-            enrollment_loader=lambda: enrollment, master_provider=_provider(selected)
+            enrollment_loader=lambda: enrollment,
+            master_provider=self._master_provider_factory(selected),
         )
         opened = client.request(request)
         if not isinstance(opened, OpenedPrivilegeRoutes) or opened.onward:
@@ -324,7 +347,7 @@ class ProductionPrivilegeRuntime:
         if len(matches) != 1:
             raise TransportUnavailable("close does not resolve to one current route")
         selected, lease = matches[0]
-        state = _provider(selected).status()
+        state = self._master_provider_factory(selected).status()
         if state.state != "connected" or state.lease is None:
             raise TransportUnavailable(
                 "existing remote transport is unavailable for close"

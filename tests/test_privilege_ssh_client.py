@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import os
+import pwd
+import re
+import shutil
+import socket
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, replace
 from fcntl import LOCK_UN, flock
 from itertools import pairwise
@@ -12,13 +17,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import privilege_ssh_client as module
+import pytest
 from privilege_ssh_client import (
     ParsedSSHCommand,
     PrivateControlListener,
     ResolvedSession,
     SourceRouteCoordinator,
     acquire_route_lock,
+    cancel_forward_argv,
     carrier_argv,
+    cold_carrier_argv,
+    forward_argv,
     parse_supported_ssh,
     render_remote_command,
 )
@@ -26,6 +35,7 @@ from privilege_ssh_session import (
     CompletionObservation,
     ControlClient,
     SessionHint,
+    SSHSessionError,
     encode_hint,
     target_control_socket,
 )
@@ -33,7 +43,6 @@ from privilege_ssh_session import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    import pytest
     from privilege_cli import PrivilegeCLIResponse
 
 
@@ -72,7 +81,7 @@ def test_repeated_identity_or_port_forms_are_not_reinterpreted() -> None:
     assert parse_supported_ssh(("-p", "22", "-p2222", "basement")) is None
 
 
-def test_carrier_uses_its_own_master_and_only_its_private_reverse_forward() -> None:
+def test_existing_master_carrier_uses_the_configured_control_path() -> None:
     parsed = ParsedSSHCommand(
         host="basement",
         port=22,
@@ -82,33 +91,21 @@ def test_carrier_uses_its_own_master_and_only_its_private_reverse_forward() -> N
     argv = carrier_argv(
         parsed,
         hint=_hint(),
-        identity_file=Path("/home/ntw/.ssh/id_ed25519_sk_basement"),
-        source_socket=Path("/run/user/1000/private/control.sock"),
+        control_path=Path("/home/ntw/.ssh/cm-ntw@basement:22"),
         stdin_isatty=True,
     )
 
-    assert argv[:27] == (
+    assert argv[:5] == (
         "/usr/bin/ssh",
-        "-o",
-        "ControlMaster=no",
-        "-o",
-        "ControlPath=none",
-        "-o",
-        "ControlPersist=no",
-        "-o",
-        "ForwardAgent=no",
-        "-o",
-        "ClearAllForwardings=no",
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-o",
-        "IdentitiesOnly=yes",
-        "-i",
-        "/home/ntw/.ssh/id_ed25519_sk_basement",
-        "-R",
-        "/run/user/1000/omarchy-privilege-ssh-"
-        + "02" * 32
-        + ".sock:/run/user/1000/private/control.sock",
+        "-F",
+        "/dev/null",
+        "-S",
+        "/home/ntw/.ssh/cm-ntw@basement:22",
+    )
+    assert ("-o", "PubkeyAuthentication=no") in pairwise(argv)
+    assert ("-o", "ProxyCommand=/usr/bin/false") in pairwise(argv)
+    tty_index = argv.index("-tt")
+    assert argv[tty_index : tty_index + 8] == (
         "-tt",
         "-p",
         "22",
@@ -118,20 +115,284 @@ def test_carrier_uses_its_own_master_and_only_its_private_reverse_forward() -> N
         "/home/ntw/.local/bin/privilege-ssh-entry",
         "login",
     )
-    assert argv[27:] == ("--session", encode_hint(_hint()))
+    assert argv[-2:] == ("--session", encode_hint(_hint()))
+    assert "-i" not in argv
+    assert "-R" not in argv
 
 
-def test_carrier_pins_the_root_enrolled_identity_when_ssh_config_omits_it() -> None:
-    argv = carrier_argv(
-        ParsedSSHCommand("basement", None, (), "default"),
+def test_cold_carrier_uses_normal_configured_authentication_and_reverse_socket() -> (
+    None
+):
+    parsed = ParsedSSHCommand(
+        host="basement",
+        port=22,
+        command=(),
+        tty_mode="default",
+    )
+    source_socket = Path("/run/user/1000/private/control.sock")
+
+    argv = cold_carrier_argv(
+        parsed,
         hint=_hint(),
-        identity_file=Path("/home/ntw/.ssh/id_ed25519_sk_basement"),
-        source_socket=Path("/run/user/1000/private/control.sock"),
-        stdin_isatty=False,
+        source_socket=source_socket,
+        stdin_isatty=True,
     )
 
-    assert ("-o", "IdentitiesOnly=yes") in pairwise(argv)
-    assert ("-i", "/home/ntw/.ssh/id_ed25519_sk_basement") in pairwise(argv)
+    assert argv[:7] == (
+        "/usr/bin/ssh",
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-R",
+        f"{_hint().control_socket}:{source_socket}",
+    )
+    assert ("-o", "ExitOnForwardFailure=yes") in pairwise(argv)
+    assert "-S" not in argv
+    assert "PubkeyAuthentication=no" not in argv
+    assert "IdentityAgent=none" not in argv
+    assert "-i" not in argv
+
+
+def test_forward_and_cancellation_name_only_the_session_socket() -> None:
+    source_socket = Path("/run/user/1000/private/control.sock")
+    control_path = Path("/home/ntw/.ssh/cm-ntw@basement:22")
+
+    forward = forward_argv(
+        host="basement",
+        hint=_hint(),
+        control_path=control_path,
+        source_socket=source_socket,
+    )
+    cancel = cancel_forward_argv(
+        host="basement",
+        hint=_hint(),
+        control_path=control_path,
+        source_socket=source_socket,
+    )
+
+    forward_spec = f"{_hint().control_socket}:{source_socket}"
+    for operation, argv in (("forward", forward), ("cancel", cancel)):
+        assert argv[:5] == (
+            "/usr/bin/ssh",
+            "-F",
+            "/dev/null",
+            "-S",
+            str(control_path),
+        )
+        assert ("-o", "BatchMode=yes") in pairwise(argv)
+        assert ("-o", "ProxyCommand=/usr/bin/false") in pairwise(argv)
+        assert argv[-5:] == ("-O", operation, "-R", forward_spec, "basement")
+
+
+def test_local_openssh_master_reuses_authenticated_connection_and_cancels_forward(
+    tmp_path: Path,
+) -> None:
+    """A normal persistent master carries the unique forward without another login."""
+    if any(shutil.which(program) is None for program in ("ssh", "sshd", "ssh-keygen")):
+        pytest.skip("OpenSSH client, server, or key generator is unavailable")
+    port_probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    port_probe.bind(("127.0.0.1", 0))
+    port = port_probe.getsockname()[1]
+    port_probe.close()
+    host_key = tmp_path / "host-key"
+    identity = tmp_path / "identity"
+    for key in (host_key, identity):
+        generated = subprocess.run(
+            ("/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)),
+            check=False,
+            capture_output=True,
+        )
+        assert generated.returncode == 0, generated.stderr.decode(errors="replace")
+    authorized_keys = tmp_path / "authorized_keys"
+    authorized_keys.write_bytes((identity.with_suffix(".pub")).read_bytes())
+    username = pwd.getpwuid(os.getuid()).pw_name
+    server_config = tmp_path / "sshd_config"
+    server_config.write_text(
+        "\n".join(
+            (
+                f"Port {port}",
+                "ListenAddress 127.0.0.1",
+                f"HostKey {host_key}",
+                f"AuthorizedKeysFile {authorized_keys}",
+                f"PidFile {tmp_path / 'sshd.pid'}",
+                "UsePAM no",
+                "PasswordAuthentication no",
+                "KbdInteractiveAuthentication no",
+                "PermitRootLogin no",
+                "AllowStreamLocalForwarding yes",
+                f"AllowUsers {username}",
+                "LogLevel ERROR",
+                "StrictModes no",
+            )
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    control = tmp_path / "control"
+    client_config = tmp_path / "ssh_config"
+    client_config.write_text(
+        "\n".join(
+            (
+                "Host local-test",
+                "  HostName 127.0.0.1",
+                f"  Port {port}",
+                f"  User {username}",
+                f"  IdentityFile {identity}",
+                "  IdentitiesOnly yes",
+                "  StrictHostKeyChecking no",
+                "  UserKnownHostsFile /dev/null",
+                "  GlobalKnownHostsFile /dev/null",
+                "  ControlMaster auto",
+                "  ControlPersist 60",
+                f"  ControlPath {control}",
+                "  BatchMode yes",
+            )
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    server = subprocess.Popen(
+        ("/usr/bin/sshd", "-D", "-e", "-f", str(server_config)),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    remote_socket: Path | None = None
+    unrelated_socket: Path | None = None
+    try:
+        for _ in range(100):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.05):
+                    break
+            except OSError:
+                if server.poll() is not None:
+                    stderr = server.stderr
+                    assert stderr is not None
+                    pytest.fail(stderr.read().decode(errors="replace"))
+                time.sleep(0.01)
+        else:
+            pytest.fail("local OpenSSH server did not start")
+        started = subprocess.run(
+            ("/usr/bin/ssh", "-F", str(client_config), "-MNf", "local-test"),
+            check=False,
+            capture_output=True,
+        )
+        assert started.returncode == 0, started.stderr.decode(errors="replace")
+        checked = subprocess.run(
+            ("/usr/bin/ssh", "-F", str(client_config), "-O", "check", "local-test"),
+            check=False,
+            capture_output=True,
+        )
+        assert checked.returncode == 0, checked.stderr.decode(errors="replace")
+        first_owner = re.search(
+            r"Master running \(pid=([1-9][0-9]*)\)",
+            (checked.stdout + checked.stderr).decode(errors="replace"),
+        )
+        assert first_owner is not None
+        source = tmp_path / "source.sock"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(source))
+        nonce = os.urandom(32)
+        hint = replace(
+            _hint(),
+            session_nonce=nonce,
+            control_socket=target_control_socket(nonce),
+        )
+        remote_socket = hint.control_socket
+        forward = forward_argv(
+            host="local-test",
+            hint=hint,
+            control_path=control,
+            source_socket=source,
+        )
+        opened = subprocess.run(forward, check=False, capture_output=True)
+        assert opened.returncode == 0, opened.stderr.decode(errors="replace")
+        unrelated_nonce = os.urandom(32)
+        unrelated_hint = replace(
+            _hint(),
+            session_nonce=unrelated_nonce,
+            control_socket=target_control_socket(unrelated_nonce),
+        )
+        unrelated_socket = unrelated_hint.control_socket
+        unrelated_opened = subprocess.run(
+            forward_argv(
+                host="local-test",
+                hint=unrelated_hint,
+                control_path=control,
+                source_socket=source,
+            ),
+            check=False,
+            capture_output=True,
+        )
+        assert unrelated_opened.returncode == 0, unrelated_opened.stderr.decode(
+            errors="replace"
+        )
+        owner = subprocess.Popen(("/usr/bin/sleep", "30"))
+        try:
+            watcher = module.ForwardCleanupWatcher.start(
+                ResolvedSession(hint, "local-test", control),
+                source,
+                owner_pid=owner.pid,
+                owner_start=module.process_start(owner.pid),
+            )
+            owner.kill()
+            owner.wait(timeout=3)
+            os.close(watcher.writer)
+            assert watcher.child.wait(timeout=16) == 0
+        finally:
+            if owner.poll() is None:
+                owner.kill()
+                owner.wait(timeout=3)
+        first_probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            with pytest.raises(ConnectionRefusedError):
+                first_probe.connect(str(hint.control_socket))
+        finally:
+            first_probe.close()
+        unrelated_probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            unrelated_probe.connect(str(unrelated_hint.control_socket))
+        finally:
+            unrelated_probe.close()
+        retained = subprocess.run(
+            ("/usr/bin/ssh", "-F", str(client_config), "-O", "check", "local-test"),
+            check=False,
+            capture_output=True,
+        )
+        assert retained.returncode == 0, retained.stderr.decode(errors="replace")
+        retained_owner = re.search(
+            r"Master running \(pid=([1-9][0-9]*)\)",
+            (retained.stdout + retained.stderr).decode(errors="replace"),
+        )
+        assert retained_owner is not None
+        assert retained_owner.group(1) == first_owner.group(1)
+        cancelled = subprocess.run(
+            cancel_forward_argv(
+                host="local-test",
+                hint=unrelated_hint,
+                control_path=control,
+                source_socket=source,
+            ),
+            check=False,
+            capture_output=True,
+        )
+        assert cancelled.returncode == 0, cancelled.stderr.decode(errors="replace")
+        listener.close()
+        exited = subprocess.run(
+            ("/usr/bin/ssh", "-F", str(client_config), "-O", "exit", "local-test"),
+            check=False,
+            capture_output=True,
+        )
+        assert exited.returncode == 0, exited.stderr.decode(errors="replace")
+    finally:
+        if remote_socket is not None and remote_socket.exists():
+            remote_socket.unlink()
+        if unrelated_socket is not None and unrelated_socket.exists():
+            unrelated_socket.unlink()
+        if server.poll() is None:
+            server.terminate()
+            server.wait(timeout=3)
 
 
 def test_noninteractive_shell_does_not_gain_a_tty_from_the_fixed_helper() -> None:
@@ -145,8 +406,7 @@ def test_noninteractive_shell_does_not_gain_a_tty_from_the_fixed_helper() -> Non
     argv = carrier_argv(
         parsed,
         hint=_hint(),
-        identity_file=Path("/home/ntw/.ssh/id_ed25519_sk_basement"),
-        source_socket=Path("/run/user/1000/private/control.sock"),
+        control_path=Path("/home/ntw/.ssh/cm-ntw@basement:22"),
         stdin_isatty=True,
     )
 
@@ -260,18 +520,71 @@ def test_main_uses_the_enrolled_carrier_instead_of_the_raw_ssh_argv(
         return subprocess.CompletedProcess(argv, 0)
 
     def resolve(_parsed: ParsedSSHCommand) -> ResolvedSession:
-        return ResolvedSession(_hint(), Path("/home/ntw/.ssh/id_ed25519_sk_basement"))
+        return ResolvedSession(
+            _hint(),
+            host="basement",
+            control_path=Path("/home/ntw/.ssh/cm-ntw@basement:22"),
+        )
 
     monkeypatch.setattr(module, "_resolve_session", resolve)
     monkeypatch.setattr(module.subprocess, "run", run)
 
     assert module.main(("basement",)) == 0
-    assert len(calls) == 1
-    assert calls[0][0] == "/usr/bin/ssh"
-    assert "-R" in calls[0]
-    assert ("-o", "IdentitiesOnly=yes") in pairwise(calls[0])
-    assert ("-i", "/home/ntw/.ssh/id_ed25519_sk_basement") in pairwise(calls[0])
-    assert "/home/ntw/.local/bin/privilege-ssh-entry" in calls[0]
+    assert len(calls) == 4
+    check, forward, carrier, cancel = calls
+    assert check[-2:] == ("check", "basement")
+    assert forward[-1] == "basement"
+    assert "-R" in forward
+    assert "-R" not in carrier
+    assert ("-o", "IdentitiesOnly=yes") not in pairwise(carrier)
+    assert "-i" not in carrier
+    assert "/home/ntw/.local/bin/privilege-ssh-entry" in carrier
+    assert cancel[-1] == "basement"
+    assert "-R" in cancel
+
+
+def test_existing_forward_is_cancelled_when_watcher_pipe_allocation_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolved = ResolvedSession(
+        _hint(),
+        host="basement",
+        control_path=Path("/home/ntw/.ssh/cm-ntw@basement:22"),
+    )
+    command = ParsedSSHCommand("basement", None, (), "default")
+    runs: list[tuple[str, ...]] = []
+    cancelled: list[Path] = []
+
+    def run(argv: tuple[str, ...], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        runs.append(argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    def pipe2(_flags: int) -> tuple[int, int]:
+        raise OSError("too many open files")
+
+    def cancel(_resolved: ResolvedSession, source_socket: Path) -> bool:
+        cancelled.append(source_socket)
+        return True
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    monkeypatch.setattr(module.os, "pipe2", pipe2)
+    monkeypatch.setattr(module, "_cancel_forward", cancel)
+
+    with pytest.raises(SSHSessionError, match="watcher"):
+        module.run_existing_carrier(
+            command,
+            resolved=resolved,
+            source_socket=Path("/run/user/1000/private/control.sock"),
+        )
+
+    assert len(runs) == 1
+    assert runs[0] == forward_argv(
+        host="basement",
+        hint=_hint(),
+        control_path=resolved.control_path,
+        source_socket=Path("/run/user/1000/private/control.sock"),
+    )
+    assert cancelled == [Path("/run/user/1000/private/control.sock")]
 
 
 @dataclass

@@ -32,9 +32,13 @@ Updating the separate approval connection to use a touch-only identity would be 
 
 The current carrier forces the enrolled identity and disables connection sharing. The root runtime also creates a separate checked master. Both paths must change before the work can be accepted.
 
-Inspection suggests that existing private-master checks assume an exclusively owned control socket. Verify that assumption while implementing the borrowed ownership model. Existing checks must not be satisfied with fabricated identity or process metadata.
+The native seat service requires the dedicated master's exact command line. Add a version-two borrowed transport record rather than fabricating version-one identity or process metadata. Keep the version-one verifier unchanged.
 
-Native broker authority remains unchanged. If inspection proves that native changes are necessary, record the reason and revise the implementation scope before deploying.
+The new record retains the existing private runtime files, process identity, socket device and inode, boot identity, route key and deadline. It adds `transport:"borrowed"` and an absolute `borrowed_control` path. Its deadline is at most ten minutes.
+
+The native verifier checks non-writable parent directories, a private socket, the kernel-reported peer user, the installed SSH executable and a fixed no-authentication control check. It also requires the live master to hold the unique listening socket named in the kernel's Unix socket table. This supports persistent masters that inherit their listener after a fork. The dedicated command-line equality check remains required for version-one records.
+
+The root signing identity remains enrolled and independent of the login identity. Native broker command authorization and target-signed outcome verification remain unchanged.
 
 ## Acceptance and rollout
 
