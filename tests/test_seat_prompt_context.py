@@ -534,11 +534,18 @@ def test_supervisor_cancels_blocking_phases(
     assert reached.exists()
     assert not triggering.is_alive()
     assert len(triggered_at) == 1
-    # Measure cancellation after its trigger, separately from agent startup.
-    timing_start = (
-        triggered_at[0] if cause in {"lock", "cancel", "disconnect"} else began
-    )
-    assert time.monotonic() - timing_start < (5.8 if cause == "expiry" else 2)
+    finished = time.monotonic()
+    if cause == "expiry":
+        # Expiry is the cancellation trigger. Completion cannot precede it, and
+        # cleanup has the same two-second bound as the other cancellation paths.
+        assert finished >= job.deadline
+        assert finished - job.deadline < 2
+    else:
+        # Measure cancellation after its trigger, separately from agent startup.
+        timing_start = (
+            triggered_at[0] if cause in {"lock", "cancel", "disconnect"} else began
+        )
+        assert finished - timing_start < 2
     assert not [entry for entry in tl.live() if entry["kind"] == "ssh"]
     assert transport.runtime is not None
     assert not transport.runtime.exists()

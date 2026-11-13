@@ -86,6 +86,17 @@ def _send_capture(path: Path, binding: bytes) -> bytes:
         return _read_packet(sock)
 
 
+def _assert_capture_rejected(path: Path, binding: bytes) -> None:
+    """An authorization failure can close the peer before or after the client writes."""
+    with _connect(path) as sock:
+        try:
+            sock.sendall(_packet(binding))
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        with pytest.raises((ConnectionResetError, EOFError)):
+            _read_packet(sock)
+
+
 def _current_start() -> int:
     found = seat_agent_wire.procs.stat(os.getpid())
     assert found is not None
@@ -139,10 +150,7 @@ def test_capture_rejects_wrong_master_start(
     capture.bind_master(os.getpid(), _current_start() + 1)
     monkeypatch.setattr(seat_agent_wire, "_validate_binding", _validator_success)
     try:
-        with _connect(capture.path) as sock:
-            sock.sendall(_packet(_binding(_requester())))
-            with pytest.raises((ConnectionResetError, EOFError)):
-                _read_packet(sock)
+        _assert_capture_rejected(capture.path, _binding(_requester()))
         with pytest.raises(TimeoutError):
             capture.wait(time.monotonic() + 0.04, lambda: False)
     finally:
@@ -156,10 +164,7 @@ def test_capture_rejects_wrong_master_pid_and_uid(
     wrong_pid.bind_master(os.getpid() + 1, _current_start())
     monkeypatch.setattr(seat_agent_wire, "_validate_binding", _validator_success)
     try:
-        with _connect(wrong_pid.path) as sock:
-            sock.sendall(_packet(_binding(_requester())))
-            with pytest.raises((ConnectionResetError, EOFError)):
-                _read_packet(sock)
+        _assert_capture_rejected(wrong_pid.path, _binding(_requester()))
     finally:
         wrong_pid.close()
 
@@ -167,10 +172,7 @@ def test_capture_rejects_wrong_master_pid_and_uid(
     actual_uid = os.getuid()
     monkeypatch.setattr(seat_agent_wire.os, "getuid", lambda: actual_uid + 1)
     try:
-        with _connect(wrong_uid.path) as sock:
-            sock.sendall(_packet(_binding(_requester())))
-            with pytest.raises((ConnectionResetError, EOFError)):
-                _read_packet(sock)
+        _assert_capture_rejected(wrong_uid.path, _binding(_requester()))
     finally:
         monkeypatch.undo()
         wrong_uid.close()

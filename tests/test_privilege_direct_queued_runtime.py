@@ -7,6 +7,7 @@ Broker, a target, a seat signer, or an outcome store.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -38,6 +39,20 @@ _NONCE = bytes(range(32))
 _ROUTE_ID = bytes(range(16))
 _REQUEST_ID = bytes(range(16, 32))
 _DIGEST = bytes(range(32))
+_TEST_PIPE_CAPACITY = 4_096
+_NATIVE_PIPE2 = os.pipe2
+
+
+def _small_pipe(flags: int) -> tuple[int, int]:
+    """Return a pipe with a known capacity for output-bound fixture tests."""
+    reader, writer = _NATIVE_PIPE2(flags)
+    try:
+        fcntl.fcntl(writer, fcntl.F_SETPIPE_SZ, _TEST_PIPE_CAPACITY)
+    except OSError:
+        os.close(reader)
+        os.close(writer)
+        raise
+    return reader, writer
 
 
 @dataclass(slots=True)
@@ -579,12 +594,15 @@ def test_leaf_drains_two_pipe_readers_to_distinct_eof() -> None:
         os.fstat(stderr_read)
 
 
-def test_leaf_rejects_and_closes_a_pipe_that_exceeds_its_output_bound() -> None:
-    """Unbounded output cannot make the leaf retain a reader or invent a report."""
+def test_leaf_rejects_and_closes_a_pipe_that_exceeds_its_output_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bounded fixture does not depend on the host's default pipe capacity."""
     driver = _load_driver()
-    stdout_read, stdout_write = os.pipe2(os.O_CLOEXEC)
-    stderr_read, stderr_write = os.pipe2(os.O_CLOEXEC)
-    os.write(stdout_write, b"x" * 8_193)
+    monkeypatch.setattr(driver, "_MAX_OBSERVED_STREAM_BYTES", 128)
+    stdout_read, stdout_write = _small_pipe(os.O_CLOEXEC)
+    stderr_read, stderr_write = _small_pipe(os.O_CLOEXEC)
+    os.write(stdout_write, b"x" * 129)
     os.close(stdout_write)
     os.close(stderr_write)
     with pytest.raises(driver.DirectQueuedProofRuntimeError, match="exceeds"):
@@ -600,11 +618,12 @@ def test_run_original_leaf_preserves_output_failure_while_closing_readers_once(
 ) -> None:
     """A reader-cleanup error cannot replace the leaf's output-bound failure."""
     driver = _load_driver()
+    monkeypatch.setattr(driver, "_MAX_OBSERVED_STREAM_BYTES", 128)
     connection = _LeafConnection([_prepared_frame(driver)])
     held_stderr_writers: list[int] = []
 
     def write_oversized_stdout(stdout_fd: int, stderr_fd: int) -> None:
-        os.write(stdout_fd, b"x" * 8_193)
+        os.write(stdout_fd, b"x" * 129)
         held_stderr_writers.append(os.dup(stderr_fd))
 
     requester = _LeafRequester(_receipt(), submit_action=write_oversized_stdout)
@@ -614,13 +633,12 @@ def test_run_original_leaf_preserves_output_failure_while_closing_readers_once(
         connection=connection,
         requester=requester,
     )
-    native_pipe2 = os.pipe2
     native_close = os.close
     readers: list[int] = []
     close_calls: list[int] = []
 
     def pipe2(flags: int) -> tuple[int, int]:
-        reader, writer = native_pipe2(flags)
+        reader, writer = _small_pipe(flags)
         readers.append(reader)
         return reader, writer
 
