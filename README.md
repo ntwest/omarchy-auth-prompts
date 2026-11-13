@@ -109,6 +109,27 @@ survive reboot; desktop prompts need a logged-in graphical session. Fresh logins
 passed in all four requested directions and main ↔ Legion passed after swapping
 keys. A post-reboot login test has not been run.
 
+### Which key ssh offers: model ID and serial
+
+`yk-has-cred` picks the key file whose YubiKey is plugged in. It reads
+`~/.ssh/yubikey-aaguids`, one line per key file:
+
+```text
+<aaguid> <keyfile> [serial]
+d7781e5de35346aaafe23ca49f13332a ~/.ssh/id_ed25519_sk_ntw_touch_0407 REDACTED-NFC-A
+ff4dac45ede84ec2acedcf66103f4335 ~/.ssh/id_ed25519_sk_ntw_touch_0406 REDACTED-NANO-C
+```
+
+The AAGUID is a model ID, so it cannot tell two keys of the same model apart. The serial
+can. `yk-has-cred` reads it with Yubico's GET DEVICE INFO command over the FIDO interface,
+under the same libfido2 lock, with no PIN, no touch and no `ykman`. A line with a serial
+matches only that key. A line without one matches on model ID alone, as before. A key whose
+serial cannot be read, such as a non-Yubico key, also falls back to model ID. A key whose
+serial is readable but different is rejected. Added 2026-11-13 in `ded8da1`.
+
+To add a key, read its AAGUID with `fido2-token -I /dev/hidrawN` and its serial with
+`ykman list --serials`, then add a line on every client.
+
 ## Optional reusable seat-signing sessions
 
 The optional seat-signing feature reuses a private SSH connection to the requesting machine.
