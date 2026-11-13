@@ -142,11 +142,11 @@ prepare_enrollment() {
     bash -n "$runtime"
     grep -q '^prepare_enrollment() {' "$runtime"
     grep -q '^assert_fixture_route() {' "$runtime"
-    grep -q '^assert_polkit_private_image_view() {' "$runtime"
+    grep -q '^assert_polkit_reads_host_directories() {' "$runtime"
     umount "$mount"
     # shellcheck source=/run/omarchy-privilege-lab-install-disable-runtime.sh
     source "$runtime"
-    declare -F prepare_enrollment assert_fixture_route assert_polkit_private_image_view >/dev/null
+    declare -F prepare_enrollment assert_fixture_route assert_polkit_reads_host_directories >/dev/null
     prepare_enrollment
     trap - RETURN
 }
@@ -156,7 +156,7 @@ assert_rebound_enabled() {
     systemctl is-active --quiet omarchy-privilege-broker.service
     systemctl is-active --quiet omarchy-privilege-seat.service
     test -e /run/omarchy-privilege/authority-instance-v1
-    test -e /run/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
+    test ! -e /run/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
     test "$(stat -c '%a:%u:%g' /run/omarchy-privilege/authentication.lock)" = 600:0:0
     /usr/bin/python3 -B -I - <<'PY'
 import hashlib
@@ -317,7 +317,7 @@ PY
     systemctl is-active --quiet omarchy-privilege-seat.service
     systemctl is-enabled --quiet omarchy-privilege-boot-disable.service
     test -e /run/omarchy-privilege/authority-instance-v1
-    assert_polkit_private_image_view
+    assert_polkit_reads_host_directories
     emit 'initial_activation_starts_broker_and_seat passed'
     activation_started=false
 

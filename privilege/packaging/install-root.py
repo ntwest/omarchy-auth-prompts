@@ -2364,11 +2364,11 @@ _RUNTIME_POLKIT_TARGETS: Final = ("run/polkit-1/actions", "run/polkit-1/rules.d"
 
 
 def ensure_runtime_polkit_targets(root: Path, *, required_uid: int = 0) -> None:
-    """Create the empty /run polkit mount targets activation would create, before measuring.
+    """Create the empty /run polkit directories before measuring.
 
-    Activation bind-mounts the reviewed snapshot over these paths and systemd creates them on
-    the host, while /run is empty after a boot. Creating them first keeps the measured tree
-    the same whether or not the lifecycle has activated since boot.
+    /run is empty after a boot. Polkit reads these directories in place, and the reviewed
+    snapshot records them without being mounted over them. Creating them first keeps the
+    measured tree the same whether or not the lifecycle has activated since boot.
     """
     for relative in _RUNTIME_POLKIT_TARGETS:
         target = root / relative

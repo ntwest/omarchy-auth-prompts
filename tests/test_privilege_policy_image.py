@@ -19,10 +19,10 @@ if TYPE_CHECKING:
 POLICY_CHECKS = frozenset(
     {
         "active_instance_reload_verified",
-        "all_eight_sources_covered",
+        "all_eight_sources_are_host_directories",
         "absent_sources_are_empty_layers",
         "escaping_symlink_refused",
-        "host_edit_cannot_change_pending_decision",
+        "host_edit_is_visible_to_authority",
         "retained_or_dynamic_profile_refused",
         "ambiguous_exec_mapping_refused",
         "policy_denials_and_admins_survive",
@@ -93,18 +93,18 @@ def policy_report(tmp_path: Path, checks: Mapping[str, bool]) -> LabReport:
     return PrivilegeVM(transport=PolicyFixtureTransport(report_path)).run_suite("policy")
 
 
-def test_all_eight_sources_are_covered(tmp_path: Path) -> None:
-    """Removing an absent source from capture must reject remote admission."""
-    policy = policy_report(tmp_path, {"all_eight_sources_covered": True})
+def test_all_eight_sources_are_host_directories(tmp_path: Path) -> None:
+    """Polkit must read the eight policy directories from the host, not a snapshot."""
+    policy = policy_report(tmp_path, {"all_eight_sources_are_host_directories": True})
 
-    assert policy.checks["all_eight_sources_covered"]
+    assert policy.checks["all_eight_sources_are_host_directories"]
 
 
-def test_host_edit_cannot_change_active_profile(tmp_path: Path) -> None:
-    """A host rule edit after capture must not affect a pending decision."""
-    policy = policy_report(tmp_path, {"host_edit_cannot_change_pending_decision": True})
+def test_host_edit_is_visible_to_authority(tmp_path: Path) -> None:
+    """A rule written on the host must be visible in the authority mount namespace."""
+    policy = policy_report(tmp_path, {"host_edit_is_visible_to_authority": True})
 
-    assert policy.checks["host_edit_cannot_change_pending_decision"]
+    assert policy.checks["host_edit_is_visible_to_authority"]
 
 
 def test_retained_or_dynamic_profile_is_not_admitted(tmp_path: Path) -> None:

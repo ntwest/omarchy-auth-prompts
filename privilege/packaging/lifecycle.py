@@ -57,8 +57,9 @@ _RUNTIME_MASK_ROOTS: Final = (
     Path("/run/omarchy-privilege/runtime-masks"),
 )
 _AUTHENTICATION_LOCK: Final = Path("/run/omarchy-privilege/authentication.lock")
-# Activation bind-mounts over these and systemd creates them; /run is empty after a boot, so
-# they are created before every capture to keep the measured polkit tree stable.
+# /run is empty after a boot. Create these before every capture so the measured tree matches
+# the directories polkit reads in place. The reviewed snapshot records them and is not mounted
+# over them.
 _RUNTIME_POLKIT_TARGETS: Final = (
     Path("/run/polkit-1"),
     Path("/run/polkit-1/actions"),

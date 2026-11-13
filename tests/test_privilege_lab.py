@@ -839,8 +839,10 @@ def test_policy_transition_records_measured_image_identity() -> None:
     assert "snapshot_inode=%s" in transition
     assert "/usr/bin/stat --format='%d' \"$image\"" in transition
     assert "/usr/bin/stat --format='%i' \"$image\"" in transition
-    assert "MountFlags=private" in transition
+    assert "MountFlags=private" not in transition
+    assert "BindReadOnlyPaths=" not in transition
     assert "ExecStartPre=/usr/bin/mount --make-rprivate /" not in transition
+    assert 'rm -f -- "$dropin"' in transition
     assert "--property=PrivateMounts --property=MountFlags --value polkit.service" in transition
     assert '"/proc/1/ns/mnt"' in transition
     assert "--property=PrivateMounts --property=MountFlags polkit.service" in transition

@@ -29,10 +29,10 @@ _BOOTSTRAP_CHECKS = frozenset(
 _POLICY_CHECKS = frozenset(
     {
         "active_instance_reload_verified",
-        "all_eight_sources_covered",
+        "all_eight_sources_are_host_directories",
         "absent_sources_are_empty_layers",
         "escaping_symlink_refused",
-        "host_edit_cannot_change_pending_decision",
+        "host_edit_is_visible_to_authority",
         "retained_or_dynamic_profile_refused",
         "ambiguous_exec_mapping_refused",
         "policy_denials_and_admins_survive",

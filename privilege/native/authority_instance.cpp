@@ -16,11 +16,9 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <limits>
-#include <linux/loop.h>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -647,84 +645,6 @@ auto split_words(const std::string_view line) -> std::vector<std::string_view> {
     return words;
 }
 
-auto loop_backs_image(const std::string_view loop_device, const ImageMeasurement &image)
-    -> Result<void> {
-    const int descriptor =
-        ::open(std::string{loop_device}.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (descriptor < 0) {
-        return std::unexpected{Error::unavailable};
-    }
-    loop_info64 status{};
-    const int ioctl_result = ::ioctl(descriptor, LOOP_GET_STATUS64, &status);
-    const int close_result = ::close(descriptor);
-    if (ioctl_result != 0 || close_result != 0) {
-        return std::unexpected{Error::denied};
-    }
-    if (static_cast<std::uint64_t>(status.lo_device) != image.device ||
-        static_cast<std::uint64_t>(status.lo_inode) != image.inode) {
-        return std::unexpected{Error::denied};
-    }
-    std::string backing_text;
-    backing_text.reserve(std::size(status.lo_file_name));
-    for (const std::uint8_t character : status.lo_file_name) {
-        if (character == 0U) {
-            break;
-        }
-        backing_text.push_back(static_cast<char>(character));
-    }
-    const std::filesystem::path backing{backing_text};
-    struct stat metadata{};
-    if (!backing.is_absolute() || ::stat(backing.c_str(), &metadata) != 0 ||
-        static_cast<std::uint64_t>(metadata.st_dev) != image.device ||
-        static_cast<std::uint64_t>(metadata.st_ino) != image.inode) {
-        return std::unexpected{Error::denied};
-    }
-    return {};
-}
-
-auto snapshot_mounts_image(const ProcessId pid, const ImageMeasurement &image) -> Result<void> {
-    auto contents = read_proc_file(pid, "mountinfo");
-    if (!contents.has_value()) {
-        return std::unexpected{contents.error()};
-    }
-    for (const std::string_view target : policy_targets) {
-        bool found{};
-        std::size_t cursor{};
-        while (cursor < contents->size()) {
-            const std::size_t next = contents->find('\n', cursor);
-            const std::string_view line = std::string_view{*contents}.substr(cursor, next - cursor);
-            const std::size_t separator = line.find(" - ");
-            if (separator != std::string_view::npos) {
-                const auto before = split_words(line.substr(0U, separator));
-                const auto after = split_words(line.substr(separator + 3U));
-                const bool has_shared_propagation =
-                    std::ranges::any_of(before, [](const std::string_view word) {
-                        return word.starts_with("shared:") || word.starts_with("master:");
-                    });
-                if (before.size() >= 6U && after.size() >= 2U && before[3] == target &&
-                    before[4] == target && before[5].starts_with("ro,") &&
-                    !has_shared_propagation && after[0] == "squashfs" &&
-                    after[1].starts_with("/dev/loop")) {
-                    const auto backing = loop_backs_image(after[1], image);
-                    if (!backing.has_value()) {
-                        return std::unexpected{Error::denied};
-                    }
-                    found = true;
-                    break;
-                }
-            }
-            if (next == std::string_view::npos) {
-                break;
-            }
-            cursor = next + 1U;
-        }
-        if (!found) {
-            return std::unexpected{Error::denied};
-        }
-    }
-    return {};
-}
-
 auto stock_authority_has_no_managed_policy_mounts(const ProcessId pid) -> Result<void> {
     const auto contents = read_proc_file(pid, "mountinfo");
     if (!contents.has_value()) {
@@ -754,36 +674,6 @@ auto stock_authority_has_no_managed_policy_mounts(const ProcessId pid) -> Result
             break;
         }
         cursor = next + 1U;
-    }
-    return {};
-}
-
-auto private_service_configuration() -> Result<void> {
-    std::array<int, 2> pipe_descriptors{};
-    if (::pipe2(pipe_descriptors.data(), O_CLOEXEC) != 0) {
-        return std::unexpected{Error::unavailable};
-    }
-    const auto child = ::fork();
-    if (child < 0) {
-        (void)::close(pipe_descriptors[0]);
-        (void)::close(pipe_descriptors[1]);
-        return std::unexpected{Error::unavailable};
-    }
-    if (child == 0) {
-        if (::dup2(pipe_descriptors[1], STDOUT_FILENO) < 0) {
-            _exit(127);
-        }
-        (void)::close(pipe_descriptors[0]);
-        (void)::close(pipe_descriptors[1]);
-        ::execl("/usr/bin/systemctl", "systemctl", "show", "--property=PrivateMounts",
-                "--property=MountFlags", "polkit.service", nullptr);
-        _exit(127);
-    }
-    (void)::close(pipe_descriptors[1]);
-    auto output = read_busctl_output(pipe_descriptors[0], child);
-    if (!output.has_value() || (*output != "PrivateMounts=yes\nMountFlags=private\n" &&
-                                *output != "MountFlags=private\nPrivateMounts=yes\n")) {
-        return std::unexpected{Error::denied};
     }
     return {};
 }
@@ -1338,16 +1228,15 @@ static auto verify_instance_for_mode(const AuthorityInstance &instance, const st
     }
     auto start = observed_start_identity(instance.authority_process.pid);
     auto mount_namespace = observed_mount_namespace(instance.authority_process.pid);
-    auto host_mount_namespace = observed_mount_namespace(1);
-    const auto private_configuration = private_service_configuration();
+    const auto dropin_absent = is_genuinely_absent(std::filesystem::path{managed_dropin_path});
+    const auto stock_directories =
+        stock_authority_has_no_managed_policy_mounts(instance.authority_process.pid);
     auto image = measure_profile_image(record.has_value() ? record->snapshot_image
                                                           : std::filesystem::path{});
     const auto stock_identity = stock_polkit_identity(
         instance.authority_process.pid,
         record.has_value() ? record->authority_executable : std::filesystem::path{},
         record.has_value() ? record->package_version : std::string{});
-    const auto image_mounts = snapshot_mounts_image(
-        instance.authority_process.pid, image.has_value() ? *image : ImageMeasurement{});
     const auto bus_owner = current_bus_owner();
     const auto bus_pid = bus_owner_pid(instance.system_bus_owner);
     if (!record.has_value()) {
@@ -1370,24 +1259,16 @@ static auto verify_instance_for_mode(const AuthorityInstance &instance, const st
         report_stage("verify_namespace_service_read");
         return std::unexpected{Error::denied};
     }
-    if (!host_mount_namespace.has_value()) {
-        report_stage("verify_namespace_host_read");
-        return std::unexpected{Error::denied};
-    }
     if (*mount_namespace != instance.mount_namespace) {
         report_stage("verify_namespace_instance_mismatch");
-        return std::unexpected{Error::denied};
-    }
-    if (*host_mount_namespace == instance.mount_namespace) {
-        report_stage("verify_namespace_host_same");
         return std::unexpected{Error::denied};
     }
     if (record->mount_namespace != instance.mount_namespace) {
         report_stage("verify_namespace_record_mismatch");
         return std::unexpected{Error::denied};
     }
-    if (!private_configuration.has_value()) {
-        report_stage("verify_private_service");
+    if (!dropin_absent) {
+        report_stage("verify_managed_dropin_absent");
         return std::unexpected{Error::denied};
     }
     if (!image.has_value() || record->snapshot_image.empty() ||
@@ -1402,8 +1283,8 @@ static auto verify_instance_for_mode(const AuthorityInstance &instance, const st
         report_stage("verify_stock_polkit");
         return std::unexpected{Error::denied};
     }
-    if (!image_mounts.has_value()) {
-        report_stage("verify_snapshot_mounts");
+    if (!stock_directories.has_value()) {
+        report_stage("verify_stock_policy_directories");
         return std::unexpected{Error::denied};
     }
     const auto bus_binding = verify_bus_binding(*record, instance, bus_owner, bus_pid);

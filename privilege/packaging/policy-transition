@@ -36,16 +36,6 @@ _HEX_64 = re.compile(r"[0-9a-f]{128}\Z")
 _UNSIGNED = re.compile(r"[0-9]+\Z")
 _MAX_EPOCH = 9_223_372_036_854_775_806
 _MAX_PID = 2_147_483_647
-_POLKIT_TARGETS = (
-    "/etc/polkit-1/actions",
-    "/etc/polkit-1/rules.d",
-    "/run/polkit-1/actions",
-    "/run/polkit-1/rules.d",
-    "/usr/local/share/polkit-1/actions",
-    "/usr/local/share/polkit-1/rules.d",
-    "/usr/share/polkit-1/actions",
-    "/usr/share/polkit-1/rules.d",
-)
 _POLKIT_QUERY: Final = ("/usr/bin/pacman", "-Q", "polkit")
 _POLKIT_QUERY_OUTPUT: Final = re.compile(r"polkit (127-3|128-1)\n\Z")
 _SUPPORTED_POLKIT_PACKAGES: Final = frozenset({"127-3", "128-1"})
@@ -575,23 +565,21 @@ class Transition:
         ):
             raise TransitionError("activation input does not match the current policy")
         with self.backend.lock(self.paths.authentication_lock):
-            if reactivation:
-                self.backend.remove(self.paths.dropin)
-                self.backend.remove(self.paths.instance)
-                self.backend.run(("/usr/bin/systemctl", "daemon-reload"))
-                self._restart_polkit()
-                if self.backend.is_mounted(self.paths.image_root):
-                    self.backend.unmount(self.paths.image_root)
-                if self._polkit_package() != package_before_transition:
-                    raise TransitionError("polkit package changed during replacement teardown")
-            self.backend.ensure_directory(self.paths.image_root, 0o700)
-            self.backend.ensure_directory(self.paths.dropin.parent, 0o755)
-            self.backend.mount(self.paths.image, self.paths.image_root)
+            # Refuse before removing the cover. A later refusal would leave the
+            # running polkit bound to the snapshot, and an unsupported package
+            # then fails before this lock so the restart never happens.
             if self._polkit_package() != package_before_transition:
-                raise TransitionError("polkit package changed during image transition")
-            self.backend.write_atomic(self.paths.dropin, self._dropin())
+                raise TransitionError("polkit package changed before the polkit restart")
+            # Polkit reads the directories on disk. Remove a leftover cover and
+            # its snapshot mount before recording the process. The squashfs file
+            # stays the measured record and is not mounted over those directories.
+            if reactivation:
+                self.backend.remove(self.paths.instance)
+            self.backend.remove(self.paths.dropin)
             self.backend.run(("/usr/bin/systemctl", "daemon-reload"))
             self._restart_polkit()
+            if self.backend.is_mounted(self.paths.image_root):
+                self.backend.unmount(self.paths.image_root)
             package_after_restart = self._polkit_package()
             if package_after_restart != package_before_transition:
                 raise TransitionError("polkit package changed during restart")
@@ -674,14 +662,6 @@ class Transition:
         self.backend.ensure_directory(self.paths.state_root, 0o755)
         self.backend.ensure_directory(self.paths.runtime_root, 0o700)
         self.backend.write_atomic(self.paths.mode, b"maintenance\n", mode=0o644)
-
-    def _dropin(self) -> bytes:
-        lines = ["[Service]", "PrivateMounts=yes", "MountFlags=private"]
-        lines.extend(
-            f"BindReadOnlyPaths={self.paths.image_root}{target}:{target}"
-            for target in _POLKIT_TARGETS
-        )
-        return ("\n".join(lines) + "\n").encode("ascii")
 
 
 def main(arguments: Sequence[str] | None = None) -> int:

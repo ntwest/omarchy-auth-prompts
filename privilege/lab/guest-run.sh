@@ -1538,7 +1538,7 @@ policy() {
     local snapshot_root=/mnt/omarchy-privilege-lab-data/policy-root
     local image=/mnt/omarchy-privilege-lab-data/policy.squashfs
     local dropin=/etc/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
-    local directory relative source target symlink target_path source_real image_digest verity_digest
+    local directory relative source target symlink target_path source_real image_digest verity_digest fstype
     local owner pid start_identity mount_namespace sleep_pid live_uid native_suite maintenance_pid
     local resumed=false
     local enrollment review source_digest review_digest capture_output recapture_output activation_output invalid_enrollment invalid_error
@@ -1743,7 +1743,14 @@ EOF
     fi
     read -r owner pid start_identity mount_namespace < <(policy_authority_identity)
     for directory in $(policy_source_directories); do
-        test "$(nsenter --target "$pid" --mount -- findmnt --noheadings --output FSTYPE --target "$directory" | tr -d '[:space:]')" = squashfs
+        # The proof removes /usr/local/share/polkit-1/rules.d. A missing path is
+        # not a squashfs mount; findmnt fails on it and would abort this proof.
+        if ! nsenter --target "$pid" --mount -- test -e "$directory"; then
+            continue
+        fi
+        fstype=$(nsenter --target "$pid" --mount -- findmnt --noheadings --output FSTYPE --target "$directory" | tr -d '[:space:]')
+        test -n "$fstype"
+        test "$fstype" != squashfs
     done
     nsenter --target "$pid" --mount -- /usr/bin/pkaction --action-id org.omarchy.privilege-lab.retained --verbose | grep -q 'retained local action'
     emit "unrelated_retained_local_actions_preserved passed"
@@ -1772,7 +1779,7 @@ polkit.addRule(function(action, subject) {
     if (action.id == "org.omarchy.privilege-lab.sleep") { return polkit.Result.NO; }
 });
 EOF
-    test ! -e "/proc/$pid/root/etc/polkit-1/rules.d/00-live-host-edit.rules"
+    test -e "/proc/$pid/root/etc/polkit-1/rules.d/00-live-host-edit.rules"
     "$native_suite" maintenance >/run/omarchy-privilege-lab-auth/maintenance.log 2>&1 &
     maintenance_pid=$!
     for _ in {1..400}; do
@@ -1836,8 +1843,8 @@ EOF
         emit "maintenance_uses_live_policy failed"
         return 1
     fi
-    emit "all_eight_sources_covered passed"
-    emit "host_edit_cannot_change_pending_decision passed"
+    emit "all_eight_sources_are_host_directories passed"
+    emit "host_edit_is_visible_to_authority passed"
     emit "policy_denials_and_admins_survive passed"
     emit "corrupt_image_refuses passed"
     emit "verified_stock_authority_identity passed"

@@ -105,13 +105,30 @@ assert (route['requester'], route['target'], route['seat'], route['host']['addre
 PY
 }
 
-assert_polkit_private_image_view() {
-    local polkit_pid
+assert_polkit_reads_host_directories() {
+    local polkit_pid directory fstype
+    local dropin=/run/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
     polkit_pid=$(systemctl show --value --property MainPID polkit.service)
     [[ $polkit_pid =~ ^[1-9][0-9]*$ ]]
-    test "$(readlink /proc/1/ns/mnt)" != "$(readlink "/proc/$polkit_pid/ns/mnt")"
-    test "$(stat -c '%d:%i' /run/omarchy-policy-image/etc/polkit-1/actions)" = \
-        "$(stat -c '%d:%i' "/proc/$polkit_pid/root/etc/polkit-1/actions")"
+    test ! -e "$dropin"
+    for directory in \
+        /etc/polkit-1/actions \
+        /etc/polkit-1/rules.d \
+        /run/polkit-1/actions \
+        /run/polkit-1/rules.d \
+        /usr/local/share/polkit-1/actions \
+        /usr/local/share/polkit-1/rules.d \
+        /usr/share/polkit-1/actions \
+        /usr/share/polkit-1/rules.d
+    do
+        if [[ ! -e "$directory" ]]; then
+            continue
+        fi
+        fstype=$(nsenter --target "$polkit_pid" --mount -- findmnt --noheadings --output FSTYPE --target "$directory" | tr -d '[:space:]')
+        test -n "$fstype"
+        test "$fstype" != squashfs
+        test "$(stat -c '%d:%i' "$directory")" = "$(stat -c '%d:%i' "/proc/$polkit_pid/root$directory")"
+    done
 }
 
 main() {
@@ -141,7 +158,7 @@ PY
     systemctl is-active --quiet omarchy-privilege-broker.service
     systemctl is-active --quiet omarchy-privilege-seat.service
     test -e /run/omarchy-privilege/authority-instance-v1
-    assert_polkit_private_image_view
+    assert_polkit_reads_host_directories
     setpriv --reuid=1000 --regid=1000 --clear-groups -- test -r /etc/omarchy-privilege/public-enrollment-v2.json
     emit 'initial_activation_starts_broker_and_seat passed'
     activation_started=false

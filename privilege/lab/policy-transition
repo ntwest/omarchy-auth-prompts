@@ -39,23 +39,6 @@ authority_values() {
 	/usr/bin/printf '%s %s %s %s\n' "$owner" "$pid" "$start" "$mount_namespace"
 }
 
-write_snapshot_dropin() {
-	/usr/bin/install --directory --mode 0755 /run/systemd/system/polkit.service.d
-	/usr/bin/tee "$dropin" >/dev/null <<EOF
-[Service]
-PrivateMounts=yes
-MountFlags=private
-BindReadOnlyPaths=$image_root/etc/polkit-1/actions:/etc/polkit-1/actions
-BindReadOnlyPaths=$image_root/etc/polkit-1/rules.d:/etc/polkit-1/rules.d
-BindReadOnlyPaths=$image_root/run/polkit-1/actions:/run/polkit-1/actions
-BindReadOnlyPaths=$image_root/run/polkit-1/rules.d:/run/polkit-1/rules.d
-BindReadOnlyPaths=$image_root/usr/local/share/polkit-1/actions:/usr/local/share/polkit-1/actions
-BindReadOnlyPaths=$image_root/usr/local/share/polkit-1/rules.d:/usr/local/share/polkit-1/rules.d
-BindReadOnlyPaths=$image_root/usr/share/polkit-1/actions:/usr/share/polkit-1/actions
-BindReadOnlyPaths=$image_root/usr/share/polkit-1/rules.d:/usr/share/polkit-1/rules.d
-EOF
-}
-
 activate() {
 	local image=$1 image_digest=$2 verity_digest=$3 profile=$4 owner pid start mount_namespace
 	local snapshot_device snapshot_inode boot=$5 generation=$6 current_boot current_generation=0
@@ -80,15 +63,17 @@ activate() {
 		"$image_digest" "$verity_digest" "$profile"
 	[[ $image_digest =~ ^[0-9a-f]{64}$ && $verity_digest =~ ^[0-9a-f]{64}$ && $profile =~ ^[0-9a-f]{128}$ ]]
 	transition_phase=activate_runtime_setup
-	/usr/bin/install --directory --mode 0700 "$image_root" /run/omarchy-privilege /var/lib/omarchy-privilege
+	/usr/bin/install --directory --mode 0700 /run/omarchy-privilege /var/lib/omarchy-privilege
 	touch "$auth_lock"
 	/usr/bin/chmod 0600 "$auth_lock"
-	/usr/bin/mountpoint -q "$image_root" || /usr/bin/mount -o ro,loop "$image" "$image_root"
-	transition_phase=activate_snapshot_dropin
-	write_snapshot_dropin
-	transition_phase=activate_polkit_restart
+	transition_phase=activate_clear_cover
+	/usr/bin/rm -f -- "$dropin"
 	/usr/bin/systemctl daemon-reload
+	transition_phase=activate_polkit_restart
 	/usr/bin/systemctl restart polkit.service
+	if /usr/bin/mountpoint -q "$image_root"; then
+		/usr/bin/umount "$image_root"
+	fi
 	transition_phase=activate_authority_values
 	read -r owner pid start mount_namespace < <(authority_values)
 	transition_phase=activate_snapshot_identity
@@ -115,7 +100,6 @@ activate() {
 	/usr/bin/cat "$mode"
 	/usr/bin/cat "$instance"
 	/usr/bin/stat --format='image_device=%d image_inode=%i' "$image"
-	/usr/bin/losetup --output BACK-FILE --noheadings /dev/loop0
 	/usr/bin/readlink "/proc/$pid/exe"
 	/usr/bin/cat "/proc/$pid/stat"
 	/usr/bin/awk '{print "authority_start_field22=" $22}' "/proc/$pid/stat"

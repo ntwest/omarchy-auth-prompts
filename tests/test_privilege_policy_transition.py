@@ -322,7 +322,7 @@ def test_authentication_lock_refuses_effective_root_with_an_untrusted_real_uid(
     assert not lock.exists()
 
 
-def test_reprepare_tears_down_the_cold_snapshot_under_the_authentication_lock(
+def test_reprepare_clears_a_cold_cover_without_remounting_it(
     tmp_path: Path,
 ) -> None:
     module = _module()
@@ -338,25 +338,31 @@ def test_reprepare_tears_down_the_cold_snapshot_under_the_authentication_lock(
     instance = f"remove:{paths.instance}"
     restart = "run:/usr/bin/systemctl restart polkit.service"
     unmount = f"unmount:{paths.image_root}"
-    mount = f"mount:{paths.image}:{paths.image_root}"
     assert prepared.profile_epoch == backend.epoch
-    assert backend.events.index(lock) < backend.events.index(dropin)
-    assert backend.events.index(dropin) < backend.events.index(instance)
-    assert backend.events.index(instance) < backend.events.index(restart)
+    assert backend.events.index(lock) < backend.events.index(instance)
+    assert backend.events.index(instance) < backend.events.index(dropin)
+    assert backend.events.index(dropin) < backend.events.index(restart)
     assert backend.events.index(restart) < backend.events.index(unmount)
-    assert backend.events.index(unmount) < backend.events.index(mount)
+    assert not any(event.startswith("mount:") for event in backend.events)
+    assert paths.dropin not in backend.writes
+    assert paths.instance in backend.writes
 
 
-def test_prepare_does_not_teardown_a_current_snapshot(tmp_path: Path) -> None:
+def test_prepare_records_stock_polkit_without_covering_its_directories(
+    tmp_path: Path,
+) -> None:
     module = _module()
     backend = _Backend(mounted=True)
     paths = _paths(module, tmp_path)
 
     module.Transition(backend, paths).prepare_activate(_activate_arguments(paths, backend))
 
-    assert f"remove:{paths.dropin}" not in backend.events
+    restart = "run:/usr/bin/systemctl restart polkit.service"
+    assert f"remove:{paths.dropin}" in backend.events
     assert f"remove:{paths.instance}" not in backend.events
-    assert f"unmount:{paths.image_root}" not in backend.events
+    assert backend.events.index(restart) < backend.events.index(f"unmount:{paths.image_root}")
+    assert not any(event.startswith("mount:") for event in backend.events)
+    assert paths.dropin not in backend.writes
 
 
 def test_router_reads_public_lifecycle_mode_but_rejects_writable_control(
@@ -541,7 +547,7 @@ def test_activate_refuses_noncanonical_profile_before_polkit_restart(
 
 
 @pytest.mark.parametrize("polkit_version", ["127-3", "128-1"])
-def test_activate_binds_an_approved_installed_polkit_version_into_the_record(
+def test_activate_records_an_approved_polkit_without_covering_its_directories(
     tmp_path: Path, polkit_version: str
 ) -> None:
     module = _module()
@@ -551,15 +557,14 @@ def test_activate_binds_an_approved_installed_polkit_version_into_the_record(
     module.Transition(backend, paths).prepare_activate(_activate_arguments(paths, backend))
 
     lock_index = backend.events.index(f"lock:{paths.authentication_lock}")
-    mount_index = backend.events.index(f"mount:{paths.image}:{paths.image_root}")
     restart_index = backend.events.index(
         "run:/usr/bin/systemctl restart polkit.service"
     )
-    assert lock_index < mount_index < restart_index
+    assert lock_index < restart_index
     assert backend.writes[paths.mode] == b"maintenance\n"
     assert backend.events[-1] == f"unlock:{paths.authentication_lock}"
-    dropin = backend.writes[paths.dropin].decode("ascii")
-    assert dropin.count("BindReadOnlyPaths=") == 8
+    assert paths.dropin not in backend.writes
+    assert not any(event.startswith("mount:") for event in backend.events)
     record = backend.writes[paths.instance].decode("ascii")
     assert record.splitlines() == [
         "version=1",
@@ -600,7 +605,7 @@ def test_activate_refuses_an_invalid_package_before_mount_or_restart(
 @pytest.mark.parametrize(
     ("polkit_versions", "message", "restarted"),
     [
-        (["128-1", "127-3"], "image transition", False),
+        (["128-1", "127-3"], "before the polkit restart", False),
         (["128-1", "128-1", "127-3"], "restart", True),
     ],
 )
@@ -622,6 +627,9 @@ def test_activate_refuses_a_package_change_without_enabling(
     assert (
         "run:/usr/bin/systemctl restart polkit.service" in backend.events
     ) is restarted
+    if not restarted:
+        assert backend.removed == []
+        assert not any("daemon-reload" in event for event in backend.events)
 
 
 def test_maintenance_disables_then_locks_and_removes_only_feature_state(
