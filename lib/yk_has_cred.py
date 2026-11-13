@@ -1,8 +1,9 @@
 """yk-has-cred KEYFILE [CONTROL_PATH]: exit 0 if KEYFILE's authenticator is plugged in.
 
 For ~/.ssh/config `Match exec`, so ssh offers only the key whose authenticator is present.
-Authenticators are told apart by FIDO AAGUID (~/.ssh/yubikey-aaguids: "<aaguid> <keyfile>"),
-read with one locking `fido2-token -I` per device. Devices are listed from sysfs, never with
+Authenticators are told apart by FIDO AAGUID and optional YubiKey serial
+(~/.ssh/yubikey-aaguids: "<aaguid> <keyfile> [serial]"). AAGUID is read with one locking
+`fido2-token -I` per device; a requested serial is read through locked FIDO CTAPHID. Devices are listed from sysfs, never with
 `fido2-token -L` (it opens devices without the libfido2 lock). Opens nothing when the calling ssh
 never authenticates (-G, -O, -V, -Q) or a live ControlMaster socket serves the connection.
 """
@@ -18,6 +19,7 @@ import keys
 import procs
 import settings
 import ssh_args
+import yk_serial
 
 
 def map_path() -> Path:
@@ -45,21 +47,27 @@ def _socket_alive(path: str) -> bool:
     return True
 
 
-def _wanted(keyfile: str) -> tuple[str | None, bool]:
-    """(aaguid for keyfile, whether keyfile is the first entry in the map)."""
+def _wanted(keyfile: str) -> tuple[str | None, int | None, bool]:
+    """(aaguid, optional serial, whether keyfile is the first entry in the map)."""
     try:
         lines = map_path().read_text().splitlines()
     except OSError:
-        return None, False
+        return None, None, False
     first = True
     for line in lines:
         parts = line.split()
-        if line.lstrip().startswith("#") or len(parts) != 2:
+        if line.lstrip().startswith("#") or len(parts) not in (2, 3):
+            continue
+        try:
+            serial = int(parts[2]) if len(parts) == 3 else None
+        except ValueError:
+            continue
+        if serial is not None and serial <= 0:
             continue
         if Path(parts[1]).expanduser() == Path(keyfile).expanduser():
-            return parts[0], first
+            return parts[0], serial, first
         first = False
-    return None, False
+    return None, None, False
 
 
 def main(argv: list[str]) -> int:
@@ -74,7 +82,7 @@ def main(argv: list[str]) -> int:
         return 1
     if control and Path(control).is_socket() and _socket_alive(control):
         return 1
-    want, first = _wanted(keyfile)
+    want, wanted_serial, first = _wanted(keyfile)
     if want is None:
         return 1
     found = keys.devices()
@@ -85,5 +93,9 @@ def main(argv: list[str]) -> int:
     for device in found:
         info = keys.token_info(device)
         if info and keys.parse_aaguid(info) == want:
-            return 0
+            if wanted_serial is None:
+                return 0
+            serial = yk_serial.serial(device)
+            if serial is None or serial == wanted_serial:
+                return 0
     return 1

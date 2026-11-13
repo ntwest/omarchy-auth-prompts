@@ -8,10 +8,10 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import pytest
 import yk_has_cred
 
 if TYPE_CHECKING:
-    import pytest
     from conftest import FakeSystem
 
 YK1 = "ff4dac45ede84ec2acedcf66103f4335"
@@ -46,6 +46,39 @@ def test_matches_the_plugged_in_key(fake: FakeSystem, tmp_path: Path, monkeypatc
     assert calls.read_text().split("\n")[0] == f"-I {fake.dev / 'hidraw2'}"   # -I only, never -L
 
 
+def test_serial_map_rejects_another_yubikey(fake: FakeSystem, tmp_path: Path,
+                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = setup(fake, tmp_path, monkeypatch, YK2)
+    yk_has_cred.map_path().write_text(f"{YK2} ~/.ssh/id_ed25519_sk_yk2 REDACTED-NFC-A\n")
+    def other_serial(_device: str) -> int | None:
+        return 1234
+
+    def unreadable_serial(_device: str) -> int | None:
+        return None
+
+    def matching_serial(_device: str) -> int | None:
+        return REDACTED-NFC-A
+
+    monkeypatch.setattr(yk_has_cred.yk_serial, "serial", other_serial)
+    assert yk_has_cred.main([key("id_ed25519_sk_yk2")]) == 1
+    monkeypatch.setattr(yk_has_cred.yk_serial, "serial", unreadable_serial)
+    assert yk_has_cred.main([key("id_ed25519_sk_yk2")]) == 0
+    monkeypatch.setattr(yk_has_cred.yk_serial, "serial", matching_serial)
+    assert yk_has_cred.main([key("id_ed25519_sk_yk2")]) == 0
+    assert calls.read_text().split("\n")[0] == f"-I {fake.dev / 'hidraw2'}"
+
+
+def test_legacy_map_never_reads_a_serial(fake: FakeSystem, tmp_path: Path,
+                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    setup(fake, tmp_path, monkeypatch, YK2)
+
+    def never_called(_device: str) -> int | None:
+        pytest.fail("legacy map read a serial")
+
+    monkeypatch.setattr(yk_has_cred.yk_serial, "serial", never_called)
+    assert yk_has_cred.main([key("id_ed25519_sk_yk2")]) == 0
+
+
 def test_no_key_says_so_once(fake: FakeSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                              capsys: pytest.CaptureFixture[str]) -> None:
     setup(fake, tmp_path, monkeypatch, YK2)
@@ -68,10 +101,18 @@ def test_live_control_socket_skips(fake: FakeSystem, tmp_path: Path, monkeypatch
     assert not calls.exists()
 
 
-def test_short_circuits_for_dash_G(fake: FakeSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("option", ["-G", "-Ocheck", "-V", "-Qcipher"])
+def test_short_circuits_for_non_authentication_ssh(fake: FakeSystem, tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch, option: str) -> None:
     calls = setup(fake, tmp_path, monkeypatch, YK2)
+    yk_has_cred.map_path().write_text(f"{YK2} ~/.ssh/id_ed25519_sk_yk2 REDACTED-NFC-A\n")
+
+    def never_called(_device: str) -> int | None:
+        pytest.fail("short-circuit read a serial")
+
+    monkeypatch.setattr(yk_has_cred.yk_serial, "serial", never_called)
     fake.process(os.getpid(), "sh", ppid=4000)
-    fake.process(4000, "ssh", argv=["ssh", "old-tower", "-G"], ppid=1)
+    fake.process(4000, "ssh", argv=["ssh", "old-tower", option], ppid=1)
     assert yk_has_cred.main([key("id_ed25519_sk_yk2")]) == 1
     assert not calls.exists()
 

@@ -1,7 +1,10 @@
-# FIDO AAGUID (model ID, readable without PIN or touch) -> ssh key file made on that YubiKey.
-ff4dac45ede84ec2acedcf66103f4335 ~/.ssh/id_ed25519_sk_ntw_0406
-d7781e5de35346aaafe23ca49f13332a ~/.ssh/id_ed25519_sk_ntw_0407
+# Format: <aaguid> <keyfile> [decimal-serial]. Two columns match AAGUID only.
+# With a readable device serial, the third column must match it.
+# Devices without a readable serial fall back to AAGUID; no serial is guessed.
+# Serial: Yubico GET DEVICE INFO over locked FIDO CTAPHID, no PIN or touch.
+ff4dac45ede84ec2acedcf66103f4335 ~/.ssh/id_ed25519_sk_ntw_0406 REDACTED-NANO-C
+d7781e5de35346aaafe23ca49f13332a ~/.ssh/id_ed25519_sk_ntw_0407 REDACTED-NFC-A
 
-d7781e5de35346aaafe23ca49f13332a ~/.ssh/id_ed25519_sk_ntw_touch_0407
+d7781e5de35346aaafe23ca49f13332a ~/.ssh/id_ed25519_sk_ntw_touch_0407 REDACTED-NFC-A
 
-ff4dac45ede84ec2acedcf66103f4335 ~/.ssh/id_ed25519_sk_ntw_touch_0406
+ff4dac45ede84ec2acedcf66103f4335 ~/.ssh/id_ed25519_sk_ntw_touch_0406 REDACTED-NANO-C
