@@ -1015,6 +1015,28 @@ auto source_tree_digest(const ProfileSources &sources) -> Result<Bytes> {
     return digest.finish();
 }
 
+auto verify_source_directories(
+    const std::array<std::filesystem::path, policy_source_directory_count> &directories,
+    const Bytes &expected_digest) -> Result<void> {
+    if (expected_digest.size() != 32U) {
+        return std::unexpected{Error::denied};
+    }
+    const ProfileSources sources{
+        .source_directories = directories,
+        .compiled_action_directory = {},
+        .compiled_rules_directory = {},
+        .source_build_path = {},
+        .image_path = {},
+        .enrollment_path = {},
+        .review_evidence_path = {},
+    };
+    const auto measured = source_tree_digest(sources);
+    if (!measured.has_value() || *measured != expected_digest) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
 [[nodiscard]] auto root_owned_source_entry(const std::filesystem::path &path,
                                            const bool source_directory) -> Result<void> {
     struct stat metadata{};
@@ -1272,6 +1294,12 @@ auto measure_root_owned_profile_sources(
 }
 
 #ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+auto verify_live_profile_source_directories_for_test(
+    const std::array<std::filesystem::path, policy_source_directory_count> &source_directories,
+    const Bytes &expected_digest) -> Result<void> {
+    return verify_source_directories(source_directories, expected_digest);
+}
+
 auto measure_profile_source_directories_for_test(
     const std::array<std::filesystem::path, policy_source_directory_count> &source_directories)
     -> Result<Bytes> {
@@ -1293,6 +1321,32 @@ auto measure_profile_image(const std::filesystem::path &image) -> Result<ImageMe
         return std::unexpected{Error::denied};
     }
     return measured_image(image);
+}
+
+auto verify_live_profile_sources(const AuthorityInstance &authority) -> Result<void> {
+    if (::geteuid() != 0) {
+        return std::unexpected{Error::denied};
+    }
+    const auto contents =
+        read_regular_file(runtime_profile_manifest_path, true, Limits::maximum_frame_bytes);
+    const auto metadata = contents.has_value()
+                              ? parse_runtime_profile_metadata(*contents)
+                              : Result<RuntimeProfileMetadata>{std::unexpected{Error::denied}};
+    if (!metadata.has_value() || metadata->profile.value != authority.profile.value ||
+        metadata->image_digest != authority.policy_snapshot_digest ||
+        metadata->verity_digest != authority.policy_snapshot_verity_digest) {
+        return std::unexpected{Error::denied};
+    }
+    std::array<std::filesystem::path, policy_source_directory_count> directories{};
+    for (std::size_t index{}; index < directories.size(); ++index) {
+        directories[index] = expected_sources[index];
+    }
+    for (const auto &source : directories) {
+        if (!root_owned_source_tree(source).has_value()) {
+            return std::unexpected{Error::denied};
+        }
+    }
+    return verify_source_directories(directories, metadata->source_digest);
 }
 
 auto inspect_profile_image(const ProfileSources &sources) -> Result<OfflineProfileInspection> {

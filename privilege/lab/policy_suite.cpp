@@ -6,9 +6,11 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace privilege = omarchy::privilege;
@@ -48,6 +50,39 @@ auto hex(const privilege::Bytes &bytes) -> std::string {
         result.push_back(digits[byte_value & 0x0fU]);
     }
     return result;
+}
+
+// The standalone policy guest uses custom image/enrollment paths. Give authority
+// verification the same root-owned source/image binding as the installed runtime.
+auto write_guest_profile_manifest(const privilege::ProfileManifest &profile) -> bool {
+    std::ifstream marker{"/etc/omarchy-privilege-lab-guest"};
+    std::string marker_value;
+    if (!std::getline(marker, marker_value) || marker_value != "omarchy-privilege-lab-v1") {
+        return false;
+    }
+    const std::filesystem::path directory{"/var/lib/omarchy-privilege/policy"};
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    if (error) {
+        return false;
+    }
+    std::filesystem::permissions(directory, std::filesystem::perms::owner_all, error);
+    if (error) {
+        return false;
+    }
+    const auto path = directory / "profile-manifest.json";
+    std::ofstream output{path, std::ios::binary | std::ios::trunc};
+    output << R"({"state":"pending-activation","inventory_sha256":")" << std::string(64U, '0')
+           << R"(","source_tree_sha256":")" << hex(profile.source_tree_digest)
+           << R"(","review_sha256":")" << hex(profile.reviewed_non_retention_evidence)
+           << R"(","profile":{"profile":"verified","profile_id":")" << hex(profile.id.value)
+           << R"(","source_tree_sha256":")" << hex(profile.source_tree_digest)
+           << R"(","image_sha256":")" << hex(profile.image_digest) << R"(","verity_sha256":")"
+           << hex(profile.verity_digest) << "\"}}\n";
+    output.close();
+    std::filesystem::permissions(
+        path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, error);
+    return static_cast<bool>(output) && !error;
 }
 
 auto print_capture(const privilege::ProfileManifest &profile) -> int {
@@ -214,6 +249,9 @@ auto main(const int argument_count, char *const *const arguments) -> int {
     }
     if (operation == "activate-stale") {
         return run_stale(*profile);
+    }
+    if (!write_guest_profile_manifest(*profile)) {
+        return failure(privilege::Error::unavailable);
     }
     auto instance = privilege::activate_profile(*profile);
     if (!instance.has_value()) {

@@ -1295,6 +1295,10 @@ static auto verify_instance_for_mode(const AuthorityInstance &instance, const st
         report_stage("verify_record_binding");
         return std::unexpected{Error::denied};
     }
+    if (!verify_live_profile_sources(instance).has_value()) {
+        report_stage("verify_live_policy_sources");
+        return std::unexpected{Error::denied};
+    }
     return {};
 }
 

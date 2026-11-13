@@ -109,6 +109,12 @@ auto profile_sources() -> privilege::ProfileSources {
         }
     }
     const auto first = privilege::measure_profile_source_directories_for_test(directories);
+    if (!first.has_value() ||
+        !privilege::verify_live_profile_source_directories_for_test(directories, *first)
+             .has_value() ||
+        privilege::verify_live_profile_source_directories_for_test(directories, {}).has_value()) {
+        return finish(false);
+    }
     {
         std::ofstream output{rule, std::ios::binary | std::ios::trunc};
         output << "fixture-two\n";
@@ -117,10 +123,15 @@ auto profile_sources() -> privilege::ProfileSources {
         }
     }
     const auto changed = privilege::measure_profile_source_directories_for_test(directories);
+    const auto changed_verified =
+        privilege::verify_live_profile_source_directories_for_test(directories, *first);
     std::filesystem::create_symlink(rule, directories[7U] / "unsafe-link", error);
     const auto linked = privilege::measure_profile_source_directories_for_test(directories);
+    const auto linked_verified =
+        privilege::verify_live_profile_source_directories_for_test(directories, *first);
     return finish(first.has_value() && changed.has_value() && *first != *changed &&
-                  !linked.has_value());
+                  !changed_verified.has_value() && !linked.has_value() &&
+                  !linked_verified.has_value());
 }
 #endif
 
@@ -144,15 +155,15 @@ auto repeated_hex(const char value, const std::size_t count) -> std::string {
     const std::string boot_hex = repeated_hex('2', 64U);
     const std::string image_hex = repeated_hex('3', 64U);
     const std::string verity_hex = repeated_hex('4', 64U);
-    const std::string record =
-        "version=1\nprofile=" + profile_hex +
-        "\npid=1\nstart=2\nmount_namespace=3\n"
-        "bus_owner=:1.2\nsnapshot_sha256=" +
-        image_hex + "\nsnapshot_verity_sha256=" + verity_hex +
-        "\nsnapshot_device=4\nsnapshot_inode=5\npolkit_package=127-3\n"
-        "authority_executable=/usr/lib/polkit-1/polkitd\n"
-        "snapshot_image=/var/lib/omarchy-privilege/policy.squashfs\nboot_sha256=" +
-        boot_hex + "\ngeneration=7\n";
+    const std::string record = "version=1\nprofile=" + profile_hex +
+                               "\npid=1\nstart=2\nmount_namespace=3\n"
+                               "bus_owner=:1.2\nsnapshot_sha256=" +
+                               image_hex + "\nsnapshot_verity_sha256=" + verity_hex +
+                               "\nsnapshot_device=4\nsnapshot_inode=5\npolkit_package=127-3\n"
+                               "authority_executable=/usr/lib/polkit-1/polkitd\n"
+                               "snapshot_image=/var/lib/omarchy-privilege/"
+                               "policy.squashfs\nboot_sha256=" +
+                               boot_hex + "\ngeneration=7\n";
     const privilege::AuthorityInstance instance{
         .profile = {.value = privilege::Bytes(64U, std::byte{0x11})},
         .broker_boot_identity = {.value = privilege::Bytes(32U, std::byte{0x22})},
@@ -309,8 +320,8 @@ auto repeated_hex(const char value, const std::size_t count) -> std::string {
         bytes(metadata), bytes(enrollment), bytes(review), measurement, authority, invocation);
     const auto offline = privilege::inspect_profile_image_documents_for_test(
         bytes(enrollment), bytes(review), measurement);
-    // Runtime eligibility consumes the attested documents and image measurement
-    // only; no mutable policy-source directory is an input after activation.
+    // This fixture checks document binding. Production separately rechecks live
+    // policy sources during authority verification, including after activation.
     const auto attested_documents_reloaded =
         privilege::PolicyImageTestAccess::runtime_eligibility_is_allowed(
             bytes(metadata), bytes(enrollment), bytes(review), measurement, authority, invocation);
