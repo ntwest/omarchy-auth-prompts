@@ -52,6 +52,18 @@ def test_exchange_writes_a_zero_report_id_and_stops_on_ctaphid_error(monkeypatch
     assert written == [b"\0" + yk_serial.packets(channel, 0xC2, b"\0")[0]]
 
 
+def test_exchange_treats_select_error_as_unreadable(monkeypatch: pytest.MonkeyPatch) -> None:
+    def write_all(_fd: int, _data: bytes) -> bool:
+        return True
+
+    def select_error(_read: list[int], _write: list[int], _error: list[int], _timeout: float) -> tuple[list[int], list[int], list[int]]:
+        raise OSError("disconnected")
+
+    monkeypatch.setattr(yk_serial, "_write_all", write_all)
+    monkeypatch.setattr(yk_serial.select, "select", select_error)
+    assert yk_serial.exchange(9, b"\x01\x02\x03\x04", 0xC2, b"\0") is None
+
+
 def test_serial_skips_exchange_when_lock_is_busy(fake: FakeSystem, monkeypatch: pytest.MonkeyPatch) -> None:
     node = fake.hidraw("hidraw2", b"\x06\xd0\xf1")
     (fake.sys_hidraw / "hidraw2/device/idVendor").write_text("1050\n")
