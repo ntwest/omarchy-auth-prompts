@@ -16,7 +16,7 @@ This is the full list of open work, with the source of each item. The [roadmap](
 | --- | --- | --- |
 | Asus as the approving seat | Untested. Legion passed on 2026-11-14 with key 0406 (main to basement and Legion to basement now pass). Asus needs root `9122e4b` and user `74efb15` first. | Unified SSH touch plan; [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
 | Asus as target | Untested. | Ordinary SSH entry plan |
-| Key 0406 | Passed on 2026-11-14: Legion approved a root command on basement with 0406 (`55f9658`, `af82215`, `9122e4b`, `74efb15`). Other routes with 0406 are untested. | [Rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
+| Key 0406 | Passed on 2026-11-14: Legion and main each approved a root command on basement with 0406 (`55f9658`, `af82215`, `9122e4b`, `74efb15`). Other routes with 0406 are untested. | [Rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
 | Cold login then root | Untested: a fresh hardware-key SSH login followed by a root command. | Unified SSH touch plan |
 | Two queued requests | The unit test passes; the live queue is untested. | Post-PIN cancellation plan |
 | Disconnect, expiry, locked seat | Untested. | Post-PIN cancellation plan |
