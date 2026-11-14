@@ -587,6 +587,59 @@ def test_existing_forward_is_cancelled_when_watcher_pipe_allocation_fails(
     assert cancelled == [Path("/run/user/1000/private/control.sock")]
 
 
+@pytest.mark.parametrize(
+    ("failure", "releases"),
+    [
+        ("rolled_back", True),
+        ("uncertain", False),
+    ],
+)
+def test_bound_session_releases_only_proved_rolled_back_open_refusals(
+    failure: str, releases: bool
+) -> None:
+    from privilege_cli import RouteOpenRolledBack, TransportUnavailable
+    from privilege_connection import ConnectionStatus
+
+    @dataclass
+    class Provider:
+        released: int = 0
+
+        def release(self) -> ConnectionStatus:
+            self.released += 1
+            return ConnectionStatus("disconnected", 0, None)
+
+    provider = Provider()
+    error: TransportUnavailable
+    if failure == "rolled_back":
+        error = RouteOpenRolledBack("refused and closed")
+    else:
+        error = TransportUnavailable("outcome is uncertain")
+
+    module.release_after_refused_open(provider, error)
+
+    assert provider.released == int(releases)
+
+
+def test_refused_open_surfaces_an_incomplete_borrowed_record_release() -> None:
+    from privilege_cli import RouteOpenRolledBack, TransportUnavailable
+    from privilege_connection import ConnectionStatus
+
+    @dataclass
+    class Provider:
+        released: int = 0
+
+        def release(self) -> ConnectionStatus:
+            self.released += 1
+            return ConnectionStatus("unavailable", 0, None, "record retained")
+
+    provider = Provider()
+
+    with pytest.raises(TransportUnavailable, match="cleanup incomplete"):
+        module.release_after_refused_open(provider, RouteOpenRolledBack("closed"))
+
+    assert provider.released == 1
+
+
 @dataclass
 class _Coordinator:
     acquired: int = 0

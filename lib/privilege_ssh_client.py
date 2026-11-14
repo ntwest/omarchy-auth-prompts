@@ -86,6 +86,38 @@ class _StatusMaster(Protocol):
         ...
 
 
+class _ReleasableMaster(Protocol):
+    def release(self) -> ConnectionStatus:
+        """Remove only this session's private runtime record."""
+        ...
+
+
+def release_after_refused_open(
+    provider: _ReleasableMaster, error: TransportError
+) -> None:
+    """Release only when open is proved not to leave a route behind."""
+    from privilege_cli import PreRouteOpenRefusal, RouteOpenRolledBack
+
+    if isinstance(error, (PreRouteOpenRefusal, RouteOpenRolledBack)):
+        release_borrowed_record(provider)
+
+
+def release_borrowed_record(provider: _ReleasableMaster) -> None:
+    """Require confirmed borrowed-record cleanup before another open is safe."""
+    from privilege_cli import TransportUnavailable
+
+    try:
+        status = provider.release()
+    except (OSError, ValueError) as error:
+        raise TransportUnavailable(
+            "borrowed SSH runtime cleanup incomplete; inspect before opening again"
+        ) from error
+    if status.state != "disconnected":
+        raise TransportUnavailable(
+            "borrowed SSH runtime cleanup incomplete; inspect before opening again"
+        )
+
+
 def _sterile_control_argv(control_path: Path) -> tuple[str, ...]:
     """Use a known no-auth control client after ordinary config chose the socket."""
     return (
@@ -626,12 +658,20 @@ class _BoundOrdinarySession:
     _runtime: ProductionPrivilegeRuntime | None = field(init=False, default=None)
 
     def request(self, arguments: tuple[str, ...]) -> PrivilegeCLIResponse:
-        from privilege_cli import parse_request
+        from privilege_cli import (
+            PreRouteOpenRefusal,
+            RouteOpenRolledBack,
+            parse_request,
+        )
 
         runtime = self._runtime_for_session()
-        response = runtime.request(parse_request(arguments))
+        try:
+            response = runtime.request(parse_request(arguments))
+        except (PreRouteOpenRefusal, RouteOpenRolledBack) as error:
+            release_after_refused_open(self._provider_for_selected(), error)
+            raise
         if arguments[0] == "close" and response.exit_status == 0:
-            self._provider_for_selected().release()
+            release_borrowed_record(self._provider_for_selected())
         return response
 
     def completion_matches(

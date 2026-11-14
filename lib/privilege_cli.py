@@ -52,6 +52,10 @@ class PreRouteOpenRefusal(TransportUnavailable):
     """A checked private master failed before any root route-open operation ran."""
 
 
+class RouteOpenRolledBack(TransportUnavailable):
+    """Every route-open side effect was proved closed after refusal."""
+
+
 @dataclass(frozen=True, slots=True)
 class ParsedRequest:
     """One bounded request, with no inferred seat, target, or key state.

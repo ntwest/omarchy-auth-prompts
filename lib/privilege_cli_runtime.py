@@ -6,7 +6,12 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol, final
 
 import settings
-from privilege_cli import ParsedRequest, PrivilegeCLIResponse, TransportUnavailable
+from privilege_cli import (
+    ParsedRequest,
+    PrivilegeCLIResponse,
+    RouteOpenRolledBack,
+    TransportUnavailable,
+)
 from privilege_client import (
     OpenedPrivilegeRoutes,
     ProductionPrivilegeClient,
@@ -288,6 +293,7 @@ class ProductionPrivilegeRuntime:
             InboxManagementClient().open(lease.route_id, lease.selected_key)
         except (OSError, ValueError) as error:
             # Only close routes proved absent before this attempt. Never replay open.
+            cleanup_failed = False
             for close in (
                 (
                     lambda: InboxManagementClient().close(
@@ -303,12 +309,13 @@ class ProductionPrivilegeRuntime:
                     try:
                         close()
                     except (OSError, ValueError) as cleanup_error:
+                        cleanup_failed = True
                         error.add_note(f"route cleanup is uncertain: {cleanup_error}")
-            if getattr(error, "__notes__", None):
+            if cleanup_failed:
                 raise TransportUnavailable(
                     f"{error}; route cleanup is uncertain; inspect before opening again"
                 ) from error
-            raise
+            raise RouteOpenRolledBack(str(error)) from error
         return PrivilegeCLIResponse(
             0, message=f"route {lease.route_id.hex()} inbox ready"
         )

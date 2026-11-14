@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import stat
 import subprocess
 import time
 from dataclasses import dataclass, replace
@@ -129,7 +130,7 @@ class _BorrowedOpener:
         control = self._control_entry()
         now = self._now()
         parent = self.runtime_root / "m" / connection_record_key(plan)[:12]
-        self._private_directory(parent)
+        private_runtime_directory(self.runtime_root, parent, self.uid)
         template = PrivilegeSshPaths.for_runtime(parent / "template")
         generated = template.fresh_attempt()
         paths = PrivilegeSshPaths(
@@ -216,19 +217,41 @@ class _BorrowedOpener:
         if plan != self.plan:
             raise BorrowedSshError("borrowed SSH route differs from enrollment")
 
-    def _private_directory(self, path: pathlib.Path) -> None:
+def private_runtime_directory(
+    runtime_root: pathlib.Path, path: pathlib.Path, uid: int
+) -> None:
+    """Create and validate each managed runtime ancestor without umask leakage."""
+    try:
+        relative = path.relative_to(runtime_root)
+    except ValueError as error:
+        raise BorrowedSshError("borrowed SSH runtime is unavailable") from error
+    if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
+        raise BorrowedSshError("borrowed SSH runtime is unavailable")
+    current = runtime_root
+    for part in (".", *relative.parts):
         try:
-            path.mkdir(mode=0o700, parents=True, exist_ok=True)
-            metadata = path.stat(follow_symlinks=False)
+            if part != ".":
+                current = current / part
+                current.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
         except OSError as error:
             raise BorrowedSshError("borrowed SSH runtime is unavailable") from error
-        if not path.is_dir() or metadata.st_uid != self.uid or metadata.st_mode & 0o077:
+        try:
+            metadata = current.stat(follow_symlinks=False)
+        except OSError as error:
+            raise BorrowedSshError("borrowed SSH runtime is unavailable") from error
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or metadata.st_uid != uid
+            or stat.S_IMODE(metadata.st_mode) != 0o700
+        ):
             raise BorrowedSshError("borrowed SSH runtime is unavailable")
-        try:
-            (path / ".nobackup").touch(exist_ok=True)
-            (path / ".nobackup").chmod(0o600)
-        except OSError as error:
-            raise BorrowedSshError("borrowed SSH runtime is unavailable") from error
+    try:
+        (path / ".nobackup").touch(exist_ok=True)
+        (path / ".nobackup").chmod(0o600)
+    except OSError as error:
+        raise BorrowedSshError("borrowed SSH runtime is unavailable") from error
 
 
 @final
