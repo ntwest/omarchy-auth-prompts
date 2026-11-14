@@ -961,3 +961,223 @@ def test_lock_contention_refuses_without_starting_a_second_login(
         os.close(descriptor)
 
     assert provider.opened == []
+
+
+@dataclass
+class _BorrowedFilesystemProvider(_FilesystemProvider):
+    """Records real runtime files; the borrowed socket is the user's master, outside them."""
+
+    master: Path | None = None
+    owner_pid: int = 4242
+
+    @override
+    def open_connection(
+        self, *, plan: PrivateRoutePlan, lifetime_seconds: int
+    ) -> PrivilegeSshLease:
+        lease = super().open_connection(plan=plan, lifetime_seconds=lifetime_seconds)
+        lease.paths.control.unlink()
+        assert self.master is not None
+        master = os.lstat(self.master)
+        return replace(
+            lease,
+            paths=replace(lease.paths, control=self.master),
+            owner=ProcessEntry(self.owner_pid, 77, os.getuid()),
+            control_device=master.st_dev,
+            control_inode=master.st_ino,
+        )
+
+
+@dataclass
+class _ProcessTableInspector(_FilesystemInspector):
+    live: dict[int, ProcessEntry] = field(default_factory=dict)
+
+    @override
+    def inspect_process(self, pid: int) -> ProcessEntry | None:
+        return self.live.get(pid)
+
+    @override
+    def inspect(self, path: Path) -> RuntimeEntry:
+        entry = super().inspect(path)
+        return replace(entry, kind="socket") if path.name.startswith("cm-") else entry
+
+
+def test_a_stale_borrowed_record_is_retired_after_its_master_is_replaced(
+    tmp_path: Path,
+) -> None:
+    """A session that failed without releasing must not block later sessions on its route.
+
+    Its master exits and a later ordinary login puts a new socket at the same path. The
+    next session retires the old record, removes only the files that record created, and
+    records the new master.
+    """
+    clock = _Clock()
+    master = tmp_path / "cm-ntw@basement:22"
+    master.write_text("first master", encoding="ascii")
+    master.chmod(0o600)
+    inspector = _ProcessTableInspector()
+
+    def session(
+        provider: _BorrowedFilesystemProvider, name: str
+    ) -> privilege_connection.ManagedMasterProvider:
+        manager = privilege_connection.ManagedMasterProvider(
+            selected_route=_selected_route(),
+            askpass="/usr/bin/askpass",
+            transport="borrowed",
+            borrowed_control=master,
+            provider=provider,
+            runtime_root=tmp_path / "runtime",
+            clock=clock,
+            uid=os.getuid(),
+            boot_id=lambda: "boot-1",
+            inspector=inspector,
+            validator=lambda plan, lease: None,
+        )
+        provider.root = tmp_path / "runtime" / "m" / manager.cache_key[:12] / name
+        return manager
+
+    first_provider = _BorrowedFilesystemProvider(clock, master=master, owner_pid=4242)
+    inspector.live[4242] = ProcessEntry(4242, 77, os.getuid())
+    first = session(first_provider, "first")
+    assert first.connect(lifetime_seconds=10).state == "connected"
+    assert first_provider.root is not None
+    stale_root = first_provider.root
+
+    del inspector.live[4242]
+    master.unlink()
+    master.write_text("second master", encoding="ascii")
+    master.chmod(0o600)
+    second_provider = _BorrowedFilesystemProvider(clock, master=master, owner_pid=4343)
+    inspector.live[4343] = ProcessEntry(4343, 77, os.getuid())
+    second = session(second_provider, "second")
+
+    status = second.connect(lifetime_seconds=10)
+
+    assert status.state == "connected"
+    assert status.lease is not None
+    assert status.lease.owner == ProcessEntry(4343, 77, os.getuid())
+    assert second_provider.opens == 1
+    assert not stale_root.exists()
+    assert master.read_text(encoding="ascii") == "second master"
+
+
+def test_a_stale_borrowed_record_keeps_files_it_did_not_create(tmp_path: Path) -> None:
+    """Retiring a borrowed record still refuses when its own runtime files were replaced."""
+    clock = _Clock()
+    master = tmp_path / "cm-ntw@basement:22"
+    master.write_text("master", encoding="ascii")
+    master.chmod(0o600)
+    inspector = _ProcessTableInspector(live={4242: ProcessEntry(4242, 77, os.getuid())})
+    provider = _BorrowedFilesystemProvider(clock, master=master)
+    manager = privilege_connection.ManagedMasterProvider(
+        selected_route=_selected_route(),
+        askpass="/usr/bin/askpass",
+        transport="borrowed",
+        borrowed_control=master,
+        provider=provider,
+        runtime_root=tmp_path / "runtime",
+        clock=clock,
+        uid=os.getuid(),
+        boot_id=lambda: "boot-1",
+        inspector=inspector,
+        validator=lambda plan, lease: None,
+    )
+    provider.root = tmp_path / "runtime" / "m" / manager.cache_key[:12] / "cycle"
+    manager.connect(lifetime_seconds=10)
+    identity = provider.root / "identity"
+    identity.unlink()
+    identity.write_text("not ours", encoding="ascii")
+    identity.chmod(0o600)
+    inspector.live.clear()
+
+    status = manager.disconnect()
+
+    assert status.state == "unavailable"
+    assert identity.read_text(encoding="ascii") == "not ours"
+
+
+def test_a_stale_borrowed_record_that_cannot_be_retired_blocks_a_new_open(
+    tmp_path: Path,
+) -> None:
+    """If its own files fail their witnesses, the record stays and nothing new opens."""
+    clock = _Clock()
+    master = tmp_path / "cm-ntw@basement:22"
+    master.write_text("master", encoding="ascii")
+    master.chmod(0o600)
+    inspector = _ProcessTableInspector(live={4242: ProcessEntry(4242, 77, os.getuid())})
+    provider = _BorrowedFilesystemProvider(clock, master=master)
+    manager = privilege_connection.ManagedMasterProvider(
+        selected_route=_selected_route(),
+        askpass="/usr/bin/askpass",
+        transport="borrowed",
+        borrowed_control=master,
+        provider=provider,
+        runtime_root=tmp_path / "runtime",
+        clock=clock,
+        uid=os.getuid(),
+        boot_id=lambda: "boot-1",
+        inspector=inspector,
+        validator=lambda plan, lease: None,
+    )
+    provider.root = tmp_path / "runtime" / "m" / manager.cache_key[:12] / "cycle"
+    manager.connect(lifetime_seconds=10)
+    record = privilege_connection.RuntimeConnectionStore(tmp_path / "runtime").record_path(
+        manager.cache_key
+    )
+    identity = provider.root / "identity"
+    identity.unlink()
+    identity.write_text("not ours", encoding="ascii")
+    identity.chmod(0o600)
+    inspector.live.clear()
+
+    with pytest.raises(privilege_connection.ConnectionError):
+        manager.connect(lifetime_seconds=10)
+
+    assert record.exists()
+    assert provider.opens == 1
+    assert identity.read_text(encoding="ascii") == "not ours"
+
+
+def test_a_dead_borrowed_master_is_retired_even_when_its_lease_no_longer_validates(
+    tmp_path: Path,
+) -> None:
+    """A changed enrollment snapshot must not leave a dead session's record stuck forever."""
+    clock = _Clock()
+    master = tmp_path / "cm-ntw@basement:22"
+    master.write_text("master", encoding="ascii")
+    master.chmod(0o600)
+    inspector = _ProcessTableInspector(live={4242: ProcessEntry(4242, 77, os.getuid())})
+    valid = [True]
+
+    def validator(plan: PrivateRoutePlan, lease: PrivilegeSshLease) -> None:
+        del plan, lease
+        if not valid[0]:
+            raise privilege_connection.ConnectionError("retained SSH connection enrollment changed")
+
+    provider = _BorrowedFilesystemProvider(clock, master=master)
+    manager = privilege_connection.ManagedMasterProvider(
+        selected_route=_selected_route(),
+        askpass="/usr/bin/askpass",
+        transport="borrowed",
+        borrowed_control=master,
+        provider=provider,
+        runtime_root=tmp_path / "runtime",
+        clock=clock,
+        uid=os.getuid(),
+        boot_id=lambda: "boot-1",
+        inspector=inspector,
+        validator=validator,
+    )
+    provider.root = tmp_path / "runtime" / "m" / manager.cache_key[:12] / "first"
+    manager.connect(lifetime_seconds=10)
+    stale_root = provider.root
+    valid[0] = False
+    inspector.live.clear()
+
+    assert manager.status().state == "disconnected"
+    valid[0] = True
+    provider.root = stale_root.parent / "second"
+    provider.owner_pid = 4343
+    inspector.live[4343] = ProcessEntry(4343, 77, os.getuid())
+
+    assert manager.connect(lifetime_seconds=10).state == "connected"
+    assert not stale_root.exists()

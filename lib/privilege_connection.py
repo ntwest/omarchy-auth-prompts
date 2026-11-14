@@ -335,18 +335,25 @@ class ManagedMasterProvider:
                 if status.state == "connected":
                     return status
                 if self._transport == "borrowed":
-                    if status.state in {"expired", "disconnected"}:
-                        self._retire(record, status)
-                        self._store.remove(self._key)
+                    if status.state not in {"expired", "disconnected"}:
+                        return status
+                    self._retire(record, status)
+                    self._store.remove(self._key)
+                    if status.state == "expired":
+                        # The master may still serve the session that recorded it: never
+                        # move that session's root approval to another master silently.
                         return ConnectionStatus("disconnected", 0, None)
-                    return status
-                if (
-                    status.state == "unavailable"
-                    and status.reason != "retained SSH master stopped"
-                ):
-                    return status
-                self._retire(record, status)
-                self._store.remove(self._key)
+                    # Its master process is gone, so the session that recorded it has
+                    # ended (the session's own ssh is that master). A failed session can
+                    # leave its record behind; it must not block later sessions.
+                else:
+                    if (
+                        status.state == "unavailable"
+                        and status.reason != "retained SSH master stopped"
+                    ):
+                        return status
+                    self._retire(record, status)
+                    self._store.remove(self._key)
             lease = self._open(lifetime_seconds)
             record: _StoredConnection | None = None
             try:
@@ -515,6 +522,10 @@ class ManagedMasterProvider:
             raise ConnectionError(
                 "retained SSH connection has insufficient remaining lifetime"
             )
+        if self._transport == "borrowed":
+            # A borrowed master is the recording session's own ssh. When it is gone that
+            # session has ended, so its record is retired even if it no longer validates.
+            self._require_live_owner(lease)
         self._validator(self._plan, lease)
         if lease.owner is None:
             raise _DeadConnection("retained SSH master stopped")
@@ -766,6 +777,12 @@ class ManagedMasterProvider:
         )
         observed: list[RuntimeEntry | None] = []
         for path in paths:
+            if path == lease.paths.control and record.transport == "borrowed":
+                # The borrowed socket belongs to the user's ordinary SSH master, not to
+                # this record: it may have exited or been replaced by a later login. Only
+                # the files this record created are verified and removed.
+                observed.append(None)
+                continue
             try:
                 observed.append(self._inspector.inspect(path))
             except LookupError as error:
@@ -782,8 +799,6 @@ class ManagedMasterProvider:
         ):
             raise ConnectionError("retained SSH runtime cleanup identity changed")
         if record.transport == "borrowed":
-            if observed[4] is None:
-                raise ConnectionError("borrowed SSH control socket is unavailable")
             try:
                 children = {entry.name for entry in os.scandir(lease.paths.root)}
             except OSError as error:
