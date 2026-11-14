@@ -20,6 +20,8 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <sstream>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -782,6 +784,26 @@ class CancellingHardwareSigner final : public privilege::SeatHardwareApprovalSig
                  "signing preserves the root context until the fixed verifier claims it");
 }
 
+[[nodiscard]] auto uncertain_lock_names_the_guard_stage() -> bool {
+    auto value = fixture();
+    const auto challenge = admit_for_signing(value);
+    if (!challenge.has_value()) {
+        return false;
+    }
+    value.lock->value = privilege::SeatPopupLockState::uncertain;
+    HardwareSigner signer;
+    const std::ostringstream captured;
+    auto *const previous = std::cerr.rdbuf(captured.rdbuf());
+    const auto result = value.controller->sign_approval(challenge->request_id, signer);
+    std::cerr.rdbuf(previous);
+    const std::string log = captured.str();
+    return check(!result.has_value() && result.error() == privilege::Error::cancelled &&
+                     signer.calls == 0U,
+                 "an uncertain seat lock cancels before the hardware signer") &&
+           check(log == "omarchy-privilege seat-hardware stage=20 lock=2 exit=0\n",
+                 "the guard names the uncertain lock state and nothing else");
+}
+
 } // namespace
 
 int main() {
@@ -791,7 +813,8 @@ int main() {
                    test_signing_loss_and_failure_consume_approval() &&
                    post_pin_cancellation_stops_signer() &&
                    wrong_bound_post_pin_cancellation_does_not_cancel() &&
-                   signing_waits_for_the_fixed_popup_verifier()
+                   signing_waits_for_the_fixed_popup_verifier() &&
+                   uncertain_lock_names_the_guard_stage()
                ? 0
                : 1;
 }

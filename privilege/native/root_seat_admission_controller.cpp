@@ -32,6 +32,14 @@ namespace {
 
 constexpr unsigned int claim_pin_stage{13U};
 constexpr unsigned int before_signing_stage{14U};
+// Approval-guard refusals. Each guard failure ends the attempt, so each logs at most once.
+constexpr unsigned int guard_attempt_stage{19U};
+constexpr unsigned int guard_lock_stage{20U};
+
+auto log_guard_lock_state(const int observed) -> void {
+    std::cerr << "omarchy-privilege seat-hardware stage=" << guard_lock_stage
+              << " lock=" << observed << " exit=0\n";
+}
 
 auto log_admission_failure(const unsigned int stage, const Error error) -> void {
     std::cerr << "omarchy-privilege seat-hardware stage=" << stage
@@ -150,13 +158,20 @@ class RootSeatAdmissionController::ApprovalGuard final : public SeatHardwareAppr
     [[nodiscard]] auto check() const -> Result<void> override {
         const auto before = current_attempt();
         if (!before.has_value()) {
+            log_admission_failure(guard_attempt_stage, before.error());
             return std::unexpected{before.error()};
         }
         const auto state = controller_.dependencies_.lock_source->state();
         if (!state.has_value() || *state != SeatPopupLockState::unlocked) {
+            // lock= is the observed state: 1 locked, 2 uncertain, -1 when the source failed.
+            log_guard_lock_state(state.has_value() ? static_cast<int>(*state) : -1);
             return std::unexpected{Error::cancelled};
         }
-        return current_attempt();
+        const auto after = current_attempt();
+        if (!after.has_value()) {
+            log_admission_failure(guard_attempt_stage, after.error());
+        }
+        return after;
     }
 
   private:

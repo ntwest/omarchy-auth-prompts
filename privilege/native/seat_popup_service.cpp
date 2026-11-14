@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <expected>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -21,6 +22,25 @@ namespace {
 constexpr UserId root_uid{0U};
 constexpr std::size_t request_key_bytes{32U};
 constexpr auto maximum_admission_open_lifetime = std::chrono::seconds{2};
+
+// Bounded diagnostics: a fixed stage number and error code only, never request material.
+// Stages 15-18 extend the controller's seat-hardware stages 13 and 14.
+constexpr unsigned int await_context_stage{15U};
+constexpr unsigned int claim_lookup_stage{16U};
+constexpr unsigned int lock_before_pin_stage{17U};
+constexpr unsigned int receive_pin_stage{18U};
+
+auto log_claim_failure(const unsigned int stage, const Error error) -> void {
+    std::cerr << "omarchy-privilege seat-hardware stage=" << stage
+              << " error=" << static_cast<int>(error) << " exit=0\n";
+}
+
+auto log_context_refusal(const unsigned int stage, const Error error) -> void {
+    std::cerr << "omarchy-privilege seat-context stage=" << stage
+              << " error=" << static_cast<int>(error) << "\n";
+}
+
+auto log_context_claimed() -> void { std::cerr << "omarchy-privilege seat-context claimed\n"; }
 
 template <std::size_t Size>
 [[nodiscard]] auto is_nonzero(const std::array<std::byte, Size> &value) noexcept -> bool {
@@ -399,6 +419,7 @@ auto SeatPopupAdmissionService::verifier_context(const PopupVerifierContextReque
         const std::scoped_lock lock{mutex_};
         const auto found = pending_.find(key);
         if (found == pending_.end()) {
+            log_context_refusal(1U, Error::denied);
             return std::unexpected{Error::denied};
         }
         const auto now = clock_.now();
@@ -452,8 +473,10 @@ auto SeatPopupAdmissionService::verifier_context(const PopupVerifierContextReque
         }
     }
     if (!issued) {
+        log_context_refusal(2U, failure);
         return std::unexpected{failure};
     }
+    log_context_claimed();
     return context;
 }
 
@@ -488,6 +511,7 @@ auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id,
     if (guard != nullptr) {
         const auto context = await_verifier_context(request_id, *guard);
         if (!context.has_value()) {
+            log_claim_failure(await_context_stage, context.error());
             const auto cancelled = cancel(request_id);
             static_cast<void>(cancelled);
             return std::unexpected{context.error()};
@@ -501,6 +525,7 @@ auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id,
         const std::scoped_lock lock{mutex_};
         const auto found = pending_.find(key);
         if (found == pending_.end()) {
+            log_claim_failure(claim_lookup_stage, Error::denied);
             return std::unexpected{Error::denied};
         }
         if (clock_.now() >= found->second.reply_deadline) {
@@ -513,16 +538,19 @@ auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id,
         }
     }
     if (expired) {
+        log_claim_failure(claim_lookup_stage, Error::expired);
         return std::unexpected{Error::expired};
     }
     const auto before_lock = lock_is_unlocked();
     if (!before_lock.has_value()) {
+        log_claim_failure(lock_before_pin_stage, before_lock.error());
         return std::unexpected{before_lock.error()};
     }
     auto pin = pending.endpoint->receive_pin_guarded(request_id, pending.request_key,
                                                      pending.reply_deadline, guard);
     const auto after_lock = lock_is_unlocked();
     if (!pin.has_value()) {
+        log_claim_failure(receive_pin_stage, pin.error());
         return std::unexpected{pin.error()};
     }
     if (!after_lock.has_value() || clock_.now() >= pending.reply_deadline) {

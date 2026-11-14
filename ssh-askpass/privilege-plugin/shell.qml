@@ -37,9 +37,18 @@ Item {
     function open(payloadJson) {
         if (closeFromRaw(payloadJson)) return
         if (!TransportModel.prepareVerification(payloadJson, activeState,
-                pendingVerification, PrivilegeModel.CAPABILITY.ready)) return
+                pendingVerification, PrivilegeModel.CAPABILITY.ready)) {
+            // Diagnostics name the refusing condition only, never request contents.
+            console.warn("ntw.privilege-seat: open refused active=" + (activeState !== null) +
+                " pending=" + (pendingVerification !== null) +
+                " length=" + (typeof payloadJson === "string" ? payloadJson.length : -1))
+            return
+        }
         var verifier = verifierProcess.createObject(root, {rawEnvelope: payloadJson})
-        if (!verifier) return
+        if (!verifier) {
+            console.warn("ntw.privilege-seat: verifier process could not be created")
+            return
+        }
         pendingVerification = verifier
         verificationTimeout.restart()
         verifier.running = true
@@ -48,7 +57,15 @@ Item {
     function acceptVerified(output, exitCode, exitStatus) {
         var result = TransportModel.fromVerifiedProcess(output, exitCode, exitStatus,
             activeState, Date.now(), PrivilegeModel.validate, PrivilegeModel.CAPABILITY.ready)
-        if (result.effect !== "open") return
+        if (result.effect !== "open") {
+            console.warn("ntw.privilege-seat: verified card refused exit=" + exitCode +
+                " status=" + exitStatus + " output=" +
+                (typeof output === "string" ? output.length : -1) +
+                " active=" + (activeState !== null))
+            return
+        }
+        console.warn("ntw.privilege-seat: card opened remainingMs=" +
+            (result.state.replyDeadlineEpochMs - Date.now()))
         activeState = result.state
         displayCard = result.state.card
         expiryTimeout.interval = Math.max(1, result.state.replyDeadlineEpochMs - Date.now())
@@ -118,6 +135,8 @@ Item {
         onTriggered: {
             if (!root.pendingVerification) return
             var verifier = root.pendingVerification
+            console.warn("ntw.privilege-seat: verifier timed out started=" + verifier.didStart +
+                " exited=" + verifier.processExited + " output=" + verifier.outputComplete)
             root.pendingVerification = null
             verifier.running = false
             verifier.destroy()
@@ -132,6 +151,7 @@ Item {
             property string verifiedOutput: ""
             property bool outputComplete: false
             property bool processExited: false
+            property bool didStart: false
             property int exitCodeValue: -1
             property int exitStatusValue: -1
             command: ["/usr/libexec/omarchy-privilege/privilege-popup-verify"]
@@ -155,6 +175,7 @@ Item {
                 destroy()
             }
             onStarted: {
+                didStart = true
                 write(rawEnvelope)
                 rawEnvelope = ""
                 stdinEnabled = false
