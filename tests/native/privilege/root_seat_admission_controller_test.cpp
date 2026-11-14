@@ -4,6 +4,7 @@
 #include "popup_admission.hpp"
 #include "protocol.hpp"
 #include "seat_admission_wire.hpp"
+#include "seat_hardware_signer.hpp"
 #include "seat_popup_request_verifier.hpp"
 #include "seat_popup_service.hpp"
 #include "target_exchange_wire.hpp"
@@ -20,11 +21,13 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace privilege = omarchy::privilege;
 namespace {
@@ -66,7 +69,13 @@ template <std::size_t Size>
     return result;
 }
 
-[[nodiscard]] auto root_policy() -> std::shared_ptr<const privilege::RootPolicy> {
+constexpr std::string_view key_0406{"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"};
+constexpr std::string_view key_0407{"SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"};
+
+// The v2 route allows 0407 only. A key-choice route allows 0406 and 0407, which sort in that
+// order, and enrolls a label for each.
+[[nodiscard]] auto root_policy(const bool key_choice = false)
+    -> std::shared_ptr<const privilege::RootPolicy> {
     privilege::RouteEnrollment route{
         .route =
             {
@@ -89,23 +98,29 @@ template <std::size_t Size>
         .caller_uids = {1000U},
         .administrator_uids = {1000U},
     };
+    std::vector<privilege::DisplayedHardwareKeyEnrollment> displayed{
+        {
+            .label = bytes("0407"),
+            .fingerprint = {.value = bytes(key_0407)},
+            .public_key = {},
+        },
+    };
+    if (key_choice) {
+        route.allowed_keys = {{.value = bytes(key_0406)}, {.value = bytes(key_0407)}};
+        route.seat_key_choice = true;
+        displayed.insert(displayed.begin(), {
+                                                .label = bytes("0406"),
+                                                .fingerprint = {.value = bytes(key_0406)},
+                                                .public_key = {},
+                                            });
+    }
     auto result = privilege::RootPolicy::create({
         .boot_identity = {.value = privilege::Bytes(32U, std::byte{9})},
         .profile = {.value = bytes("profile")},
         .policy_generation = 7U,
         .limits = {.maximum_approval_lifetime = std::chrono::seconds{120}},
         .routes = {route},
-        .displayed_keys =
-            {
-                {
-                    .label = bytes("0407"),
-                    .fingerprint =
-                        {
-                            .value = bytes("SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
-                        },
-                    .public_key = {},
-                },
-            },
+        .displayed_keys = displayed,
     });
     return result.has_value() ? std::make_shared<const privilege::RootPolicy>(std::move(*result))
                               : nullptr;
@@ -121,8 +136,10 @@ template <std::size_t Size>
     };
 }
 
+// A v4 request lists both keys and names hint as the hint; a v2 request fixes 0407.
 [[nodiscard]] auto popup_request(const privilege::RootPolicy &policy,
-                                 const std::byte request_id_byte = std::byte{2})
+                                 const std::byte request_id_byte = std::byte{2},
+                                 const std::optional<std::string_view> hint = std::nullopt)
     -> privilege::Result<privilege::SeatAdmissionBeginWireRequest> {
     const privilege::RouteId route{.value = filled<16U>(std::byte{1})};
     const auto *const enrolled = policy.find_route(route);
@@ -150,6 +167,13 @@ template <std::size_t Size>
         .origin_proof_binding = {.value = privilege::Bytes(32U, std::byte{5})},
         .invocation = invocation(),
     };
+    if (hint.has_value()) {
+        challenge.protocol_version = 4U;
+        challenge.purpose = privilege::SignedPurpose::challenge_v4;
+        challenge.selected_key = {.value = {}};
+        challenge.allowed_keys = {{.value = bytes(key_0406)}, {.value = bytes(key_0407)}};
+        challenge.hint_key = {.value = bytes(*hint)};
+    }
     const auto digest = privilege::invocation_digest(challenge.invocation);
     if (!digest.has_value()) {
         return std::unexpected{digest.error()};
@@ -188,27 +212,45 @@ template <std::size_t Size>
 [[nodiscard]] auto proof_for(const privilege::SeatAdmissionBeginWireRequest &begin,
                              const privilege::Nonce &nonce) -> privilege::Result<privilege::Bytes> {
     const auto challenge = privilege::decode_challenge_v2(begin.target_challenge_record);
-    const auto approval =
+    const auto digest =
         challenge.has_value()
-            ? privilege::approval_record_v2_for_challenge(*challenge)
-            : privilege::Result<privilege::ApprovalRecordV2>{std::unexpected{challenge.error()}};
-    if (!challenge.has_value() || !approval.has_value()) {
+            ? privilege::onward_challenge_digest(*challenge)
+            : privilege::Result<privilege::ChallengeDigest>{std::unexpected{challenge.error()}};
+    if (!challenge.has_value() || !digest.has_value()) {
         return std::unexpected{privilege::Error::invalid_input};
     }
     return privilege::encode_target_admission_probe_record({
         .request_id = challenge->request_id,
         .route_id = challenge->route_id,
         .seat_nonce = nonce,
-        .challenge_digest = approval->challenge_digest,
+        .challenge_digest = *digest,
         .target_boot_identity = challenge->broker_boot_identity,
         .remaining_lifetime = std::chrono::seconds{12},
     });
 }
 
+// Observes the controller's claimed PIN buffer after signing returns. A fake signer arms it with
+// the PIN view it received; the controller's next clock read comes from its after-signing guard
+// check, which runs after the WipePin scope closes and while the buffer is still alive.
+struct PinProbe final {
+    privilege::ByteView pin;
+    bool armed{};
+    std::optional<bool> zero_after_signing;
+};
+
 class Clock final : public privilege::SeatPopupClock {
   public:
-    [[nodiscard]] auto now() const noexcept -> std::chrono::nanoseconds override { return value; }
+    [[nodiscard]] auto now() const noexcept -> std::chrono::nanoseconds override {
+        if (probe != nullptr && probe->armed && !probe->zero_after_signing.has_value()) {
+            probe->zero_after_signing =
+                !probe->pin.empty() && std::ranges::all_of(probe->pin, [](const std::byte value) {
+                    return value == std::byte{};
+                });
+        }
+        return value;
+    }
     std::chrono::nanoseconds value{std::chrono::seconds{10}};
+    PinProbe *probe{};
 };
 
 class Nonces final : public privilege::SeatPopupNonceSource {
@@ -302,6 +344,9 @@ class KeyResolver final : public privilege::PopupAdmissionKeyResolver {
   public:
     [[nodiscard]] auto resolve_displayed_key(privilege::ByteView label)
         -> privilege::Result<privilege::HardwareKeyFingerprint> override {
+        if (std::ranges::equal(label, bytes("0406"))) {
+            return privilege::HardwareKeyFingerprint{.value = bytes(key_0406)};
+        }
         return std::ranges::equal(label, bytes("0407"))
                    ? privilege::Result<privilege::HardwareKeyFingerprint>{{
                          .value = bytes("SHA256:"
@@ -374,9 +419,10 @@ struct Fixture final {
     std::optional<privilege::SeatAdmissionWireSuccess> admitted;
 };
 
-[[nodiscard]] auto fixture(const std::size_t capacity = 2U) -> Fixture {
+[[nodiscard]] auto fixture(const std::size_t capacity = 2U, const bool key_choice = false)
+    -> Fixture {
     Fixture result;
-    result.policy = root_policy();
+    result.policy = root_policy(key_choice);
     auto clock = std::make_unique<Clock>();
     result.clock = clock.get();
     auto nonces = std::make_unique<Nonces>();
@@ -608,14 +654,93 @@ class HardwareSigner final : public privilege::SeatHardwareApprovalSigner {
                    : privilege::Result<privilege::Bytes>{
                          std::unexpected{privilege::Error::cancelled}};
     }
+    // Runs the production try loop with scripted helper outcomes, so every v4 exit path goes
+    // through the same loop RootSeatHardwareSigner uses. A try beyond the script signs.
+    [[nodiscard]] auto sign_listed(const privilege::ChallengeV2 &challenge, privilege::ByteView pin,
+                                   const privilege::SeatHardwareApprovalGuard &guard,
+                                   const std::chrono::nanoseconds time_left)
+        -> privilege::Result<privilege::SignedSeatKeyApproval> override {
+        ++listed_calls;
+        received_time_left = time_left;
+        auto result = missing_binding
+                          ? privilege::Result<privilege::SignedSeatKeyApproval>{std::unexpected{
+                                privilege::Error::denied}}
+                          : run_listed(challenge, pin, guard, time_left);
+        if (result.has_value()) {
+            result->key_label =
+                std::ranges::equal(result->record.selected_key.value, bytes(key_0406))
+                    ? bytes("0406")
+                    : bytes("0407");
+            if (forge_key) {
+                result->record.selected_key = {.value = bytes("SHA256:forged")};
+            }
+        }
+        if (probe != nullptr) {
+            probe->pin = pin;
+            probe->armed = true;
+        }
+        return result;
+    }
     unsigned int calls{};
+    unsigned int listed_calls{};
     bool correct_pin{};
     bool fail{};
+    bool missing_binding{};
+    bool forge_key{};
+    std::size_t devices{1U};
+    // The census check that first reports a change, counted from 1; 0 never changes.
+    unsigned int change_at_census{};
+    std::vector<privilege::SeatHelperOutcome> outcomes;
+    std::atomic_bool *cancel_after_first_try{};
     Lock *lock_after{};
     Clock *advance_clock{};
     privilege::RootSeatAdmissionController *cancel_controller{};
+    PinProbe *probe{};
     privilege::ApprovalRecordV2 seen;
+    std::vector<privilege::Bytes> tried_keys;
+    std::vector<privilege::Bytes> pins_seen;
+    std::chrono::nanoseconds received_time_left{};
+
+  private:
+    [[nodiscard]] auto run_listed(const privilege::ChallengeV2 &challenge,
+                                  const privilege::ByteView pin,
+                                  const privilege::SeatHardwareApprovalGuard &guard,
+                                  const std::chrono::nanoseconds time_left)
+        -> privilege::Result<privilege::SignedSeatKeyApproval> {
+        unsigned int census_checks{};
+        return privilege::detail::sign_trying_keys(
+            challenge, devices,
+            [this, pin](const privilege::ApprovalRecordV2 &record, std::chrono::milliseconds) {
+                const std::size_t index = tried_keys.size();
+                tried_keys.push_back(record.selected_key.value);
+                pins_seen.emplace_back(pin.begin(), pin.end());
+                if (cancel_after_first_try != nullptr) {
+                    cancel_after_first_try->store(true);
+                }
+                return index < outcomes.size() ? outcomes[index]
+                                               : privilege::SeatHelperOutcome{
+                                                     .signature = bytes("hardware-signature"),
+                                                     .diagnostic = std::nullopt,
+                                                 };
+            },
+            [this, &census_checks] -> privilege::Result<void> {
+                ++census_checks;
+                return change_at_census != 0U && census_checks >= change_at_census
+                           ? privilege::Result<void>{std::unexpected{privilege::Error::denied}}
+                           : privilege::Result<void>{};
+            },
+            guard, [time_left] { return time_left; });
+    }
 };
+
+[[nodiscard]] auto helper_refusal(const std::optional<privilege::SeatHelperDiagnostic> diagnostic)
+    -> privilege::SeatHelperOutcome {
+    return {.signature = std::unexpected{privilege::Error::denied}, .diagnostic = diagnostic};
+}
+
+[[nodiscard]] auto wrong_handle() -> privilege::SeatHelperOutcome {
+    return helper_refusal(privilege::SeatHelperDiagnostic{.stage = 7U, .error = -4});
+}
 
 class CancellingHardwareSigner final : public privilege::SeatHardwareApprovalSigner {
   public:
@@ -648,9 +773,10 @@ class CancellingHardwareSigner final : public privilege::SeatHardwareApprovalSig
 };
 
 [[nodiscard]] auto admit_for_signing(Fixture &value, const bool context_ready = true,
-                                     const std::byte request_id_byte = std::byte{2})
+                                     const std::byte request_id_byte = std::byte{2},
+                                     const std::optional<std::string_view> hint = std::nullopt)
     -> privilege::Result<privilege::ChallengeV2> {
-    const auto request = popup_request(*value.policy, request_id_byte);
+    const auto request = popup_request(*value.policy, request_id_byte, hint);
     if (!request.has_value()) {
         return std::unexpected{request.error()};
     }
@@ -806,6 +932,185 @@ class CancellingHardwareSigner final : public privilege::SeatHardwareApprovalSig
                  "the guard names the uncertain lock state and nothing else");
 }
 
+[[nodiscard]] auto controller_v4_returns_pap4_naming_the_signing_key() -> bool {
+    auto value = fixture(2U, true);
+    const auto challenge = admit_for_signing(value, true, std::byte{2}, key_0407);
+    if (!check(challenge.has_value(), "a v4 challenge is admitted at the seat")) {
+        return false;
+    }
+    HardwareSigner signer;
+    signer.outcomes = {wrong_handle()};
+    const std::ostringstream captured;
+    auto *const previous = std::cerr.rdbuf(captured.rdbuf());
+    const auto result = value.controller->sign_approval(challenge->request_id, signer);
+    std::cerr.rdbuf(previous);
+    const auto decoded =
+        result.has_value()
+            ? privilege::decode_approval_record_v2(result->record)
+            : privilege::Result<privilege::ApprovalRecordV2>{std::unexpected{result.error()}};
+    const auto expected =
+        privilege::approval_record_for_onward_challenge(*challenge, {.value = bytes(key_0406)});
+    const auto expected_record = expected.has_value()
+                                     ? privilege::encode_approval_record_v2(*expected)
+                                     : privilege::Result<privilege::Bytes>{};
+    return check(signer.calls == 0U && signer.listed_calls == 1U,
+                 "a v4 challenge signs through sign_listed only") &&
+           check(signer.tried_keys == std::vector{bytes(key_0407), bytes(key_0406)},
+                 "the hint 0407 is tried first, then 0406") &&
+           check(signer.received_time_left > std::chrono::nanoseconds{} &&
+                     signer.received_time_left <= std::chrono::seconds{30},
+                 "the signer receives the approval time left") &&
+           check(result.has_value() && decoded.has_value() && decoded->protocol_version == 4U &&
+                     decoded->selected_key.value == bytes(key_0406) &&
+                     std::ranges::equal(std::span{result->record}.first(4U), bytes("PAP\x04")) &&
+                     expected_record.has_value() && result->record == *expected_record &&
+                     result->signature == bytes("hardware-signature"),
+                 "the controller returns PAP4 naming the key that signed") &&
+           check(captured.str() == "omarchy-privilege seat-hardware stage=21 used=0406 tries=2 "
+                                   "exit=0\n",
+                 "stage 21 names the label that signed and the number of tries");
+}
+
+[[nodiscard]] auto controller_refuses_v4_record_outside_the_list() -> bool {
+    auto value = fixture(2U, true);
+    const auto challenge = admit_for_signing(value, true, std::byte{2}, key_0407);
+    if (!challenge.has_value()) {
+        return false;
+    }
+    HardwareSigner signer;
+    signer.forge_key = true;
+    const auto result = value.controller->sign_approval(challenge->request_id, signer);
+    return check(signer.listed_calls == 1U && !result.has_value() &&
+                     result.error() == privilege::Error::denied,
+                 "a signed record naming a key outside the list is refused");
+}
+
+[[nodiscard]] auto controller_v2_path_unchanged() -> bool {
+    auto value = fixture();
+    const auto challenge = admit_for_signing(value);
+    if (!challenge.has_value()) {
+        return false;
+    }
+    HardwareSigner signer;
+    const std::ostringstream captured;
+    auto *const previous = std::cerr.rdbuf(captured.rdbuf());
+    const auto result = value.controller->sign_approval(challenge->request_id, signer);
+    std::cerr.rdbuf(previous);
+    const auto expected = privilege::approval_record_v2_for_challenge(*challenge);
+    const auto encoded = expected.has_value() ? privilege::encode_approval_record_v2(*expected)
+                                              : privilege::Result<privilege::Bytes>{};
+    return check(signer.calls == 1U && signer.listed_calls == 0U,
+                 "a v2 challenge signs through sign() only") &&
+           check(result.has_value() && encoded.has_value() && result->record == *encoded &&
+                     std::ranges::equal(std::span{result->record}.first(4U), bytes("PAP\x02")),
+                 "the v2 record is the fixed PAP2 record") &&
+           check(captured.str().empty(), "a v2 approval logs no stage 21 line");
+}
+
+[[nodiscard]] auto pin_reused_across_tries_and_wiped_once() -> bool {
+    auto value = fixture(2U, true);
+    const auto challenge = admit_for_signing(value, true, std::byte{2}, key_0407);
+    if (!challenge.has_value()) {
+        return false;
+    }
+    PinProbe probe;
+    value.clock->probe = &probe;
+    HardwareSigner signer;
+    signer.outcomes = {wrong_handle()};
+    signer.probe = &probe;
+    const auto result = value.controller->sign_approval(challenge->request_id, signer);
+    value.clock->probe = nullptr;
+    return check(result.has_value() && signer.pins_seen.size() == 2U &&
+                     signer.pins_seen[0] == bytes("123456") &&
+                     signer.pins_seen[1] == bytes("123456"),
+                 "both handle tries see the same claimed PIN, unwiped between them") &&
+           check(probe.zero_after_signing == true,
+                 "the controller's PIN buffer is all zero once signing returns");
+}
+
+enum class ExitPath : std::uint8_t {
+    signature,
+    wrong_pin,
+    missing_diagnostic,
+    cancel,
+    device_change,
+    expiry,
+    missing_binding,
+};
+
+[[nodiscard]] auto pin_wiped_on_exit_path(const ExitPath path) -> bool {
+    auto value = fixture(2U, true);
+    const auto challenge = admit_for_signing(value, true, std::byte{2}, key_0407);
+    if (!challenge.has_value()) {
+        return false;
+    }
+    PinProbe probe;
+    value.clock->probe = &probe;
+    HardwareSigner signer;
+    signer.probe = &probe;
+    switch (path) {
+    case ExitPath::signature:
+        break;
+    case ExitPath::wrong_pin:
+        signer.outcomes = {
+            helper_refusal(privilege::SeatHelperDiagnostic{.stage = 7U, .error = -43}),
+        };
+        break;
+    case ExitPath::missing_diagnostic:
+        signer.outcomes = {helper_refusal(std::nullopt)};
+        break;
+    case ExitPath::cancel:
+        signer.outcomes = {wrong_handle()};
+        signer.cancel_after_first_try = &value.listener->reply_state.cancellation_requested;
+        break;
+    case ExitPath::device_change:
+        signer.outcomes = {wrong_handle()};
+        signer.change_at_census = 2U;
+        break;
+    case ExitPath::expiry:
+        // The admission deadline is 12 s after the clock; 3 s later under 10 s remain.
+        value.clock->value += std::chrono::seconds{3};
+        break;
+    case ExitPath::missing_binding:
+        signer.missing_binding = true;
+        break;
+    }
+    const std::ostringstream captured;
+    auto *const previous = std::cerr.rdbuf(captured.rdbuf());
+    const auto result = value.controller->sign_approval(challenge->request_id, signer);
+    std::cerr.rdbuf(previous);
+    value.clock->probe = nullptr;
+    const bool signed_expected = path == ExitPath::signature;
+    // Expiry and a missing binding end before any helper run; every other path runs one.
+    const std::size_t expected_tries =
+        path == ExitPath::expiry || path == ExitPath::missing_binding ? 0U : 1U;
+    const bool expiry_reached =
+        path != ExitPath::expiry || signer.received_time_left < std::chrono::seconds{10};
+    return check(signer.listed_calls == 1U && result.has_value() == signed_expected &&
+                     signer.tried_keys.size() == expected_tries && expiry_reached,
+                 "each exit path ends signing as scripted") &&
+           check(probe.zero_after_signing == true,
+                 "the controller's PIN buffer is all zero on this exit path");
+}
+
+[[nodiscard]] auto pin_wiped_on_every_exit_path() -> bool {
+    for (const ExitPath path : {
+             ExitPath::signature,
+             ExitPath::wrong_pin,
+             ExitPath::missing_diagnostic,
+             ExitPath::cancel,
+             ExitPath::device_change,
+             ExitPath::expiry,
+             ExitPath::missing_binding,
+         }) {
+        if (!pin_wiped_on_exit_path(path)) {
+            std::cerr << "exit path " << static_cast<unsigned int>(path) << '\n';
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -816,7 +1121,11 @@ int main() {
                    post_pin_cancellation_stops_signer() &&
                    wrong_bound_post_pin_cancellation_does_not_cancel() &&
                    signing_waits_for_the_fixed_popup_verifier() &&
-                   uncertain_lock_names_the_guard_stage()
+                   uncertain_lock_names_the_guard_stage() &&
+                   controller_v4_returns_pap4_naming_the_signing_key() &&
+                   controller_refuses_v4_record_outside_the_list() &&
+                   controller_v2_path_unchanged() && pin_reused_across_tries_and_wiped_once() &&
+                   pin_wiped_on_every_exit_path()
                ? 0
                : 1;
 }

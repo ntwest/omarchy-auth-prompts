@@ -1057,10 +1057,24 @@ set_target_properties(omarchy_privilege_profile_preparer PROPERTIES
     OUTPUT_NAME "policy-image-preparer"
 )
 
+#Reads sysfs only; it never opens a hidraw device node.
+add_library(omarchy_privilege_seat_fido_census seat_fido_census.cpp)
+add_library(omarchy::privilege_seat_fido_census ALIAS omarchy_privilege_seat_fido_census)
+target_link_libraries(omarchy_privilege_seat_fido_census PUBLIC omarchy::privilege_types)
+target_include_directories(omarchy_privilege_seat_fido_census PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_seat_fido_census PUBLIC cxx_std_23)
+target_compile_options(omarchy_privilege_seat_fido_census PRIVATE
+    -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wold-style-cast
+    -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion
+    -Wformat=2 -Wcast-align -Wimplicit-fallthrough)
+set_target_properties(omarchy_privilege_seat_fido_census PROPERTIES CXX_EXTENSIONS OFF)
+
 #This binary is intentionally not installed or started by this CMake project.
 add_library(omarchy_privilege_seat_hardware_signer seat_hardware_signer.cpp)
 target_link_libraries(omarchy_privilege_seat_hardware_signer PUBLIC
-    omarchy::privilege_root_seat_admission_controller omarchy::privilege_seat_key_binding)
+    omarchy::privilege_root_seat_admission_controller omarchy::privilege_seat_key_binding
+    omarchy::privilege_seat_fido_census)
 target_compile_options(omarchy_privilege_seat_hardware_signer PRIVATE
     -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wold-style-cast
     -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion
@@ -1720,11 +1734,20 @@ target_compile_options(privilege_seat_hardware_signer_test PRIVATE
     -Wformat=2 -Wcast-align -Wimplicit-fallthrough)
 set_target_properties(privilege_seat_hardware_signer_test PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_seat_fido_census_test
+    ../../tests/native/privilege/seat_fido_census_test.cpp)
+target_link_libraries(privilege_seat_fido_census_test PRIVATE omarchy::privilege_seat_fido_census)
+target_compile_options(privilege_seat_fido_census_test PRIVATE
+    -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wold-style-cast
+    -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion
+    -Wformat=2 -Wcast-align -Wimplicit-fallthrough)
+set_target_properties(privilege_seat_fido_census_test PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_root_seat_admission_controller_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/root_seat_admission_controller_test.cpp"
 )
 target_link_libraries(privilege_root_seat_admission_controller_test PRIVATE
-    omarchy::privilege_root_seat_admission_controller)
+    omarchy::privilege_root_seat_admission_controller omarchy_privilege_seat_hardware_signer)
 set_target_properties(privilege_root_seat_admission_controller_test PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(privilege_seat_admission_socket_test
@@ -2259,6 +2282,7 @@ endif()
 if(BUILD_TESTING)
     add_test(NAME privilege_types_test COMMAND privilege_types_test)
     add_test(NAME privilege_seat_hardware_signer_test COMMAND privilege_seat_hardware_signer_test)
+    add_test(NAME privilege_seat_fido_census_test COMMAND privilege_seat_fido_census_test)
     add_test(NAME privilege_policy_image_test COMMAND privilege_policy_image_test)
     add_test(NAME privilege_authority_instance_version_test COMMAND privilege_authority_instance_version_test)
     add_test(NAME privilege_profile_preparer_test COMMAND privilege_profile_preparer_test

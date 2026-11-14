@@ -1,7 +1,9 @@
 #include "seat_hardware_signer.hpp"
 
+#include "broker.hpp"
 #include "protocol.hpp"
 #include "root_seat_admission_controller.hpp"
+#include "seat_fido_census.hpp"
 #include "seat_key_binding.hpp"
 #include "types.hpp"
 
@@ -29,13 +31,22 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace omarchy::privilege {
 namespace {
 
 constexpr char helper_path[]{"/usr/libexec/omarchy-privilege/privilege-sign"};
 constexpr char ssh_sk_helper_path[]{"/usr/lib/ssh/ssh-sk-helper"};
+constexpr char handles_directory[]{"/etc/omarchy-privilege/handles"};
+constexpr char hidraw_class_path[]{"/sys/class/hidraw"};
+constexpr char boot_id_path[]{"/proc/sys/kernel/random/boot_id"};
 constexpr auto maximum_signing_time = std::chrono::seconds{120};
+// One PIN check and touch must still fit before a try starts.
+constexpr auto minimum_try_time = std::chrono::seconds{10};
+// ssh-sk-helper's catch-all failure at the signing stage. Signing with a credential the plugged
+// key does not hold ends this way, so only this outcome moves on to the next listed key.
+constexpr SeatHelperDiagnostic wrong_handle_diagnostic{.stage = 7U, .error = -4};
 constexpr std::size_t maximum_pin_bytes{1'024U};
 constexpr std::size_t maximum_pipe_record_bytes{4'096U};
 constexpr int poll_interval_milliseconds{50};
@@ -48,6 +59,8 @@ constexpr unsigned int signer_precheck_stage{9U};
 constexpr unsigned int signer_label_stage{10U};
 constexpr unsigned int signer_binding_stage{11U};
 constexpr unsigned int signer_helper_stage{12U};
+// The FIDO device census could not be taken or changed between tries.
+constexpr unsigned int signer_census_stage{22U};
 
 class Descriptor final {
   public:
@@ -77,11 +90,6 @@ class Descriptor final {
 struct Pipe final {
     Descriptor input;
     Descriptor output;
-};
-
-struct HelperDiagnostic final {
-    unsigned int stage{};
-    int error{};
 };
 
 [[nodiscard]] auto make_pipe() -> Result<Pipe> {
@@ -186,7 +194,8 @@ class Child final {
     return false;
 }
 
-[[nodiscard]] auto read_helper_diagnostic(const int descriptor) -> std::optional<HelperDiagnostic> {
+[[nodiscard]] auto read_helper_diagnostic(const int descriptor)
+    -> std::optional<SeatHelperDiagnostic> {
     std::array<std::byte, helper_diagnostic_size> record{};
     const ssize_t count = ::read(descriptor, record.data(), record.size());
     if (count != static_cast<ssize_t>(record.size()) || record[0] != std::byte{'P'} ||
@@ -201,14 +210,22 @@ class Child final {
     if (stage == 0U || stage > maximum_helper_diagnostic_stage) {
         return std::nullopt;
     }
+    // Both narrowings below are in range: stage is 1 to 8 and the magnitude at most 10'000.
+    const auto narrow_stage = static_cast<std::uint8_t>(stage);
     if (encoded_error <= maximum_helper_diagnostic_error) {
-        return HelperDiagnostic{.stage = stage, .error = static_cast<int>(encoded_error)};
+        return SeatHelperDiagnostic{
+            .stage = narrow_stage,
+            .error = static_cast<std::int32_t>(encoded_error),
+        };
     }
     const unsigned int magnitude = ~encoded_error + 1U;
     if (magnitude > maximum_helper_diagnostic_error) {
         return std::nullopt;
     }
-    return HelperDiagnostic{.stage = stage, .error = -static_cast<int>(magnitude)};
+    return SeatHelperDiagnostic{
+        .stage = narrow_stage,
+        .error = -static_cast<std::int32_t>(magnitude),
+    };
 }
 
 [[nodiscard]] auto child_exit_code(const int status) -> int {
@@ -216,10 +233,10 @@ class Child final {
                              : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
 }
 
-auto log_helper_failure(const std::optional<HelperDiagnostic> diagnostic, const int status)
+auto log_helper_failure(const std::optional<SeatHelperDiagnostic> diagnostic, const int status)
     -> void {
     const unsigned int stage = diagnostic.has_value() ? diagnostic->stage : 0U;
-    const int error = diagnostic.has_value() ? diagnostic->error : 0;
+    const std::int32_t error = diagnostic.has_value() ? diagnostic->error : 0;
     std::cerr << "omarchy-privilege seat-hardware stage=" << stage << " error=" << error
               << " exit=" << child_exit_code(status) << '\n';
 }
@@ -241,40 +258,49 @@ auto log_signer_failure(const unsigned int stage, const Error error) -> void {
     return ::poll(&ready, 1U, wait) >= 0 || errno == EINTR;
 }
 
+[[nodiscard]] auto failed_run(const Error error) -> SeatHelperOutcome {
+    return {.signature = std::unexpected{error}, .diagnostic = std::nullopt};
+}
+
 [[nodiscard]] auto collect(Child &child, const int output, const int diagnostic,
                            const SeatHardwareApprovalGuard &guard,
-                           const std::chrono::steady_clock::time_point deadline) -> Result<Bytes> {
+                           const std::chrono::steady_clock::time_point deadline)
+    -> SeatHelperOutcome {
     Bytes signature;
     bool ended{};
     for (;;) {
         const auto live = guard.check();
         if (!live.has_value()) {
-            return std::unexpected{live.error()};
+            return failed_run(live.error());
         }
         if (std::chrono::steady_clock::now() >= deadline) {
-            return std::unexpected{Error::expired};
+            return failed_run(Error::expired);
         }
         if (!ended) {
             const auto read = read_signature_piece(output, signature);
             if (!read.has_value()) {
-                return std::unexpected{read.error()};
+                return failed_run(read.error());
             }
             ended = *read;
         }
         const auto status = child.status();
         if (!status.has_value()) {
-            return std::unexpected{status.error()};
+            return failed_run(status.error());
         }
         if (status->has_value() && **status != 0) {
-            log_helper_failure(read_helper_diagnostic(diagnostic), **status);
-            return std::unexpected{Error::denied};
+            const auto reported = read_helper_diagnostic(diagnostic);
+            log_helper_failure(reported, **status);
+            return {.signature = std::unexpected{Error::denied}, .diagnostic = reported};
         }
         if (ended && status->has_value()) {
-            return signature.empty() ? Result<Bytes>{std::unexpected{Error::denied}}
-                                     : Result<Bytes>{std::move(signature)};
+            return signature.empty() ? failed_run(Error::denied)
+                                     : SeatHelperOutcome{
+                                           .signature = std::move(signature),
+                                           .diagnostic = std::nullopt,
+                                       };
         }
         if (!wait_output(output, ended, deadline)) {
-            return std::unexpected{Error::unavailable};
+            return failed_run(Error::unavailable);
         }
     }
 }
@@ -283,15 +309,15 @@ auto log_signer_failure(const unsigned int stage, const Error error) -> void {
                               const std::filesystem::path &handle, const ByteView record,
                               const ByteView pin, const SeatHardwareApprovalGuard &guard,
                               const std::chrono::milliseconds timeout,
-                              const char *const purpose_name) -> Result<Bytes> {
+                              const char *const purpose_name) -> SeatHelperOutcome {
     const auto live = guard.check();
     if (!live.has_value()) {
-        return std::unexpected{live.error()};
+        return failed_run(live.error());
     }
     if (pin.empty() || pin.size() > maximum_pin_bytes ||
         std::ranges::find(pin, std::byte{}) != pin.end() ||
         timeout <= std::chrono::milliseconds::zero() || timeout > maximum_signing_time) {
-        return std::unexpected{Error::invalid_input};
+        return failed_run(Error::invalid_input);
     }
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     auto input = input_pipe(record);
@@ -304,13 +330,13 @@ auto log_signer_failure(const unsigned int stage, const Error error) -> void {
         !output.has_value() || !diagnostic.has_value() ||
         ::fcntl(output->input.get(), F_SETFL, O_NONBLOCK) != 0 ||
         ::fcntl(diagnostic->input.get(), F_SETFL, O_NONBLOCK) != 0) {
-        return std::unexpected{Error::unavailable};
+        return failed_run(Error::unavailable);
     }
     const Descriptor original_null{::open("/dev/null", O_WRONLY | O_CLOEXEC)};
     const Descriptor null{
         original_null.get() < 0 ? -1 : ::fcntl(original_null.get(), F_DUPFD_CLOEXEC, 10)};
     if (null.get() < 0) {
-        return std::unexpected{Error::unavailable};
+        return failed_run(Error::unavailable);
     }
     std::string executable = helper.string();
     std::string handle_path = handle.string();
@@ -362,7 +388,7 @@ auto log_signer_failure(const unsigned int stage, const Error error) -> void {
         _exit(127);
     }
     if (spawned < 0) {
-        return std::unexpected{Error::unavailable};
+        return failed_run(Error::unavailable);
     }
     Child child{static_cast<int>(spawned), pidfd.front()};
     input->input.reset();
@@ -393,6 +419,47 @@ auto log_signer_failure(const unsigned int stage, const Error error) -> void {
            std::bit_and<mode_t>{}(metadata.st_mode, S_IXUSR) != 0U;
 }
 
+[[nodiscard]] auto signer_prechecks_pass() -> bool {
+    return ::geteuid() == 0 && secure_root_executable(helper_path) &&
+           secure_root_executable(ssh_sk_helper_path);
+}
+
+struct BoundHandle final {
+    HardwareKeyFingerprint key;
+    Bytes label;
+    std::filesystem::path path;
+};
+
+// The handle for one enrolled key: its root label names a file in the fixed handle directory,
+// and that file must hold the credential root enrolled for the key. valid_key_label admits only
+// [0-9A-Za-z_-], so the label cannot leave the directory.
+[[nodiscard]] auto bound_handle(const RootPolicy &policy, const HardwareKeyFingerprint &key,
+                                const SeatHardwareApprovalGuard &guard) -> Result<BoundHandle> {
+    auto label = policy.label_for_displayed_key(key);
+    const auto enrolled = policy.public_key_for_selected(key);
+    if (!label.has_value() || !enrolled.has_value() || !valid_key_label(*label)) {
+        log_signer_failure(signer_label_stage, Error::denied);
+        return std::unexpected{Error::denied};
+    }
+    std::string name;
+    for (const std::byte value : *label) {
+        name.push_back(static_cast<char>(value));
+    }
+    std::filesystem::path handle = std::filesystem::path{handles_directory} / name;
+    const auto binding = verify_root_owned_hardware_key_binding(handle, *enrolled, guard);
+    if (!binding.has_value()) {
+        log_signer_failure(signer_binding_stage, binding.error());
+        return std::unexpected{binding.error()};
+    }
+    return BoundHandle{.key = key, .label = std::move(*label), .path = std::move(handle)};
+}
+
+[[nodiscard]] auto is_wrong_handle(const std::optional<SeatHelperDiagnostic> &diagnostic) noexcept
+    -> bool {
+    return diagnostic.has_value() && diagnostic->stage == wrong_handle_diagnostic.stage &&
+           diagnostic->error == wrong_handle_diagnostic.error;
+}
+
 } // namespace
 
 auto detail::run_seat_hardware_helper_for_testing(const std::filesystem::path &helper,
@@ -401,56 +468,174 @@ auto detail::run_seat_hardware_helper_for_testing(const std::filesystem::path &h
                                                   const SeatHardwareApprovalGuard &guard,
                                                   const std::chrono::milliseconds timeout)
     -> Result<Bytes> {
-    return run_helper(helper, handle, record, pin, guard, timeout, "approval-v2");
+    return run_helper(helper, handle, record, pin, guard, timeout, "approval-v2").signature;
+}
+
+auto detail::sign_trying_keys(
+    const ChallengeV2 &challenge, const std::size_t device_count,
+    const std::function<SeatHelperOutcome(const ApprovalRecordV2 &, std::chrono::milliseconds)>
+        &run_one,
+    const std::function<Result<void>()> &device_unchanged, const SeatHardwareApprovalGuard &guard,
+    const std::function<std::chrono::nanoseconds()> &time_left) -> Result<SignedSeatKeyApproval> {
+    const auto same_key = [](const HardwareKeyFingerprint &left,
+                             const HardwareKeyFingerprint &right) {
+        return left.value == right.value;
+    };
+    const auto &listed = challenge.allowed_keys;
+    if (!run_one || !device_unchanged || !time_left || !is_challenge_v4(challenge) ||
+        !valid_allowed_keys(listed) ||
+        std::ranges::none_of(listed, [&challenge, &same_key](const HardwareKeyFingerprint &key) {
+            return same_key(key, challenge.hint_key);
+        })) {
+        return std::unexpected{Error::invalid_input};
+    }
+    // Pointers into the challenge, which outlives this call and is not modified during it.
+    std::vector<const HardwareKeyFingerprint *> order{&challenge.hint_key};
+    if (device_count == 1U) {
+        for (const HardwareKeyFingerprint &key : listed) {
+            if (!same_key(key, challenge.hint_key)) {
+                order.push_back(&key);
+            }
+        }
+    }
+    std::size_t tries{};
+    for (const HardwareKeyFingerprint *const key : order) {
+        const std::chrono::nanoseconds left = time_left();
+        if (left < minimum_try_time) {
+            return std::unexpected{Error::expired};
+        }
+        if (!device_unchanged().has_value()) {
+            log_signer_failure(signer_census_stage, Error::denied);
+            return std::unexpected{Error::denied};
+        }
+        const auto live = guard.check();
+        if (!live.has_value()) {
+            return std::unexpected{live.error()};
+        }
+        auto record = approval_record_for_onward_challenge(challenge, *key);
+        if (!record.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        ++tries;
+        const auto timeout = std::chrono::floor<std::chrono::milliseconds>(
+            std::min<std::chrono::nanoseconds>(maximum_signing_time, left));
+        auto outcome = run_one(*record, timeout);
+        if (outcome.signature.has_value()) {
+            if (outcome.signature->empty()) {
+                return std::unexpected{Error::denied};
+            }
+            return SignedSeatKeyApproval{
+                .record = std::move(*record),
+                .signature = std::move(*outcome.signature),
+                .key_label = {},
+                .tries = tries,
+            };
+        }
+        if (!is_wrong_handle(outcome.diagnostic)) {
+            return std::unexpected{Error::denied};
+        }
+    }
+    return std::unexpected{Error::denied};
 }
 
 auto RootSeatHardwareSigner::sign(const ApprovalRecordV2 &record, const ByteView pin,
                                   const SeatHardwareApprovalGuard &guard) -> Result<Bytes> {
     const std::unique_lock lock{hardware_mutex_, std::try_to_lock};
     if (!lock.owns_lock()) {
+        log_signer_failure(signer_precheck_stage, Error::unavailable);
+        return std::unexpected{Error::denied};
+    }
+    if (!signer_prechecks_pass()) {
         log_signer_failure(signer_precheck_stage, Error::denied);
         return std::unexpected{Error::denied};
     }
-    if (::geteuid() != 0 || !secure_root_executable(helper_path) ||
-        !secure_root_executable(ssh_sk_helper_path)) {
-        log_signer_failure(signer_precheck_stage, Error::denied);
-        return std::unexpected{Error::denied};
-    }
-    const auto label = policy_.label_for_displayed_key(record.selected_key);
-    const auto enrolled = policy_.public_key_for_selected(record.selected_key);
     const auto canonical = encode_approval_record_v2(record);
-    if (!label.has_value() || !enrolled.has_value()) {
-        log_signer_failure(signer_label_stage, Error::denied);
-        return std::unexpected{Error::denied};
-    }
     if (!canonical.has_value()) {
         log_signer_failure(signer_label_stage, canonical.error());
         return std::unexpected{canonical.error()};
     }
-    if (!std::ranges::equal(
-            *label, std::array{std::byte{'0'}, std::byte{'4'}, std::byte{'0'}, std::byte{'6'}}) &&
-        !std::ranges::equal(
-            *label, std::array{std::byte{'0'}, std::byte{'4'}, std::byte{'0'}, std::byte{'7'}})) {
-        log_signer_failure(signer_label_stage, Error::denied);
+    const auto handle = bound_handle(policy_, record.selected_key, guard);
+    if (!handle.has_value()) {
+        return std::unexpected{handle.error()};
+    }
+    auto outcome = run_helper(helper_path, handle->path, *canonical, pin, guard,
+                              maximum_signing_time, onward_approval_helper_purpose(record));
+    if (!outcome.signature.has_value()) {
+        log_signer_failure(signer_helper_stage, outcome.signature.error());
+    }
+    return std::move(outcome.signature);
+}
+
+auto RootSeatHardwareSigner::sign_listed(const ChallengeV2 &challenge, const ByteView pin,
+                                         const SeatHardwareApprovalGuard &guard,
+                                         const std::chrono::nanoseconds time_left)
+    -> Result<SignedSeatKeyApproval> {
+    const auto started = std::chrono::steady_clock::now();
+    const std::unique_lock lock{hardware_mutex_, std::try_to_lock};
+    if (!lock.owns_lock()) {
+        log_signer_failure(signer_precheck_stage, Error::unavailable);
         return std::unexpected{Error::denied};
     }
-    std::string name;
-    for (const std::byte value : *label) {
-        name.push_back(static_cast<char>(value));
+    if (!signer_prechecks_pass() || !is_challenge_v4(challenge)) {
+        log_signer_failure(signer_precheck_stage, Error::denied);
+        return std::unexpected{Error::denied};
     }
-    const std::filesystem::path handle =
-        std::filesystem::path{"/etc/omarchy-privilege/handles"} / name;
-    const auto binding = verify_root_owned_hardware_key_binding(handle, *enrolled, guard);
-    if (!binding.has_value()) {
-        log_signer_failure(signer_binding_stage, binding.error());
-        return std::unexpected{binding.error()};
+    const auto pinned = take_fido_census(hidraw_class_path, boot_id_path);
+    if (!pinned.has_value()) {
+        log_signer_failure(signer_census_stage, pinned.error());
+        return std::unexpected{Error::denied};
     }
-    const auto signature = run_helper(helper_path, handle, *canonical, pin, guard,
-                                      maximum_signing_time, onward_approval_helper_purpose(record));
-    if (!signature.has_value()) {
-        log_signer_failure(signer_helper_stage, signature.error());
+    std::vector<BoundHandle> handles;
+    handles.reserve(challenge.allowed_keys.size());
+    for (const HardwareKeyFingerprint &key : challenge.allowed_keys) {
+        auto handle = bound_handle(policy_, key, guard);
+        if (!handle.has_value()) {
+            return std::unexpected{handle.error()};
+        }
+        handles.push_back(std::move(*handle));
     }
-    return signature;
+    const auto handle_for = [&handles](const HardwareKeyFingerprint &key) -> const BoundHandle * {
+        const auto found = std::ranges::find_if(
+            handles, [&key](const BoundHandle &handle) { return handle.key.value == key.value; });
+        return found == handles.end() ? nullptr : &*found;
+    };
+    // Every closure below runs synchronously inside sign_trying_keys and captures only locals
+    // and parameters of this call.
+    const auto run_one = [&handle_for, &pin, &guard](const ApprovalRecordV2 &record,
+                                                     const std::chrono::milliseconds timeout) {
+        const BoundHandle *const handle = handle_for(record.selected_key);
+        if (handle == nullptr) {
+            return failed_run(Error::denied);
+        }
+        const auto canonical = encode_approval_record_v2(record);
+        if (!canonical.has_value()) {
+            return failed_run(canonical.error());
+        }
+        return run_helper(helper_path, handle->path, *canonical, pin, guard, timeout,
+                          onward_approval_helper_purpose(record));
+    };
+    const auto device_unchanged = [&pinned] -> Result<void> {
+        const auto now = take_fido_census(hidraw_class_path, boot_id_path);
+        return now.has_value() && same_fido_census(*pinned, *now)
+                   ? Result<void>{}
+                   : Result<void>{std::unexpected{Error::denied}};
+    };
+    const auto remaining = [started, time_left] {
+        return time_left - (std::chrono::steady_clock::now() - started);
+    };
+    auto result = detail::sign_trying_keys(challenge, pinned->devices.size(), run_one,
+                                           device_unchanged, guard, remaining);
+    if (!result.has_value()) {
+        log_signer_failure(signer_helper_stage, result.error());
+        return result;
+    }
+    const BoundHandle *const used = handle_for(result->record.selected_key);
+    if (used == nullptr) {
+        log_signer_failure(signer_helper_stage, Error::denied);
+        return std::unexpected{Error::denied};
+    }
+    result->key_label = used->label;
+    return result;
 }
 
 } // namespace omarchy::privilege

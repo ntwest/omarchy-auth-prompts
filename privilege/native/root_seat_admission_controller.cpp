@@ -22,7 +22,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string.h> // NOLINT(modernize-deprecated-headers): explicit_bzero has no C++ header.
+#include <string>
 #include <unistd.h>
 #include <utility>
 #include <variant>
@@ -35,10 +37,22 @@ constexpr unsigned int before_signing_stage{14U};
 // Approval-guard refusals. Each guard failure ends the attempt, so each logs at most once.
 constexpr unsigned int guard_attempt_stage{19U};
 constexpr unsigned int guard_lock_stage{20U};
+// A v4 approval signed: names the root label of the key that signed and the helper runs it took.
+constexpr unsigned int signed_key_stage{21U};
 
 auto log_guard_lock_state(const int observed) -> void {
     std::cerr << "omarchy-privilege seat-hardware stage=" << guard_lock_stage
               << " lock=" << observed << " exit=0\n";
+}
+
+// valid_key_label has already admitted only [0-9A-Za-z_-], so the label is safe to log as is.
+auto log_signed_key(const ByteView label, const std::size_t tries) -> void {
+    std::string text;
+    for (const std::byte value : label) {
+        text.push_back(static_cast<char>(value));
+    }
+    std::cerr << "omarchy-privilege seat-hardware stage=" << signed_key_stage << " used=" << text
+              << " tries=" << tries << " exit=0\n";
 }
 
 auto log_admission_failure(const unsigned int stage, const Error error) -> void {
@@ -86,6 +100,47 @@ class WipePin final {
   private:
     Bytes &pin_;
 };
+
+// The one signer call for an approval: a v2 record is fixed before signing, and a v4 signer picks
+// one of the listed keys within the approval time left.
+[[nodiscard]] auto run_signer(SeatHardwareApprovalSigner &signer, const ChallengeV2 &challenge,
+                              const std::optional<ApprovalRecordV2> &fixed_record,
+                              const ByteView pin, const SeatHardwareApprovalGuard &guard,
+                              const SeatPopupClock &clock, const std::chrono::nanoseconds deadline)
+    -> Result<SignedSeatKeyApproval> {
+    if (!fixed_record.has_value()) {
+        return signer.sign_listed(challenge, pin, guard, deadline - clock.now());
+    }
+    auto signature = signer.sign(*fixed_record, pin, guard);
+    if (!signature.has_value()) {
+        return std::unexpected{signature.error()};
+    }
+    return SignedSeatKeyApproval{
+        .record = *fixed_record,
+        .signature = std::move(*signature),
+        .key_label = {},
+        .tries = 1U,
+    };
+}
+
+// The returned v4 record must be the one this challenge derives for a listed key: the signer
+// never chooses a key outside the list or changes the record's other fields. Logs stage 21.
+[[nodiscard]] auto checked_listed_record(const ChallengeV2 &challenge,
+                                         const SignedSeatKeyApproval &signed_approval)
+    -> Result<Bytes> {
+    const auto expected =
+        approval_record_for_onward_challenge(challenge, signed_approval.record.selected_key);
+    const auto encoded = expected.has_value() ? encode_approval_record_v2(*expected)
+                                              : Result<Bytes>{std::unexpected{expected.error()}};
+    const auto returned = encode_approval_record_v2(signed_approval.record);
+    if (!encoded.has_value() || !returned.has_value() || *encoded != *returned ||
+        !valid_key_label(signed_approval.key_label) || signed_approval.tries == 0U ||
+        signed_approval.tries > challenge.allowed_keys.size()) {
+        return std::unexpected{Error::denied};
+    }
+    log_signed_key(signed_approval.key_label, signed_approval.tries);
+    return encoded;
+}
 
 class RootPolicyKeyResolver final : public PopupAdmissionKeyResolver {
   public:
@@ -353,7 +408,9 @@ auto RootSeatAdmissionController::prune_locked(const std::chrono::nanoseconds no
 auto RootSeatAdmissionController::sign_approval(const RequestId &request_id,
                                                 SeatHardwareApprovalSigner &signer)
     -> Result<SignedSeatHardwareApproval> {
-    ApprovalRecordV2 record;
+    ChallengeV2 challenge;
+    // A v2 challenge fixes its record before signing; a v4 record names the key that signs.
+    std::optional<ApprovalRecordV2> fixed_record;
     std::chrono::nanoseconds deadline{};
     Nonce nonce;
     {
@@ -362,15 +419,18 @@ auto RootSeatAdmissionController::sign_approval(const RequestId &request_id,
         if (found == pending_.end() || !found->second.admitted || found->second.signing) {
             return std::unexpected{Error::denied};
         }
-        const auto challenge = decode_challenge_v2(found->second.begin.target_challenge_record);
-        if (!challenge.has_value()) {
+        auto decoded = decode_challenge_v2(found->second.begin.target_challenge_record);
+        if (!decoded.has_value()) {
             return std::unexpected{Error::denied};
         }
-        const auto derived = approval_record_v2_for_challenge(*challenge);
-        if (!derived.has_value()) {
-            return std::unexpected{derived.error()};
+        if (!is_challenge_v4(*decoded)) {
+            const auto derived = approval_record_v2_for_challenge(*decoded);
+            if (!derived.has_value()) {
+                return std::unexpected{derived.error()};
+            }
+            fixed_record = *derived;
         }
-        record = *derived;
+        challenge = std::move(*decoded);
         deadline = found->second.deadline;
         nonce = found->second.begin.seat_nonce;
         found->second.signing = true;
@@ -388,32 +448,40 @@ auto RootSeatAdmissionController::sign_approval(const RequestId &request_id,
         return std::unexpected{claimed_pin.error()};
     }
     const PostPinCancellationGuard cancellation_guard{guard, *claimed_pin};
-    Result<Bytes> signature{std::unexpected{Error::cancelled}};
+    Result<SignedSeatKeyApproval> signed_approval{std::unexpected{Error::cancelled}};
     {
         const WipePin wipe{claimed_pin->pin};
         // The root endpoint bounds and validates the PIN. Always erase its only returned buffer,
         // including when cancellation arrives between receiving the PIN and starting the helper.
+        // For v4 every handle try reuses this one buffer, and it is erased once, here.
         const auto before_signing = cancellation_guard.check();
         if (!before_signing.has_value()) {
             log_admission_failure(before_signing_stage, before_signing.error());
+            signed_approval = std::unexpected{before_signing.error()};
+        } else {
+            signed_approval = run_signer(signer, challenge, fixed_record, claimed_pin->pin,
+                                         cancellation_guard, *dependencies_.clock, deadline);
         }
-        signature = before_signing.has_value()
-                        ? signer.sign(record, claimed_pin->pin, cancellation_guard)
-                        : Result<Bytes>{std::unexpected{before_signing.error()}};
     }
     const auto after_signing = cancellation_guard.check();
     if (!after_signing.has_value()) {
         return std::unexpected{after_signing.error()};
     }
-    if (!signature.has_value() || signature->empty() ||
-        signature->size() > Limits::maximum_frame_bytes) {
-        return std::unexpected{signature.has_value() ? Error::denied : signature.error()};
+    if (!signed_approval.has_value() || signed_approval->signature.empty() ||
+        signed_approval->signature.size() > Limits::maximum_frame_bytes) {
+        return std::unexpected{signed_approval.has_value() ? Error::denied
+                                                           : signed_approval.error()};
     }
-    const auto encoded = encode_approval_record_v2(record);
+    const auto encoded = fixed_record.has_value()
+                             ? encode_approval_record_v2(*fixed_record)
+                             : checked_listed_record(challenge, *signed_approval);
     if (!encoded.has_value()) {
         return std::unexpected{encoded.error()};
     }
-    return SignedSeatHardwareApproval{.record = *encoded, .signature = std::move(*signature)};
+    return SignedSeatHardwareApproval{
+        .record = *encoded,
+        .signature = std::move(signed_approval->signature),
+    };
 }
 
 auto RootSeatAdmissionController::tick() -> void {
