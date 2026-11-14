@@ -45,6 +45,8 @@ class Reading:
     uv_retries: int | None = None    # fingerprint tries left ("uv retries: N"); None: undefined
     client_pin: bool | None = None   # `clientPin` (a PIN is set) / `noclientPin` (none); None: no PIN support
     aaguid: str | None = None        # the authenticator model (32 hex digits); None: not reported
+    serial_checked: bool = False     # the YubiKey serial was read for this reading
+    serial: int | None = None        # that serial; None: not a YubiKey or unreadable
 
 
 REAL_SYSFS_HIDRAW = "/sys/class/hidraw"
@@ -201,12 +203,24 @@ def plugged_reading() -> tuple[str, bool | None] | None:
     return (plug if isinstance(plug, str) else "", value if isinstance(value, bool) else None)
 
 
-def plugged_aaguid() -> str | None:
-    """The one plugged-in FIDO device's AAGUID from its latest reading during this plug-in, or None.
-    Opens no device."""
+@dataclass(frozen=True)
+class PluggedIdentity:
+    """Which key is plugged in, as far as this plug-in's readings tell. Opens no device."""
+    aaguid: str
+    serial_checked: bool   # a reading during this plug-in tried the YubiKey serial
+    serial: int | None     # the serial it found; None: not a YubiKey or unreadable
+
+
+def plugged_identity() -> PluggedIdentity | None:
+    """The one plugged-in FIDO device's AAGUID and serial from this plug-in's readings, or None."""
     rec = _plugged_record()
-    value = rec.get("aaguid") if rec is not None else None
-    return value if isinstance(value, str) else None
+    if rec is None:
+        return None
+    aaguid, serial = rec.get("aaguid"), rec.get("serial")
+    if not isinstance(aaguid, str):
+        return None
+    return PluggedIdentity(aaguid=aaguid, serial_checked="serial" in rec,
+                           serial=serial if type(serial) is int else None)
 
 
 def plugged_pin_set() -> bool | None:
@@ -226,18 +240,24 @@ def check_replug(reading: Reading) -> bool:
     records = _records()
     rec = records.get(reading.usb)
     baseline = reading.retries
+    kept: dict[str, object] = {}
     if isinstance(rec, dict):
         fields = cast("dict[str, object]", rec)
         old = fields.get("baseline")
         if fields.get("plug") == reading.plug and type(old) is int and old > reading.retries:
             baseline = old
+        if fields.get("plug") == reading.plug:   # the same plug-in: the same key and serial
+            kept = {k: fields[k] for k in ("aaguid", "serial") if k in fields}
     record: dict[str, object] = {"plug": reading.plug, "baseline": baseline, "bio": reading.bio}
     if reading.uv_retries is not None:
         record["uv_retries"] = reading.uv_retries
     if reading.client_pin is not None:
         record["client_pin"] = reading.client_pin
+    record.update(kept)
     if reading.aaguid is not None:
         record["aaguid"] = reading.aaguid
+    if reading.serial_checked:
+        record["serial"] = reading.serial
     records[reading.usb] = record
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
