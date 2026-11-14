@@ -4,10 +4,12 @@
 #include "types.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -97,6 +99,10 @@ class OfflineApprovalVerifier final {
     [[nodiscard]] static auto helper_response_matches_for_test(ByteView response, ByteView key,
                                                                ByteView frame,
                                                                std::byte expected_purpose) -> bool;
+    // The privilege-verify purpose name to wire byte table the verifier uses, exposed so a native
+    // test can pin it against approval-helper.c. Unknown names have no byte.
+    [[nodiscard]] static auto approval_helper_purpose_byte_for_test(std::string_view name)
+        -> std::optional<std::byte>;
 };
 
 // The pure field checks of the onward verify, without the root, deadline and helper steps. A v2

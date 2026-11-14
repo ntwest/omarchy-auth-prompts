@@ -490,4 +490,9 @@ auto OfflineApprovalVerifier::helper_response_matches_for_test(const ByteView re
     return verified_output_matches(response, key, frame, expected_purpose);
 }
 
+auto OfflineApprovalVerifier::approval_helper_purpose_byte_for_test(const std::string_view name)
+    -> std::optional<std::byte> {
+    return approval_helper_purpose_byte(name);
+}
+
 } // namespace omarchy::privilege

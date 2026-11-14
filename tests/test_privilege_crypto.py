@@ -1603,6 +1603,11 @@ def test_v4_approval_signer_and_verifier_require_pap4_up_uv(tmp_path: Path) -> N
         assert signed_raw.returncode == 0, signed_raw.stderr.decode(errors="replace")
         return _sshsig_raw(message.with_suffix(".sig"))
 
+    # Positive control: the good verify-required ssh:ntw key, signed the same way over the same
+    # record, verifies. So the two refusals below come from the missing flag and the application.
+    good_signature = raw_signature(key, "pap4-good")
+    assert verify("approval-v4", "approval", b"\x09", public_key, record, good_signature) == 0
+
     # The verifier itself refuses what privilege-sign would never produce: a PAP v4 signature
     # made without user presence, and one from a key enrolled for an application other than
     # ssh:ntw, each validly signed over the exact record under the approval-v4 namespace.

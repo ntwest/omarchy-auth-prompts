@@ -3815,11 +3815,11 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                  "v2 rule reads the challenge key, not the used key");
 }
 
-[[nodiscard]] auto v4_approval_after_policy_file_change_refuses_at_authority() -> bool {
-    // approve_target first reloads the root policy file and compares it with the retained policy
-    // (has_current_policy_and_authority, stage authority_before_verify). Rewriting the file with
-    // 0406 removed yields a policy that no longer compares equal, so approval with 0406 stops
-    // there before any key, verifier or commit step runs.
+[[nodiscard]] auto policy_without_0406_is_unequal_to_the_retained_policy() -> bool {
+    // Pure part only. approve_target first reloads the root policy file and compares it with the
+    // retained policy through root_policies_equal (has_current_policy_and_authority, stage
+    // authority_before_verify). This shows a policy with 0406 removed does not compare equal. No
+    // test here drives approve_target itself; that needs a root lab case.
     const auto retained = key_choice_policy({key_0406(), key_0407()}, true);
     const auto rewritten = key_choice_policy({key_0407()}, true);
     const auto reread = key_choice_policy({key_0406(), key_0407()}, true);
@@ -3831,7 +3831,7 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                  "a policy file with 0406 removed refuses at the authority stage");
 }
 
-[[nodiscard]] auto flag_lowered_with_pending_v4_job_refuses_then_v2_after_reload() -> bool {
+[[nodiscard]] auto lowered_flag_policy_is_unequal_and_its_key_choice_is_v2() -> bool {
     const auto retained = key_choice_policy({key_0406(), key_0407()}, true);
     const auto lowered = key_choice_policy({key_0406(), key_0407()}, false);
     const auto *const lowered_route =
@@ -3840,8 +3840,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                "flagged and lowered policies build")) {
         return false;
     }
-    // The pending v4 job's approval refuses at the authority stage, and the next tick quiesces
-    // the drifted runtime, which settles the uncommitted job NotStarted.
+    // Pure part only. A lowered flag makes the policies unequal, which approve_target refuses at
+    // the authority stage; the NotStarted settlement by tick's drift quiesce is not driven here.
     const bool refused = !privilege::root_policies_equal(*retained, *lowered);
     // A broker built from the lowered policy prepares a v2 challenge for the same lease.
     const auto choice = privilege::onward_key_choice(*lowered_route, key_0407(),
@@ -3856,9 +3856,9 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
     const bool missing = approval_key_allowed_refuses_key_missing_from_current_policy();
     const bool lists = approval_key_allowed_requires_both_lists_and_the_flag();
     const bool v2 = approval_key_allowed_keeps_the_v2_rule();
-    const bool authority = v4_approval_after_policy_file_change_refuses_at_authority();
-    return flag_lowered_with_pending_v4_job_refuses_then_v2_after_reload() && missing && lists &&
-           v2 && authority;
+    const bool authority = policy_without_0406_is_unequal_to_the_retained_policy();
+    return lowered_flag_policy_is_unequal_and_its_key_choice_is_v2() && missing && lists && v2 &&
+           authority;
 }
 
 } // namespace

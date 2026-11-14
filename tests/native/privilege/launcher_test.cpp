@@ -15,6 +15,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -725,7 +726,8 @@ auto encoded_onward_record(const privilege::ChallengeV2 &challenge,
     return encoded.has_value() ? std::optional{*encoded} : std::nullopt;
 }
 
-auto v4_receipt_with_either_listed_key_commits(const ListedKeyFixture &keys) -> bool {
+auto v4_receipt_key_membership_and_held_record_per_listed_key(const ListedKeyFixture &keys)
+    -> bool {
     const auto challenge = listed_v4_challenge(keys);
     const privilege::Challenge unused_v1;
     const std::optional<privilege::ChallengeV2> job{challenge};
@@ -908,13 +910,63 @@ auto verifier_preflight_refuses_downgrade_and_replay(const ListedKeyFixture &key
                  "v4 approval without user verification refuses");
 }
 
+// The verifier's purpose name to byte table must equal approval-helper.c's, which parses the same
+// names in purpose_for and sign_approval. Both copies are pinned here so neither can drift.
+auto approval_helper_purpose_table_matches_the_helper() -> bool {
+    const std::filesystem::path test_source{__FILE__};
+    const auto repository =
+        test_source.parent_path().parent_path().parent_path().parent_path().lexically_normal();
+    std::ifstream input{repository / "privilege/crypto/approval-helper.c"};
+    const std::string helper{std::istreambuf_iterator<char>{input},
+                             std::istreambuf_iterator<char>{}};
+    if (!check(!helper.empty(), "approval-helper.c is readable")) {
+        return false;
+    }
+    struct Pair final {
+        std::string_view name;
+        unsigned int value;
+    };
+    constexpr std::array<Pair, 3> pairs{
+        {
+            {.name = "approval", .value = 4U},
+            {.name = "approval-v2", .value = 7U},
+            {.name = "approval-v4", .value = 9U},
+        },
+    };
+    bool valid = true;
+    for (const auto &pair : pairs) {
+        const auto native =
+            privilege::OfflineApprovalVerifier::approval_helper_purpose_byte_for_test(pair.name);
+        const std::string verify_form = "!strcmp(name, \"" + std::string{pair.name} +
+                                        "\")) *out = " + std::to_string(pair.value) + ";";
+        const std::string sign_form = "!strcmp(name, \"" + std::string{pair.name} +
+                                      "\")) purpose = " + std::to_string(pair.value) + ";";
+        valid = check(native.has_value() && std::to_integer<unsigned int>(*native) == pair.value,
+                      "verifier maps each approval purpose name to its pinned byte") &&
+                check(helper.contains(verify_form),
+                      "approval-helper.c purpose_for maps the name to the same byte") &&
+                check(helper.contains(sign_form),
+                      "approval-helper.c sign_approval maps the name to the same byte") &&
+                valid;
+    }
+    for (const std::string_view unknown : {"", "approval-v3", "approval_v4", "route", "broker"}) {
+        valid = check(!privilege::OfflineApprovalVerifier::approval_helper_purpose_byte_for_test(
+                           unknown)
+                           .has_value(),
+                      "verifier has no byte for any other purpose name") &&
+                valid;
+    }
+    return valid;
+}
+
 auto onward_v4_receipt_test() -> bool {
     const auto fixture = listed_key_fixture();
     if (!fixture.has_value()) {
         return check(false, "listed key fixture fingerprints its blobs");
     }
     const ListedKeyFixture &keys = *fixture;
-    bool valid = v4_receipt_with_either_listed_key_commits(keys);
+    bool valid = v4_receipt_key_membership_and_held_record_per_listed_key(keys);
+    valid = approval_helper_purpose_table_matches_the_helper() && valid;
     valid = v4_receipt_key_outside_list_refuses(keys) && valid;
     valid = launcher_refuses_cross_version_and_replayed_records(keys) && valid;
     valid = verifier_preflight_accepts_listed_keys(keys) && valid;
