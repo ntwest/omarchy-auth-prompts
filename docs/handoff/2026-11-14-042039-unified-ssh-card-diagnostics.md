@@ -15,7 +15,7 @@ host: claude-code
 
 ## Goal
 
-Finish ordinary touch-only SSH with remote root approval over the same persistent connection. The approval card has still never appeared. The task is not complete.
+Finish ordinary touch-only SSH with remote root approval over the same persistent connection. Main to basement passed on 2026-11-14 at 06:25: card shown, owner approved, root ran, master PID unchanged. The other routes are not yet retested.
 
 ## Done
 
@@ -28,10 +28,9 @@ Finish ordinary touch-only SSH with remote root approval over the same persisten
 
 ## Not yet done
 
-1. The owner must restore main's desktop first. See Setup & warnings.
-2. Optionally install the root seat service from `.privilege-build/rollout-fb7fe4a/candidate/`. Only `root/privilege-seat-popup-service` differs from cf2c66b, at sha256 `90d36b6309fc3cf67a3b8709f5296d40159f573d4722a28dcb130508af791dcc`. This needs pkexec and the owner's physical approval. Use the same manual-rollout procedure as cf2c66b, with backup and `rollback.sh` under `/var/lib/omarchy-privilege-staging/`. Do not hand-copy the binary without the manifest records.
-3. With the owner present, run one supported root command, main to basement, with the instruction in the command. Then read `journalctl --user` for `ntw.privilege-seat:` lines and the system journal for `omarchy-privilege seat-hardware` and `seat-context` lines. They name the failing step. Do not replay an uncertain request.
-4. Fix the step those lines identify, then prove a visible card, a signed result and an unchanged master PID.
+1. Retest the other routes, owner present, one at a time: main to Legion, and Legion or Asus as the seat. Only main runs the `fb7fe4a` seat service; install it on another seat only if a test there fails and its log names no step.
+2. The cause of the earlier failures is not proved. See the rollout record's section on 2026-11-14.
+3. `pkexec` from an agent whose process descends from an SSH login finds no polkit agent and exits 127. Run it through `systemd-run --user --wait --pipe` so polkit uses the desktop session.
 
 ## Failed approaches
 
@@ -51,7 +50,7 @@ Finish ordinary touch-only SSH with remote root approval over the same persisten
 
 ## Current state
 
-Branch `fix/unify-ordinary-ssh-touch` is at `ef3375a` plus this handoff. It is not pushed and the tree is clean. Main's Hyprland is in safe mode (PID 1199108), and no `quickshell` runs, so there is no polkit agent and no card. The masters are unchanged: basement 2706027, Legion 3728008, Asus 2727155. No authentication was in flight at handoff.
+Main's desktop was restored by a new login at 06:00:41. The `fb7fe4a` seat service is installed on main, backup under `/var/lib/omarchy-privilege-staging/manual-rollout-fb7fe4a/`. Basement's master is PID 819300; the Asus master is not running. No authentication is in flight.
 
 ## Pointers
 

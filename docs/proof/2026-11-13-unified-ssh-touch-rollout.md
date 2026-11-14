@@ -1,14 +1,14 @@
 ---
 kind: research
 status: partial
+last_verified: 2026-11-14
 owner: ntw
 created: 2026-11-13
-last_verified: 2026-11-13
 ---
 
 # Ordinary SSH connection reuse rollout
 
-Live root-command acceptance is still blocked: the approval card has never been seen. User release `fb7fe4a` is installed on all four machines with no manifest drift, but the root controller is still the `cf2c66b` one. The step that fails is not yet proved, but the next owner-attended attempt now logs it.
+One route now passes. On 2026-11-14 a supported root command from main to basement ran over the existing ordinary SSH connection after the owner approved the card on main. User release `fb7fe4a` is installed on all four machines with no manifest drift. Main also runs the `fb7fe4a` approval-seat service; the other machines keep the `cf2c66b` root set. Other routes have not been retested.
 
 ## Source and behavior
 
@@ -95,6 +95,18 @@ The staged root candidate is `.privilege-build/rollout-fb7fe4a/candidate/` in th
 ### A test crashed the desktop session
 
 A gui-sandbox test of `shell.qml` at 23:00:09 crashed main's real Hyprland. Main's monitor on DP-2 had disconnected at 22:46:41. The nested compositor's window mapped 0.36 seconds after launch, and Hyprland 0.56.2 aborted in `CDwindleAlgorithm::newTarget`. Hyprland restarted in safe mode, so main's Omarchy shell and its polkit agent are not running. The shared fact `omarchy-main-hyprland-crash-gui-sandbox-no-outputs-20261113` holds the details. No further GUI tests were run.
+
+## First passing root command on 2026-11-14
+
+The owner restored main's desktop by logging in again; the new graphical session started at 06:00:41. The SSH masters were also new: basement's was PID 819300.
+
+The `fb7fe4a` approval-seat service was installed on main at 06:23 through the same manual procedure as `cf2c66b`. Only the seat service changed, from `192132c2732297860b859b86bd40d64aebd09d90101291d358d44327902aa2d8` to `90d36b6309fc3cf67a3b8709f5296d40159f573d4722a28dcb130508af791dcc`. The payload archive is `6c38852f61833b18d21a0ef2ca182608d899bc424c7ef976acbb4e4180278d26` and the rollback script `cc6301e5d1d67348828d5b128f3ace366da3561a9b793d29f2702bf3e50b78ae`. The installer verified all 42 previous hashes, proved zero active committed jobs and checked the loaded service hash. Its log is `/tmp/auth-root-main-fb7fe4a.log`.
+
+The first pkexec attempt exited 127 without running anything. The agent process belonged to an SSH login session from 2026-11-12, while the shell's polkit agent was registered for the new graphical session, so pkexec fell back to a text agent. Running the same `pkexec-queued` command through `systemd-run --user` reached the desktop agent.
+
+At 06:25:09 the test ran `ssh basement` with `pkexec-queued /usr/bin/bash -c 'exec /usr/bin/id -u' APPROVE-SSH-root-check-5`. At 06:25:14 the seat service logged `seat-context claimed` and the card logged `card opened remainingMs=111168`. The owner approved it. The command printed `0` and exited 0. Basement's master was still PID 819300 afterwards. The log is `/tmp/auth-ordinary-root-basement-fb7fe4a-5.log`.
+
+Which earlier fault this run avoided is not proved. Between the failed 21:18 test and this pass, main's `pkexec.lock` became 0600, the desktop session and shell were restarted, and the load was lower. No diagnostic line reported a failure, so the new diagnostics did not need to name one.
 
 ## Retained recovery state
 
