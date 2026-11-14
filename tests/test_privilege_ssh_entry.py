@@ -450,6 +450,86 @@ def test_missing_child_report_preserves_a_known_proxy_exit(
     assert finished == []
 
 
+def test_missing_child_report_surfaces_a_bounded_enter_diagnostic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A failed target entry reports its existing safe context without changing status."""
+    import privilege_ssh_entry as entry
+
+    hint = _session_hint()
+    enrollment = inbox_test_enrollment(tmp_path)
+
+    @final
+    class Endpoint:
+        path: Path = Path("/tmp/omarchy-ssh-report.sock")
+
+        @classmethod
+        def open(cls, _attempt_nonce: bytes) -> Endpoint:
+            return cls()
+
+        def receive(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return
+
+    @final
+    class Control:
+        def __init__(self, _hint: SessionHint, *, timeout: float = 600) -> None:
+            del timeout
+
+        def acquire(self, _attempt_nonce: bytes) -> None:
+            return
+
+        def close(self) -> None:
+            return
+
+    def validated(
+        _encoded: str, *, require_endpoint: bool
+    ) -> tuple[SessionHint, PrivilegeEnrollment]:
+        assert require_endpoint
+        return hint, enrollment
+
+    def scoped_enter(
+        _request: ParsedRequest,
+        _enrollment: PrivilegeEnrollment,
+        *,
+        stdin_fd: int = 0,
+        stdout_fd: int = 1,
+        stderr_fd: int = 2,
+        topology: object = None,
+        result_observer: Callable[[InteractiveProxyResult], None] | None = None,
+    ) -> PrivilegeCLIResponse:
+        del stdin_fd, stdout_fd, stderr_fd, topology, result_observer
+        return PrivilegeCLIResponse(74, diagnostic="interactive terminal state is unknown")
+
+    monkeypatch.setenv(entry.SESSION_ENVIRONMENT, "session")
+    monkeypatch.setattr(entry, "_validate_session_hint", validated)
+    monkeypatch.setattr(entry, "ResultEndpoint", Endpoint)
+    monkeypatch.setattr(entry, "ControlClient", Control)
+    monkeypatch.setattr(entry, "enter", scoped_enter)
+    monkeypatch.setattr(entry.secrets, "token_bytes", _fixed_attempt_nonce)
+
+    assert entry.run_ssh_root(("/usr/bin/false",)) == 74
+    assert capsys.readouterr().err == (
+        "privilege-seat: interactive terminal state is unknown\n"
+    )
+
+    def lost_stderr(*_args: object, **_kwargs: object) -> None:
+        raise OSError("stderr is unavailable")
+
+    monkeypatch.setattr(entry, "print", lost_stderr, raising=False)
+    assert entry.run_ssh_root(("/usr/bin/false",)) == 74
+
+    def closed_stderr(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("I/O operation on closed file")
+
+    monkeypatch.setattr(entry, "print", closed_stderr, raising=False)
+    assert entry.run_ssh_root(("/usr/bin/false",)) == 74
+
+
 def test_incomplete_proxy_drain_preserves_known_root_exit_without_finish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

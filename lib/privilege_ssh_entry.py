@@ -217,6 +217,17 @@ def _print_refusal() -> int:
     return 69
 
 
+def _response_exit_status(response: PrivilegeCLIResponse) -> int:
+    """Return the entered command status after exposing its bounded failure context."""
+    if response.exit_status != 0 and response.diagnostic is not None:
+        try:
+            print(f"privilege-seat: {response.diagnostic}", file=sys.stderr)
+        except OSError, ValueError:
+            # A lost SSH stderr cannot replace the already selected root outcome.
+            return response.exit_status
+    return response.exit_status
+
+
 def _bounded_command(argv: Sequence[str]) -> tuple[str, ...]:
     values = tuple(argv)
     if not values or len(values) > _MAX_COMMAND_ARGUMENTS:
@@ -310,14 +321,14 @@ def run_ssh_root(argv: Sequence[str]) -> int:
         )
         report = endpoint.receive()
         if len(observed) != 1 or report is None:
-            return response.exit_status
+            return _response_exit_status(response)
         completion = _combined_observation(report, observed[0])
         if completion is None:
-            return response.exit_status
+            return _response_exit_status(response)
         client.finish(completion)
-        return response.exit_status
+        return _response_exit_status(response)
     except OSError, SSHEntryRefused, SSHSessionError, TransportUnavailable, ValueError:
-        return _print_refusal() if response is None else response.exit_status
+        return _print_refusal() if response is None else _response_exit_status(response)
     finally:
         if null_stdin >= 0:
             # This is an owned descriptor; its close cannot alter native command state.
