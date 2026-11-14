@@ -2671,22 +2671,27 @@ auto Broker::prepare_and_sign_onward_internal(
         pending_requests_.erase(preflight.request_id.value);
         return target_prepare_failure<PreparedOnwardChallenge>("launcher_prepare", job.error());
     }
+    // From here on a prepared job exists. A refusal cancels it, so no prepared job outlives an
+    // error. If the cancellation cannot be published now, the rollback-only entry stays and the
+    // next retire_pending retries it; the cancel error is returned in that case.
+    const auto refuse_prepared = [this, launcher, &job](const std::string_view stage,
+                                                        const Error error) {
+        const auto cancelled = cancel_tracked_job(*launcher, job->request_id);
+        return target_prepare_failure<PreparedOnwardChallenge>(
+            stage, cancelled.has_value() ? error : cancelled.error());
+    };
     const auto bound = binder.bind(*job);
     if (!bound.has_value()) {
-        pending_requests_.erase(job->request_id.value);
-        return target_prepare_failure<PreparedOnwardChallenge>("binder_bind", bound.error());
+        return refuse_prepared("binder_bind", bound.error());
     }
     const auto challenge = launcher->approval_challenge_v2(job->request_id);
     if (!challenge.has_value()) {
-        pending_requests_.erase(job->request_id.value);
-        return target_prepare_failure<PreparedOnwardChallenge>("approval_challenge",
-                                                               challenge.error());
+        return refuse_prepared("approval_challenge", challenge.error());
     }
     // The claim match accepts any single route member, so the target also requires the held
     // challenge to carry exactly the keys chosen from this lease before it signs.
     if (!onward_challenge_matches_key_choice(*challenge, *keys)) {
-        pending_requests_.erase(job->request_id.value);
-        return target_prepare_failure<PreparedOnwardChallenge>("key_choice", Error::denied);
+        return refuse_prepared("key_choice", Error::denied);
     }
     const auto signed_challenge =
         sign_target_challenge_v2(policy_, TargetChallengeV2SigningRequest{
@@ -2696,9 +2701,7 @@ auto Broker::prepare_and_sign_onward_internal(
                                               .private_key = request.private_key,
                                           });
     if (!signed_challenge.has_value()) {
-        pending_requests_.erase(job->request_id.value);
-        return target_prepare_failure<PreparedOnwardChallenge>("target_challenge",
-                                                               signed_challenge.error());
+        return refuse_prepared("target_challenge", signed_challenge.error());
     }
     const auto pending = pending_requests_.find(job->request_id.value);
     if (pending == pending_requests_.end()) {
