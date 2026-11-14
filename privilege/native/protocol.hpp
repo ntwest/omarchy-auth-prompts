@@ -39,6 +39,15 @@ namespace omarchy::privilege {
 [[nodiscard]] auto approval_record_for_onward_challenge(const ChallengeV2 &challenge,
                                                         const HardwareKeyFingerprint &key)
     -> Result<ApprovalRecordV2>;
+// The privilege-sign, privilege-verify and privilege-broker-sign purpose names for one record, and
+// the signed purpose a target uses to sign and re-verify its own challenge. The version of the
+// record picks them; a v2 record keeps its v2 names.
+[[nodiscard]] auto onward_challenge_helper_purpose(const ChallengeV2 &challenge) noexcept -> const
+    char *;
+[[nodiscard]] auto onward_approval_helper_purpose(const ApprovalRecordV2 &record) noexcept -> const
+    char *;
+[[nodiscard]] auto onward_challenge_signed_purpose(const ChallengeV2 &challenge) noexcept
+    -> SignedPurpose;
 // PIV\x01 binds the immutable invocation before the target chooses its preflight nonce.  The
 // encoder and decoder are pure and canonical, so a relay can reject a changed invocation before
 // it asks a requester broker to attest it.

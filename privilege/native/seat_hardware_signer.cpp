@@ -282,7 +282,8 @@ auto log_signer_failure(const unsigned int stage, const Error error) -> void {
 [[nodiscard]] auto run_helper(const std::filesystem::path &helper,
                               const std::filesystem::path &handle, const ByteView record,
                               const ByteView pin, const SeatHardwareApprovalGuard &guard,
-                              const std::chrono::milliseconds timeout) -> Result<Bytes> {
+                              const std::chrono::milliseconds timeout,
+                              const char *const purpose_name) -> Result<Bytes> {
     const auto live = guard.check();
     if (!live.has_value()) {
         return std::unexpected{live.error()};
@@ -314,7 +315,7 @@ auto log_signer_failure(const unsigned int stage, const Error error) -> void {
     std::string executable = helper.string();
     std::string handle_path = handle.string();
     char purpose_option[]{"--purpose"};
-    char purpose[]{"approval-v2"};
+    std::string purpose_text{purpose_name};
     char handle_option[]{"--handle"};
     char provider_option[]{"--provider"};
     char provider[]{"builtin"};
@@ -326,10 +327,20 @@ auto log_signer_failure(const unsigned int stage, const Error error) -> void {
     char diagnostic_fd[]{"5"};
     // Strings and argv are prepared before clone; the child performs only syscalls until exec.
     char *const arguments[]{
-        executable.data(),  purpose_option,  purpose,  handle_option,
-        handle_path.data(), provider_option, provider, admission_option,
-        admission_fd,       pin_option,      pin_fd,   diagnostic_option,
-        diagnostic_fd,      nullptr,
+        executable.data(),
+        purpose_option,
+        purpose_text.data(),
+        handle_option,
+        handle_path.data(),
+        provider_option,
+        provider,
+        admission_option,
+        admission_fd,
+        pin_option,
+        pin_fd,
+        diagnostic_option,
+        diagnostic_fd,
+        nullptr,
     };
     char ssh_sk_helper[] = "SSH_SK_HELPER=/usr/lib/ssh/ssh-sk-helper";
     char *const environment[]{ssh_sk_helper, nullptr};
@@ -390,7 +401,7 @@ auto detail::run_seat_hardware_helper_for_testing(const std::filesystem::path &h
                                                   const SeatHardwareApprovalGuard &guard,
                                                   const std::chrono::milliseconds timeout)
     -> Result<Bytes> {
-    return run_helper(helper, handle, record, pin, guard, timeout);
+    return run_helper(helper, handle, record, pin, guard, timeout, "approval-v2");
 }
 
 auto RootSeatHardwareSigner::sign(const ApprovalRecordV2 &record, const ByteView pin,
@@ -434,8 +445,8 @@ auto RootSeatHardwareSigner::sign(const ApprovalRecordV2 &record, const ByteView
         log_signer_failure(signer_binding_stage, binding.error());
         return std::unexpected{binding.error()};
     }
-    const auto signature =
-        run_helper(helper_path, handle, *canonical, pin, guard, maximum_signing_time);
+    const auto signature = run_helper(helper_path, handle, *canonical, pin, guard,
+                                      maximum_signing_time, onward_approval_helper_purpose(record));
     if (!signature.has_value()) {
         log_signer_failure(signer_helper_stage, signature.error());
     }

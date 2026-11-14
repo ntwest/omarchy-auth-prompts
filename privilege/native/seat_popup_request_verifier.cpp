@@ -352,6 +352,7 @@ auto terminate_and_reap(const ChildProcessId child, HelperReaper::Reservation &r
 
 static_assert(wire_purpose(SignedPurpose::origin) == std::byte{2});
 static_assert(wire_purpose(SignedPurpose::challenge_v2) == std::byte{6});
+static_assert(wire_purpose(SignedPurpose::challenge_v4) == std::byte{8});
 constexpr auto target_admission_probe_signature_purpose = std::byte{
     std::to_underlying(TargetExchangeResultSignaturePurpose::target_admission_probe_v1),
 };
@@ -470,8 +471,13 @@ class FixedPopupSignedRecordVerifier final : public PopupSignedRecordVerifier {
                                                const ByteView record,
                                                const ByteView signature) const
         -> Result<void> override {
-        return verify_with_helper(identity, record, signature, "challenge-v2",
-                                  wire_purpose(SignedPurpose::challenge_v2));
+        const auto challenge = decode_challenge_v2(record);
+        if (!challenge.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        return verify_with_helper(identity, record, signature,
+                                  onward_challenge_helper_purpose(*challenge),
+                                  wire_purpose(onward_challenge_signed_purpose(*challenge)));
     }
     [[nodiscard]] auto verify_origin_proof(const MachineIdentity &identity, const ByteView record,
                                            const ByteView signature) const

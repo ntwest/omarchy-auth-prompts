@@ -438,10 +438,17 @@ auto terminate_and_reap(const ProcessId child, HelperReaper::Reservation &reserv
     return true;
 }
 
+[[nodiscard]] constexpr auto wire_purpose(const SignedPurpose purpose) noexcept -> std::byte {
+    return static_cast<std::byte>(static_cast<std::uint8_t>(purpose) + 1U);
+}
+
+static_assert(wire_purpose(SignedPurpose::challenge_v2) == std::byte{6});
+static_assert(wire_purpose(SignedPurpose::challenge_v4) == std::byte{8});
+
 [[nodiscard]] auto response_matches(const ByteView response, const ByteView key,
-                                    const ByteView record) -> bool {
-    constexpr std::array<std::byte, 6U> prefix{
-        std::byte{'P'}, std::byte{'V'}, std::byte{'F'}, std::byte{'Y'}, std::byte{1}, std::byte{6},
+                                    const ByteView record, const std::byte purpose) -> bool {
+    const std::array<std::byte, 6U> prefix{
+        std::byte{'P'}, std::byte{'V'}, std::byte{'F'}, std::byte{'Y'}, std::byte{1}, purpose,
     };
     if (response.size() < prefix.size() ||
         !std::ranges::equal(response.first(prefix.size()), prefix)) {
@@ -480,9 +487,15 @@ class FixedTargetChallengeRecordVerifier final : public TargetChallengeRecordVer
             log_target_challenge_failure("helper_reservation", Error::unavailable);
             return std::unexpected{Error::unavailable};
         }
+        const auto challenge = decode_challenge_v2(record);
+        if (!challenge.has_value()) {
+            log_target_challenge_failure("record_decode", Error::denied);
+            return std::unexpected{Error::denied};
+        }
+        const std::byte signed_purpose = wire_purpose(onward_challenge_signed_purpose(*challenge));
         Bytes request{
             std::byte{'P'}, std::byte{'V'}, std::byte{'R'},
-            std::byte{'Q'}, std::byte{1},   std::byte{6},
+            std::byte{'Q'}, std::byte{1},   signed_purpose,
         };
         if (!append_field(request, target_broker.pinned_key) || !append_field(request, record) ||
             !append_field(request, signature)) {
@@ -505,8 +518,10 @@ class FixedTargetChallengeRecordVerifier final : public TargetChallengeRecordVer
         char role_option[] = "--role";
         char role[] = "broker";
         char purpose_option[] = "--purpose";
-        char purpose[] = "challenge-v2";
-        char *const arguments[]{executable, role_option, role, purpose_option, purpose, nullptr};
+        std::string purpose{onward_challenge_helper_purpose(*challenge)};
+        char *const arguments[]{
+            executable, role_option, role, purpose_option, purpose.data(), nullptr,
+        };
         char *const environment[]{nullptr};
         posix_spawn_file_actions_t actions{};
         const bool initialized = ::posix_spawn_file_actions_init(&actions) == 0;
@@ -553,7 +568,7 @@ class FixedTargetChallengeRecordVerifier final : public TargetChallengeRecordVer
             log_target_challenge_failure("helper_status", Error::denied);
             return std::unexpected{Error::denied};
         }
-        if (!response_matches(*response, target_broker.pinned_key, record)) {
+        if (!response_matches(*response, target_broker.pinned_key, record, signed_purpose)) {
             log_target_challenge_failure("helper_response", Error::denied);
             return std::unexpected{Error::denied};
         }

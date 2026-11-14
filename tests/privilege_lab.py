@@ -1431,9 +1431,9 @@ _PROVENANCE_PREFIXES = {
     "authority-seat-death": "seat_death",
     "authority-reverse": "reverse",
 }
-_PRODUCTION_VERIFIER_SHA256 = "34e79b6cc498e51eb28bd888ae5e9711b96ddc6cf98d901eb9617935f40a3b77"
-_PRODUCTION_BROKER_SIGNER_SHA256 = "ab14d96e87891dfeb2c73d3f9fedc060ba3885d5f2f1fc784930a89c056f5c07"
-_PROOF_SIGNER_SHA256 = "c112fad2f9d0cd59ec4e62f21c9fb34773db1b26c7e9fd42a2dcc867c166768c"
+_PRODUCTION_VERIFIER_SHA256 = "4b2ed53aafe10b24972da4b45682f880fcc6b4e3321ad7a832c9c218fcdb9c02"
+_PRODUCTION_BROKER_SIGNER_SHA256 = "1a13a2ac6dba3011d655af772b84ac5ca932a7abc1049e0f63322f009d4a9abf"
+_PROOF_SIGNER_SHA256 = "149c1ac5939d7dccd8bc34a70169fa5ac6d552bcce68e2b4d0c0845db01c47e1"
 _COMPOSITE_LIMITS = (
     "Uses a disposable fake SK provider and no physical authenticator.",
     "Reverse routes use two queues in one guest and one stock polkit service; cross-host transport is untested.",

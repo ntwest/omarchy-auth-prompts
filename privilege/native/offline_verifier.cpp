@@ -194,8 +194,10 @@ auto call_offline_helper(const ByteView request, const ByteView key, const ByteV
     char purpose_option[] = "--purpose";
     char approval_v1_purpose[] = "approval";
     char approval_v2_purpose[] = "approval-v2";
-    char *const selected_purpose =
-        expected_purpose == std::byte{7} ? approval_v2_purpose : approval_v1_purpose;
+    char approval_v4_purpose[] = "approval-v4";
+    char *const selected_purpose = expected_purpose == std::byte{9}   ? approval_v4_purpose
+                                   : expected_purpose == std::byte{7} ? approval_v2_purpose
+                                                                      : approval_v1_purpose;
     char *const argv[] = {
         executable, role_option, role, purpose_option, selected_purpose, nullptr,
     };
@@ -403,15 +405,18 @@ auto OfflineApprovalVerifier::verify(const ChallengeV2 &target_challenge, const 
         report_verification_stage("helper_path_v2");
         return std::unexpected{Error::denied};
     }
+    const auto approval_purpose =
+        static_cast<std::byte>(expected_record->protocol_version == 4U ? 9U : 7U);
     Bytes request{
-        std::byte{'P'}, std::byte{'V'}, std::byte{'R'}, std::byte{'Q'}, std::byte{1}, std::byte{7},
+        std::byte{'P'}, std::byte{'V'}, std::byte{'R'},
+        std::byte{'Q'}, std::byte{1},   approval_purpose,
     };
     if (!append_field(request, enrolled_public_key) || !append_field(request, *approval_record) ||
         !append_field(request, approval.signature)) {
         report_verification_stage("request_v2");
         return std::unexpected{Error::denied};
     }
-    if (!call_offline_helper(request, enrolled_public_key, *approval_record, std::byte{7})
+    if (!call_offline_helper(request, enrolled_public_key, *approval_record, approval_purpose)
              .has_value()) {
         return std::unexpected{Error::denied};
     }

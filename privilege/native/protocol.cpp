@@ -1116,6 +1116,18 @@ auto is_challenge_v4(const ChallengeV2 &challenge) noexcept -> bool {
     return challenge.protocol_version == version_v4;
 }
 
+auto onward_challenge_helper_purpose(const ChallengeV2 &challenge) noexcept -> const char * {
+    return is_challenge_v4(challenge) ? "challenge-v4" : "challenge-v2";
+}
+
+auto onward_approval_helper_purpose(const ApprovalRecordV2 &record) noexcept -> const char * {
+    return record.protocol_version == version_v4 ? "approval-v4" : "approval-v2";
+}
+
+auto onward_challenge_signed_purpose(const ChallengeV2 &challenge) noexcept -> SignedPurpose {
+    return is_challenge_v4(challenge) ? SignedPurpose::challenge_v4 : SignedPurpose::challenge_v2;
+}
+
 auto valid_allowed_keys(const std::span<const HardwareKeyFingerprint> keys) noexcept -> bool {
     if (keys.empty() || keys.size() > Limits::maximum_allowed_keys) {
         return false;

@@ -1246,10 +1246,11 @@ template <std::size_t Size>
         return "challenge";
     case SignedPurpose::challenge_v2:
         return "challenge-v2";
+    case SignedPurpose::challenge_v4:
+        return "challenge-v4";
     case SignedPurpose::route:
     case SignedPurpose::approval:
     case SignedPurpose::approval_v2:
-    case SignedPurpose::challenge_v4:
     case SignedPurpose::approval_v4:
         return nullptr;
     }
