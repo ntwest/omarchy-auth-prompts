@@ -1861,14 +1861,16 @@ struct BrokerStatusServer::Impl final {
                 InboxRegistrationReply{InteractiveCommandWireRefusal{.error = error}});
         }
         const RouteEnrollment *const enrollment = policy->find_route(request->route_id);
-        const auto current_scope = broker->interactive_scope_is_current_internal(
+        // The challenge carries the key of the current route lease. It can differ from the
+        // enrolled default key, and the frontend checks it against the lease key.
+        const auto lease_key = broker->interactive_scope_selected_key_internal(
             interactive_controller->route_id, interactive_controller->scope_id,
             interactive_controller->pending.scope().launcher);
         const auto nonce = interactive_nonce();
-        if (enrollment == nullptr || !current_scope.has_value() || !nonce.has_value()) {
-            const Error error = enrollment == nullptr        ? Error::denied
-                                : !current_scope.has_value() ? current_scope.error()
-                                                             : nonce.error();
+        if (enrollment == nullptr || !lease_key.has_value() || !nonce.has_value()) {
+            const Error error = enrollment == nullptr    ? Error::denied
+                                : !lease_key.has_value() ? lease_key.error()
+                                                         : nonce.error();
             return send_inbox_registration_reply(
                 InboxRegistrationReply{InteractiveCommandWireRefusal{.error = error}});
         }
@@ -1880,7 +1882,7 @@ struct BrokerStatusServer::Impl final {
             .route_id = request->route_id,
             .scope_id = request->scope_id,
             .inbox_nonce = *nonce,
-            .selected_key = enrollment->route.selected_key,
+            .selected_key = *lease_key,
             .common_generation = enrollment->route.policy_generation,
         };
         inbox_registration.emplace(PendingInboxRegistration{
@@ -1934,11 +1936,14 @@ struct BrokerStatusServer::Impl final {
 
     [[nodiscard]] auto held_inbox_frontend_is_current(const PendingInboxRegistration &pending) const
         -> bool {
-        if (broker == nullptr ||
-            !broker
-                 ->interactive_scope_is_current_internal(
-                     pending.challenge.route_id, pending.challenge.scope_id, pending.launcher)
-                 .has_value()) {
+        if (broker == nullptr) {
+            return false;
+        }
+        // A reopened route may carry another key. The registration stays valid only while the
+        // lease still has the key its challenge was issued for.
+        const auto lease_key = broker->interactive_scope_selected_key_internal(
+            pending.challenge.route_id, pending.challenge.scope_id, pending.launcher);
+        if (!lease_key.has_value() || lease_key->value != pending.challenge.selected_key.value) {
             return false;
         }
         const auto matches = [&pending](const InteractiveController &controller) -> bool {
@@ -2493,7 +2498,10 @@ struct BrokerStatusServer::Impl final {
             relay_pidfd >= 0 && has_current_policy_and_authority() &&
             held_inbox_frontend_is_current(*pending) &&
             request->route_id.value == pending->challenge.route_id.value &&
-            enrollment->route.selected_key.value == pending->challenge.selected_key.value &&
+            std::ranges::any_of(enrollment->allowed_keys,
+                                [pending](const HardwareKeyFingerprint &key) {
+                                    return key.value == pending->challenge.selected_key.value;
+                                }) &&
             enrollment->route.policy_generation == pending->challenge.common_generation;
         if (!permitted) {
             if (relay_pidfd >= 0) {
@@ -3113,8 +3121,21 @@ struct BrokerStatusServer::Impl final {
             report_target_approve_stage("deadline", deadline.error());
             return std::unexpected{deadline.error()};
         }
+        // The verifier holds the receipt to route.selected_key. The job's key is the lease key,
+        // which may differ from the enrolled default, so verify against the challenge's key once
+        // it is known to be one of the route's allowed keys.
+        const auto key_allowed = std::ranges::any_of(
+            enrollment->allowed_keys, [challenge](const HardwareKeyFingerprint &key) {
+                return key.value == challenge->challenge.selected_key.value;
+            });
+        if (!key_allowed) {
+            report_target_approve_stage("route_key", Error::denied);
+            return std::unexpected{Error::denied};
+        }
+        Route job_route = enrollment->route;
+        job_route.selected_key = challenge->challenge.selected_key;
         auto receipt = OfflineApprovalVerifier::verify(challenge->challenge, approval, *public_key,
-                                                       enrollment->route, *deadline);
+                                                       job_route, *deadline);
         if (!receipt.has_value()) {
             report_target_approve_stage("receipt_verify", receipt.error());
             return std::unexpected{receipt.error()};

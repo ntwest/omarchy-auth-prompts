@@ -334,10 +334,72 @@ short_read_and_post_read_mutation_are_refused() -> bool {
         "root mapping cannot replace the enrolled target broker");
 }
 
+[[nodiscard]] auto inbox_target_generation_binds_every_allowed_key_mapping() -> bool {
+    auto enrolled = route("seat-key", 1000U);
+    enrolled.route.id.value[0] = std::byte{1};
+    enrolled.route.selected_key.value = bytes("key-0407");
+    enrolled.allowed_keys = {{.value = bytes("key-0406")}, {.value = bytes("key-0407")}};
+    enrolled.route.policy_generation = 3U;
+    enrolled.requester_broker.pinned_key = bytes("requester");
+    enrolled.target_broker.pinned_key = bytes("target");
+    const auto mapping_for = [&enrolled](const std::string_view key,
+                                         const privilege::PolicyGeneration generation) {
+        privilege::SeatInboxMappedRoute mapping;
+        mapping.route_id = enrolled.route.id;
+        mapping.selected_key.value = bytes(key);
+        mapping.generation = generation;
+        mapping.requester_broker = enrolled.requester_broker;
+        mapping.target_broker = enrolled.target_broker;
+        mapping.seat_broker = enrolled.seat_broker;
+        return mapping;
+    };
+    // Only the non-default key is mapped: the generation still binds from its own mapping.
+    const auto non_default_only = privilege::bind_seat_inbox_target_generations(
+        {enrolled}, {.runtime_base = {}, .routes = {mapping_for("key-0406", 2U)}});
+    const auto both = privilege::bind_seat_inbox_target_generations(
+        {enrolled},
+        {.runtime_base = {}, .routes = {mapping_for("key-0406", 2U), mapping_for("key-0407", 2U)}});
+    const auto disagreeing = privilege::bind_seat_inbox_target_generations(
+        {enrolled},
+        {.runtime_base = {}, .routes = {mapping_for("key-0406", 2U), mapping_for("key-0407", 4U)}});
+    const auto duplicate = privilege::bind_seat_inbox_target_generations(
+        {enrolled},
+        {.runtime_base = {}, .routes = {mapping_for("key-0406", 2U), mapping_for("key-0406", 2U)}});
+    auto foreign_pins = mapping_for("key-0406", 2U);
+    foreign_pins.target_broker.pinned_key = bytes("other-target");
+    const auto changed_pins = privilege::bind_seat_inbox_target_generations(
+        {enrolled}, {.runtime_base = {}, .routes = {foreign_pins}});
+    // A mapping for a key outside allowed_keys is ignored and never binds a generation.
+    const auto unallowed = privilege::bind_seat_inbox_target_generations(
+        {enrolled}, {.runtime_base = {}, .routes = {mapping_for("key-other", 8U)}});
+    // The renderer gives every key's mapping the profile generation, so these never disagree on
+    // an installed config. A mismatch on the non-default key must still refuse, in either order.
+    const auto non_default_disagrees = privilege::bind_seat_inbox_target_generations(
+        {enrolled},
+        {.runtime_base = {}, .routes = {mapping_for("key-0407", 2U), mapping_for("key-0406", 5U)}});
+    const auto non_default_zero = privilege::bind_seat_inbox_target_generations(
+        {enrolled}, {.runtime_base = {}, .routes = {mapping_for("key-0406", 0U)}});
+    return check(!non_default_disagrees.has_value(),
+                 "non-default mapping with another generation refuses") &&
+           check(!non_default_zero.has_value(),
+                 "non-default mapping with zero generation refuses") &&
+           check(non_default_only.has_value() &&
+                     non_default_only->front().route.policy_generation == 2U,
+                 "non-default key mapping binds the generation") &&
+           check(both.has_value() && both->front().route.policy_generation == 2U,
+                 "both key mappings bind one generation") &&
+           check(!disagreeing.has_value(), "mappings of one route must agree on generation") &&
+           check(!duplicate.has_value(), "duplicate mapping for one key refuses") &&
+           check(!changed_pins.has_value(), "non-default mapping with other pins refuses") &&
+           check(unallowed.has_value() && unallowed->front().route.policy_generation == 3U,
+                 "mapping for an unallowed key binds nothing");
+}
+
 } // namespace
 
 auto main() -> int {
     return inbox_target_generation_does_not_replace_the_local_policy() &&
+                   inbox_target_generation_binds_every_allowed_key_mapping() &&
                    inbox_target_generation_rejects_changed_identity() &&
                    explicit_bounded_expiry_is_accepted() &&
                    missing_or_out_of_bound_expiry_is_refused() &&

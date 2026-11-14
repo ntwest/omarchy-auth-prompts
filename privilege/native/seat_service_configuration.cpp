@@ -527,24 +527,45 @@ auto bind_seat_inbox_target_generations(const std::vector<RouteEnrollment> &rout
     -> Result<std::vector<RouteEnrollment>> {
     std::vector<RouteEnrollment> bound = routes;
     for (RouteEnrollment &route : bound) {
-        const auto matches = [&route](const SeatInboxMappedRoute &mapping) {
-            return mapping.route_id.value == route.route.id.value &&
-                   mapping.selected_key.value == route.route.selected_key.value;
+        // A route has one policy generation but one mapping per allowed key. Every mapping of
+        // an allowed key must carry the route's pins and the same generation, so that any
+        // allowed key later resolves to its own mapping under the bound generation.
+        PolicyGeneration generation{};
+        bool configured{};
+        const auto permitted = [&route](const HardwareKeyFingerprint &key) {
+            return key.value == route.route.selected_key.value ||
+                   std::ranges::any_of(route.allowed_keys,
+                                       [&key](const HardwareKeyFingerprint &allowed) {
+                                           return allowed.value == key.value;
+                                       });
         };
-        const auto mapping = std::ranges::find_if(configuration.routes, matches);
-        if (mapping == configuration.routes.end()) {
-            // An unconfigured route retains its original value; the master verifier refuses it.
-            continue;
+        for (auto mapping = configuration.routes.begin(); mapping != configuration.routes.end();
+             ++mapping) {
+            // An unmapped key retains the route value; the master verifier refuses it. A mapping
+            // for a key the route does not allow is never selected, so it cannot bind anything.
+            if (mapping->route_id.value != route.route.id.value ||
+                !permitted(mapping->selected_key)) {
+                continue;
+            }
+            const auto same_selector = [&mapping](const SeatInboxMappedRoute &other) {
+                return other.route_id.value == mapping->route_id.value &&
+                       other.selected_key.value == mapping->selected_key.value;
+            };
+            if (mapping->generation == 0U ||
+                mapping->requester_broker.pinned_key != route.requester_broker.pinned_key ||
+                mapping->target_broker.pinned_key != route.target_broker.pinned_key ||
+                mapping->seat_broker.pinned_key != route.seat_broker.pinned_key ||
+                std::ranges::find_if(std::next(mapping), configuration.routes.end(),
+                                     same_selector) != configuration.routes.end() ||
+                (configured && mapping->generation != generation)) {
+                return std::unexpected{Error::denied};
+            }
+            generation = mapping->generation;
+            configured = true;
         }
-        if (mapping->generation == 0U ||
-            mapping->requester_broker.pinned_key != route.requester_broker.pinned_key ||
-            mapping->target_broker.pinned_key != route.target_broker.pinned_key ||
-            mapping->seat_broker.pinned_key != route.seat_broker.pinned_key ||
-            std::ranges::find_if(std::next(mapping), configuration.routes.end(), matches) !=
-                configuration.routes.end()) {
-            return std::unexpected{Error::denied};
+        if (configured) {
+            route.route.policy_generation = generation;
         }
-        route.route.policy_generation = mapping->generation;
     }
     return bound;
 }

@@ -2408,6 +2408,20 @@ auto Broker::claim_origin_preflight_internal(KernelPeer &peer, const OriginAttes
     return origin_preflight_->state->claim(peer, policy_, attestation);
 }
 
+auto Broker::onward_lease_key_locked(const RouteEnrollment &enrollment, const UserId uid,
+                                     const Scope &scope,
+                                     const std::chrono::steady_clock::time_point now) const
+    -> Result<HardwareKeyFingerprint> {
+    const auto lease = leases_.find(scope.route_id.value);
+    if (lease == leases_.end() || lease->second.deadline <= now ||
+        !lease->second.scope.has_value() ||
+        lease->second.scope->request_id.value != scope.request_id.value ||
+        !route_enrollment_allows(enrollment, uid, lease->second.route.selected_key)) {
+        return std::unexpected{Error::denied};
+    }
+    return lease->second.route.selected_key;
+}
+
 auto Broker::prepare_and_sign_onward_internal(
     KernelPeer &peer, const OnwardPrepareAndSignRequest &request, const AuthorityInstance &instance,
     const std::span<const BrokerLauncherBinding> launchers,
@@ -2439,11 +2453,24 @@ auto Broker::prepare_and_sign_onward_internal(
         request.scope.cgroup_identity != peer.cgroup_identity() ||
         request.scope.launcher.uid != peer.process().uid ||
         !verify_scope(request.scope).has_value() ||
-        !route_enrollment_allows(*enrollment, peer.process().uid, enrollment->route.selected_key) ||
         !launcher
              ->matches_admission_context(instance, enrollment->route, enrollment->requester_broker)
              .has_value()) {
         return std::unexpected{Error::denied};
+    }
+
+    // The job runs under the lease this route was opened with. Open checked that lease's key
+    // against allowed_keys, and it may differ from the enrolled default key. Look the lease up
+    // before the claim so that a lease failure does not consume the origin preflight.
+    HardwareKeyFingerprint lease_key;
+    {
+        const std::scoped_lock lease_guard{mutex_};
+        const auto found = onward_lease_key_locked(*enrollment, peer.process().uid, request.scope,
+                                                   std::chrono::steady_clock::now());
+        if (!found.has_value()) {
+            return std::unexpected{found.error()};
+        }
+        lease_key = *found;
     }
 
     auto claimed = claim_origin_preflight_internal(peer, request.attestation);
@@ -2457,13 +2484,18 @@ auto Broker::prepare_and_sign_onward_internal(
         preflight.relay_peer.uid != peer.process().uid ||
         preflight.relay_peer.pid != peer.process().pid ||
         preflight.relay_peer.start_identity != peer.process().start_identity ||
-        !route_enrollment_allows(*enrollment, original_caller.uid,
-                                 enrollment->route.selected_key)) {
+        !route_enrollment_allows(*enrollment, original_caller.uid, lease_key)) {
         return std::unexpected{Error::denied};
     }
 
     std::scoped_lock const guard{mutex_};
     const auto now = std::chrono::steady_clock::now();
+    // The lease may have changed while the mutex was released for the claim.
+    const auto current_key =
+        onward_lease_key_locked(*enrollment, original_caller.uid, request.scope, now);
+    if (!current_key.has_value() || current_key->value != lease_key.value) {
+        return std::unexpected{Error::denied};
+    }
     const auto retired = retire_pending(launchers, now);
     if (!retired.has_value()) {
         return std::unexpected{retired.error()};
@@ -2488,8 +2520,8 @@ auto Broker::prepare_and_sign_onward_internal(
         return target_prepare_failure<PreparedOnwardChallenge>("pending_insert",
                                                                Error::unavailable);
     }
-    auto job =
-        launcher->prepare_onward_job(request.invocation, request.scope, *claimed, eligibility);
+    auto job = launcher->prepare_onward_job(request.invocation, request.scope, *claimed,
+                                            eligibility, lease_key);
     if (!job.has_value()) {
         pending_requests_.erase(preflight.request_id.value);
         return target_prepare_failure<PreparedOnwardChallenge>("launcher_prepare", job.error());
@@ -4229,6 +4261,17 @@ auto Broker::interactive_scope_is_current_internal(const RouteId &route_id,
                                                    const RequestId &scope_id,
                                                    const ProcessIdentity &launcher)
     -> Result<void> {
+    const auto key = interactive_scope_selected_key_internal(route_id, scope_id, launcher);
+    if (!key.has_value()) {
+        return std::unexpected{key.error()};
+    }
+    return {};
+}
+
+auto Broker::interactive_scope_selected_key_internal(const RouteId &route_id,
+                                                     const RequestId &scope_id,
+                                                     const ProcessIdentity &launcher)
+    -> Result<HardwareKeyFingerprint> {
     const auto current = std::chrono::steady_clock::now();
     std::scoped_lock const guard{mutex_};
     discard_expired(current);
@@ -4248,7 +4291,7 @@ auto Broker::interactive_scope_is_current_internal(const RouteId &route_id,
         scope.launcher.start_identity != launcher.start_identity) {
         return std::unexpected{Error::denied};
     }
-    return {};
+    return found->second.route.selected_key;
 }
 
 auto Broker::query_interactive_exit_internal(KernelPeer &peer, const RouteId &route_id,

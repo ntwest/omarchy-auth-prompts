@@ -203,6 +203,14 @@ class BrokerTestAccess final {
         broker.leases_.insert_or_assign(lease.route.id.value, std::move(lease));
     }
 
+    [[nodiscard]] static auto
+    onward_lease_key_for_test(Broker &broker, const RouteEnrollment &enrollment, const UserId uid,
+                              const Scope &scope, const std::chrono::steady_clock::time_point now)
+        -> Result<HardwareKeyFingerprint> {
+        const std::scoped_lock guard{broker.mutex_};
+        return broker.onward_lease_key_locked(enrollment, uid, scope, now);
+    }
+
     static auto remove_route_lease(Broker &broker, const RouteId &route_id) -> void {
         const std::scoped_lock guard{broker.mutex_};
         broker.leases_.erase(route_id.value);
@@ -2544,6 +2552,182 @@ auto wait_for_child(const int child) -> void {
                  "scope");
 }
 
+[[nodiscard]] auto interactive_scope_selected_key_follows_the_lease() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    auto peer = child_kernel_peer(1000U);
+    if (!broker.has_value() || !peer.has_value()) {
+        return check(false, "broker and peer for interactive scope key");
+    }
+
+    const privilege::RouteId route = route_id(std::byte{0x01});
+    const privilege::ProcessIdentity launcher{
+        .uid = 1000U,
+        .pid = 4'242,
+        .start_identity = 99U,
+    };
+    const privilege::Scope held_scope{
+        .route_id = route,
+        .request_id = {.value = {std::byte{0x91}}},
+        .launcher = launcher,
+        .deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            (std::chrono::steady_clock::now() + std::chrono::seconds{60}).time_since_epoch()),
+    };
+    const auto install_lease = [&](const char *const selected) {
+        privilege::BrokerTestAccess::install_route_lease(
+            **broker, {
+                          .route =
+                              {
+                                  .id = route,
+                                  .profile = {.value = bytes("profile-v1")},
+                                  .requester = identity("requester-host"),
+                                  .target = identity("target-host"),
+                                  .seat = identity("seat-host"),
+                                  .selected_key = key(selected),
+                                  .policy_generation = 1U,
+                                  .remaining_lifetime = std::chrono::seconds{60},
+                              },
+                          .owner = peer->peer().process(),
+                          .deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60},
+                          .scope = held_scope,
+                      });
+    };
+    const privilege::ProcessIdentity other_launcher{
+        .uid = 1000U,
+        .pid = 4'243,
+        .start_identity = 99U,
+    };
+    const privilege::RequestId other_scope{.value = {std::byte{0x92}}};
+
+    // The enrolled default key of this fixture route is 0406. The lease below was opened with the
+    // other allowed key, and the method must report the lease key rather than the default.
+    install_lease("SHA256:fixture-0407");
+    const auto non_default =
+        (*broker)->interactive_scope_selected_key_internal(route, held_scope.request_id, launcher);
+    const auto wrong_scope =
+        (*broker)->interactive_scope_selected_key_internal(route, other_scope, launcher);
+    const auto wrong_launcher = (*broker)->interactive_scope_selected_key_internal(
+        route, held_scope.request_id, other_launcher);
+    const auto current_still_ok =
+        (*broker)->interactive_scope_is_current_internal(route, held_scope.request_id, launcher);
+
+    privilege::BrokerTestAccess::remove_route_lease(**broker, route);
+    const auto after_removal =
+        (*broker)->interactive_scope_selected_key_internal(route, held_scope.request_id, launcher);
+    const privilege::Request reopen{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route,
+                .requested_lifetime = std::chrono::seconds{60},
+                .selected_key = key("SHA256:fixture-0406"),
+            },
+    };
+    const auto reopened = (*broker)->handle(peer->peer(), reopen);
+    const auto after_reopen =
+        (*broker)->interactive_scope_selected_key_internal(route, held_scope.request_id, launcher);
+
+    privilege::BrokerTestAccess::remove_route_lease(**broker, route);
+    install_lease("SHA256:fixture-0406");
+    const auto default_key =
+        (*broker)->interactive_scope_selected_key_internal(route, held_scope.request_id, launcher);
+    return check(non_default.has_value() &&
+                     non_default->value == key("SHA256:fixture-0407").value &&
+                     non_default->value != key("SHA256:fixture-0406").value,
+                 "scope key is the lease key rather than the enrolled default") &&
+           check(!wrong_scope.has_value() && wrong_scope.error() == privilege::Error::denied,
+                 "scope key refuses another scope id") &&
+           check(!wrong_launcher.has_value() && wrong_launcher.error() == privilege::Error::denied,
+                 "scope key refuses another launcher") &&
+           check(current_still_ok.has_value(), "currentness check still accepts the lease") &&
+           check(!after_removal.has_value() && after_removal.error() == privilege::Error::denied,
+                 "scope key refuses a removed lease") &&
+           check(reopened.has_value() && !after_reopen.has_value() &&
+                     after_reopen.error() == privilege::Error::denied,
+                 "scope key refuses a reopened route without the held scope") &&
+           check(default_key.has_value() && default_key->value == key("SHA256:fixture-0406").value,
+                 "default key lease still reports the default key");
+}
+
+[[nodiscard]] auto onward_lease_key_follows_the_lease_and_refuses_stale_leases() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    auto peer = child_kernel_peer(1000U);
+    const privilege::RouteId route = route_id(std::byte{0x01});
+    const privilege::RouteEnrollment *const enrollment =
+        policy.has_value() ? policy->find_route(route) : nullptr;
+    if (!broker.has_value() || !peer.has_value() || enrollment == nullptr) {
+        return check(false, "broker, peer and enrollment for onward lease key");
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const privilege::Scope scope{
+        .route_id = route,
+        .request_id = {.value = {std::byte{0x91}}},
+        .launcher = {.uid = 1000U, .pid = 4'242, .start_identity = 99U},
+        .deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            (now + std::chrono::seconds{60}).time_since_epoch()),
+    };
+    const auto install = [&](const char *const selected,
+                             const std::chrono::steady_clock::time_point deadline,
+                             const bool with_scope) {
+        privilege::BrokerTestAccess::remove_route_lease(**broker, route);
+        privilege::BrokerTestAccess::install_route_lease(
+            **broker, {
+                          .route =
+                              {
+                                  .id = route,
+                                  .profile = {.value = bytes("profile-v1")},
+                                  .requester = identity("requester-host"),
+                                  .target = identity("target-host"),
+                                  .seat = identity("seat-host"),
+                                  .selected_key = key(selected),
+                                  .policy_generation = 1U,
+                                  .remaining_lifetime = std::chrono::seconds{60},
+                              },
+                          .owner = peer->peer().process(),
+                          .deadline = deadline,
+                          .scope = with_scope ? std::optional<privilege::Scope>{scope}
+                                              : std::optional<privilege::Scope>{},
+                      });
+    };
+    const auto lookup = [&](const privilege::UserId uid, const privilege::Scope &requested) {
+        return privilege::BrokerTestAccess::onward_lease_key_for_test(**broker, *enrollment, uid,
+                                                                      requested, now);
+    };
+
+    const auto none = lookup(1000U, scope);
+    install("SHA256:fixture-0407", now + std::chrono::seconds{60}, true);
+    const auto non_default = lookup(1000U, scope);
+    auto stale_scope = scope;
+    stale_scope.request_id.value[0] = std::byte{0x92};
+    const auto stale = lookup(1000U, stale_scope);
+    const auto other_uid = lookup(1001U, scope);
+    install("SHA256:fixture-0407", now - std::chrono::seconds{1}, true);
+    const auto expired = lookup(1000U, scope);
+    install("SHA256:fixture-0407", now + std::chrono::seconds{60}, false);
+    const auto unscoped = lookup(1000U, scope);
+    install("SHA256:fixture-0406", now + std::chrono::seconds{60}, true);
+    const auto default_key = lookup(1000U, scope);
+    const auto denied = [](const privilege::Result<privilege::HardwareKeyFingerprint> &result) {
+        return !result.has_value() && result.error() == privilege::Error::denied;
+    };
+    return check(denied(none), "onward lease lookup refuses a route without a lease") &&
+           check(non_default.has_value() &&
+                     non_default->value == key("SHA256:fixture-0407").value &&
+                     non_default->value != enrollment->route.selected_key.value,
+                 "onward lease lookup returns the non-default lease key") &&
+           check(denied(stale), "onward lease lookup refuses a stale scope id") &&
+           check(denied(other_uid), "onward lease lookup refuses a uid the route does not allow") &&
+           check(denied(expired), "onward lease lookup refuses an expired lease") &&
+           check(denied(unscoped), "onward lease lookup refuses a lease without a scope") &&
+           check(default_key.has_value() && default_key->value == key("SHA256:fixture-0406").value,
+                 "onward lease lookup still returns the default key for a default lease");
+}
+
 [[nodiscard]] auto interactive_child_deadline_is_bounded_by_parent_and_six_hundred_seconds()
     -> bool {
     const auto now = std::chrono::steady_clock::now();
@@ -3378,6 +3562,8 @@ queued_command_revocation_assertions(const QueuedCommandRevocationEvidence &evid
            broker_reclaims_routes_and_refuses_privileged_operations() &&
            broker_scope_launch_refuses_without_root_scope_environment() &&
            interactive_scope_currentness_refuses_reopened_route_key() &&
+           interactive_scope_selected_key_follows_the_lease() &&
+           onward_lease_key_follows_the_lease_and_refuses_stale_leases() &&
            interactive_child_deadline_is_bounded_by_parent_and_six_hundred_seconds() &&
            queued_command_read_requires_the_saved_live_controller() &&
            queued_command_cancel_requires_the_delivered_live_controller() &&

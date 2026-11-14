@@ -1457,6 +1457,22 @@ struct Launcher::Impl final {
     }
 };
 
+auto job_key_is_usable(const HardwareKeyFingerprint &selected_key) noexcept -> bool {
+    return !selected_key.value.empty();
+}
+
+auto job_challenge_key(const Challenge &challenge,
+                       const std::optional<ChallengeV2> &challenge_v2) noexcept
+    -> const HardwareKeyFingerprint & {
+    return challenge_v2.has_value() ? challenge_v2->selected_key : challenge.selected_key;
+}
+
+auto receipt_key_matches_job(const HardwareKeyFingerprint &receipt_key, const Challenge &challenge,
+                             const std::optional<ChallengeV2> &challenge_v2) noexcept -> bool {
+    const HardwareKeyFingerprint &expected = job_challenge_key(challenge, challenge_v2);
+    return job_key_is_usable(expected) && receipt_key.value == expected.value;
+}
+
 Launcher::Launcher(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
 Launcher::~Launcher() = default;
 
@@ -1512,28 +1528,31 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
         .caller_uid = scope.launcher.uid,
         .original_caller = scope.launcher,
     };
-    return prepare_job(invocation, scope, job_request_id, VerifiedRequestOwner{guest_owner});
+    return prepare_job(invocation, scope, job_request_id, VerifiedRequestOwner{guest_owner},
+                       impl_->route.selected_key);
 }
 
 auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
-                           const VerifiedRequestOwner &owner) -> Result<OwnedJob> {
+                           const VerifiedRequestOwner &owner,
+                           const HardwareKeyFingerprint &selected_key) -> Result<OwnedJob> {
     RequestId job_request_id;
     if (::getrandom(job_request_id.value.data(), job_request_id.value.size(), 0U) !=
         static_cast<ssize_t>(job_request_id.value.size())) {
         return std::unexpected{Error::unavailable};
     }
-    return prepare_job(invocation, scope, job_request_id, owner);
+    return prepare_job(invocation, scope, job_request_id, owner, selected_key);
 }
 
 auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
-                           const RequestId &job_request_id, const VerifiedRequestOwner &owner)
-    -> Result<OwnedJob> {
+                           const RequestId &job_request_id, const VerifiedRequestOwner &owner,
+                           const HardwareKeyFingerprint &selected_key) -> Result<OwnedJob> {
     std::scoped_lock const guard{impl_->mutex};
     const auto now = std::chrono::steady_clock::now();
     auto deadline =
         derive_target_deadline(now, scope.deadline, impl_->options.pending_approval_timeout);
-    if (::geteuid() != 0 || !one_thread_only() || scope.route_id.value != impl_->route.id.value ||
-        scope.state != ScopeState::active || scope.launcher.uid != managed_requester_uid ||
+    if (::geteuid() != 0 || !one_thread_only() || !job_key_is_usable(selected_key) ||
+        scope.route_id.value != impl_->route.id.value || scope.state != ScopeState::active ||
+        scope.launcher.uid != managed_requester_uid ||
         owner.owner_.route_id.value != impl_->route.id.value ||
         owner.owner_.scope_id.value != scope.request_id.value ||
         owner.owner_.scope_cgroup != scope.cgroup_identity ||
@@ -1598,7 +1617,7 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
         .seat = impl_->route.seat,
         .caller = scope.launcher,
         .execution_uid = 0U,
-        .selected_key = impl_->route.selected_key,
+        .selected_key = selected_key,
         .administrator_policy = {.digest = std::move(administrator_policy)},
         .invocation = invocation,
     };
@@ -1639,8 +1658,8 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
 
 auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &scope,
                                   const VerifiedOriginPreflight &preflight,
-                                  const VerifiedRuntimeEligibility *const eligibility)
-    -> Result<OwnedJob> {
+                                  const VerifiedRuntimeEligibility *const eligibility,
+                                  const HardwareKeyFingerprint &selected_key) -> Result<OwnedJob> {
     std::scoped_lock const guard{impl_->mutex};
     const auto now = std::chrono::steady_clock::now();
     const auto deadline =
@@ -1650,11 +1669,11 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
     const auto &attestation = preflight.attestation();
     const auto recomputed_origin_binding =
         origin_proof_binding_digest(preflight.origin_record(), attestation.signature);
-    if (eligibility == nullptr || !eligibility->matches(impl_->instance) ||
-        !eligibility->allows(invocation) || ::geteuid() != 0 || !one_thread_only() ||
-        !deadline.has_value() || !invocation_hash.has_value() ||
-        scope.route_id.value != impl_->route.id.value || scope.state != ScopeState::active ||
-        scope.launcher.uid != managed_requester_uid ||
+    if (eligibility == nullptr || !job_key_is_usable(selected_key) ||
+        !eligibility->matches(impl_->instance) || !eligibility->allows(invocation) ||
+        ::geteuid() != 0 || !one_thread_only() || !deadline.has_value() ||
+        !invocation_hash.has_value() || scope.route_id.value != impl_->route.id.value ||
+        scope.state != ScopeState::active || scope.launcher.uid != managed_requester_uid ||
         origin.route_id.value != impl_->route.id.value ||
         origin.target_boot_identity.value != impl_->instance.broker_boot_identity.value ||
         origin.policy_generation != impl_->route.policy_generation ||
@@ -1738,7 +1757,7 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
         .seat = impl_->route.seat,
         .attested_original_caller = preflight.original_caller(),
         .execution_uid = 0U,
-        .selected_key = impl_->route.selected_key,
+        .selected_key = selected_key,
         .administrator_policy = {.digest = std::move(administrator_policy)},
         .origin_proof_binding = *recomputed_origin_binding,
         .invocation = invocation,
@@ -1938,8 +1957,8 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
             receipt.nonce_.value != expected_nonce.value ||
             receipt.route_id_.value != impl_->route.id.value ||
             receipt.profile_.value != impl_->instance.profile.value ||
-            receipt.key_.value != impl_->route.selected_key.value || !approval_frame.has_value() ||
-            receipt.approval_record_ != *approval_frame ||
+            !receipt_key_matches_job(receipt.key_, record->challenge, record->challenge_v2) ||
+            !approval_frame.has_value() || receipt.approval_record_ != *approval_frame ||
             !same_invocation(receipt.invocation_, record->invocation) ||
             receipt.deadline_ != record->deadline ||
             std::chrono::steady_clock::now() >= receipt.deadline_ ||

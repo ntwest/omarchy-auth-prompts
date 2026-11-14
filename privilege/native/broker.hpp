@@ -389,6 +389,13 @@ class Broker final {
                                                              const RequestId &scope_id,
                                                              const ProcessIdentity &launcher)
         -> Result<void>;
+    // Same checks as interactive_scope_is_current_internal, and it returns the key the current
+    // lease was opened with. That key can differ from the route's enrolled default, so every
+    // challenge for this scope must be built from it.
+    [[nodiscard]] auto interactive_scope_selected_key_internal(const RouteId &route_id,
+                                                               const RequestId &scope_id,
+                                                               const ProcessIdentity &launcher)
+        -> Result<HardwareKeyFingerprint>;
     [[nodiscard]] auto query_interactive_exit_internal(KernelPeer &peer, const RouteId &route_id,
                                                        const RequestId &scope_id)
         -> Result<InteractiveExitRecord>;
@@ -475,6 +482,13 @@ class Broker final {
                                  std::chrono::steady_clock::time_point now) noexcept
         -> std::chrono::steady_clock::time_point;
     auto discard_expired(std::chrono::steady_clock::time_point now) -> void;
+    // Caller holds mutex_. Returns the key of the lease that an onward job for this scope runs
+    // under, after checking that the lease is live, holds exactly this scope, and allows the uid
+    // with that key. The key may differ from the enrolled default key.
+    [[nodiscard]] auto onward_lease_key_locked(const RouteEnrollment &enrollment, UserId uid,
+                                               const Scope &scope,
+                                               std::chrono::steady_clock::time_point now) const
+        -> Result<HardwareKeyFingerprint>;
     auto discard_queued_for_route(const RouteId &route_id) noexcept -> void;
     [[nodiscard]] auto queued_owner_is_at_capacity(UserId owner) const -> bool;
     [[nodiscard]] auto retire_pending(std::span<const BrokerLauncherBinding> launchers,

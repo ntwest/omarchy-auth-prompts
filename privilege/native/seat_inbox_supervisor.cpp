@@ -27,10 +27,11 @@ constexpr UserId managed_uid{1'000U};
     return std::ranges::any_of(value, [](const std::byte byte) { return byte != std::byte{}; });
 }
 
-[[nodiscard]] auto same_selector(const SeatInboxMasterLease &lease,
-                                 const RouteEnrollment &route) noexcept -> bool {
+// The lease must be for the key that was admitted, which may be any allowed key of the route.
+[[nodiscard]] auto same_selector(const SeatInboxMasterLease &lease, const RouteEnrollment &route,
+                                 const HardwareKeyFingerprint &admitted_key) noexcept -> bool {
     return lease.route_id.value == route.route.id.value &&
-           lease.selected_key.value == route.route.selected_key.value &&
+           lease.selected_key.value == admitted_key.value &&
            lease.common_generation == route.route.policy_generation &&
            lease.requester_broker.pinned_key == route.requester_broker.pinned_key &&
            lease.seat_broker.pinned_key == route.seat_broker.pinned_key &&
@@ -98,7 +99,6 @@ auto SeatInboxSupervisor::enrolled(const SeatInboxManagementRequest &request) co
     -> const RouteEnrollment * {
     const auto route = std::ranges::find_if(routes_, [&request](const RouteEnrollment &candidate) {
         return candidate.route.id.value == request.route_id.value &&
-               candidate.route.selected_key.value == request.selected_key.value &&
                route_enrollment_allows(candidate, managed_uid, request.selected_key);
     });
     return route == routes_.end() ? nullptr : &*route;
@@ -125,7 +125,10 @@ auto SeatInboxSupervisor::open(const SeatInboxManagementRequest &request)
         return refusal(request.operation, Error::denied);
     }
     const auto active = active_.find(request.route_id.value);
-    if (active != active_.end()) {
+    const bool other_key_active =
+        active != active_.end() &&
+        active->second.master.selected_key.value != request.selected_key.value;
+    if (active != active_.end() && !other_key_active) {
         const auto current = healthy(active->second);
         if (!current.has_value()) {
             close(active);
@@ -133,8 +136,10 @@ auto SeatInboxSupervisor::open(const SeatInboxManagementRequest &request)
         }
         return success(request.operation, SeatInboxManagementState::ready);
     }
+    // A controller opened for another key of this route belongs to an earlier lease. It stays
+    // up until the new controller has been verified and launched, so a failed open loses nothing.
     auto master = masters_->open_existing(*route, request.selected_key);
-    if (!master.has_value() || !same_selector(*master, *route)) {
+    if (!master.has_value() || !same_selector(*master, *route, request.selected_key)) {
         return refusal(request.operation, master.has_value() ? Error::denied : master.error());
     }
     auto controller = processes_->launch(*master);
@@ -144,6 +149,12 @@ auto SeatInboxSupervisor::open(const SeatInboxManagementRequest &request)
         }
         return refusal(request.operation,
                        controller.has_value() ? Error::denied : controller.error());
+    }
+    if (other_key_active) {
+        const auto stale = active_.find(request.route_id.value);
+        if (stale != active_.end()) {
+            close(stale);
+        }
     }
     if (active_.contains(request.route_id.value)) {
         processes_->close(*controller);
@@ -167,7 +178,8 @@ auto SeatInboxSupervisor::status(const SeatInboxManagementRequest &request)
         return refusal(request.operation, Error::denied);
     }
     const auto active = active_.find(request.route_id.value);
-    if (active == active_.end()) {
+    if (active == active_.end() ||
+        active->second.master.selected_key.value != request.selected_key.value) {
         return success(request.operation, SeatInboxManagementState::closed);
     }
     const auto current = healthy(active->second);
@@ -220,6 +232,10 @@ auto SeatInboxSupervisor::active_for_signing(const InboxRelayDiscovery &discover
         return std::unexpected{Error::denied};
     }
     const auto active = active_.find(discovery.route_id.value);
+    if (active != active_.end() &&
+        active->second.master.selected_key.value != discovery.selected_key.value) {
+        return std::unexpected{Error::denied};
+    }
     if (active == active_.end() || !healthy(active->second).has_value()) {
         if (active != active_.end()) {
             close(active);

@@ -188,6 +188,19 @@ class ProcessHandoff final {
     int socket_;
 };
 
+// Key decisions of the launcher, kept pure so they can be tested without root. A job is prepared
+// for the key of the route lease it runs under, which may differ from the route default.
+[[nodiscard]] auto job_key_is_usable(const HardwareKeyFingerprint &selected_key) noexcept -> bool;
+// The key a job's own challenge carries: the V2 challenge when the job has one, else the V1.
+[[nodiscard]] auto job_challenge_key(const Challenge &challenge,
+                                     const std::optional<ChallengeV2> &challenge_v2) noexcept
+    -> const HardwareKeyFingerprint &;
+// A receipt commits a job only when it names exactly the key the job's own challenge carries.
+[[nodiscard]] auto receipt_key_matches_job(const HardwareKeyFingerprint &receipt_key,
+                                           const Challenge &challenge,
+                                           const std::optional<ChallengeV2> &challenge_v2) noexcept
+    -> bool;
+
 class Launcher final {
   private:
     struct Impl;
@@ -212,16 +225,23 @@ class Launcher final {
         -> Result<OwnedJob>;
     [[nodiscard]] auto prepare_job(const Invocation &invocation, const Scope &scope,
                                    const RequestId &job_request_id) -> Result<OwnedJob>;
+    // The overloads above exist for the isolated guest and use the route's default key. The two
+    // owner overloads below take the key of the route lease the job runs under. The launcher
+    // refuses an empty key. It holds no allowed-key list, so Broker must have checked the key
+    // against the route enrollment (Broker::open does) before calling.
     [[nodiscard]] auto prepare_job(const Invocation &invocation, const Scope &scope,
-                                   const VerifiedRequestOwner &owner) -> Result<OwnedJob>;
+                                   const VerifiedRequestOwner &owner,
+                                   const HardwareKeyFingerprint &selected_key) -> Result<OwnedJob>;
     [[nodiscard]] auto prepare_job(const Invocation &invocation, const Scope &scope,
                                    const RequestId &job_request_id,
-                                   const VerifiedRequestOwner &owner) -> Result<OwnedJob>;
+                                   const VerifiedRequestOwner &owner,
+                                   const HardwareKeyFingerprint &selected_key) -> Result<OwnedJob>;
     // Onward preparation consumes a broker-claimed origin preflight. It never makes a nonce or
     // owner from relay data, and it always creates a ChallengeV2/PAP2 job.
     [[nodiscard]] auto prepare_onward_job(const Invocation &invocation, const Scope &scope,
                                           const VerifiedOriginPreflight &preflight,
-                                          const VerifiedRuntimeEligibility *eligibility)
+                                          const VerifiedRuntimeEligibility *eligibility,
+                                          const HardwareKeyFingerprint &selected_key)
         -> Result<OwnedJob>;
     // The root broker must present the exact authority, route and requester-broker enrollment
     // used when this launcher was made. Any replacement invalidates pending admission.

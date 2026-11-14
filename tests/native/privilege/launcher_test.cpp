@@ -90,13 +90,49 @@ concept V2OnwardLauncher =
     requires(T &launcher, const privilege::Invocation &invocation, const privilege::Scope &scope,
              const privilege::VerifiedOriginPreflight &preflight,
              const privilege::VerifiedRuntimeEligibility *eligibility,
+             const privilege::HardwareKeyFingerprint &selected_key,
              const privilege::RequestId &request_id) {
-        launcher.prepare_onward_job(invocation, scope, preflight, eligibility);
+        launcher.prepare_onward_job(invocation, scope, preflight, eligibility, selected_key);
         launcher.approval_challenge_v2(request_id);
         launcher.origin_proof_sidecar(request_id);
     };
 
 static_assert(V2OnwardLauncher<privilege::Launcher>);
+
+// Production preparation takes the key of the route lease explicitly. A call that leaves the key
+// out would fall back to the route default, so none may compile.
+template <typename T>
+concept ImplicitKeyOnwardLauncher =
+    requires(T &launcher, const privilege::Invocation &invocation, const privilege::Scope &scope,
+             const privilege::VerifiedOriginPreflight &preflight,
+             const privilege::VerifiedRuntimeEligibility *eligibility) {
+        launcher.prepare_onward_job(invocation, scope, preflight, eligibility);
+    };
+
+template <typename T>
+concept ImplicitKeyOwnedLauncher =
+    requires(T &launcher, const privilege::Invocation &invocation, const privilege::Scope &scope,
+             const privilege::RequestId &request_id, const privilege::VerifiedRequestOwner &owner) {
+        launcher.prepare_job(invocation, scope, owner);
+        launcher.prepare_job(invocation, scope, request_id, owner);
+    };
+
+template <typename T>
+concept ExplicitKeyOwnedLauncher =
+    requires(T &launcher, const privilege::Invocation &invocation, const privilege::Scope &scope,
+             const privilege::RequestId &request_id, const privilege::VerifiedRequestOwner &owner,
+             const privilege::HardwareKeyFingerprint &selected_key) {
+        {
+            launcher.prepare_job(invocation, scope, owner, selected_key)
+        } -> std::same_as<privilege::Result<privilege::OwnedJob>>;
+        {
+            launcher.prepare_job(invocation, scope, request_id, owner, selected_key)
+        } -> std::same_as<privilege::Result<privilege::OwnedJob>>;
+    };
+
+static_assert(!ImplicitKeyOnwardLauncher<privilege::Launcher>);
+static_assert(!ImplicitKeyOwnedLauncher<privilege::Launcher>);
+static_assert(ExplicitKeyOwnedLauncher<privilege::Launcher>);
 static_assert(!std::is_aggregate_v<privilege::VerifiedOriginPreflight>);
 static_assert(!std::is_default_constructible_v<privilege::VerifiedOriginPreflight>);
 
@@ -447,13 +483,54 @@ auto direct_queued_watch_api_test() -> bool {
                  "RED: PrecommitSources must retain a sealed direct queued watch");
 }
 
+auto job_key_decisions_test() -> bool {
+    const privilege::HardwareKeyFingerprint default_key{.value = bytes("SHA256:fixture-0407")};
+    const privilege::HardwareKeyFingerprint other_key{.value = bytes("SHA256:fixture-0406")};
+    const privilege::HardwareKeyFingerprint empty_key{};
+
+    privilege::Challenge v1;
+    v1.selected_key = other_key;
+    privilege::ChallengeV2 v2_value;
+    v2_value.selected_key = other_key;
+    const std::optional<privilege::ChallengeV2> v2{v2_value};
+    const std::optional<privilege::ChallengeV2> no_v2;
+    // A V2 job keeps the V1 member at its default, so the V2 key alone must decide.
+    const privilege::Challenge unused_v1;
+
+    privilege::Challenge default_v1;
+    default_v1.selected_key = default_key;
+
+    return check(privilege::job_key_is_usable(other_key), "non-default job key is usable") &&
+           check(!privilege::job_key_is_usable(empty_key), "empty job key is refused") &&
+           check(&privilege::job_challenge_key(v1, no_v2) == &v1.selected_key,
+                 "V1 job takes the V1 challenge key") &&
+           check(&privilege::job_challenge_key(unused_v1, v2) == &v2->selected_key,
+                 "V2 job takes the V2 challenge key") &&
+           check(privilege::receipt_key_matches_job(other_key, v1, no_v2),
+                 "V1 receipt for the job's non-default key is accepted") &&
+           check(privilege::receipt_key_matches_job(other_key, unused_v1, v2),
+                 "V2 receipt for the job's non-default key is accepted") &&
+           check(!privilege::receipt_key_matches_job(default_key, v1, no_v2),
+                 "V1 default-key receipt on a non-default job is refused") &&
+           check(!privilege::receipt_key_matches_job(default_key, unused_v1, v2),
+                 "V2 default-key receipt on a non-default job is refused") &&
+           check(privilege::receipt_key_matches_job(default_key, default_v1, no_v2),
+                 "default-key job still accepts the default-key receipt") &&
+           check(!privilege::receipt_key_matches_job(other_key, default_v1, no_v2),
+                 "default-key job refuses the other key's receipt") &&
+           check(!privilege::receipt_key_matches_job(empty_key, unused_v1, no_v2),
+                 "empty receipt key never matches an empty job key") &&
+           check(!privilege::receipt_key_matches_job(other_key, unused_v1, no_v2),
+                 "job without a key refuses every receipt");
+}
+
 auto resource_boundary_test() -> bool {
     const bool required_by_default =
         check(privilege::LauncherOptions{}.controller_requirement ==
                   privilege::LauncherOptions::ControllerRequirement::required,
               "managed remote controllers required by default");
     return process_handoff_test() && precommit_sources_test() && direct_queued_watch_api_test() &&
-           required_by_default;
+           job_key_decisions_test() && required_by_default;
 }
 } // namespace
 
