@@ -4,6 +4,10 @@ Always returns 1 ("no match"), so the Match block never applies settings; any er
 included, also returns 1, so a broken gate leaves ssh exactly as without it. An entry registered
 before an error is removed again.
 
+An ssh whose server does not accept a direct TCP connect (host down or asleep, port closed) takes
+no turn: it cannot touch the key, and it would otherwise hold every other prompt behind it until
+its ConnectTimeout. The probe is skipped for ProxyCommand and ProxyJump routes.
+
 It waits until the ready rule (turns.ready) lets its entry go: no live entry ahead or holding its
 turn, no outside program holding the key's lock or having it open (keyuse), no unlisted polkit
 helper. While it waits, the terminal says why, and after `notice_grace` a critical notification
@@ -20,6 +24,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -95,6 +100,52 @@ def control_master_alive(resolved: Mapping[str, str]) -> bool:
     return True
 
 
+PROBE_CAP = 10.0  # seconds; ssh's own ConnectTimeout when shorter
+
+
+def probe_timeout(resolved: Mapping[str, str]) -> float:
+    """The ssh's ConnectTimeout, so the probe gives up only where ssh itself would; at most the cap."""
+    try:
+        configured = float(resolved.get("connecttimeout", ""))
+    except ValueError:
+        return PROBE_CAP
+    return min(configured, PROBE_CAP) if configured > 0 else PROBE_CAP
+
+
+def server_unreachable(resolved: Mapping[str, str]) -> bool:
+    """True only when a direct TCP connect to the ssh server's port fails within its timeout.
+
+    An ssh that cannot reach its server never touches the key, so it must not hold the queue (and
+    show "SSH connection pending") while it times out. The probe waits as long as the ssh's own
+    ConnectTimeout (at most PROBE_CAP), under one deadline for name lookup and every address. A
+    ProxyCommand or ProxyJump route cannot be probed from here, and a missing or malformed host or
+    port proves nothing: all count as reachable, as before the probe existed. A host that comes up
+    between the probe and ssh's own connect logs in without a turn; that window is accepted.
+    """
+    if resolved.get("proxycommand", "none") != "none" or resolved.get("proxyjump", "none") != "none":
+        return False
+    host, port_text = resolved.get("hostname", ""), resolved.get("port", "")
+    if not host or not port_text.isdigit() or not 0 < int(port_text) < 65536:
+        return False
+    port, timeout = int(port_text), probe_timeout(resolved)
+    outcome: list[str] = []
+
+    def attempt() -> None:
+        try:
+            socket.create_connection((host, port), timeout=timeout).close()
+        except ValueError:  # UnicodeError from a malformed name: proves nothing
+            outcome.append("malformed")
+        except OSError:
+            outcome.append("failed")
+        else:
+            outcome.append("answered")
+
+    prober = threading.Thread(target=attempt, name="ssh-gate-probe", daemon=True)
+    prober.start()
+    prober.join(timeout)
+    return outcome in ([], ["failed"])  # nothing yet at the deadline counts as unreachable
+
+
 def ancestor_holds_turn(tl: TurnList, ssh: procs.Proc) -> bool:
     """ProxyJump's inner `ssh -W` is a child of the outer ssh, which already has the turn."""
     return any(p.comm == "ssh" and tl.find_pid(p.pid, p.start) is not None
@@ -166,7 +217,7 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
         if _unsafe_batch_mode(ssh):
             _refuse_batch_mode(ssh, resolved, fallback_label)
             return
-    if control_master_alive(resolved):
+    if control_master_alive(resolved) or server_unreachable(resolved):
         return
     label = label_for(resolved, fallback_label)
     who = describe(ssh.ppid)

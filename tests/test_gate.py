@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
 
     from conftest import FakeSystem
 
+REAL_SERVER_UNREACHABLE = gate.server_unreachable
 RESOLVED = {"user": "root", "hostname": "office-tower-omarchy", "port": "22"}
 
 
@@ -30,6 +32,11 @@ class Calls:
         self.log: list[str] = []
         self.resolved: dict[str, str] = dict(RESOLVED) if resolved is None else resolved
         self.stopped: list[int] = []
+        self.unreachable: bool = False
+
+    def server_unreachable(self, resolved: Mapping[str, str]) -> bool:
+        del resolved
+        return self.unreachable
 
     def resolve(self, argv: list[str]) -> dict[str, str]:
         self.log.append("resolve " + " ".join(argv))
@@ -61,6 +68,7 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> Calls:
     monkeypatch.setattr(gate, "resolve", c.resolve)
     monkeypatch.setattr(gate, "_spawn_watchdog", c.spawn_watchdog)
     monkeypatch.setattr(gate, "_stop_ssh", c.stop_ssh)
+    monkeypatch.setattr(gate, "server_unreachable", c.server_unreachable)
     return c
 
 
@@ -308,6 +316,119 @@ def test_stale_control_socket_takes_a_turn(fake: FakeSystem, calls: Calls, tmp_p
     tl = turns.TurnList()
     run_gate(tl)
     assert len(tl.snapshot()) == 1
+
+
+def test_unreachable_server_takes_no_turn(fake: FakeSystem, calls: Calls) -> None:
+    """A login to a host that is down must not hold the queue or show "SSH connection pending"."""
+    chain(fake, ["ssh", "old-tower"])
+    calls.unreachable = True
+    tl = turns.TurnList()
+    assert run_gate(tl) == 1
+    assert tl.snapshot() == []
+    assert calls.stopped == []                       # ssh itself fails on its own ConnectTimeout
+    assert not any(line.startswith("watchdog") for line in calls.log)
+
+
+def _listener() -> socket.socket:
+    server = socket.socket(socket.AF_INET)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    return server
+
+
+def _refused_port() -> str:
+    closed = _listener()
+    port = str(closed.getsockname()[1])
+    closed.close()
+    return port
+
+
+@pytest.fixture
+def real_probe(calls: Calls, monkeypatch: pytest.MonkeyPatch) -> Calls:
+    """The gate with its real reachability probe (the calls fixture stubs it)."""
+    monkeypatch.setattr(gate, "server_unreachable", REAL_SERVER_UNREACHABLE)
+    return calls
+
+
+def test_refused_port_takes_no_turn_through_the_real_probe(fake: FakeSystem, real_probe: Calls) -> None:
+    chain(fake, ["ssh", "old-tower"])
+    real_probe.resolved = {**RESOLVED, "hostname": "127.0.0.1", "port": _refused_port()}
+    tl = turns.TurnList()
+    assert run_gate(tl) == 1
+    assert tl.snapshot() == []
+    assert real_probe.log == ["resolve ssh old-tower"]
+
+
+def test_answering_server_takes_a_turn_through_the_real_probe(fake: FakeSystem, real_probe: Calls) -> None:
+    chain(fake, ["ssh", "old-tower"])
+    server = _listener()
+    try:
+        real_probe.resolved = {**RESOLVED, "hostname": "127.0.0.1", "port": str(server.getsockname()[1])}
+        tl = turns.TurnList()
+        assert run_gate(tl) == 1
+        assert len(tl.snapshot()) == 1
+    finally:
+        server.close()
+
+
+def test_server_unreachable_probes_the_resolved_port() -> None:
+    server = _listener()
+    port = server.getsockname()[1]
+    try:
+        assert not gate.server_unreachable({"hostname": "127.0.0.1", "port": str(port)})
+    finally:
+        server.close()
+    assert gate.server_unreachable({"hostname": "127.0.0.1", "port": str(port)})   # now refused
+
+
+def test_a_connect_timeout_counts_as_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
+    def times_out(address: tuple[str, int], timeout: float) -> socket.socket:
+        assert (address, timeout) == (("omarchy-asus-l203m", 22), 10.0)
+        raise TimeoutError
+
+    monkeypatch.setattr(socket, "create_connection", times_out)
+    assert gate.server_unreachable({"hostname": "omarchy-asus-l203m", "port": "22", "connecttimeout": "10"})
+
+
+def test_a_probe_past_its_deadline_counts_as_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Name lookup and several addresses share one deadline: a hung lookup cannot stall ssh."""
+    release = threading.Event()
+
+    def hangs(address: tuple[str, int], timeout: float) -> socket.socket:
+        del address, timeout
+        release.wait(5)
+        raise TimeoutError
+
+    monkeypatch.setattr(socket, "create_connection", hangs)
+    started = time.monotonic()
+    try:
+        assert gate.server_unreachable({"hostname": "slow", "port": "22", "connecttimeout": "0.2"})
+    finally:
+        release.set()
+    assert time.monotonic() - started < 2
+
+
+def test_server_unreachable_never_claims_proxied_or_unknown_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    refused = {"hostname": "127.0.0.1", "port": _refused_port()}
+    assert gate.server_unreachable({**refused, "proxycommand": "none", "proxyjump": "none"})   # literal none: probed
+    assert not gate.server_unreachable({**refused, "proxycommand": "nc %h %p"})
+    assert not gate.server_unreachable({**refused, "proxyjump": "bastion"})
+    for port in ("", "0", "99999", "x"):
+        assert not gate.server_unreachable({"hostname": "127.0.0.1", "port": port})
+    assert not gate.server_unreachable({"port": refused["port"]})
+
+    def malformed(address: tuple[str, int], timeout: float) -> socket.socket:
+        del address, timeout
+        raise UnicodeError("label empty or too long")
+
+    monkeypatch.setattr(socket, "create_connection", malformed)
+    assert not gate.server_unreachable({"hostname": "a..b", "port": "22"})
+
+
+@pytest.mark.parametrize(("value", "expected"),
+                         [("", 10.0), ("none", 10.0), ("30", 10.0), ("10", 10.0), ("1", 1.0), ("0", 10.0), ("nan", 10.0)])
+def test_probe_timeout_follows_connect_timeout_up_to_the_cap(value: str, expected: float) -> None:
+    assert gate.probe_timeout({"connecttimeout": value}) == expected
 
 
 def test_control_master_created_while_queued_takes_no_turn(fake: FakeSystem, calls: Calls, tmp_path: Path,
