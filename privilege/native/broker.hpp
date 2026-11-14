@@ -182,10 +182,15 @@ class RootPolicy final {
 [[nodiscard]] auto root_policies_equal(const RootPolicy &left, const RootPolicy &right) noexcept
     -> bool;
 
+// route_set keeps the whole route key list. selected_only narrows the lease to the key chosen at
+// open; it can never widen the list the root policy enrolled.
+enum class LeaseKeyScope : std::uint8_t { route_set = 0, selected_only = 1 };
+
 struct OpenRequest final {
     RouteId route_id;
     std::chrono::nanoseconds requested_lifetime{};
     HardwareKeyFingerprint selected_key;
+    LeaseKeyScope key_scope{LeaseKeyScope::route_set};
 };
 
 struct LaunchRequest final {
@@ -238,6 +243,7 @@ struct RouteLease final {
     // An expired scope stays recorded so its descendants keep refusing until close_scope()
     // durably marks it closed. A lease without a scope may be reclaimed at its deadline.
     std::optional<Scope> scope;
+    LeaseKeyScope key_scope{LeaseKeyScope::route_set};
 };
 
 struct RouteList final {

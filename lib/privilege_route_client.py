@@ -52,6 +52,10 @@ class BrokerRouteRefusal(RouteProtocolError):
         self.code = code
 
 
+# One trailing byte on an open narrows the lease to the selected key. Absent means the route set.
+_OPEN_SELECTED_ONLY = b"\x01"
+
+
 class _Operation(IntEnum):
     open = 1
     launch = 2
@@ -67,6 +71,7 @@ class OpenRoute:
     route_id: bytes
     requested_lifetime_ns: int
     selected_key: bytes
+    only_selected_key: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +171,7 @@ def encode_open(request: OpenRoute) -> bytes:
         + request.route_id
         + _encode_u64(request.requested_lifetime_ns, label="requested lifetime")
         + _encode_field(request.selected_key, label="selected key")
+        + (_OPEN_SELECTED_ONLY if request.only_selected_key else b"")
     )
 
 

@@ -2691,6 +2691,7 @@ auto Broker::open(KernelPeer &peer, const OpenRequest &request) -> Result<Respon
         .owner = peer.process(),
         .deadline = now + request.requested_lifetime,
         .scope = std::nullopt,
+        .key_scope = request.key_scope,
     };
     const auto [inserted, added] = leases_.emplace(request.route_id.value, std::move(lease));
     if (!added) {

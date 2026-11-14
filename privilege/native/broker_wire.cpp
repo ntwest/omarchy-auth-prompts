@@ -405,7 +405,8 @@ class Reader final {
                payload->requested_lifetime.count() <= std::numeric_limits<std::int64_t>::max() &&
                writer.append_identifier(payload->route_id.value) &&
                writer.append_u64(static_cast<std::uint64_t>(payload->requested_lifetime.count())) &&
-               writer.append_blob(payload->selected_key.value);
+               writer.append_blob(payload->selected_key.value) &&
+               (payload->key_scope == LeaseKeyScope::route_set || writer.append_byte(std::byte{1}));
     }
     case BrokerOperation::launch: {
         const auto *const payload = std::get_if<LaunchRequest>(&request.payload);
@@ -453,6 +454,15 @@ class Reader final {
             !selected_key.has_value()) {
             return std::unexpected{Error::invalid_input};
         }
+        // One optional trailing byte narrows the lease; absent means the whole route set.
+        auto key_scope = LeaseKeyScope::route_set;
+        if (!reader.at_end()) {
+            const auto scope_byte = reader.read_byte();
+            if (!scope_byte.has_value() || *scope_byte != std::byte{1}) {
+                return std::unexpected{Error::invalid_input};
+            }
+            key_scope = LeaseKeyScope::selected_only;
+        }
         return Request{
             .operation = operation,
             .payload =
@@ -461,6 +471,7 @@ class Reader final {
                     .requested_lifetime =
                         std::chrono::nanoseconds{static_cast<std::int64_t>(*lifetime)},
                     .selected_key = {.value = std::move(*selected_key)},
+                    .key_scope = key_scope,
                 },
         };
     }

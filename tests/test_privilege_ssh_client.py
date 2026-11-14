@@ -882,3 +882,84 @@ def test_a_failing_key_check_keeps_ordinary_ssh_working(
     )
     assert resolved is not None
     assert resolved.hint.key_label == "0407"
+
+
+def _resolve_basement() -> ResolvedSession | None:
+    return module.resolve_session(
+        ParsedSSHCommand(host="basement", port=None, command=("true",), tty_mode="default")
+    )
+
+
+def test_override_unknown_label_refuses(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def load() -> PrivilegeEnrollment:
+        raise AssertionError("an unknown label must refuse before any enrollment is read")
+
+    monkeypatch.setenv("OMARCHY_PRIVILEGE_SSH_KEY", "0499")
+    monkeypatch.setattr(privilege_enrollment, "load_production_enrollment", load)
+    _ssh_g(monkeypatch, tmp_path)
+
+    with pytest.raises(module.SSHSessionError, match="OMARCHY_PRIVILEGE_SSH_KEY"):
+        _resolve_basement()
+
+
+def test_override_opens_with_only_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from privilege_cli import PrivilegeCLIResponse
+
+    monkeypatch.setenv("OMARCHY_PRIVILEGE_SSH_KEY", "0407")
+    monkeypatch.setattr(
+        privilege_enrollment, "load_production_enrollment", _two_key_enrollment
+    )
+    _ssh_g(monkeypatch, tmp_path)
+    resolved = _resolve_basement()
+    assert resolved is not None
+    assert resolved.only_selected_key is True
+
+    calls: list[tuple[str, ...]] = []
+
+    def request(arguments: tuple[str, ...]) -> PrivilegeCLIResponse:
+        calls.append(arguments)
+        return PrivilegeCLIResponse(0)
+
+    SourceRouteCoordinator(
+        resolved.hint, runtime_request=request, only_selected_key=resolved.only_selected_key
+    ).acquire()
+
+    assert calls == [
+        ("open", "--on", "basement", "--key", "0407", "--only-key", "--ttl", "300s")
+    ]
+
+
+def test_no_override_keeps_plugged_key_guess_without_only_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from privilege_cli import PrivilegeCLIResponse
+
+    def plugged_label(_files: Mapping[str, Path]) -> str | None:
+        return "0406"
+
+    monkeypatch.delenv("OMARCHY_PRIVILEGE_SSH_KEY", raising=False)
+    monkeypatch.setattr(
+        privilege_enrollment, "load_production_enrollment", _two_key_enrollment
+    )
+    monkeypatch.setattr(plugged_key, "plugged_label", plugged_label)
+    _ssh_g(monkeypatch, tmp_path)
+    resolved = _resolve_basement()
+    assert resolved is not None
+    assert resolved.hint.key_label == "0406"
+    assert resolved.only_selected_key is False
+
+    calls: list[tuple[str, ...]] = []
+
+    def request(arguments: tuple[str, ...]) -> PrivilegeCLIResponse:
+        calls.append(arguments)
+        return PrivilegeCLIResponse(0)
+
+    SourceRouteCoordinator(
+        resolved.hint, runtime_request=request, only_selected_key=resolved.only_selected_key
+    ).acquire()
+
+    assert calls == [("open", "--on", "basement", "--key", "0406", "--ttl", "300s")]

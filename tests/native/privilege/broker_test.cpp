@@ -2235,6 +2235,64 @@ auto wait_for_child(const int child) -> void {
                  "lifecycle");
 }
 
+[[nodiscard]] auto lease_records_key_scope() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    auto peer = child_kernel_peer(1000U);
+    if (!broker.has_value() || !peer.has_value()) {
+        return check(false, "broker and peer for key scope lease");
+    }
+    const auto open_with = [&](const std::byte route, const privilege::LeaseKeyScope scope) {
+        return (*broker)->handle(peer->peer(),
+                                 privilege::Request{
+                                     .operation = privilege::BrokerOperation::open,
+                                     .payload =
+                                         privilege::OpenRequest{
+                                             .route_id = route_id(route),
+                                             .requested_lifetime = std::chrono::seconds{60},
+                                             .selected_key = key("SHA256:fixture-0406"),
+                                             .key_scope = scope,
+                                         },
+                                 });
+    };
+    const auto plain = open_with(std::byte{0x01}, privilege::LeaseKeyScope::route_set);
+    const auto narrowed = open_with(std::byte{0x02}, privilege::LeaseKeyScope::selected_only);
+    const auto *const plain_lease =
+        plain.has_value() ? std::get_if<privilege::RouteLease>(&*plain) : nullptr;
+    const auto *const narrowed_lease =
+        narrowed.has_value() ? std::get_if<privilege::RouteLease>(&*narrowed) : nullptr;
+    if (plain_lease == nullptr || narrowed_lease == nullptr) {
+        return check(false, "both key scope leases open");
+    }
+    const auto listed =
+        (*broker)->handle(peer->peer(), privilege::Request{
+                                            .operation = privilege::BrokerOperation::list,
+                                            .payload = privilege::ListRequest{},
+                                        });
+    const auto *const routes =
+        listed.has_value() ? std::get_if<privilege::RouteList>(&*listed) : nullptr;
+    const auto listed_scope = [routes](const std::byte route) {
+        std::optional<privilege::LeaseKeyScope> found;
+        if (routes != nullptr) {
+            for (const auto &lease : routes->leases) {
+                if (lease.route.id.value == route_id(route).value) {
+                    found = lease.key_scope;
+                }
+            }
+        }
+        return found;
+    };
+    return check(plain_lease->key_scope == privilege::LeaseKeyScope::route_set,
+                 "default lease keeps route_set") &&
+           check(narrowed_lease->key_scope == privilege::LeaseKeyScope::selected_only,
+                 "opened lease records selected_only") &&
+           check(listed_scope(std::byte{0x01}) == privilege::LeaseKeyScope::route_set &&
+                     listed_scope(std::byte{0x02}) == privilege::LeaseKeyScope::selected_only,
+                 "stored leases keep their key scope");
+}
+
 [[nodiscard]] auto broker_internal_close_authenticates_before_controller_cleanup() -> bool {
     const auto policy = privilege::RootPolicy::create(configuration());
     auto broker = policy.has_value() ? privilege::Broker::create(*policy)
@@ -3644,7 +3702,7 @@ queued_command_revocation_assertions(const QueuedCommandRevocationEvidence &evid
 }
 
 [[nodiscard]] auto broker_operations_in_disabled_runtime() -> bool {
-    return broker_route_lifecycle_allows_later_enrolled_process() &&
+    return lease_records_key_scope() && broker_route_lifecycle_allows_later_enrolled_process() &&
            broker_internal_close_authenticates_before_controller_cleanup() &&
            already_closed_scope_revocation_preserves_a_replacement() &&
            broker_route_lifecycle_is_fail_closed() &&
