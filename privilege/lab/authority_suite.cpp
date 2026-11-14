@@ -2450,8 +2450,8 @@ auto v2_pap1_receipt_refused(privilege::Launcher &launcher, const privilege::Sco
                              const privilege::VerifiedOriginPreflight &preflight,
                              const privilege::Route &route, const privilege::ByteView public_key,
                              const privilege::VerifiedRuntimeEligibility &eligibility) -> bool {
-    auto job =
-        launcher.prepare_onward_job(invocation, scope, preflight, &eligibility, route.selected_key);
+    auto job = launcher.prepare_onward_job(invocation, scope, preflight, &eligibility,
+                                           {.hint = route.selected_key, .allowed = {}});
     if (!job.has_value()) {
         std::cerr << "admission pap1 stage=prepare error=" << static_cast<int>(job.error()) << '\n';
         return false;
@@ -2510,8 +2510,8 @@ auto v2_pap2_receipt_commits(privilege::Launcher &launcher, const privilege::Sco
                              const privilege::Route &route, const privilege::KernelPeer &peer,
                              const privilege::ByteView public_key,
                              const privilege::VerifiedRuntimeEligibility &eligibility) -> bool {
-    auto job =
-        launcher.prepare_onward_job(invocation, scope, preflight, &eligibility, route.selected_key);
+    auto job = launcher.prepare_onward_job(invocation, scope, preflight, &eligibility,
+                                           {.hint = route.selected_key, .allowed = {}});
     if (!job.has_value()) {
         std::cerr << "admission pap2 stage=prepare error=" << static_cast<int>(job.error()) << '\n';
         return false;
@@ -2653,9 +2653,10 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
     if (!unbound_claim.has_value()) {
         return failed("unbound_claim");
     }
-    const auto unbound_job = (*strict_launcher)
-                                 ->prepare_onward_job(*invocation, scope, *unbound_claim,
-                                                      &eligibility, route.selected_key);
+    const auto unbound_job =
+        (*strict_launcher)
+            ->prepare_onward_job(*invocation, scope, *unbound_claim, &eligibility,
+                                 {.hint = route.selected_key, .allowed = {}});
     if (!unbound_job.has_value()) {
         return failed("unbound_job");
     }

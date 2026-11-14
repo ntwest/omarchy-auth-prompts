@@ -9,6 +9,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -23,6 +24,7 @@
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace privilege = omarchy::privilege;
 
@@ -90,14 +92,25 @@ concept V2OnwardLauncher =
     requires(T &launcher, const privilege::Invocation &invocation, const privilege::Scope &scope,
              const privilege::VerifiedOriginPreflight &preflight,
              const privilege::VerifiedRuntimeEligibility *eligibility,
-             const privilege::HardwareKeyFingerprint &selected_key,
-             const privilege::RequestId &request_id) {
-        launcher.prepare_onward_job(invocation, scope, preflight, eligibility, selected_key);
+             const privilege::OnwardKeyChoice &keys, const privilege::RequestId &request_id) {
+        launcher.prepare_onward_job(invocation, scope, preflight, eligibility, keys);
         launcher.approval_challenge_v2(request_id);
         launcher.origin_proof_sidecar(request_id);
     };
 
 static_assert(V2OnwardLauncher<privilege::Launcher>);
+
+// Onward preparation takes the whole key choice. A bare key would skip the v4 decision.
+template <typename T>
+concept BareKeyOnwardLauncher =
+    requires(T &launcher, const privilege::Invocation &invocation, const privilege::Scope &scope,
+             const privilege::VerifiedOriginPreflight &preflight,
+             const privilege::VerifiedRuntimeEligibility *eligibility,
+             const privilege::HardwareKeyFingerprint &selected_key) {
+        launcher.prepare_onward_job(invocation, scope, preflight, eligibility, selected_key);
+    };
+
+static_assert(!BareKeyOnwardLauncher<privilege::Launcher>);
 
 // Production preparation takes the key of the route lease explicitly. A call that leaves the key
 // out would fall back to the route default, so none may compile.
@@ -524,13 +537,127 @@ auto job_key_decisions_test() -> bool {
                  "job without a key refuses every receipt");
 }
 
+auto onward_key(const char *value) -> privilege::HardwareKeyFingerprint {
+    return {.value = bytes(value)};
+}
+
+// The fields prepare_onward_job sets before the key choice is applied, with the lease key as the
+// v2 selected key, exactly as the launcher built every onward challenge before key choice.
+auto prepared_onward_fixture(const privilege::HardwareKeyFingerprint &lease_key)
+    -> privilege::ChallengeV2 {
+    auto challenge = wire_challenge_v2();
+    challenge.selected_key = lease_key;
+    return challenge;
+}
+
+auto flag_off_prepares_v2_exactly_as_before() -> bool {
+    const auto lease_key = onward_key("SHA256:fixture-0407");
+    const auto before = privilege::encode_challenge_v2(prepared_onward_fixture(lease_key));
+    auto challenge = prepared_onward_fixture(lease_key);
+    const auto applied =
+        privilege::set_onward_challenge_keys(challenge, {.hint = lease_key, .allowed = {}});
+    const auto after = privilege::encode_challenge_v2(challenge);
+    return check(applied.has_value() && before.has_value() && after.has_value() &&
+                     *after == *before && challenge.protocol_version == 2U &&
+                     challenge.purpose == privilege::SignedPurpose::challenge_v2 &&
+                     challenge.selected_key.value == lease_key.value &&
+                     challenge.allowed_keys.empty() && challenge.hint_key.value.empty(),
+                 "flag off prepares the v2 challenge bytes exactly as before");
+}
+
+auto onward_v4_challenge_test() -> bool {
+    const auto first = onward_key("SHA256:fixture-0406");
+    const auto second = onward_key("SHA256:fixture-0407");
+    auto challenge = prepared_onward_fixture(second);
+    const auto applied = privilege::set_onward_challenge_keys(
+        challenge, {.hint = second, .allowed = {first, second}});
+    const auto encoded = privilege::encode_challenge_v2(challenge);
+    const auto decoded =
+        encoded.has_value()
+            ? privilege::decode_challenge_v2(*encoded)
+            : privilege::Result<privilege::ChallengeV2>{std::unexpected{privilege::Error::denied}};
+    const bool v4 = applied.has_value() && challenge.protocol_version == 4U &&
+                    challenge.purpose == privilege::SignedPurpose::challenge_v4 &&
+                    privilege::is_challenge_v4(challenge) && challenge.selected_key.value.empty() &&
+                    challenge.allowed_keys.size() == 2U &&
+                    challenge.allowed_keys[0].value == first.value &&
+                    challenge.allowed_keys[1].value == second.value &&
+                    challenge.hint_key.value == second.value && decoded.has_value() &&
+                    decoded->allowed_keys.size() == 2U && decoded->hint_key.value == second.value;
+
+    auto single = prepared_onward_fixture(first);
+    const auto single_applied =
+        privilege::set_onward_challenge_keys(single, {.hint = first, .allowed = {first}});
+    const bool selected_only =
+        single_applied.has_value() && single.protocol_version == 4U &&
+        single.allowed_keys.size() == 1U && single.allowed_keys.front().value == first.value &&
+        single.hint_key.value == first.value && privilege::encode_challenge_v2(single).has_value();
+
+    // v4_job_challenge_key_is_empty_so_v2_guards_refuse: a v4 job carries no selected key, so
+    // the v2 receipt guards refuse every key until a v4 receipt path accepts the listed ones.
+    const privilege::Challenge unused_v1;
+    const std::optional<privilege::ChallengeV2> v4_job{challenge};
+    const bool v2_guards_refuse =
+        !privilege::job_key_is_usable(challenge.selected_key) &&
+        !privilege::receipt_key_matches_job(first, unused_v1, v4_job) &&
+        !privilege::receipt_key_matches_job(second, unused_v1, v4_job) &&
+        !privilege::receipt_key_matches_job(challenge.selected_key, unused_v1, v4_job);
+    return check(v4, "flag on prepares a v4 challenge with the listed keys and the hint") &&
+           check(selected_only, "a selected-only choice prepares a single-key v4 list") &&
+           check(v2_guards_refuse, "v4 job challenge key is empty so the v2 guards refuse");
+}
+
+auto onward_key_choice_form_is_checked() -> bool {
+    const auto first = onward_key("SHA256:fixture-0406");
+    const auto second = onward_key("SHA256:fixture-0407");
+    const auto outsider = onward_key("SHA256:fixture-0408");
+    const privilege::HardwareKeyFingerprint empty_key{};
+    const auto refused = [&first](const privilege::OnwardKeyChoice &keys) {
+        auto challenge = prepared_onward_fixture(first);
+        const auto before = challenge;
+        const auto applied = privilege::set_onward_challenge_keys(challenge, keys);
+        const auto unchanged = privilege::encode_challenge_v2(challenge);
+        const auto original = privilege::encode_challenge_v2(before);
+        return !applied.has_value() && applied.error() == privilege::Error::denied &&
+               unchanged.has_value() && original.has_value() && *unchanged == *original;
+    };
+    std::vector<privilege::HardwareKeyFingerprint> nine;
+    for (char index = '1'; index <= '9'; ++index) {
+        const std::string label = std::string{"SHA256:fixture-"} + index;
+        nine.push_back(onward_key(label.c_str()));
+    }
+    std::vector<privilege::HardwareKeyFingerprint> eight{nine.begin(), nine.end() - 1};
+    auto eight_challenge = prepared_onward_fixture(eight.front());
+    const bool eight_accepted = privilege::set_onward_challenge_keys(
+                                    eight_challenge, {.hint = eight.front(), .allowed = eight})
+                                    .has_value() &&
+                                eight_challenge.allowed_keys.size() == 8U;
+    return check(refused({.hint = nine.front(), .allowed = nine}),
+                 "nine allowed keys refuse to prepare") &&
+           check(eight_accepted, "eight allowed keys prepare") &&
+           check(refused({.hint = empty_key, .allowed = {}}), "empty v2 hint refuses to prepare") &&
+           check(refused({.hint = empty_key, .allowed = {first, second}}),
+                 "empty v4 hint refuses to prepare") &&
+           check(refused({.hint = outsider, .allowed = {first, second}}),
+                 "unlisted v4 hint refuses to prepare") &&
+           check(refused({.hint = first, .allowed = {second, first}}),
+                 "unsorted v4 list refuses to prepare") &&
+           check(refused({.hint = first, .allowed = {first, first}}),
+                 "duplicate v4 list refuses to prepare");
+}
+
+auto onward_challenge_keys_test() -> bool {
+    return flag_off_prepares_v2_exactly_as_before() && onward_v4_challenge_test() &&
+           onward_key_choice_form_is_checked();
+}
+
 auto resource_boundary_test() -> bool {
     const bool required_by_default =
         check(privilege::LauncherOptions{}.controller_requirement ==
                   privilege::LauncherOptions::ControllerRequirement::required,
               "managed remote controllers required by default");
     return process_handoff_test() && precommit_sources_test() && direct_queued_watch_api_test() &&
-           job_key_decisions_test() && required_by_default;
+           job_key_decisions_test() && onward_challenge_keys_test() && required_by_default;
 }
 } // namespace
 

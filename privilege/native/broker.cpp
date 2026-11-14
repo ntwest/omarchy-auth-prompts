@@ -27,6 +27,7 @@
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
@@ -1212,6 +1213,21 @@ template <std::size_t Size>
     return result;
 }
 
+// A v2 challenge fixes one of the route's keys. A v4 challenge is allowed only on a route flagged
+// for key choice; it fixes no key and lists the route's set, or one member of it.
+[[nodiscard]] auto onward_challenge_keys_match_route(const RouteEnrollment &enrollment,
+                                                     const ChallengeV2 &challenge) -> bool {
+    if (challenge.protocol_version == 4U) {
+        return challenge.purpose == SignedPurpose::challenge_v4 && enrollment.seat_key_choice &&
+               challenge.selected_key.value.empty() &&
+               onward_list_matches_route(enrollment, challenge);
+    }
+    return challenge.protocol_version == 2U && challenge.purpose == SignedPurpose::challenge_v2 &&
+           std::ranges::any_of(enrollment.allowed_keys, [&challenge](const auto &key) {
+               return key.value == challenge.selected_key.value;
+           });
+}
+
 [[nodiscard]] auto challenge_v2_matches_claim(const RootPolicy &policy,
                                               const ChallengeV2 &challenge,
                                               const VerifiedOriginPreflight &claim)
@@ -1230,9 +1246,8 @@ template <std::size_t Size>
     const Bytes administrators =
         enrollment == nullptr ? Bytes{} : administrator_policy_for(*enrollment);
     if (enrollment == nullptr || !invocation.has_value() || !origin_record.has_value() ||
-        !origin_binding.has_value() || challenge.protocol_version != 2U ||
-        challenge.purpose != SignedPurpose::challenge_v2 || challenge.execution_uid != 0U ||
-        challenge.attested_original_caller.uid == 0U ||
+        !origin_binding.has_value() || !onward_challenge_keys_match_route(*enrollment, challenge) ||
+        challenge.execution_uid != 0U || challenge.attested_original_caller.uid == 0U ||
         challenge.attested_original_caller.pid <= 0 ||
         challenge.attested_original_caller.start_identity == 0U ||
         all_zero(challenge.request_id.value) || all_zero(challenge.target_nonce.value) ||
@@ -1248,9 +1263,6 @@ template <std::size_t Size>
         !valid_broker_identity(enrollment->target_broker) ||
         std::ranges::find(enrollment->caller_uids, challenge.attested_original_caller.uid) ==
             enrollment->caller_uids.end() ||
-        !std::ranges::any_of(
-            enrollment->allowed_keys,
-            [&challenge](const auto &key) { return key.value == challenge.selected_key.value; }) ||
         claim.preflight().request_id.value != challenge.request_id.value ||
         claim.preflight().route_id.value != challenge.route_id.value ||
         claim.preflight().target_nonce.value != challenge.target_nonce.value ||
@@ -1610,6 +1622,61 @@ auto route_enrollment_allows(const RouteEnrollment &route, const UserId caller_u
            });
 }
 
+auto onward_key_choice(const RouteEnrollment &enrollment, const HardwareKeyFingerprint &lease_key,
+                       const LeaseKeyScope scope) -> Result<OnwardKeyChoice> {
+    if (lease_key.value.empty() ||
+        std::ranges::none_of(enrollment.allowed_keys,
+                             [&lease_key](const HardwareKeyFingerprint &candidate) {
+                                 return candidate.value == lease_key.value;
+                             })) {
+        return std::unexpected{Error::denied};
+    }
+    if (!enrollment.seat_key_choice) {
+        return OnwardKeyChoice{.hint = lease_key, .allowed = {}};
+    }
+    // The whole set is checked even for a narrowed lease, so a route enrolled with more keys than
+    // a challenge can list never issues a v4 challenge.
+    if (enrollment.allowed_keys.size() > Limits::maximum_allowed_keys) {
+        return std::unexpected{Error::denied};
+    }
+    std::vector<HardwareKeyFingerprint> allowed = enrollment.allowed_keys;
+    std::ranges::sort(allowed, std::ranges::less{}, &HardwareKeyFingerprint::value);
+    if (!valid_allowed_keys(allowed)) {
+        return std::unexpected{Error::denied};
+    }
+    if (scope == LeaseKeyScope::selected_only) {
+        allowed = {lease_key};
+    }
+    return OnwardKeyChoice{.hint = lease_key, .allowed = std::move(allowed)};
+}
+
+auto onward_list_matches_route(const RouteEnrollment &enrollment, const ChallengeV2 &challenge)
+    -> bool {
+    const auto &listed = challenge.allowed_keys;
+    const auto same_key = [](const HardwareKeyFingerprint &left,
+                             const HardwareKeyFingerprint &right) {
+        return left.value == right.value;
+    };
+    const auto in_route = [&enrollment, &same_key](const HardwareKeyFingerprint &key) {
+        return std::ranges::any_of(enrollment.allowed_keys,
+                                   [&key, &same_key](const HardwareKeyFingerprint &candidate) {
+                                       return same_key(candidate, key);
+                                   });
+    };
+    if (!valid_allowed_keys(listed) ||
+        std::ranges::none_of(listed, [&challenge, &same_key](const HardwareKeyFingerprint &key) {
+            return same_key(key, challenge.hint_key);
+        })) {
+        return false;
+    }
+    if (listed.size() == 1U) {
+        return in_route(listed.front());
+    }
+    std::vector<HardwareKeyFingerprint> sorted = enrollment.allowed_keys;
+    std::ranges::sort(sorted, std::ranges::less{}, &HardwareKeyFingerprint::value);
+    return std::ranges::equal(listed, sorted, same_key);
+}
+
 auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
     if (document.empty() || document.size() > Limits::maximum_frame_bytes) {
         return std::unexpected{Error::invalid_input};
@@ -1838,13 +1905,14 @@ auto sign_target_challenge_v2(const RootPolicy &policy,
     if (!frame.has_value()) {
         return target_prepare_failure<SignedChallengeV2>("encode", frame.error());
     }
-    const auto signature =
-        invoke_broker_signer(request.private_key, *frame, SignedPurpose::challenge_v2);
+    // A v2 challenge keeps its v2 purpose; a v4 challenge is signed and re-verified under v4.
+    const SignedPurpose purpose = onward_challenge_signed_purpose(request.challenge);
+    const auto signature = invoke_broker_signer(request.private_key, *frame, purpose);
     if (!signature.has_value()) {
         return target_prepare_failure<SignedChallengeV2>("invoke_signer", signature.error());
     }
-    const auto verified = verify_broker_signature(enrollment->target_broker.pinned_key, *frame,
-                                                  *signature, SignedPurpose::challenge_v2);
+    const auto verified =
+        verify_broker_signature(enrollment->target_broker.pinned_key, *frame, *signature, purpose);
     if (!verified.has_value()) {
         return target_prepare_failure<SignedChallengeV2>("verify", verified.error());
     }
@@ -2458,7 +2526,7 @@ auto Broker::claim_origin_preflight_internal(KernelPeer &peer, const OriginAttes
 auto Broker::onward_lease_key_locked(const RouteEnrollment &enrollment, const UserId uid,
                                      const Scope &scope,
                                      const std::chrono::steady_clock::time_point now) const
-    -> Result<HardwareKeyFingerprint> {
+    -> Result<OnwardLeaseKey> {
     const auto lease = leases_.find(scope.route_id.value);
     if (lease == leases_.end() || lease->second.deadline <= now ||
         !lease->second.scope.has_value() ||
@@ -2466,7 +2534,10 @@ auto Broker::onward_lease_key_locked(const RouteEnrollment &enrollment, const Us
         !route_enrollment_allows(enrollment, uid, lease->second.route.selected_key)) {
         return std::unexpected{Error::denied};
     }
-    return lease->second.route.selected_key;
+    return OnwardLeaseKey{
+        .key = lease->second.route.selected_key,
+        .scope = lease->second.key_scope,
+    };
 }
 
 auto Broker::prepare_and_sign_onward_internal(
@@ -2508,8 +2579,9 @@ auto Broker::prepare_and_sign_onward_internal(
 
     // The job runs under the lease this route was opened with. Open checked that lease's key
     // against allowed_keys, and it may differ from the enrolled default key. Look the lease up
-    // before the claim so that a lease failure does not consume the origin preflight.
-    HardwareKeyFingerprint lease_key;
+    // and choose the challenge's keys before the claim, so that a lease or key failure does not
+    // consume the origin preflight. The keys come only from root policy and the lease.
+    OnwardLeaseKey lease;
     {
         const std::scoped_lock lease_guard{mutex_};
         const auto found = onward_lease_key_locked(*enrollment, peer.process().uid, request.scope,
@@ -2517,7 +2589,11 @@ auto Broker::prepare_and_sign_onward_internal(
         if (!found.has_value()) {
             return std::unexpected{found.error()};
         }
-        lease_key = *found;
+        lease = *found;
+    }
+    const auto keys = onward_key_choice(*enrollment, lease.key, lease.scope);
+    if (!keys.has_value()) {
+        return std::unexpected{keys.error()};
     }
 
     auto claimed = claim_origin_preflight_internal(peer, request.attestation);
@@ -2531,16 +2607,18 @@ auto Broker::prepare_and_sign_onward_internal(
         preflight.relay_peer.uid != peer.process().uid ||
         preflight.relay_peer.pid != peer.process().pid ||
         preflight.relay_peer.start_identity != peer.process().start_identity ||
-        !route_enrollment_allows(*enrollment, original_caller.uid, lease_key)) {
+        !route_enrollment_allows(*enrollment, original_caller.uid, lease.key)) {
         return std::unexpected{Error::denied};
     }
 
     std::scoped_lock const guard{mutex_};
     const auto now = std::chrono::steady_clock::now();
-    // The lease may have changed while the mutex was released for the claim.
-    const auto current_key =
+    // The lease may have changed while the mutex was released for the claim. The key choice is
+    // still the lease's only while both its key and its key scope are unchanged.
+    const auto current =
         onward_lease_key_locked(*enrollment, original_caller.uid, request.scope, now);
-    if (!current_key.has_value() || current_key->value != lease_key.value) {
+    if (!current.has_value() || current->key.value != lease.key.value ||
+        current->scope != lease.scope) {
         return std::unexpected{Error::denied};
     }
     const auto retired = retire_pending(launchers, now);
@@ -2568,7 +2646,7 @@ auto Broker::prepare_and_sign_onward_internal(
                                                                Error::unavailable);
     }
     auto job = launcher->prepare_onward_job(request.invocation, request.scope, *claimed,
-                                            eligibility, lease_key);
+                                            eligibility, *keys);
     if (!job.has_value()) {
         pending_requests_.erase(preflight.request_id.value);
         return target_prepare_failure<PreparedOnwardChallenge>("launcher_prepare", job.error());

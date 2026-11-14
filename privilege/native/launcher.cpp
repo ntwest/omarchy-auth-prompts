@@ -1473,6 +1473,24 @@ auto receipt_key_matches_job(const HardwareKeyFingerprint &receipt_key, const Ch
     return job_key_is_usable(expected) && receipt_key.value == expected.value;
 }
 
+auto set_onward_challenge_keys(ChallengeV2 &challenge, const OnwardKeyChoice &keys)
+    -> Result<void> {
+    const bool v4 = !keys.allowed.empty();
+    if (!job_key_is_usable(keys.hint) ||
+        (v4 && (!valid_allowed_keys(keys.allowed) ||
+                std::ranges::none_of(keys.allowed, [&keys](const HardwareKeyFingerprint &key) {
+                    return key.value == keys.hint.value;
+                })))) {
+        return std::unexpected{Error::denied};
+    }
+    challenge.protocol_version = v4 ? 4U : 2U;
+    challenge.purpose = v4 ? SignedPurpose::challenge_v4 : SignedPurpose::challenge_v2;
+    challenge.selected_key = v4 ? HardwareKeyFingerprint{} : keys.hint;
+    challenge.allowed_keys = keys.allowed;
+    challenge.hint_key = v4 ? keys.hint : HardwareKeyFingerprint{};
+    return {};
+}
+
 Launcher::Launcher(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
 Launcher::~Launcher() = default;
 
@@ -1659,7 +1677,7 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
 auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &scope,
                                   const VerifiedOriginPreflight &preflight,
                                   const VerifiedRuntimeEligibility *const eligibility,
-                                  const HardwareKeyFingerprint &selected_key) -> Result<OwnedJob> {
+                                  const OnwardKeyChoice &keys) -> Result<OwnedJob> {
     std::scoped_lock const guard{impl_->mutex};
     const auto now = std::chrono::steady_clock::now();
     const auto deadline =
@@ -1669,7 +1687,7 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
     const auto &attestation = preflight.attestation();
     const auto recomputed_origin_binding =
         origin_proof_binding_digest(preflight.origin_record(), attestation.signature);
-    if (eligibility == nullptr || !job_key_is_usable(selected_key) ||
+    if (eligibility == nullptr || !job_key_is_usable(keys.hint) ||
         !eligibility->matches(impl_->instance) || !eligibility->allows(invocation) ||
         ::geteuid() != 0 || !one_thread_only() || !deadline.has_value() ||
         !invocation_hash.has_value() || scope.route_id.value != impl_->route.id.value ||
@@ -1757,14 +1775,16 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
         .seat = impl_->route.seat,
         .attested_original_caller = preflight.original_caller(),
         .execution_uid = 0U,
-        .selected_key = selected_key,
+        .selected_key = keys.hint,
         .allowed_keys = {},
         .hint_key = {.value = {}},
         .administrator_policy = {.digest = std::move(administrator_policy)},
         .origin_proof_binding = *recomputed_origin_binding,
         .invocation = invocation,
     };
-    if (!encode_challenge_v2(challenge_v2).has_value()) {
+    // An empty list keeps the v2 challenge above exactly; a list makes it v4.
+    if (!set_onward_challenge_keys(challenge_v2, keys).has_value() ||
+        !encode_challenge_v2(challenge_v2).has_value()) {
         return std::unexpected{Error::denied};
     }
     auto record = std::make_shared<JobRecord>();
