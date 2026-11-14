@@ -159,6 +159,41 @@ check "runtime dir mode" "$(stat -c %a "$OMARCHY_AUTH_PROMPTS_RUNTIME")" 700
 check "lock in the runtime dir" "$(test -e "$OMARCHY_AUTH_PROMPTS_RUNTIME/pkexec.lock" && echo yes)" yes
 check "queue in the runtime dir" "$(test -d "$OMARCHY_AUTH_PROMPTS_RUNTIME/turns" && echo yes)" yes
 
+# 11b. The lock is created 0600 under the caller's ordinary umask 022, and the command still runs
+#      with that umask. The remote-privilege relay refuses any other lock mode.
+lock=$OMARCHY_AUTH_PROMPTS_RUNTIME/pkexec.lock
+rm -f "$lock"
+cat > "$tmp/pkexec-umask" <<'F'
+#!/bin/bash
+umask > "$FAKE_UMASK_LOG"
+F
+chmod +x "$tmp/pkexec-umask"
+(umask 022; PKEXEC=$tmp/pkexec-umask FAKE_UMASK_LOG=$tmp/umask "$tool" created 2>/dev/null)
+check "lock created 0600 under umask 022" "$(stat -c %a "$lock")" 600
+check "command keeps the caller's umask" "$(cat "$tmp/umask")" 0022
+
+# 11c. A legacy 0644 lock is repaired in place: same inode, mode 0600.
+chmod 644 "$lock"; inode=$(stat -c %i "$lock")
+(umask 022; "$tool" repaired 2>/dev/null)
+check "legacy lock repaired to 0600" "$(stat -c %a "$lock")" 600
+check "legacy lock keeps its inode" "$(stat -c %i "$lock")" "$inode"
+
+# 11d. Repair happens while another caller holds the lock, without replacing the held inode.
+#      The copy has no auth-turn beside it, so the waiter reaches the lock itself (as in 7) and
+#      repairs it before blocking in flock, while the holder still holds that inode.
+mkdir "$tmp/held"; cp "$tool" "$tmp/held/pkexec-queued"
+: > "$tmp/log"
+FAKE_SLEEP=1.5 "$tmp/held/pkexec-queued" holder 2>/dev/null & p1=$!
+sleep 0.3
+chmod 644 "$lock"
+"$tmp/held/pkexec-queued" waiter 2>/dev/null & p2=$!
+sleep 0.4
+check "held lock repaired to 0600 while still held" "$(stat -c %a "$lock")" 600
+check "waiter has not run while the lock is held" "$(grep -c '^start waiter' "$tmp/log")" 0
+wait $p1 $p2
+check "held lock keeps its inode" "$(stat -c %i "$lock")" "$inode"
+check "repair keeps serialisation" "$(awk '{print $1"-"$2}' "$tmp/log" | tr '\n' ' ')" "start-holder end-holder start-waiter end-waiter "
+
 # 12. auth-turn mark fails: the entry is released (it would block every prompt while the command
 #     runs), and pkexec still runs.
 : > "$tmp/log"

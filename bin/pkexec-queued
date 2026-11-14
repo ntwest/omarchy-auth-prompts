@@ -82,7 +82,18 @@ if [[ -n $seq ]]; then
   esac
 fi
 
+# The lock must be 0600: the remote-privilege relay (lib/privilege_scoped_relay.py) refuses any
+# other mode. Create it under umask 077, then restore the caller's umask for the command. A lock
+# left 0644 by older releases is repaired in place through the open descriptor, keeping its inode
+# (a holder's flock is on that inode). A lock owned by someone else is left as it is.
+caller_umask=$(umask)
+umask 077
 exec 9>>"$lock" || exit 1
+umask "$caller_umask"
+read -r lock_uid lock_mode < <(stat -L -c '%u %a' /proc/self/fd/9 2>/dev/null) || lock_uid=""
+if [[ ${lock_uid:-} == "$(id -u)" && ${lock_mode:-} != 600 ]]; then
+  chmod 600 /proc/self/fd/9 2>/dev/null || true
+fi
 if ! flock -n 9; then
   echo "pkexec-queued: waiting for another pkexec to finish..." >&2
   if ! flock -w "$wait_s" 9; then
