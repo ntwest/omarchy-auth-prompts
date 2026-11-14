@@ -42,6 +42,7 @@ class BrokerPurpose(Enum):
     ROUTE = 3
     APPROVAL = 4
     CHALLENGE_V2 = 6
+    CHALLENGE_V4 = 8
     POPUP_ADMISSION = 0xB7
     TARGET_EXCHANGE_RESULT_V1 = 0xB8
     TARGET_ADMISSION_PROBE_V1 = 0xBA
@@ -56,6 +57,7 @@ class BrokerPurpose(Enum):
             BrokerPurpose.ROUTE: b"omarchy-privilege-route-v1",
             BrokerPurpose.APPROVAL: b"omarchy-privilege-approval-v1",
             BrokerPurpose.CHALLENGE_V2: b"omarchy-privilege-challenge-v2",
+            BrokerPurpose.CHALLENGE_V4: b"omarchy-privilege-challenge-v4",
             BrokerPurpose.POPUP_ADMISSION: b"omarchy-privilege-popup-admission-v1",
             BrokerPurpose.TARGET_EXCHANGE_RESULT_V1: (
                 b"omarchy-privilege-target-exchange-result-v1"
@@ -80,6 +82,7 @@ class BrokerPurpose(Enum):
             BrokerPurpose.ROUTE: "route",
             BrokerPurpose.APPROVAL: "approval",
             BrokerPurpose.CHALLENGE_V2: "challenge-v2",
+            BrokerPurpose.CHALLENGE_V4: "challenge-v4",
             BrokerPurpose.POPUP_ADMISSION: "popup-admission-v1",
             BrokerPurpose.TARGET_EXCHANGE_RESULT_V1: "target-exchange-result-v1",
             BrokerPurpose.TARGET_ADMISSION_PROBE_V1: "target-admission-probe-v1",
