@@ -1128,6 +1128,12 @@ auto onward_challenge_signed_purpose(const ChallengeV2 &challenge) noexcept -> S
     return is_challenge_v4(challenge) ? SignedPurpose::challenge_v4 : SignedPurpose::challenge_v2;
 }
 
+auto onward_challenge_wire_purpose(const ChallengeV2 &challenge) noexcept -> std::byte {
+    const std::uint8_t purpose =
+        is_challenge_v4(challenge) ? challenge_v4_wire_purpose : challenge_v2_wire_purpose;
+    return std::byte{purpose};
+}
+
 auto valid_allowed_keys(const std::span<const HardwareKeyFingerprint> keys) noexcept -> bool {
     if (keys.empty() || keys.size() > Limits::maximum_allowed_keys) {
         return false;

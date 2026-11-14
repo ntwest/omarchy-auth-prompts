@@ -1,5 +1,6 @@
 #include "seat_context_socket.hpp"
 
+#include "popup_admission.hpp"
 #include "seat_popup_service.hpp"
 #include "types.hpp"
 
@@ -45,6 +46,12 @@ constexpr std::array request_magic{
 constexpr std::array response_magic{
     std::byte{'P'}, std::byte{'V'}, std::byte{'C'}, std::byte{'R'}, std::byte{1},
 };
+// PVCR\x02 answers a v4 card: an empty selected-key label blob, then a u8 label count and the
+// labels as u32-length blobs, then the key-set fingerprint where PVCR\x01 has the key.
+constexpr std::array response_v2_magic{
+    std::byte{'P'}, std::byte{'V'}, std::byte{'C'}, std::byte{'R'}, std::byte{2},
+};
+constexpr std::size_t maximum_key_label_bytes{16U};
 constexpr std::size_t request_id_bytes{16U};
 constexpr std::size_t digest_bytes{32U};
 constexpr std::size_t boot_identity_bytes{32U};
@@ -138,6 +145,10 @@ class Writer final {
                value.size() <= Limits::maximum_frame_bytes &&
                u32(static_cast<std::uint32_t>(value.size())) && append(value);
     }
+    [[nodiscard]] auto u8(const std::byte value) -> bool {
+        const std::array<std::byte, 1U> bytes{value};
+        return append(bytes);
+    }
     [[nodiscard]] auto u32(const std::uint32_t value) -> bool {
         std::array<std::byte, 4U> bytes{};
         for (std::size_t index{}; index < bytes.size(); ++index) {
@@ -185,6 +196,12 @@ class Reader final {
             return std::nullopt;
         }
         return take(*count);
+    }
+    [[nodiscard]] auto u8() -> std::optional<std::size_t> {
+        const auto bytes = take(1U);
+        return bytes.has_value()
+                   ? std::optional<std::size_t>{std::to_integer<std::size_t>(bytes->front())}
+                   : std::nullopt;
     }
     [[nodiscard]] auto u32() -> std::optional<std::size_t> {
         const auto bytes = take(4U);
@@ -308,6 +325,11 @@ class Reader final {
 [[nodiscard]] auto valid_context(const PopupVerifierContext &value) -> bool {
     const Bytes expected_0406{std::byte{'0'}, std::byte{'4'}, std::byte{'0'}, std::byte{'6'}};
     const Bytes expected_0407{std::byte{'0'}, std::byte{'4'}, std::byte{'0'}, std::byte{'7'}};
+    const bool keys_valid =
+        value.allowed_key_labels.empty()
+            ? value.selected_key_label == expected_0406 || value.selected_key_label == expected_0407
+            : value.selected_key_label.empty() &&
+                  valid_allowed_key_labels(value.allowed_key_labels);
     return nonzero(value.request_id.value) && !value.request_key.empty() &&
            value.request_key.size() <= maximum_request_key_bytes &&
            value.target_challenge_digest.value.size() == digest_bytes &&
@@ -316,9 +338,7 @@ class Reader final {
            value.issuer_broker.pinned_key.size() <= maximum_machine_identity_bytes &&
            value.issuer_boot_identity.value.size() == boot_identity_bytes &&
            nonzero(value.issuer_boot_identity.value) && !value.approval_seat.pinned_key.empty() &&
-           value.approval_seat.pinned_key.size() <= maximum_machine_identity_bytes &&
-           (value.selected_key_label == expected_0406 ||
-            value.selected_key_label == expected_0407) &&
+           value.approval_seat.pinned_key.size() <= maximum_machine_identity_bytes && keys_valid &&
            valid_fingerprint(value.selected_key_fingerprint.value) &&
            valid_reply_identity(value.reply_receiver);
 }
@@ -644,19 +664,57 @@ auto decode_verifier_context_request(const ByteView packet) -> Result<VerifierCo
     };
 }
 
+namespace {
+
+// Reads the PVCR\x02 u8 count and that many label blobs. Label rules are left to valid_context.
+[[nodiscard]] auto read_context_key_labels(Reader &reader) -> std::optional<std::vector<Bytes>> {
+    const auto count = reader.u8();
+    if (!count.has_value() || *count == 0U || *count > Limits::maximum_allowed_keys) {
+        return std::nullopt;
+    }
+    std::vector<Bytes> labels;
+    labels.reserve(*count);
+    for (std::size_t index{}; index < *count; ++index) {
+        const auto label = reader.blob(maximum_key_label_bytes);
+        if (!label.has_value()) {
+            return std::nullopt;
+        }
+        labels.emplace_back(label->begin(), label->end());
+    }
+    return labels;
+}
+
+} // namespace
+
 auto encode_verifier_context_response(const PopupVerifierContext &context) -> Result<Bytes> {
     if (!valid_context(context)) {
         return std::unexpected{Error::invalid_input};
     }
-    Writer writer{response_magic};
+    const bool key_set = !context.allowed_key_labels.empty();
+    Writer writer{key_set ? response_v2_magic : response_magic};
     if (!writer.fixed(context.request_id.value, request_id_bytes) ||
         !writer.blob(context.request_key, maximum_request_key_bytes) ||
         !writer.fixed(context.target_challenge_digest.value, digest_bytes) ||
         !writer.blob(context.issuer_broker.pinned_key, maximum_machine_identity_bytes) ||
         !writer.fixed(context.issuer_boot_identity.value, boot_identity_bytes) ||
-        !writer.blob(context.approval_seat.pinned_key, maximum_machine_identity_bytes) ||
-        !writer.blob(context.selected_key_label, 4U) ||
-        !writer.fixed(context.selected_key_fingerprint.value, fingerprint_bytes) ||
+        !writer.blob(context.approval_seat.pinned_key, maximum_machine_identity_bytes)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if (key_set) {
+        // valid_context bounded the count to 1..8; the empty selected label is a zero length.
+        if (!writer.u32(0U) ||
+            !writer.u8(static_cast<std::byte>(context.allowed_key_labels.size()))) {
+            return std::unexpected{Error::invalid_input};
+        }
+        for (const Bytes &label : context.allowed_key_labels) {
+            if (!writer.blob(label, maximum_key_label_bytes)) {
+                return std::unexpected{Error::invalid_input};
+            }
+        }
+    } else if (!writer.blob(context.selected_key_label, 4U)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if (!writer.fixed(context.selected_key_fingerprint.value, fingerprint_bytes) ||
         !writer.blob(context.reply_receiver.abstract_socket_address,
                      maximum_socket_address_bytes) ||
         !writer.u32(context.reply_receiver.uid) ||
@@ -671,8 +729,11 @@ auto decode_verifier_context_response(const ByteView packet) -> Result<PopupVeri
     if (packet.empty() || packet.size() > Limits::maximum_frame_bytes) {
         return std::unexpected{Error::invalid_input};
     }
+    const bool key_set =
+        packet.size() >= response_v2_magic.size() &&
+        std::ranges::equal(packet.first(response_v2_magic.size()), response_v2_magic);
     Reader reader{packet};
-    if (!reader.magic(response_magic)) {
+    if (!reader.magic(key_set ? response_v2_magic : response_magic)) {
         return std::unexpected{Error::invalid_input};
     }
     const auto request_id = reader.fixed(request_id_bytes);
@@ -683,8 +744,20 @@ auto decode_verifier_context_response(const ByteView packet) -> Result<PopupVeri
         digest.has_value() ? reader.blob(maximum_machine_identity_bytes) : std::nullopt;
     const auto boot = issuer.has_value() ? reader.fixed(boot_identity_bytes) : std::nullopt;
     const auto seat = boot.has_value() ? reader.blob(maximum_machine_identity_bytes) : std::nullopt;
-    const auto label = seat.has_value() ? reader.blob(4U) : std::nullopt;
-    const auto fingerprint = label.has_value() ? reader.fixed(fingerprint_bytes) : std::nullopt;
+    // PVCR\x02 has a zero-length label and then the label list where PVCR\x01 has one label.
+    std::optional<ByteView> label;
+    std::optional<std::vector<Bytes>> labels;
+    if (seat.has_value() && key_set) {
+        if (reader.u32() == std::optional<std::size_t>{0U}) {
+            label = ByteView{};
+            labels = read_context_key_labels(reader);
+        }
+    } else if (seat.has_value()) {
+        label = reader.blob(4U);
+        labels = std::vector<Bytes>{};
+    }
+    const auto fingerprint =
+        label.has_value() && labels.has_value() ? reader.fixed(fingerprint_bytes) : std::nullopt;
     const auto address =
         fingerprint.has_value() ? reader.blob(maximum_socket_address_bytes) : std::nullopt;
     const auto uid = address.has_value() ? reader.u32() : std::nullopt;
@@ -704,6 +777,7 @@ auto decode_verifier_context_response(const ByteView packet) -> Result<PopupVeri
     result.issuer_boot_identity.value = Bytes(boot->begin(), boot->end());
     result.approval_seat.pinned_key = Bytes(seat->begin(), seat->end());
     result.selected_key_label = Bytes(label->begin(), label->end());
+    result.allowed_key_labels = std::move(*labels);
     result.selected_key_fingerprint.value = Bytes(fingerprint->begin(), fingerprint->end());
     result.reply_receiver.abstract_socket_address = Bytes(address->begin(), address->end());
     result.reply_receiver.uid = static_cast<UserId>(*uid);

@@ -30,6 +30,7 @@ readonly invocation_inspect="${source_dir}/invocation_inspect.cpp"
 readonly invocation_inspect_main="${source_dir}/invocation_inspect_main.cpp"
 readonly invocation_inspect_test="${repository_dir}/tests/native/privilege/invocation_inspect_test.cpp"
 readonly protocol_test="${repository_dir}/tests/native/privilege/protocol_test.cpp"
+readonly protocol_v4_vectors_test_header="${repository_dir}/tests/native/privilege/protocol_v4_vectors.hpp"
 readonly protocol="${source_dir}/protocol.cpp"
 readonly status_protocol="${source_dir}/status_protocol.cpp"
 readonly status_protocol_test="${repository_dir}/tests/native/privilege/status_protocol_test.cpp"
@@ -346,6 +347,7 @@ run_format() {
 		"${seat_lock_source_header}" "${seat_lock_source}" "${seat_lock_source_test}" \
 		"${seat_runtime_sources_header}" "${seat_runtime_sources}" "${seat_runtime_sources_test}" \
 		"${popup_admission_header}" "${popup_admission}" "${popup_admission_test}" \
+		"${protocol_v4_vectors_test_header}" \
 		"${popup_admission_issuer_header}" "${popup_admission_issuer}" "${popup_admission_issuer_test}" \
 		"${seat_popup_service_header}" "${seat_popup_service}" "${seat_popup_service_test}" \
 		"${seat_admission_wire_header}" "${seat_admission_wire}" "${seat_admission_wire_test}" \

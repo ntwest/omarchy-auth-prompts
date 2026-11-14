@@ -1,4 +1,5 @@
 #include "popup_admission.hpp"
+#include "protocol.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <span>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <openssl/evp.h>
 
@@ -32,6 +34,12 @@ constexpr std::array card_magic{
     std::byte{'C'},
     std::byte{1},
 };
+constexpr std::array card_v2_magic{
+    std::byte{'P'},
+    std::byte{'U'},
+    std::byte{'C'},
+    std::byte{2},
+};
 constexpr std::size_t digest_bytes{32U};
 constexpr std::size_t boot_identity_bytes{32U};
 constexpr std::size_t maximum_machine_identity_bytes{512U};
@@ -41,6 +49,7 @@ constexpr auto maximum_admission_open_lifetime = std::chrono::seconds{2};
 constexpr UserId root_uid{0U};
 constexpr std::size_t maximum_card_label_bytes{80U};
 constexpr std::size_t maximum_key_fingerprint_bytes{50U};
+constexpr std::size_t maximum_key_label_bytes{16U};
 
 [[nodiscard]] auto valid_fingerprint(ByteView value) noexcept -> bool;
 
@@ -384,6 +393,14 @@ struct Utf8Sequence final {
     return true;
 }
 
+// A PUC\x01 card names its one key label; a PUC\x02 card names none and lists the labels.
+[[nodiscard]] auto valid_card_keys(const PopupAdmissionCard &card) noexcept -> bool {
+    if (!card.allowed_key_labels.empty()) {
+        return card.selected_key_label.empty() && valid_allowed_key_labels(card.allowed_key_labels);
+    }
+    return bytes_are(card.selected_key_label, "0406") || bytes_are(card.selected_key_label, "0407");
+}
+
 [[nodiscard]] auto valid_card(const PopupAdmissionCard &card) noexcept -> bool {
     return nonzero(card.request_id.value) &&
            card.target_boot_identity.value.size() == boot_identity_bytes &&
@@ -391,9 +408,7 @@ struct Utf8Sequence final {
            card.target_remaining_lifetime <= Limits::maximum_approval_duration &&
            safe_label(card.requester_label) && safe_label(card.target_label) &&
            safe_label(card.seat_label) && bytes_are(card.requesting_account, "ntw") &&
-           bytes_are(card.execution_account, "root") &&
-           (bytes_are(card.selected_key_label, "0406") ||
-            bytes_are(card.selected_key_label, "0407")) &&
+           bytes_are(card.execution_account, "root") && valid_card_keys(card) &&
            valid_fingerprint(card.key_fingerprint.value) && valid_argv(card.argv);
 }
 
@@ -441,7 +456,69 @@ template <std::size_t Size>
     return static_cast<ProcessId>(*value);
 }
 
+// Reads the PUC\x02 u8 count and that many label blobs. Label rules are left to valid_card.
+[[nodiscard]] auto read_card_key_labels(Reader &reader) -> Result<std::vector<Bytes>> {
+    const auto count = reader.byte();
+    if (!count.has_value() || *count == std::byte{} ||
+        std::to_integer<std::size_t>(*count) > Limits::maximum_allowed_keys) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::vector<Bytes> labels;
+    labels.reserve(std::to_integer<std::size_t>(*count));
+    for (std::size_t index{}; index < std::to_integer<std::size_t>(*count); ++index) {
+        auto label = reader.blob(maximum_key_label_bytes);
+        if (!label.has_value()) {
+            return std::unexpected{label.error()};
+        }
+        labels.push_back(std::move(*label));
+    }
+    return labels;
+}
+
 } // namespace
+
+auto valid_allowed_key_labels(const std::vector<Bytes> &labels) noexcept -> bool {
+    if (labels.empty() || labels.size() > Limits::maximum_allowed_keys) {
+        return false;
+    }
+    for (std::size_t index{}; index < labels.size(); ++index) {
+        if (!valid_key_label(labels[index]) ||
+            std::ranges::find(labels.begin() + static_cast<std::ptrdiff_t>(index) + 1, labels.end(),
+                              labels[index]) != labels.end()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+auto resolve_card_keys(const PopupAdmissionCard &card, PopupAdmissionKeyResolver &resolver)
+    -> Result<std::vector<HardwareKeyFingerprint>> {
+    if (!valid_card_keys(card) || !valid_fingerprint(card.key_fingerprint.value)) {
+        return std::unexpected{Error::denied};
+    }
+    if (card.allowed_key_labels.empty()) {
+        auto key = resolver.resolve_displayed_key(card.selected_key_label);
+        if (!key.has_value() || !valid_fingerprint(key->value) ||
+            key->value != card.key_fingerprint.value) {
+            return std::unexpected{Error::denied};
+        }
+        return std::vector<HardwareKeyFingerprint>{std::move(*key)};
+    }
+    std::vector<HardwareKeyFingerprint> keys;
+    keys.reserve(card.allowed_key_labels.size());
+    for (const Bytes &label : card.allowed_key_labels) {
+        auto key = resolver.resolve_displayed_key(label);
+        if (!key.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        keys.push_back(std::move(*key));
+    }
+    const auto fingerprint = key_set_fingerprint(keys);
+    if (!fingerprint.has_value() || fingerprint->value != card.key_fingerprint.value) {
+        return std::unexpected{Error::denied};
+    }
+    return keys;
+}
 
 auto PopupAdmissionUseRegistry::create(const std::size_t maximum_consumed,
                                        PopupAdmissionVerifier &verifier,
@@ -472,10 +549,8 @@ auto PopupAdmissionUseRegistry::consume(const SignedPopupAdmission &submission,
     if (!card_digest.has_value() || !matches(submission.admission, expected, *card_digest)) {
         return std::unexpected{Error::invalid_input};
     }
-    const auto enrolled_key =
-        key_resolver_.resolve_displayed_key(expected.displayed_card.selected_key_label);
-    if (!enrolled_key.has_value() || !valid_fingerprint(enrolled_key->value) ||
-        enrolled_key->value != expected.displayed_card.key_fingerprint.value ||
+    const auto enrolled_keys = resolve_card_keys(expected.displayed_card, key_resolver_);
+    if (!enrolled_keys.has_value() ||
         expected.selected_key.value != expected.displayed_card.key_fingerprint.value) {
         return std::unexpected{Error::invalid_input};
     }
@@ -616,16 +691,33 @@ auto decode_popup_admission_record(const ByteView record) -> Result<PopupAdmissi
 
 auto encode_popup_admission_card(const PopupAdmissionCard &card) -> Result<Bytes> {
     Writer writer;
-    if (!valid_card(card) || !writer.bytes(card_magic) || !writer.bytes(card.request_id.value) ||
+    const bool key_set = !card.allowed_key_labels.empty();
+    if (!valid_card(card) || !writer.bytes(key_set ? card_v2_magic : card_magic) ||
+        !writer.bytes(card.request_id.value) ||
         !writer.blob(card.target_boot_identity.value, boot_identity_bytes) ||
         !write_time(writer, card.target_remaining_lifetime) ||
         !writer.blob(card.requester_label, maximum_card_label_bytes) ||
         !writer.blob(card.target_label, maximum_card_label_bytes) ||
         !writer.blob(card.seat_label, maximum_card_label_bytes) ||
         !writer.blob(card.requesting_account, maximum_card_label_bytes) ||
-        !writer.blob(card.execution_account, maximum_card_label_bytes) ||
-        !writer.blob(card.selected_key_label, maximum_card_label_bytes) ||
-        !writer.blob(card.key_fingerprint.value, maximum_key_fingerprint_bytes) ||
+        !writer.blob(card.execution_account, maximum_card_label_bytes)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if (key_set) {
+        // valid_card bounded the count to 1..8 and each label to 1..16 bytes.
+        if (!writer.field(card.selected_key_label, 0U) ||
+            !writer.byte(static_cast<std::byte>(card.allowed_key_labels.size()))) {
+            return std::unexpected{Error::invalid_input};
+        }
+        for (const Bytes &label : card.allowed_key_labels) {
+            if (!writer.blob(label, maximum_key_label_bytes)) {
+                return std::unexpected{Error::invalid_input};
+            }
+        }
+    } else if (!writer.blob(card.selected_key_label, maximum_card_label_bytes)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if (!writer.blob(card.key_fingerprint.value, maximum_key_fingerprint_bytes) ||
         !writer.u32(static_cast<std::uint32_t>(card.argv.size()))) {
         return std::unexpected{Error::invalid_input};
     }
@@ -638,7 +730,8 @@ auto encode_popup_admission_card(const PopupAdmissionCard &card) -> Result<Bytes
 }
 
 auto decode_popup_admission_card(const ByteView record) -> Result<PopupAdmissionCard> {
-    if (!frame_has_header(record, card_magic)) {
+    const bool key_set = frame_has_header(record, card_v2_magic);
+    if (!key_set && !frame_has_header(record, card_magic)) {
         return std::unexpected{Error::invalid_input};
     }
     Reader reader{record.subspan(card_magic.size())};
@@ -659,19 +752,26 @@ auto decode_popup_admission_card(const ByteView record) -> Result<PopupAdmission
     const auto execution_user = requester_user.has_value()
                                     ? reader.blob(maximum_card_label_bytes)
                                     : Result<Bytes>{std::unexpected{requester_user.error()}};
+    // PUC\x02 carries an empty selected-key label and then the label list.
+    const auto selected_key_maximum = key_set ? 0U : maximum_card_label_bytes;
     const auto selected_key = execution_user.has_value()
-                                  ? reader.blob(maximum_card_label_bytes)
+                                  ? reader.field(selected_key_maximum)
                                   : Result<Bytes>{std::unexpected{execution_user.error()}};
-    const auto fingerprint = selected_key.has_value()
-                                 ? reader.blob(maximum_key_fingerprint_bytes)
-                                 : Result<Bytes>{std::unexpected{selected_key.error()}};
+    auto labels = selected_key.has_value()
+                      ? Result<std::vector<Bytes>>{std::vector<Bytes>{}}
+                      : Result<std::vector<Bytes>>{std::unexpected{selected_key.error()}};
+    if (labels.has_value() && key_set) {
+        labels = read_card_key_labels(reader);
+    }
+    const auto fingerprint = labels.has_value() ? reader.blob(maximum_key_fingerprint_bytes)
+                                                : Result<Bytes>{std::unexpected{labels.error()}};
     const auto argc = fingerprint.has_value()
                           ? reader.u32()
                           : Result<std::uint32_t>{std::unexpected{fingerprint.error()}};
     if (!request.has_value() || !boot.has_value() || !lifetime.has_value() ||
         !requester.has_value() || !target.has_value() || !seat.has_value() ||
         !requester_user.has_value() || !execution_user.has_value() || !selected_key.has_value() ||
-        !fingerprint.has_value() || !argc.has_value() || *argc == 0U ||
+        !labels.has_value() || !fingerprint.has_value() || !argc.has_value() || *argc == 0U ||
         *argc > Limits::maximum_arguments) {
         return std::unexpected{Error::invalid_input};
     }
@@ -696,6 +796,7 @@ auto decode_popup_admission_card(const ByteView record) -> Result<PopupAdmission
     card.requesting_account = *requester_user;
     card.execution_account = *execution_user;
     card.selected_key_label = *selected_key;
+    card.allowed_key_labels = *labels;
     card.key_fingerprint.value = *fingerprint;
     card.argv = std::move(argv);
     std::ranges::copy(*request, card.request_id.value.begin());

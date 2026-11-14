@@ -364,7 +364,8 @@ add_library(omarchy_privilege_popup_admission
     "${CMAKE_CURRENT_SOURCE_DIR}/popup_admission.cpp"
 )
 add_library(omarchy::privilege_popup_admission ALIAS omarchy_privilege_popup_admission)
-target_link_libraries(omarchy_privilege_popup_admission PUBLIC omarchy::privilege_types)
+target_link_libraries(omarchy_privilege_popup_admission PUBLIC omarchy::privilege_types
+    omarchy::privilege_protocol)
 target_include_directories(omarchy_privilege_popup_admission PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_popup_admission PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_popup_admission PROPERTIES CXX_EXTENSIONS OFF)

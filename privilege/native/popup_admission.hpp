@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <vector>
 
 namespace omarchy::privilege {
 
@@ -57,6 +58,9 @@ struct SignedPopupAdmission final {
 };
 
 // PUC\x01 is the card contract between the root admission service and the user-session panel.
+// PUC\x02 is the card for a v4 challenge, which names no key before signing: selected_key_label
+// is empty, allowed_key_labels holds 1 to 8 distinct labels in the challenge's list order, and
+// key_fingerprint is key_set_fingerprint of that list. A PUC\x01 card has no labels list.
 // The target lifetime is a signed duration from the target's boot epoch. It is descriptive only:
 // the seat never compares that duration to its own monotonic clock. The panel's live countdown is
 // derived from PopupAdmission::reply_expires_at after its signature is verified. The short
@@ -71,6 +75,7 @@ struct PopupAdmissionCard final {
     Bytes requesting_account;
     Bytes execution_account;
     Bytes selected_key_label;
+    std::vector<Bytes> allowed_key_labels;
     HardwareKeyFingerprint key_fingerprint;
     Argv argv;
 };
@@ -154,13 +159,27 @@ class PopupAdmissionUseRegistry final {
     std::set<std::array<std::byte, 32>> consumed_nonces_;
 };
 
+// True for a PUC\x02 or PVCR\x02 label list: 1 to 8 labels, each passing valid_key_label, no two
+// equal. The card and the verifier context share this one rule.
+[[nodiscard]] auto valid_allowed_key_labels(const std::vector<Bytes> &labels) noexcept -> bool;
+
+// Resolves the card's labels through root enrollment and checks the card's key field against
+// them. A PUC\x01 card returns its one enrolled key, which must equal key_fingerprint. A PUC\x02
+// card returns the enrolled keys in label order; they must form a valid sorted list whose
+// key_set_fingerprint equals key_fingerprint. Any unresolved label or mismatch is denied.
+[[nodiscard]] auto resolve_card_keys(const PopupAdmissionCard &card,
+                                     PopupAdmissionKeyResolver &resolver)
+    -> Result<std::vector<HardwareKeyFingerprint>>;
+
 // PUA\x01 is the canonical detached-signature record. It never carries a PIN, a FIDO signature,
 // a polkit cookie, a target challenge body, or a route capability; it carries only the target
 // challenge's fixed digest.
 [[nodiscard]] auto encode_popup_admission_record(const PopupAdmission &admission) -> Result<Bytes>;
 [[nodiscard]] auto decode_popup_admission_record(ByteView record) -> Result<PopupAdmission>;
 
-// PUC\x01 serializes every fixed user-visible approval field. The fixed `numbered-argv-v1`
+// PUC\x01 serializes every fixed user-visible approval field. PUC\x02 writes the same fields with
+// an empty selected-key label, then a u8 label count and each label as a u32-length blob, before
+// the key-set fingerprint. The fixed `numbered-argv-v1`
 // renderer consumes argv directly. Dynamic countdown/status strings are derived from the verified
 // PUA record and are therefore not independently accepted from panel IPC.
 [[nodiscard]] auto encode_popup_admission_card(const PopupAdmissionCard &card) -> Result<Bytes>;

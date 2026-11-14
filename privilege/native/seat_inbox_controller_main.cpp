@@ -14,7 +14,6 @@
 #include <chrono>
 #include <csignal>
 #include <cstddef>
-#include <cstdint>
 #include <expected>
 #include <poll.h>
 #include <set>
@@ -55,11 +54,6 @@ constexpr char approval_helper[]{"/usr/libexec/omarchy-privilege/privilege-inbox
     const auto verified = runtime::take_field(*response, offset);
     return pin && verified && *pin == identity.pinned_key &&
            std::ranges::equal(*verified, record) && offset == response->size();
-}
-[[nodiscard]] auto challenge_wire_purpose(const privilege::ChallengeV2 &challenge) noexcept
-    -> std::byte {
-    return static_cast<std::byte>(
-        static_cast<std::uint8_t>(privilege::onward_challenge_signed_purpose(challenge)) + 1U);
 }
 [[nodiscard]] auto root_alive() -> bool {
     pollfd channel{.fd = 3, .events = POLLIN, .revents = 0};
@@ -155,7 +149,7 @@ constexpr char approval_helper[]{"/usr/libexec/omarchy-privilege/privilege-inbox
         *helper_digest != context.helper_digest ||
         !verify(context.target_broker, challenge->frame, challenge->signature,
                 privilege::onward_challenge_helper_purpose(challenge->challenge),
-                challenge_wire_purpose(challenge->challenge)) ||
+                privilege::onward_challenge_wire_purpose(challenge->challenge)) ||
         !verify(context.requester_broker, envelope.origin_sidecar_record,
                 envelope.origin_sidecar_signature, "origin", std::byte{2})) {
         return false;

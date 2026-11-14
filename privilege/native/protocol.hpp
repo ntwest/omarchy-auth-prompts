@@ -2,6 +2,7 @@
 
 #include "types.hpp"
 
+#include <cstddef>
 #include <span>
 
 namespace omarchy::privilege {
@@ -48,6 +49,10 @@ namespace omarchy::privilege {
     char *;
 [[nodiscard]] auto onward_challenge_signed_purpose(const ChallengeV2 &challenge) noexcept
     -> SignedPurpose;
+// The purpose byte the reviewed verify helper's PVRQ request and PVFY reply carry for one onward
+// challenge: 6 for v2 and 8 for v4. Every seat-side caller of the helper uses this one mapping.
+[[nodiscard]] auto onward_challenge_wire_purpose(const ChallengeV2 &challenge) noexcept
+    -> std::byte;
 // PIV\x01 binds the immutable invocation before the target chooses its preflight nonce.  The
 // encoder and decoder are pure and canonical, so a relay can reject a changed invocation before
 // it asks a requester broker to attest it.

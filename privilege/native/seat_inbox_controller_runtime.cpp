@@ -39,6 +39,14 @@ namespace runtime = inbox_runtime;
            context.request_id.value == binding.request_id.value &&
            context.target_preflight_nonce.value == binding.target_preflight_nonce.value;
 }
+// The selector names the lease key. A v2 challenge fixes that key; a v4 challenge's hint copies it.
+[[nodiscard]] auto challenge_names_selector_key(const ChallengeV2 &challenge,
+                                                const HardwareKeyFingerprint &selector_key)
+    -> bool {
+    const HardwareKeyFingerprint &named =
+        is_challenge_v4(challenge) ? challenge.hint_key : challenge.selected_key;
+    return !named.value.empty() && named.value == selector_key.value;
+}
 [[nodiscard]] auto signed_fields(const ByteView payload) -> Result<std::pair<Bytes, Bytes>> {
     std::size_t offset{};
     auto record = runtime::take_field(payload, offset);
@@ -95,7 +103,7 @@ auto build_seat_inbox_helper_context(const InboxApprovalEnvelope &envelope,
         decode_target_prepare_success_tuple(envelope.canonical_signed_target_challenge);
     if (!challenge || envelope.binding.route_id.value != context.selector.route_id.value ||
         challenge->challenge.policy_generation != context.generation ||
-        challenge->challenge.selected_key.value != context.selector.selected_key.value ||
+        !challenge_names_selector_key(challenge->challenge, context.selector.selected_key) ||
         challenge->signer.pinned_key != context.target_broker.pinned_key ||
         challenge->origin_signer.pinned_key != context.requester_broker.pinned_key ||
         envelope.requester_broker_pin != context.requester_broker.pinned_key) {
@@ -262,13 +270,20 @@ auto SeatInboxHelperSession::approval_request(const ByteView bytes, const Bytes 
     const auto record = decode_approval_record_v2(bytes);
     const auto challenge =
         decode_target_prepare_success_tuple(envelope_.canonical_signed_target_challenge);
+    // A v2 record must carry the challenge's fixed key and a v4 record any listed key; the
+    // expected record also fixes the record's version to the challenge's.
+    const auto expected =
+        record && challenge
+            ? approval_record_for_onward_challenge(challenge->challenge, record->selected_key)
+            : Result<ApprovalRecordV2>{std::unexpected{Error::denied}};
     const auto &binding = envelope_.binding;
-    if (!boot_ || !freshness_ || !admission_ || approval_ || !record || !challenge ||
+    if (!boot_ || !freshness_ || !admission_ || approval_ || !record || !challenge || !expected ||
+        record->protocol_version != expected->protocol_version ||
         record->request_id.value != binding.request_id.value ||
         record->route_id.value != binding.route_id.value ||
         record->target_nonce.value != binding.target_preflight_nonce.value ||
         record->challenge_digest.value != binding.challenge_digest.value ||
-        record->selected_key.value != challenge->challenge.selected_key.value) {
+        record->challenge_digest.value != expected->challenge_digest.value) {
         return std::unexpected{Error::denied};
     }
     auto frame = encode_inbox_approval_reply({

@@ -40,7 +40,11 @@ struct VerifiedSeatPopupAdmission final {
     MachineIdentity issuer_broker;
     BootIdentity issuer_boot_identity;
     MachineIdentity approval_seat;
+    // For a v2 challenge, the challenge's selected key. For a v4 challenge, key_set_fingerprint
+    // of allowed_keys; it fills the PUA record's one key slot and the card's key field.
     HardwareKeyFingerprint selected_key;
+    // Empty for a v2 challenge. For a v4 challenge, the verified list in challenge order.
+    std::vector<HardwareKeyFingerprint> allowed_keys;
 };
 
 class SeatPopupRequestVerifier {
@@ -166,7 +170,10 @@ struct PopupVerifierContext final {
     MachineIdentity issuer_broker;
     BootIdentity issuer_boot_identity;
     MachineIdentity approval_seat;
+    // A v2 card names one label. A v4 card leaves it empty, lists its labels here in challenge
+    // order, and carries the key-set fingerprint; the response is then PVCR\x02.
     Bytes selected_key_label;
+    std::vector<Bytes> allowed_key_labels;
     HardwareKeyFingerprint selected_key_fingerprint;
     RootPopupReplyIdentity reply_receiver;
 };

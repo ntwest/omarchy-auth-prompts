@@ -649,8 +649,11 @@ auto hex(const privilege::Bytes &data) -> std::string {
     const std::string_view text{*document};
     const auto golden_hex = string_value(text, "golden_vector_hex", 0U);
     const auto section = section_after(text, "\"negative_vectors\": [");
+    // The top-level array closes at two-space indent; later sections nest their own vectors.
+    const auto section_end =
+        section.has_value() ? section_after(text, "\n  ]", *section) : std::nullopt;
     const auto golden = golden_hex.has_value() ? from_hex(*golden_hex) : std::nullopt;
-    if (!golden.has_value() || !section.has_value() ||
+    if (!golden.has_value() || !section.has_value() || !section_end.has_value() ||
         !privilege::decode_challenge_v2(*golden).has_value()) {
         return false;
     }
@@ -661,7 +664,7 @@ auto hex(const privilege::Bytes &data) -> std::string {
     constexpr std::string_view name_marker{R"("name": ")"};
     while (true) {
         const auto start = section_after(text, name_marker, position);
-        if (!start.has_value()) {
+        if (!start.has_value() || *start > *section_end) {
             break;
         }
         const auto next = section_after(text, name_marker, *start + name_marker.size());
@@ -851,7 +854,9 @@ auto hex(const privilege::Bytes &data) -> std::string {
            same(privilege::onward_challenge_helper_purpose(*v4), "challenge-v4") &&
            same(privilege::onward_approval_helper_purpose(*v4_record), "approval-v4") &&
            privilege::onward_challenge_signed_purpose(*v4) ==
-               privilege::SignedPurpose::challenge_v4;
+               privilege::SignedPurpose::challenge_v4 &&
+           privilege::onward_challenge_wire_purpose(*v2) == std::byte{6} &&
+           privilege::onward_challenge_wire_purpose(*v4) == std::byte{8};
 }
 
 } // namespace

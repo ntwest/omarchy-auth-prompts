@@ -438,13 +438,6 @@ auto terminate_and_reap(const ProcessId child, HelperReaper::Reservation &reserv
     return true;
 }
 
-[[nodiscard]] constexpr auto wire_purpose(const SignedPurpose purpose) noexcept -> std::byte {
-    return static_cast<std::byte>(static_cast<std::uint8_t>(purpose) + 1U);
-}
-
-static_assert(wire_purpose(SignedPurpose::challenge_v2) == std::byte{6});
-static_assert(wire_purpose(SignedPurpose::challenge_v4) == std::byte{8});
-
 [[nodiscard]] auto response_matches(const ByteView response, const ByteView key,
                                     const ByteView record, const std::byte purpose) -> bool {
     const std::array<std::byte, 6U> prefix{
@@ -492,7 +485,7 @@ class FixedTargetChallengeRecordVerifier final : public TargetChallengeRecordVer
             log_target_challenge_failure("record_decode", Error::denied);
             return std::unexpected{Error::denied};
         }
-        const std::byte signed_purpose = wire_purpose(onward_challenge_signed_purpose(*challenge));
+        const std::byte signed_purpose = onward_challenge_wire_purpose(*challenge);
         Bytes request{
             std::byte{'P'}, std::byte{'V'}, std::byte{'R'},
             std::byte{'Q'}, std::byte{1},   signed_purpose,

@@ -1,11 +1,13 @@
 #include "seat_popup_request_verifier.hpp"
 
 #include "broker.hpp"
+#include "popup_admission.hpp"
 #include "protocol.hpp"
 #include "seat_popup_service.hpp"
 #include "target_exchange_wire.hpp"
 #include "types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <condition_variable>
@@ -19,6 +21,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace privilege = omarchy::privilege;
 namespace {
@@ -58,6 +61,56 @@ template <std::size_t Size>
         result.pinned_key.push_back(static_cast<std::byte>(first + offset));
     }
     return result;
+}
+
+constexpr std::string_view key_a{"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"};
+constexpr std::string_view key_b{"SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"};
+constexpr std::string_view key_c{"SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"};
+
+[[nodiscard]] auto key(const std::string_view text) -> privilege::HardwareKeyFingerprint {
+    return {.value = bytes(text)};
+}
+
+[[nodiscard]] auto displayed(const std::string_view label, const std::string_view fingerprint)
+    -> privilege::DisplayedHardwareKeyEnrollment {
+    return {.label = bytes(label), .fingerprint = key(fingerprint), .public_key = {}};
+}
+
+// The fixture route with the given allowed keys, in the given order, and displayed labels.
+[[nodiscard]] auto policy_with(std::vector<privilege::HardwareKeyFingerprint> allowed_keys,
+                               std::vector<privilege::DisplayedHardwareKeyEnrollment> labels)
+    -> std::shared_ptr<const privilege::RootPolicy> {
+    privilege::RouteEnrollment route{
+        .route =
+            {
+                .id = {.value = id<16U>(std::byte{1})},
+                .profile = {.value = bytes("profile")},
+                .requester = {.pinned_key = bytes("Main")},
+                .target = {.pinned_key = bytes("Basement")},
+                .seat = {.pinned_key = bytes("Laptop")},
+                .selected_key = key(key_a),
+                .policy_generation = 7U,
+                .remaining_lifetime = std::chrono::seconds{60},
+            },
+        .requester_broker = broker(1U),
+        .target_broker = broker(40U),
+        .seat_broker = broker(80U),
+        .allowed_keys = std::move(allowed_keys),
+        .caller_uids = {1000U},
+        .administrator_uids = {1000U},
+    };
+    auto created = privilege::RootPolicy::create({
+        .boot_identity = {.value = privilege::Bytes(32U, std::byte{9})},
+        .profile = {.value = bytes("profile")},
+        .policy_generation = 7U,
+        .limits = {.maximum_approval_lifetime = std::chrono::seconds{120}},
+        .routes = {route},
+        .displayed_keys = std::move(labels),
+    });
+    if (!created.has_value()) {
+        return {};
+    }
+    return std::make_shared<const privilege::RootPolicy>(std::move(*created));
 }
 
 [[nodiscard]] auto policy(const privilege::PolicyGeneration local_generation = 7U,
@@ -289,10 +342,32 @@ void admit_on_thread(
     result->emplace(exchange->admit(*proof, *signature));
 }
 
+[[nodiscard]] auto request_for(const privilege::RootPolicy &root,
+                               privilege::ChallengeV2 signed_challenge)
+    -> privilege::Result<privilege::SeatPopupAdmissionRequest>;
+
 [[nodiscard]] auto request(const privilege::RootPolicy &root,
                            const privilege::PolicyGeneration target_generation = 7U)
     -> privilege::Result<privilege::SeatPopupAdmissionRequest> {
-    auto signed_challenge = challenge(root, target_generation);
+    return request_for(root, challenge(root, target_generation));
+}
+
+// The fixture challenge reissued as v4 with the given list and hint.
+[[nodiscard]] auto v4_challenge(const privilege::RootPolicy &root,
+                                std::vector<privilege::HardwareKeyFingerprint> listed,
+                                privilege::HardwareKeyFingerprint hint) -> privilege::ChallengeV2 {
+    auto result = challenge(root, 7U);
+    result.protocol_version = 4U;
+    result.purpose = privilege::SignedPurpose::challenge_v4;
+    result.selected_key = {};
+    result.allowed_keys = std::move(listed);
+    result.hint_key = std::move(hint);
+    return result;
+}
+
+[[nodiscard]] auto request_for(const privilege::RootPolicy &root,
+                               privilege::ChallengeV2 signed_challenge)
+    -> privilege::Result<privilege::SeatPopupAdmissionRequest> {
     const auto digest = privilege::invocation_digest(signed_challenge.invocation);
     if (!digest.has_value()) {
         return std::unexpected{digest.error()};
@@ -769,6 +844,198 @@ auto test_trusted_session_binds_exact_begin_bytes_and_reduces_card_lifetime() ->
            check(!substituted.has_value(), "trusted session rejects substituted begin bytes");
 }
 
+struct VerifierHarness final {
+    std::unique_ptr<privilege::RootSeatPopupRequestVerifier> verifier;
+    const FixtureSignatureVerifier *seen{};
+};
+
+[[nodiscard]] auto make_verifier(const std::shared_ptr<const privilege::RootPolicy> &root,
+                                 FixtureClock &clock) -> std::optional<VerifierHarness> {
+    auto signatures = std::make_unique<FixtureSignatureVerifier>();
+    const FixtureSignatureVerifier *const seen = signatures.get();
+    auto verifier = privilege::RootSeatPopupRequestVerifier::create_for_testing(
+        root, target_route_id(), target_boot_identity(), clock, std::move(signatures),
+        std::make_unique<FixtureAccounts>());
+    if (!verifier.has_value()) {
+        return std::nullopt;
+    }
+    return VerifierHarness{.verifier = std::move(*verifier), .seen = seen};
+}
+
+// True when the seat's retained-begin check, which runs before any label lookup, accepts the
+// request's records. It isolates the list rule from the label rule.
+[[nodiscard]] auto exchange_accepts(const std::shared_ptr<const privilege::RootPolicy> &root,
+                                    const privilege::SeatPopupAdmissionRequest &value) -> bool {
+    FixtureClock clock;
+    const auto exchange = privilege::AuthenticatedTargetExchange::create_for_testing(
+        root,
+        {
+            .route_id = value.route_id,
+            .target_challenge_record = value.target_challenge_record,
+            .target_challenge_signature = value.target_challenge_signature,
+            .origin_proof_record = value.origin_proof_record,
+            .origin_proof_signature = value.origin_proof_signature,
+            .seat_nonce = {.value = id<32U>(std::byte{6})},
+            .receipt_at = std::chrono::seconds{10},
+        },
+        clock, std::make_unique<FixtureSignatureVerifier>());
+    return exchange.has_value();
+}
+
+[[nodiscard]] auto verify_v4(const std::shared_ptr<const privilege::RootPolicy> &root,
+                             std::vector<privilege::HardwareKeyFingerprint> listed,
+                             privilege::HardwareKeyFingerprint hint, unsigned int &helper_calls)
+    -> privilege::Result<privilege::VerifiedSeatPopupAdmission> {
+    FixtureClock clock;
+    auto harness = make_verifier(root, clock);
+    const auto value = request_for(*root, v4_challenge(*root, std::move(listed), std::move(hint)));
+    if (!harness.has_value() || !value.has_value()) {
+        return std::unexpected{privilege::Error::invalid_input};
+    }
+    auto result = harness->verifier->verify(*value);
+    helper_calls = harness->seen->target_calls + harness->seen->origin_calls;
+    return result;
+}
+
+auto test_v4_challenge_with_policy_set_admits_and_card_lists_labels_in_order() -> bool {
+    const auto root = policy();
+    unsigned int helper_calls{};
+    const auto verified = verify_v4(root, {key(key_a), key(key_b)}, key(key_b), helper_calls);
+    const std::vector<privilege::HardwareKeyFingerprint> listed{key(key_a), key(key_b)};
+    const auto set = privilege::key_set_fingerprint(listed);
+    if (!check(verified.has_value(), "v4 challenge listing the policy set is admitted") ||
+        !check(set.has_value(), "fixture list has a key-set fingerprint")) {
+        return false;
+    }
+    const auto card = privilege::encode_popup_admission_card(verified->card);
+    FixtureClock clock;
+    auto v2 = make_verifier(root, clock);
+    const auto v2_request = request(*root);
+    const auto v2_verified = v2.has_value() && v2_request.has_value()
+                                 ? v2->verifier->verify(*v2_request)
+                                 : privilege::Result<privilege::VerifiedSeatPopupAdmission>{
+                                       std::unexpected{privilege::Error::invalid_input}};
+    return check(helper_calls == 2U, "both signed records are verified") &&
+           check(verified->card.selected_key_label.empty(), "v4 card names no selected key") &&
+           check(verified->card.allowed_key_labels ==
+                     std::vector<privilege::Bytes>{bytes("0406"), bytes("0407")},
+                 "v4 card lists root labels in list order") &&
+           check(verified->card.key_fingerprint.value == set->value &&
+                     verified->selected_key.value == set->value,
+                 "card key and PUA key are the key-set fingerprint") &&
+           check(verified->allowed_keys.size() == 2U &&
+                     verified->allowed_keys.front().value == bytes(key_a) &&
+                     verified->allowed_keys.back().value == bytes(key_b),
+                 "the verified list travels with the admission") &&
+           check(card.has_value() && card->size() > 4U && (*card)[3] == std::byte{2},
+                 "the v4 card encodes as PUC 2") &&
+           check(v2_verified.has_value() && v2_verified->card.selected_key_label == bytes("0407") &&
+                     v2_verified->card.allowed_key_labels.empty() &&
+                     v2_verified->allowed_keys.empty() &&
+                     v2_verified->selected_key.value == bytes(key_b),
+                 "a v2 challenge still builds the one-label card");
+}
+
+auto test_v4_challenge_with_reversed_policy_order_still_admits() -> bool {
+    const auto root =
+        policy_with({key(key_b), key(key_a)}, {displayed("0407", key_b), displayed("0406", key_a)});
+    if (!check(root != nullptr, "reversed-order policy constructs")) {
+        return false;
+    }
+    unsigned int helper_calls{};
+    const auto verified = verify_v4(root, {key(key_a), key(key_b)}, key(key_a), helper_calls);
+    return check(verified.has_value(), "sorted list matches a policy written in other order") &&
+           check(verified->card.allowed_key_labels ==
+                     std::vector<privilege::Bytes>{bytes("0406"), bytes("0407")},
+                 "labels follow the sorted list, not the policy order");
+}
+
+auto test_v4_list_with_key_not_in_seat_policy_refuses() -> bool {
+    const auto root = policy();
+    unsigned int pair_calls{};
+    unsigned int single_calls{};
+    const auto pair = verify_v4(root, {key(key_a), key(key_c)}, key(key_a), pair_calls);
+    const auto single = verify_v4(root, {key(key_c)}, key(key_c), single_calls);
+    return check(!pair.has_value() && pair.error() == privilege::Error::denied,
+                 "a list with a key outside the seat policy refuses") &&
+           check(!single.has_value() && single.error() == privilege::Error::denied,
+                 "a single unknown key refuses") &&
+           check(pair_calls == 0U && single_calls == 0U, "unknown keys reach no signature helper");
+}
+
+auto test_v4_list_subset_of_two_refuses() -> bool {
+    // Root policy shows labels for at most two keys, so a three-key route has none and its card
+    // always refuses. The retained-begin check runs the list rule before any label lookup.
+    const auto root = policy_with({key(key_c), key(key_a), key(key_b)}, {});
+    if (!check(root != nullptr, "three-key policy constructs")) {
+        return false;
+    }
+    const auto full =
+        request_for(*root, v4_challenge(*root, {key(key_a), key(key_b), key(key_c)}, key(key_b)));
+    const auto subset =
+        request_for(*root, v4_challenge(*root, {key(key_a), key(key_b)}, key(key_b)));
+    const auto member = request_for(*root, v4_challenge(*root, {key(key_b)}, key(key_b)));
+    unsigned int subset_calls{};
+    const auto verified = verify_v4(root, {key(key_a), key(key_b)}, key(key_b), subset_calls);
+    return check(full.has_value() && subset.has_value() && member.has_value(),
+                 "fixture requests encode") &&
+           check(exchange_accepts(root, *full), "the whole three-key set is accepted") &&
+           check(exchange_accepts(root, *member), "one member of the set is accepted") &&
+           check(!exchange_accepts(root, *subset), "two of three keys are refused") &&
+           check(!verified.has_value() && subset_calls == 0U,
+                 "the request verifier refuses the subset before any helper");
+}
+
+auto test_v4_hint_not_listed_refuses() -> bool {
+    const auto root = policy();
+    auto value = request_for(*root, v4_challenge(*root, {key(key_a), key(key_b)}, key(key_b)));
+    if (!value.has_value()) {
+        return false;
+    }
+    // The hint is the last copy of key B in the frame; changing its last byte unlists it.
+    const auto key_bytes = bytes(key_b);
+    const auto hint = std::ranges::find_end(value->target_challenge_record, key_bytes);
+    if (hint.empty()) {
+        return false;
+    }
+    hint.back() = std::byte{'C'};
+    FixtureClock clock;
+    auto harness = make_verifier(root, clock);
+    if (!harness.has_value()) {
+        return false;
+    }
+    const auto verified = harness->verifier->verify(*value);
+    return check(!privilege::decode_challenge_v2(value->target_challenge_record).has_value(),
+                 "a frame whose hint is unlisted does not decode") &&
+           check(!verified.has_value() && verified.error() == privilege::Error::denied,
+                 "an unlisted hint refuses") &&
+           check(harness->seen->target_calls == 0U, "an unlisted hint reaches no helper");
+}
+
+auto test_v4_listed_key_without_label_refuses() -> bool {
+    const auto root = policy_with({key(key_a), key(key_b)}, {});
+    if (!check(root != nullptr, "unlabelled policy constructs")) {
+        return false;
+    }
+    const auto value =
+        request_for(*root, v4_challenge(*root, {key(key_a), key(key_b)}, key(key_a)));
+    unsigned int helper_calls{};
+    const auto verified = verify_v4(root, {key(key_a), key(key_b)}, key(key_a), helper_calls);
+    return check(value.has_value() && exchange_accepts(root, *value),
+                 "the records themselves are acceptable") &&
+           check(!verified.has_value() && verified.error() == privilege::Error::denied,
+                 "a listed key without a root label refuses the card") &&
+           check(helper_calls == 0U, "a missing label refuses before the signature helpers");
+}
+
+auto test_root_policy_cannot_carry_a_bad_charset_label() -> bool {
+    // The card refusal of a 04.06 label is in seat_popup_service_test; root policy refuses the
+    // label first, so the seat verifier can never read one.
+    return check(policy_with({key(key_a), key(key_b)},
+                             {displayed("04.06", key_a), displayed("0407", key_b)}) == nullptr,
+                 "root policy refuses a 04.06 displayed label");
+}
+
 } // namespace
 
 int main() {
@@ -782,7 +1049,13 @@ int main() {
                    test_exact_two_second_target_admission_is_accepted() &&
                    test_stale_or_regressed_probe_receipt_consumes_the_nonce() &&
                    test_concurrent_target_admission_mints_only_one_session() &&
-                   test_trusted_session_binds_exact_begin_bytes_and_reduces_card_lifetime()
+                   test_trusted_session_binds_exact_begin_bytes_and_reduces_card_lifetime() &&
+                   test_v4_challenge_with_policy_set_admits_and_card_lists_labels_in_order() &&
+                   test_v4_challenge_with_reversed_policy_order_still_admits() &&
+                   test_v4_list_with_key_not_in_seat_policy_refuses() &&
+                   test_v4_list_subset_of_two_refuses() && test_v4_hint_not_listed_refuses() &&
+                   test_v4_listed_key_without_label_refuses() &&
+                   test_root_policy_cannot_carry_a_bad_charset_label()
                ? 0
                : 1;
 }
