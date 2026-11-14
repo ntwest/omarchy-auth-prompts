@@ -110,6 +110,12 @@ At 06:31:14 the same test ran to Legion with `ssh laptop` and the label `APPROVE
 
 Which earlier fault the passing runs avoided is not proved. Between the failed 21:18 test and this pass, main's `pkexec.lock` became 0600, the desktop session and shell were restarted, and the load was lower. No diagnostic line reported a failure, so the new diagnostics did not need to name one.
 
+### An unreachable host delays the card
+
+The Legion card opened about 5 seconds after the command started. The owner first saw an "SSH connection pending" notification for an SSH login to `ntw@omarchy-asus-l203m`. Herdr opens its remote bridges through `privilege-ssh`, and the Asus was offline, last seen on Tailscale about 53 minutes earlier. Herdr retried that bridge about every 2 minutes 11 seconds from 06:18, eleven times by 06:31. Each attempt held an authentication-queue turn for up to its 10-second `ConnectTimeout` and showed the notification. The attempt from 06:31:08 to 06:31:16 overlapped the Legion test, which started at 06:31:14. The card opened at 06:31:19.
+
+Any request that needs the key waits behind such an attempt: root cards, SSH logins and pkexec. A likely fix is for `privilege-ssh` to take its turn only after the remote SSH server answers. It is not yet designed or implemented.
+
 ## Retained recovery state
 
 Each final root installation retains its previous files and rollback script under `/var/lib/omarchy-privilege-staging/manual-rollout-cf2c66b/`. Earlier `e943195` and `fc1e6cc` backups remain available. User releases `fc1e6cc`, `e943195` and `42fc1cd` remain retained.
