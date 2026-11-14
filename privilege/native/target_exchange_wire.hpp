@@ -44,8 +44,9 @@ struct TargetPrepareWireRequest final {
     Bytes origin_signature;
 };
 
-// Approval carries its complete hardware signature and the canonical PAP\x02 identity record.
-// The target's OfflineApprovalVerifier still validates that signature before commitment.
+// Approval carries its complete hardware signature and the canonical PAP\x02 identity record,
+// or for a v4 challenge the PAP\x04 record that names the listed key that signed. The target's
+// OfflineApprovalVerifier still validates that signature before commitment.
 struct TargetApproveWireRequest final {
     Approval approval;
 };

@@ -290,13 +290,17 @@ template <std::size_t Size>
     };
 }
 
+// PAP2 answers a v2 challenge under approval_v2 and PAP4 a v4 challenge under approval_v4. The
+// record's version picks its magic, so the version and the purpose must agree.
 [[nodiscard]] auto canonical_approval(const Approval &approval) -> bool {
     const auto record = encode_approval_record_v2(approval_record_for(approval));
-    return record.has_value() && approval.protocol_version == 2U &&
-           approval.purpose == SignedPurpose::approval_v2 &&
-           valid_request_id(approval.request_id) && nonzero(approval.route_id.value) &&
-           nonzero(approval.nonce.value) && approval.challenge_digest.value.size() == 32U &&
-           !approval.selected_key.value.empty() && !approval.signature.empty() &&
+    const bool version_and_purpose =
+        (approval.protocol_version == 2U && approval.purpose == SignedPurpose::approval_v2) ||
+        (approval.protocol_version == 4U && approval.purpose == SignedPurpose::approval_v4);
+    return record.has_value() && version_and_purpose && valid_request_id(approval.request_id) &&
+           nonzero(approval.route_id.value) && nonzero(approval.nonce.value) &&
+           approval.challenge_digest.value.size() == 32U && !approval.selected_key.value.empty() &&
+           !approval.signature.empty() &&
            approval.signature.size() <= Limits::maximum_frame_bytes && approval.user_present &&
            approval.user_verified;
 }
@@ -841,9 +845,11 @@ namespace {
         !signature.has_value() || !approval_record.has_value() || !reader.at_end()) {
         return std::unexpected{Error::invalid_input};
     }
+    // decode_approval_record_v2 accepts PAP2 under version 2 and PAP4 under version 4 only.
     Approval approval{
         .protocol_version = approval_record->protocol_version,
-        .purpose = SignedPurpose::approval_v2,
+        .purpose = approval_record->protocol_version == 4U ? SignedPurpose::approval_v4
+                                                           : SignedPurpose::approval_v2,
         .request_id = approval_record->request_id,
         .route_id = approval_record->route_id,
         .nonce = approval_record->target_nonce,

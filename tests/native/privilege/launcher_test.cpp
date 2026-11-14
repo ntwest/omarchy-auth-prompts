@@ -623,18 +623,303 @@ auto onward_v4_challenge_test() -> bool {
         single.allowed_keys.size() == 1U && single.allowed_keys.front().value == first.value &&
         single.hint_key.value == first.value && privilege::encode_challenge_v2(single).has_value();
 
-    // v4_job_challenge_key_is_empty_so_v2_guards_refuse: a v4 job carries no selected key, so
-    // the v2 receipt guards refuse every key until a v4 receipt path accepts the listed ones.
+    // A v4 job carries no selected key, so its empty selected key is never usable and never
+    // matches a receipt. Its receipts match by membership in the listed keys instead.
     const privilege::Challenge unused_v1;
     const std::optional<privilege::ChallengeV2> v4_job{challenge};
-    const bool v2_guards_refuse =
+    const bool empty_key_refused =
         !privilege::job_key_is_usable(challenge.selected_key) &&
-        !privilege::receipt_key_matches_job(first, unused_v1, v4_job) &&
-        !privilege::receipt_key_matches_job(second, unused_v1, v4_job) &&
         !privilege::receipt_key_matches_job(challenge.selected_key, unused_v1, v4_job);
     return check(v4, "flag on prepares a v4 challenge with the listed keys and the hint") &&
            check(selected_only, "a selected-only choice prepares a single-key v4 list") &&
-           check(v2_guards_refuse, "v4 job challenge key is empty so the v2 guards refuse");
+           check(empty_key_refused, "v4 job's empty selected key never matches a receipt");
+}
+
+// A sorted pair of listed keys, each the fingerprint of its own public-key blob.
+struct ListedKeyFixture final {
+    privilege::Bytes first_blob;
+    privilege::Bytes second_blob;
+    privilege::Bytes outsider_blob;
+    privilege::HardwareKeyFingerprint first;
+    privilege::HardwareKeyFingerprint second;
+    privilege::HardwareKeyFingerprint outsider;
+};
+
+auto listed_key_fixture() -> std::optional<ListedKeyFixture> {
+    auto first_blob = bytes("fixture-public-key-0406");
+    auto second_blob = bytes("fixture-public-key-0407");
+    const auto outsider_blob = bytes("fixture-public-key-0408");
+    auto first = privilege::fingerprint_public_key_blob(first_blob);
+    auto second = privilege::fingerprint_public_key_blob(second_blob);
+    const auto outsider = privilege::fingerprint_public_key_blob(outsider_blob);
+    if (!first.has_value() || !second.has_value() || !outsider.has_value()) {
+        return std::nullopt;
+    }
+    if (!std::ranges::lexicographical_compare(first->value, second->value)) {
+        std::swap(first, second);
+        std::swap(first_blob, second_blob);
+    }
+    return ListedKeyFixture{
+        .first_blob = first_blob,
+        .second_blob = second_blob,
+        .outsider_blob = outsider_blob,
+        .first = *first,
+        .second = *second,
+        .outsider = *outsider,
+    };
+}
+
+auto listed_v4_challenge(const ListedKeyFixture &keys) -> privilege::ChallengeV2 {
+    auto challenge = prepared_onward_fixture(keys.second);
+    const auto applied = privilege::set_onward_challenge_keys(
+        challenge, {.hint = keys.second, .allowed = {keys.first, keys.second}});
+    if (!applied.has_value()) {
+        return {};
+    }
+    return challenge;
+}
+
+auto route_for(const privilege::ChallengeV2 &challenge,
+               const privilege::HardwareKeyFingerprint &key) -> privilege::Route {
+    return {
+        .id = challenge.route_id,
+        .profile = {.value = bytes("fixture-profile")},
+        .requester = challenge.requester,
+        .target = challenge.target,
+        .seat = challenge.seat,
+        .selected_key = key,
+        .policy_generation = challenge.policy_generation,
+    };
+}
+
+// The approval a seat sends for a challenge signed with key, built the way the target wire
+// decoder builds it from the hardware-signed record.
+auto approval_for(const privilege::ChallengeV2 &challenge,
+                  const privilege::HardwareKeyFingerprint &key) -> privilege::Approval {
+    const auto record = privilege::approval_record_for_onward_challenge(challenge, key);
+    privilege::Approval approval{};
+    approval.protocol_version = challenge.protocol_version;
+    approval.purpose = privilege::is_challenge_v4(challenge)
+                           ? privilege::SignedPurpose::approval_v4
+                           : privilege::SignedPurpose::approval_v2;
+    approval.request_id = challenge.request_id;
+    approval.route_id = challenge.route_id;
+    approval.nonce = challenge.target_nonce;
+    approval.selected_key = key;
+    approval.challenge_digest =
+        record.has_value() ? record->challenge_digest : privilege::ChallengeDigest{};
+    approval.signature = bytes("fixture-signature");
+    approval.user_present = true;
+    approval.user_verified = true;
+    return approval;
+}
+
+auto encoded_onward_record(const privilege::ChallengeV2 &challenge,
+                           const privilege::HardwareKeyFingerprint &key)
+    -> std::optional<privilege::Bytes> {
+    const auto record = privilege::approval_record_for_onward_challenge(challenge, key);
+    const auto encoded =
+        record.has_value()
+            ? privilege::encode_approval_record_v2(*record)
+            : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::invalid_input}};
+    return encoded.has_value() ? std::optional{*encoded} : std::nullopt;
+}
+
+auto v4_receipt_with_either_listed_key_commits(const ListedKeyFixture &keys) -> bool {
+    const auto challenge = listed_v4_challenge(keys);
+    const privilege::Challenge unused_v1;
+    const std::optional<privilege::ChallengeV2> job{challenge};
+    bool valid = check(privilege::is_challenge_v4(challenge), "listed v4 fixture prepares");
+    for (const auto *const key : {&keys.first, &keys.second}) {
+        const auto frame = privilege::approval_frame_for_job(unused_v1, job, *key);
+        const auto expected = encoded_onward_record(challenge, *key);
+        // receipt_key_equals_record_used_key: the key the launcher holds the receipt to is the
+        // used key inside the hardware-signed PAP 0x04 record it commits.
+        const auto decoded = frame.has_value()
+                                 ? privilege::decode_approval_record_v2(*frame)
+                                 : privilege::Result<privilege::ApprovalRecordV2>{
+                                       std::unexpected{privilege::Error::invalid_input}};
+        valid = check(privilege::receipt_key_matches_job(*key, unused_v1, job),
+                      "v4 receipt from a listed key matches the job") &&
+                check(frame.has_value() && expected.has_value() && *frame == *expected,
+                      "v4 job holds the PAP 0x04 record bound to the receipt's key") &&
+                check(frame.has_value() && frame->at(3U) == std::byte{4},
+                      "v4 job's held record carries the PAP 0x04 magic") &&
+                check(decoded.has_value() && decoded->protocol_version == 4U &&
+                          decoded->selected_key.value == key->value,
+                      "receipt key equals the committed record's used key") &&
+                valid;
+    }
+    return valid;
+}
+
+auto v4_receipt_key_outside_list_refuses(const ListedKeyFixture &keys) -> bool {
+    const auto challenge = listed_v4_challenge(keys);
+    const privilege::Challenge unused_v1;
+    const std::optional<privilege::ChallengeV2> job{challenge};
+    const privilege::HardwareKeyFingerprint empty_key{};
+    return check(!privilege::receipt_key_matches_job(keys.outsider, unused_v1, job),
+                 "v4 receipt from an unlisted key does not match the job") &&
+           check(!privilege::approval_frame_for_job(unused_v1, job, keys.outsider).has_value(),
+                 "v4 job derives no record for an unlisted key") &&
+           check(!privilege::receipt_key_matches_job(empty_key, unused_v1, job),
+                 "v4 receipt with an empty key does not match the job") &&
+           check(!privilege::approval_frame_for_job(unused_v1, job, empty_key).has_value(),
+                 "v4 job derives no record for an empty key");
+}
+
+auto launcher_refuses_cross_version_and_replayed_records(const ListedKeyFixture &keys) -> bool {
+    const auto v4 = listed_v4_challenge(keys);
+    auto v2 = prepared_onward_fixture(keys.second);
+    const privilege::Challenge unused_v1;
+    const std::optional<privilege::ChallengeV2> v4_job{v4};
+    const std::optional<privilege::ChallengeV2> v2_job{v2};
+    const auto v4_frame = privilege::approval_frame_for_job(unused_v1, v4_job, keys.second);
+    const auto v2_frame = privilege::approval_frame_for_job(unused_v1, v2_job, keys.second);
+    const auto v2_expected = privilege::approval_record_v2_for_challenge(v2);
+    const auto v2_expected_bytes =
+        v2_expected.has_value()
+            ? privilege::encode_approval_record_v2(*v2_expected)
+            : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::invalid_input}};
+    // A v2 job ignores the receipt key when it derives its record: the challenge fixes the key,
+    // and receipt_key_matches_job refuses any other key before the record is compared.
+    const auto v2_frame_other_key =
+        privilege::approval_frame_for_job(unused_v1, v2_job, keys.first);
+
+    auto other_route = v4;
+    other_route.route_id.value[1] = std::byte{0x7e};
+    auto other_nonce = v4;
+    other_nonce.target_nonce.value[1] = std::byte{0x7e};
+    const auto replayed_route = encoded_onward_record(other_route, keys.second);
+    const auto replayed_nonce = encoded_onward_record(other_nonce, keys.second);
+    return check(v4_frame.has_value() && v2_frame.has_value() && *v4_frame != *v2_frame,
+                 "v4 and v2 jobs hold different records for the same key") &&
+           check(v2_frame.has_value() && v2_expected_bytes.has_value() &&
+                     *v2_frame == *v2_expected_bytes && v2_frame->at(3U) == std::byte{2},
+                 "v2 job holds the PAP 0x02 record exactly as before") &&
+           check(v2_frame_other_key.has_value() && v2_frame.has_value() &&
+                     *v2_frame_other_key == *v2_frame,
+                 "v2 job's held record is fixed by its challenge") &&
+           check(!privilege::receipt_key_matches_job(keys.first, unused_v1, v2_job),
+                 "v2 job still refuses a receipt from another listed key") &&
+           check(replayed_route.has_value() && v4_frame.has_value() && *replayed_route != *v4_frame,
+                 "v4 record for another route never equals the job's record") &&
+           check(replayed_nonce.has_value() && v4_frame.has_value() && *replayed_nonce != *v4_frame,
+                 "v4 record for another nonce never equals the job's record");
+}
+
+auto verifier_preflight_accepts_listed_keys(const ListedKeyFixture &keys) -> bool {
+    const auto challenge = listed_v4_challenge(keys);
+    const auto v2 = prepared_onward_fixture(keys.second);
+    return check(privilege::onward_approval_preflight_matches(
+                     challenge, approval_for(challenge, keys.first), keys.first_blob,
+                     route_for(challenge, keys.first)),
+                 "v4 verifier preflight accepts the first listed key") &&
+           check(privilege::onward_approval_preflight_matches(
+                     challenge, approval_for(challenge, keys.second), keys.second_blob,
+                     route_for(challenge, keys.second)),
+                 "v4 verifier preflight accepts the second listed key") &&
+           check(privilege::onward_approval_preflight_matches(v2, approval_for(v2, keys.second),
+                                                              keys.second_blob,
+                                                              route_for(v2, keys.second)),
+                 "v2 verifier preflight still accepts the challenge's key");
+}
+
+auto verifier_preflight_refuses_v4_key_mismatches(const ListedKeyFixture &keys) -> bool {
+    const auto challenge = listed_v4_challenge(keys);
+    const auto approval = approval_for(challenge, keys.first);
+    auto outsider_approval = approval;
+    outsider_approval.selected_key = keys.outsider;
+    auto empty_key_approval = approval;
+    empty_key_approval.selected_key = {};
+    auto empty_list = challenge;
+    empty_list.allowed_keys.clear();
+    auto with_selected = challenge;
+    with_selected.selected_key = keys.first;
+    return check(!privilege::onward_approval_preflight_matches(challenge, outsider_approval,
+                                                               keys.outsider_blob,
+                                                               route_for(challenge, keys.outsider)),
+                 "v4 preflight refuses a used key outside the list") &&
+           check(!privilege::onward_approval_preflight_matches(
+                     challenge, empty_key_approval, keys.first_blob, route_for(challenge, {})),
+                 "v4 preflight refuses an empty used key") &&
+           check(!privilege::onward_approval_preflight_matches(challenge, approval, keys.first_blob,
+                                                               route_for(challenge, keys.second)),
+                 "v4 preflight refuses a used key other than the route's key") &&
+           check(!privilege::onward_approval_preflight_matches(
+                     challenge, approval, keys.second_blob, route_for(challenge, keys.first)),
+                 "v4 preflight refuses an enrolled public key of another listed key") &&
+           check(!privilege::onward_approval_preflight_matches(
+                     empty_list, approval, keys.first_blob, route_for(challenge, keys.first)),
+                 "v4 preflight refuses a challenge with no listed keys") &&
+           check(!privilege::onward_approval_preflight_matches(
+                     with_selected, approval, keys.first_blob, route_for(challenge, keys.first)),
+                 "v4 preflight refuses a challenge that also names a selected key");
+}
+
+auto verifier_preflight_refuses_downgrade_and_replay(const ListedKeyFixture &keys) -> bool {
+    const auto v4 = listed_v4_challenge(keys);
+    const auto v2 = prepared_onward_fixture(keys.second);
+    const auto v4_route = route_for(v4, keys.second);
+    const auto v2_route = route_for(v2, keys.second);
+    const auto v4_approval = approval_for(v4, keys.second);
+    const auto v2_approval = approval_for(v2, keys.second);
+    // The purpose alone and the version alone are each enough to refuse.
+    auto v4_version_v2_purpose = v4_approval;
+    v4_version_v2_purpose.purpose = privilege::SignedPurpose::approval_v2;
+    auto v2_version_v4_purpose = v2_approval;
+    v2_version_v4_purpose.purpose = privilege::SignedPurpose::approval_v4;
+    auto other_route = v4_approval;
+    other_route.route_id.value[1] = std::byte{0x7e};
+    auto other_nonce = v4_approval;
+    other_nonce.nonce.value[1] = std::byte{0x7e};
+    auto other_request = v4_approval;
+    other_request.request_id.value[1] = std::byte{0x7e};
+    auto no_presence = v4_approval;
+    no_presence.user_present = false;
+    auto no_verification = v4_approval;
+    no_verification.user_verified = false;
+    return check(!privilege::onward_approval_preflight_matches(v2, v4_approval, keys.second_blob,
+                                                               v2_route),
+                 "v4 receipt against a v2 challenge refuses") &&
+           check(!privilege::onward_approval_preflight_matches(v4, v2_approval, keys.second_blob,
+                                                               v4_route),
+                 "v2 receipt against a v4 challenge refuses") &&
+           check(!privilege::onward_approval_preflight_matches(v4, v4_version_v2_purpose,
+                                                               keys.second_blob, v4_route),
+                 "v4 version under the v2 approval purpose refuses") &&
+           check(!privilege::onward_approval_preflight_matches(v2, v2_version_v4_purpose,
+                                                               keys.second_blob, v2_route),
+                 "v2 version under the v4 approval purpose refuses") &&
+           check(!privilege::onward_approval_preflight_matches(v4, other_route, keys.second_blob,
+                                                               v4_route),
+                 "v4 record replayed under another route refuses") &&
+           check(!privilege::onward_approval_preflight_matches(v4, other_nonce, keys.second_blob,
+                                                               v4_route),
+                 "v4 record replayed under another nonce refuses") &&
+           check(!privilege::onward_approval_preflight_matches(v4, other_request, keys.second_blob,
+                                                               v4_route),
+                 "v4 record replayed under another request refuses") &&
+           check(!privilege::onward_approval_preflight_matches(v4, no_presence, keys.second_blob,
+                                                               v4_route),
+                 "v4 approval without user presence refuses") &&
+           check(!privilege::onward_approval_preflight_matches(v4, no_verification,
+                                                               keys.second_blob, v4_route),
+                 "v4 approval without user verification refuses");
+}
+
+auto onward_v4_receipt_test() -> bool {
+    const auto fixture = listed_key_fixture();
+    if (!fixture.has_value()) {
+        return check(false, "listed key fixture fingerprints its blobs");
+    }
+    const ListedKeyFixture &keys = *fixture;
+    bool valid = v4_receipt_with_either_listed_key_commits(keys);
+    valid = v4_receipt_key_outside_list_refuses(keys) && valid;
+    valid = launcher_refuses_cross_version_and_replayed_records(keys) && valid;
+    valid = verifier_preflight_accepts_listed_keys(keys) && valid;
+    valid = verifier_preflight_refuses_v4_key_mismatches(keys) && valid;
+    return verifier_preflight_refuses_downgrade_and_replay(keys) && valid;
 }
 
 auto onward_key_choice_form_is_checked() -> bool {
@@ -677,8 +962,10 @@ auto onward_key_choice_form_is_checked() -> bool {
 }
 
 auto onward_challenge_keys_test() -> bool {
-    return flag_off_prepares_v2_exactly_as_before() && onward_v4_challenge_test() &&
-           onward_key_choice_form_is_checked();
+    const bool v2_unchanged = flag_off_prepares_v2_exactly_as_before();
+    const bool v4_prepared = onward_v4_challenge_test();
+    const bool form_checked = onward_key_choice_form_is_checked();
+    return onward_v4_receipt_test() && v2_unchanged && v4_prepared && form_checked;
 }
 
 auto resource_boundary_test() -> bool {

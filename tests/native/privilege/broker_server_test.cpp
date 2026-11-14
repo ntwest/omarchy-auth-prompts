@@ -3689,6 +3689,178 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                  "witness policies differing only in seat_key_choice do not match");
 }
 
+[[nodiscard]] auto key_0406() -> privilege::HardwareKeyFingerprint {
+    return {.value = bytes("SHA256:fixture-0406")};
+}
+
+[[nodiscard]] auto key_0407() -> privilege::HardwareKeyFingerprint {
+    return {.value = bytes("SHA256:fixture-0407")};
+}
+
+// One route whose default key is 0407, listing the given keys, with the flag as given.
+[[nodiscard]] auto key_choice_policy(std::vector<privilege::HardwareKeyFingerprint> allowed_keys,
+                                     const bool seat_key_choice)
+    -> privilege::Result<privilege::RootPolicy> {
+    privilege::Route route{
+        .id = {.value = filled<16U>(1U)},
+        .profile = {.value = bytes("closed-profile")},
+        .requester = {.pinned_key = bytes("closed-requester")},
+        .target = {.pinned_key = bytes("closed-target")},
+        .seat = {.pinned_key = bytes("closed-seat")},
+        .selected_key = key_0407(),
+        .policy_generation = 7U,
+        .remaining_lifetime = std::chrono::seconds{60},
+    };
+    const privilege::BrokerLimits limits;
+    return privilege::RootPolicy::create({
+        .boot_identity = {.value = bytes("closed-boot")},
+        .profile = {.value = bytes("closed-profile")},
+        .policy_generation = 7U,
+        .limits = limits,
+        .routes =
+            {
+                {
+                    .route = std::move(route),
+                    .requester_broker = broker_identity(1U),
+                    .target_broker = broker_identity(33U),
+                    .seat_broker = broker_identity(65U),
+                    .allowed_keys = std::move(allowed_keys),
+                    .caller_uids = {1'000U},
+                    .administrator_uids = {1'000U},
+                    .seat_key_choice = seat_key_choice,
+                },
+            },
+        .displayed_keys = {},
+    });
+}
+
+// The challenge a target retained for a job: v4 lists the keys, v2 fixes the one key.
+[[nodiscard]] auto retained_challenge(std::vector<privilege::HardwareKeyFingerprint> allowed_keys,
+                                      const privilege::HardwareKeyFingerprint &selected)
+    -> privilege::ChallengeV2 {
+    privilege::ChallengeV2 challenge{};
+    challenge.route_id = {.value = filled<16U>(1U)};
+    if (allowed_keys.empty()) {
+        challenge.protocol_version = 2U;
+        challenge.purpose = privilege::SignedPurpose::challenge_v2;
+        challenge.selected_key = selected;
+        return challenge;
+    }
+    challenge.protocol_version = 4U;
+    challenge.purpose = privilege::SignedPurpose::challenge_v4;
+    challenge.hint_key = selected;
+    challenge.allowed_keys = std::move(allowed_keys);
+    return challenge;
+}
+
+[[nodiscard]] auto approval_key_allowed_refuses_key_missing_from_current_policy() -> bool {
+    const auto current = key_choice_policy({key_0407()}, true);
+    const auto *const enrollment =
+        current.has_value() ? current->find_route({.value = filled<16U>(1U)}) : nullptr;
+    if (!check(enrollment != nullptr, "current single-key policy builds")) {
+        return false;
+    }
+    const auto challenge = retained_challenge({key_0406(), key_0407()}, key_0407());
+    return check(!privilege::approval_key_allowed(*enrollment, challenge, key_0406()),
+                 "a listed key removed from current policy is not allowed at approval") &&
+           check(privilege::approval_key_allowed(*enrollment, challenge, key_0407()),
+                 "a listed key still in current policy is allowed at approval");
+}
+
+[[nodiscard]] auto approval_key_allowed_requires_both_lists_and_the_flag() -> bool {
+    const auto both = key_choice_policy({key_0406(), key_0407()}, true);
+    const auto unflagged = key_choice_policy({key_0406(), key_0407()}, false);
+    const auto *const flagged_route =
+        both.has_value() ? both->find_route({.value = filled<16U>(1U)}) : nullptr;
+    const auto *const unflagged_route =
+        unflagged.has_value() ? unflagged->find_route({.value = filled<16U>(1U)}) : nullptr;
+    if (!check(flagged_route != nullptr && unflagged_route != nullptr, "two-key policies build")) {
+        return false;
+    }
+    const privilege::HardwareKeyFingerprint outsider{.value = bytes("SHA256:fixture-0408")};
+    const privilege::HardwareKeyFingerprint empty_key{};
+    const auto narrowed = retained_challenge({key_0407()}, key_0407());
+    const auto listed = retained_challenge({key_0406(), key_0407()}, key_0407());
+    const auto v2 = retained_challenge({}, key_0407());
+    return check(!privilege::approval_key_allowed(*flagged_route, narrowed, key_0406()),
+                 "a current key the retained challenge did not list is not allowed") &&
+           check(!privilege::approval_key_allowed(*flagged_route, listed, outsider),
+                 "a key in neither list is not allowed") &&
+           check(!privilege::approval_key_allowed(*flagged_route, listed, empty_key),
+                 "an empty used key is not allowed") &&
+           check(!privilege::approval_key_allowed(*unflagged_route, listed, key_0406()),
+                 "a v4 receipt is not allowed once current policy lowers the flag") &&
+           check(privilege::approval_key_allowed(*flagged_route, v2, key_0407()),
+                 "v2 allows the challenge key that current policy lists") &&
+           check(privilege::approval_key_allowed(*unflagged_route, v2, key_0407()),
+                 "v2 needs no flag");
+}
+
+[[nodiscard]] auto approval_key_allowed_keeps_the_v2_rule() -> bool {
+    // The v2 rule checks only that the challenge's fixed key is still enrolled. It never reads the
+    // used key: the verifier then holds the approval to exactly that key.
+    const auto current = key_choice_policy({key_0407()}, false);
+    const auto *const enrollment =
+        current.has_value() ? current->find_route({.value = filled<16U>(1U)}) : nullptr;
+    if (!check(enrollment != nullptr, "v2 policy with only the default key builds")) {
+        return false;
+    }
+    const auto removed = retained_challenge({}, key_0406());
+    const auto kept = retained_challenge({}, key_0407());
+    return check(!privilege::approval_key_allowed(*enrollment, removed, key_0406()),
+                 "v2 challenge key removed from current policy is not allowed") &&
+           check(privilege::approval_key_allowed(*enrollment, kept, key_0407()),
+                 "v2 challenge key in current policy is allowed") &&
+           check(privilege::approval_key_allowed(*enrollment, kept, key_0406()),
+                 "v2 rule reads the challenge key, not the used key");
+}
+
+[[nodiscard]] auto v4_approval_after_policy_file_change_refuses_at_authority() -> bool {
+    // approve_target first reloads the root policy file and compares it with the retained policy
+    // (has_current_policy_and_authority, stage authority_before_verify). Rewriting the file with
+    // 0406 removed yields a policy that no longer compares equal, so approval with 0406 stops
+    // there before any key, verifier or commit step runs.
+    const auto retained = key_choice_policy({key_0406(), key_0407()}, true);
+    const auto rewritten = key_choice_policy({key_0407()}, true);
+    const auto reread = key_choice_policy({key_0406(), key_0407()}, true);
+    return check(retained.has_value() && rewritten.has_value() && reread.has_value(),
+                 "retained and rewritten policies build") &&
+           check(privilege::root_policies_equal(*retained, *reread),
+                 "an unchanged policy file still compares equal") &&
+           check(!privilege::root_policies_equal(*retained, *rewritten),
+                 "a policy file with 0406 removed refuses at the authority stage");
+}
+
+[[nodiscard]] auto flag_lowered_with_pending_v4_job_refuses_then_v2_after_reload() -> bool {
+    const auto retained = key_choice_policy({key_0406(), key_0407()}, true);
+    const auto lowered = key_choice_policy({key_0406(), key_0407()}, false);
+    const auto *const lowered_route =
+        lowered.has_value() ? lowered->find_route({.value = filled<16U>(1U)}) : nullptr;
+    if (!check(retained.has_value() && lowered_route != nullptr,
+               "flagged and lowered policies build")) {
+        return false;
+    }
+    // The pending v4 job's approval refuses at the authority stage, and the next tick quiesces
+    // the drifted runtime, which settles the uncommitted job NotStarted.
+    const bool refused = !privilege::root_policies_equal(*retained, *lowered);
+    // A broker built from the lowered policy prepares a v2 challenge for the same lease.
+    const auto choice = privilege::onward_key_choice(*lowered_route, key_0407(),
+                                                     privilege::LeaseKeyScope::route_set);
+    return check(refused, "lowering the flag with a pending v4 job refuses its approval") &&
+           check(choice.has_value() && choice->allowed.empty() &&
+                     choice->hint.value == key_0407().value,
+                 "a broker built from the lowered policy prepares v2");
+}
+
+[[nodiscard]] auto v4_approval_key_checks() -> bool {
+    const bool missing = approval_key_allowed_refuses_key_missing_from_current_policy();
+    const bool lists = approval_key_allowed_requires_both_lists_and_the_flag();
+    const bool v2 = approval_key_allowed_keeps_the_v2_rule();
+    const bool authority = v4_approval_after_policy_file_change_refuses_at_authority();
+    return flag_lowered_with_pending_v4_job_refuses_then_v2_after_reload() && missing && lists &&
+           v2 && authority;
+}
+
 } // namespace
 
 auto main() -> int {
@@ -3742,6 +3914,6 @@ auto main() -> int {
         prepared_closed_runtime_retains_the_original_outcomes_lock() &&
         closed_runtime_rejects_changed_prepared_or_root_evidence() &&
         reviewed_profile_mapping_allows_only_the_exact_program() &&
-        witness_policies_differ_on_seat_key_choice();
+        witness_policies_differ_on_seat_key_choice() && v4_approval_key_checks();
     return passed ? 0 : 1;
 }

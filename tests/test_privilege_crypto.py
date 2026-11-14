@@ -1592,6 +1592,32 @@ def test_v4_approval_signer_and_verifier_require_pap4_up_uv(tmp_path: Path) -> N
     refused_app = sign("approval-v4", wrong_app, record)
     assert refused_app.returncode != 0
 
+    def raw_signature(key_path: Path, name: str) -> bytes:
+        message = tmp_path / name
+        message.write_bytes(record)
+        signed_raw = subprocess.run(
+            [str(source / "ssh-keygen"), "-Y", "sign", "-f", str(key_path),
+             "-n", "omarchy-privilege-approval-v4", str(message)],
+            capture_output=True, check=False, env=env,
+        )
+        assert signed_raw.returncode == 0, signed_raw.stderr.decode(errors="replace")
+        return _sshsig_raw(message.with_suffix(".sig"))
+
+    # The verifier itself refuses what privilege-sign would never produce: a PAP v4 signature
+    # made without user presence, and one from a key enrolled for an application other than
+    # ssh:ntw, each validly signed over the exact record under the approval-v4 namespace.
+    no_touch = make_key("approval-no-up", "-O", "no-touch-required", "-O", "verify-required")
+    no_touch_public = base64.b64decode(no_touch.with_suffix(".pub").read_text().split()[1])
+    no_touch_signature = raw_signature(no_touch, "pap4-no-up")
+    assert verify(
+        "approval-v4", "approval", b"\x09", no_touch_public, record, no_touch_signature
+    ) != 0
+    wrong_app_public = base64.b64decode(wrong_app.with_suffix(".pub").read_text().split()[1])
+    wrong_app_signature = raw_signature(wrong_app, "pap4-wrong-application")
+    assert verify(
+        "approval-v4", "approval", b"\x09", wrong_app_public, record, wrong_app_signature
+    ) != 0
+
 
 def _pipe(value: bytes) -> tuple[int, int]:
     read_fd, write_fd = os.pipe()

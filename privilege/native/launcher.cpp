@@ -1038,15 +1038,9 @@ enum class StatusChannelState { pending, complete, lost };
     return {};
 }
 
-[[nodiscard]] auto held_approval_frame(const JobRecord &record) -> Result<Bytes> {
-    if (record.challenge_v2.has_value()) {
-        const auto value = approval_record_v2_for_challenge(*record.challenge_v2);
-        return value.has_value() ? encode_approval_record_v2(*value)
-                                 : Result<Bytes>{std::unexpected{value.error()}};
-    }
-    const auto value = approval_record_for_challenge(record.challenge);
-    return value.has_value() ? encode_approval_record(*value)
-                             : Result<Bytes>{std::unexpected{value.error()}};
+[[nodiscard]] auto held_approval_frame(const JobRecord &record,
+                                       const HardwareKeyFingerprint &receipt_key) -> Result<Bytes> {
+    return approval_frame_for_job(record.challenge, record.challenge_v2, receipt_key);
 }
 
 enum class AuthenticationPollObservation {
@@ -1469,8 +1463,30 @@ auto job_challenge_key(const Challenge &challenge,
 
 auto receipt_key_matches_job(const HardwareKeyFingerprint &receipt_key, const Challenge &challenge,
                              const std::optional<ChallengeV2> &challenge_v2) noexcept -> bool {
+    if (challenge_v2.has_value() && is_challenge_v4(*challenge_v2)) {
+        return job_key_is_usable(receipt_key) &&
+               std::ranges::any_of(challenge_v2->allowed_keys,
+                                   [&receipt_key](const HardwareKeyFingerprint &listed) {
+                                       return listed.value == receipt_key.value;
+                                   });
+    }
     const HardwareKeyFingerprint &expected = job_challenge_key(challenge, challenge_v2);
     return job_key_is_usable(expected) && receipt_key.value == expected.value;
+}
+
+auto approval_frame_for_job(const Challenge &challenge,
+                            const std::optional<ChallengeV2> &challenge_v2,
+                            const HardwareKeyFingerprint &receipt_key) -> Result<Bytes> {
+    if (challenge_v2.has_value()) {
+        const auto value = is_challenge_v4(*challenge_v2)
+                               ? approval_record_for_onward_challenge(*challenge_v2, receipt_key)
+                               : approval_record_v2_for_challenge(*challenge_v2);
+        return value.has_value() ? encode_approval_record_v2(*value)
+                                 : Result<Bytes>{std::unexpected{value.error()}};
+    }
+    const auto value = approval_record_for_challenge(challenge);
+    return value.has_value() ? encode_approval_record(*value)
+                             : Result<Bytes>{std::unexpected{value.error()}};
 }
 
 auto set_onward_challenge_keys(ChallengeV2 &challenge, const OnwardKeyChoice &keys)
@@ -1966,7 +1982,7 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
             impl_->jobs.erase(found);
             return std::unexpected{reason};
         };
-        const auto approval_frame = held_approval_frame(*record);
+        const auto approval_frame = held_approval_frame(*record, receipt.key_);
         const Nonce &expected_nonce = record->challenge_v2.has_value()
                                           ? record->challenge_v2->target_nonce
                                           : record->challenge.nonce;

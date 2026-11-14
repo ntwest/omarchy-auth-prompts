@@ -568,7 +568,22 @@ struct ReleasedInteractiveControllerCandidate final {
            left.origin_signer.pinned_key == right.origin_signer.pinned_key;
 }
 
+[[nodiscard]] auto key_is_listed(const std::span<const HardwareKeyFingerprint> keys,
+                                 const HardwareKeyFingerprint &key) -> bool {
+    return std::ranges::any_of(
+        keys, [&key](const HardwareKeyFingerprint &listed) { return listed.value == key.value; });
+}
+
 } // namespace
+
+auto approval_key_allowed(const RouteEnrollment &current, const ChallengeV2 &retained,
+                          const HardwareKeyFingerprint &used) -> bool {
+    if (!is_challenge_v4(retained)) {
+        return key_is_listed(current.allowed_keys, retained.selected_key);
+    }
+    return current.seat_key_choice && !used.value.empty() &&
+           key_is_listed(retained.allowed_keys, used) && key_is_listed(current.allowed_keys, used);
+}
 
 class DirectQueuedBinder final : public OnwardPrecommitBinder {
   public:
@@ -3121,19 +3136,16 @@ struct BrokerStatusServer::Impl final {
             report_target_approve_stage("deadline", deadline.error());
             return std::unexpected{deadline.error()};
         }
-        // The verifier holds the receipt to route.selected_key. The job's key is the lease key,
-        // which may differ from the enrolled default, so verify against the challenge's key once
-        // it is known to be one of the route's allowed keys.
-        const auto key_allowed = std::ranges::any_of(
-            enrollment->allowed_keys, [challenge](const HardwareKeyFingerprint &key) {
-                return key.value == challenge->challenge.selected_key.value;
-            });
-        if (!key_allowed) {
+        // The verifier holds the receipt to route.selected_key. For v2 that is the challenge's
+        // fixed key, which may be a lease key other than the enrolled default. For v4 it is the
+        // listed key the approval names as the one that signed. Either way the key must still be
+        // allowed by current policy.
+        if (!approval_key_allowed(*enrollment, challenge->challenge, approval.selected_key)) {
             report_target_approve_stage("route_key", Error::denied);
             return std::unexpected{Error::denied};
         }
         Route job_route = enrollment->route;
-        job_route.selected_key = challenge->challenge.selected_key;
+        job_route.selected_key = approval.selected_key;
         auto receipt = OfflineApprovalVerifier::verify(challenge->challenge, approval, *public_key,
                                                        job_route, *deadline);
         if (!receipt.has_value()) {

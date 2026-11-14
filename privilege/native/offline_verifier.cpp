@@ -14,7 +14,9 @@
 #include <fcntl.h>
 #include <limits>
 #include <openssl/evp.h>
+#include <optional>
 #include <spawn.h>
+#include <string>
 #include <string_view>
 #include <sys/poll.h>
 #include <sys/syscall.h>
@@ -161,8 +163,28 @@ auto verified_output_matches(const ByteView response, const ByteView key, const 
     return parse_field(key) && parse_field(frame) && cursor == response.size();
 }
 
+// The privilege-verify purpose names and their wire bytes, as approval-helper.c parses them.
+[[nodiscard]] auto approval_helper_purpose_byte(const std::string_view name)
+    -> std::optional<std::byte> {
+    if (name == "approval") {
+        return std::byte{4};
+    }
+    if (name == "approval-v2") {
+        return std::byte{7};
+    }
+    if (name == "approval-v4") {
+        return std::byte{9};
+    }
+    return std::nullopt;
+}
+
 auto call_offline_helper(const ByteView request, const ByteView key, const ByteView frame,
-                         const std::byte expected_purpose) -> Result<void> {
+                         const std::string_view purpose_name) -> Result<void> {
+    const auto expected_purpose = approval_helper_purpose_byte(purpose_name);
+    if (!expected_purpose.has_value() || request.size() < 6U || request[5U] != *expected_purpose) {
+        report_verification_stage("purpose");
+        return std::unexpected{Error::denied};
+    }
     std::array<int, 2> input{};
     std::array<int, 2> output{};
     if (::pipe2(input.data(), O_CLOEXEC) != 0) {
@@ -192,14 +214,9 @@ auto call_offline_helper(const ByteView request, const ByteView key, const ByteV
     char role_option[] = "--role";
     char role[] = "approval";
     char purpose_option[] = "--purpose";
-    char approval_v1_purpose[] = "approval";
-    char approval_v2_purpose[] = "approval-v2";
-    char approval_v4_purpose[] = "approval-v4";
-    char *const selected_purpose = expected_purpose == std::byte{9}   ? approval_v4_purpose
-                                   : expected_purpose == std::byte{7} ? approval_v2_purpose
-                                                                      : approval_v1_purpose;
+    std::string purpose_argument{purpose_name};
     char *const argv[] = {
-        executable, role_option, role, purpose_option, selected_purpose, nullptr,
+        executable, role_option, role, purpose_option, purpose_argument.data(), nullptr,
     };
     char *const environment[] = {nullptr};
     const auto started = actions_ready && ::posix_spawn(&child, helper_path, &actions, nullptr,
@@ -236,7 +253,7 @@ auto call_offline_helper(const ByteView request, const ByteView key, const ByteV
         report_verification_stage("helper_refused");
         return std::unexpected{Error::denied};
     }
-    if (!verified_output_matches(*response, key, frame, expected_purpose)) {
+    if (!verified_output_matches(*response, key, frame, *expected_purpose)) {
         report_verification_stage("echo_mismatch");
         return std::unexpected{Error::denied};
     }
@@ -339,7 +356,7 @@ auto OfflineApprovalVerifier::verify(const Challenge &target_challenge, const Ap
         report_verification_stage("request");
         return std::unexpected{Error::denied};
     }
-    if (!call_offline_helper(request, enrolled_public_key, *approval_record, std::byte{4})
+    if (!call_offline_helper(request, enrolled_public_key, *approval_record, "approval")
              .has_value()) {
         return std::unexpected{Error::denied};
     }
@@ -353,42 +370,73 @@ auto OfflineApprovalVerifier::verify(const Challenge &target_challenge, const Ap
                            target_deadline};
 }
 
+auto onward_approval_preflight_matches(const ChallengeV2 &target_challenge,
+                                       const Approval &approval, const ByteView enrolled_public_key,
+                                       const Route &route) -> bool {
+    const bool shared =
+        target_challenge.execution_uid == 0U &&
+        target_challenge.attested_original_caller.uid == 1000U &&
+        target_challenge.attested_original_caller.pid > 0 &&
+        target_challenge.attested_original_caller.start_identity != 0U &&
+        target_challenge.route_id.value == route.id.value &&
+        target_challenge.policy_generation == route.policy_generation &&
+        target_challenge.requester.pinned_key == route.requester.pinned_key &&
+        target_challenge.target.pinned_key == route.target.pinned_key &&
+        target_challenge.seat.pinned_key == route.seat.pinned_key &&
+        approval.request_id.value == target_challenge.request_id.value &&
+        approval.route_id.value == target_challenge.route_id.value &&
+        approval.nonce.value == target_challenge.target_nonce.value && approval.user_present &&
+        approval.user_verified && !approval.signature.empty() &&
+        approval.signature.size() <= maximum_signature_bytes && !enrolled_public_key.empty() &&
+        enrolled_public_key.size() <= maximum_key_bytes &&
+        target_challenge.approval_deadline > std::chrono::nanoseconds{0} &&
+        target_challenge.approval_deadline <= Limits::maximum_approval_duration;
+    if (!shared) {
+        return false;
+    }
+    if (!is_challenge_v4(target_challenge)) {
+        return target_challenge.protocol_version == 2U &&
+               target_challenge.purpose == SignedPurpose::challenge_v2 &&
+               target_challenge.selected_key.value == route.selected_key.value &&
+               public_key_matches_fingerprint(enrolled_public_key, route.selected_key) &&
+               approval.protocol_version == 2U && approval.purpose == SignedPurpose::approval_v2 &&
+               approval.selected_key.value == target_challenge.selected_key.value;
+    }
+    // The used key is the one the PAP4 record names. It must be listed, be the key the target
+    // looked up for this approval, and be the key the enrolled public key fingerprints to.
+    const HardwareKeyFingerprint &used = approval.selected_key;
+    const bool listed = std::ranges::any_of(
+        target_challenge.allowed_keys,
+        [&used](const HardwareKeyFingerprint &key) { return key.value == used.value; });
+    return target_challenge.purpose == SignedPurpose::challenge_v4 &&
+           target_challenge.selected_key.value.empty() &&
+           valid_allowed_keys(target_challenge.allowed_keys) && !used.value.empty() && listed &&
+           used.value == route.selected_key.value &&
+           public_key_matches_fingerprint(enrolled_public_key, used) &&
+           approval.protocol_version == 4U && approval.purpose == SignedPurpose::approval_v4;
+}
+
 auto OfflineApprovalVerifier::verify(const ChallengeV2 &target_challenge, const Approval &approval,
                                      const ByteView enrolled_public_key, const Route &route,
                                      const std::chrono::steady_clock::time_point target_deadline)
     -> Result<ApprovalReceipt> {
     const auto now = std::chrono::steady_clock::now();
-    if (::geteuid() != 0 || target_challenge.protocol_version != 2U ||
-        target_challenge.purpose != SignedPurpose::challenge_v2 ||
-        target_challenge.execution_uid != 0U ||
-        target_challenge.attested_original_caller.uid != 1000U ||
-        target_challenge.attested_original_caller.pid <= 0 ||
-        target_challenge.attested_original_caller.start_identity == 0U ||
-        target_challenge.route_id.value != route.id.value ||
-        target_challenge.policy_generation != route.policy_generation ||
-        target_challenge.requester.pinned_key != route.requester.pinned_key ||
-        target_challenge.target.pinned_key != route.target.pinned_key ||
-        target_challenge.seat.pinned_key != route.seat.pinned_key ||
-        target_challenge.selected_key.value != route.selected_key.value ||
-        !public_key_matches_fingerprint(enrolled_public_key, route.selected_key) ||
-        approval.protocol_version != 2U || approval.purpose != SignedPurpose::approval_v2 ||
-        approval.request_id.value != target_challenge.request_id.value ||
-        approval.route_id.value != target_challenge.route_id.value ||
-        approval.nonce.value != target_challenge.target_nonce.value ||
-        approval.selected_key.value != target_challenge.selected_key.value ||
-        !approval.user_present || !approval.user_verified || approval.signature.empty() ||
-        approval.signature.size() > maximum_signature_bytes || enrolled_public_key.empty() ||
-        enrolled_public_key.size() > maximum_key_bytes ||
-        target_challenge.approval_deadline <= std::chrono::nanoseconds{0} ||
-        target_challenge.approval_deadline > Limits::maximum_approval_duration ||
+    const bool v4 = is_challenge_v4(target_challenge);
+    if (::geteuid() != 0 ||
+        !onward_approval_preflight_matches(target_challenge, approval, enrolled_public_key,
+                                           route) ||
         target_deadline <= now || target_deadline - now > Limits::maximum_approval_duration) {
-        report_verification_stage("preflight_v2");
+        report_verification_stage(v4 ? "preflight_v4" : "preflight_v2");
         return std::unexpected{Error::denied};
     }
-    const auto expected_record = approval_record_v2_for_challenge(target_challenge);
+    // The preflight fixed the used key: the challenge's key for v2, a listed key for v4.
+    const auto expected_record =
+        approval_record_for_onward_challenge(target_challenge, approval.selected_key);
     if (!expected_record.has_value() ||
+        expected_record->protocol_version != target_challenge.protocol_version ||
+        expected_record->selected_key.value != route.selected_key.value ||
         approval.challenge_digest.value != expected_record->challenge_digest.value) {
-        report_verification_stage("approval_binding_v2");
+        report_verification_stage(v4 ? "approval_binding_v4" : "approval_binding_v2");
         return std::unexpected{Error::denied};
     }
     auto approval_record = encode_approval_record_v2(*expected_record);
@@ -398,25 +446,29 @@ auto OfflineApprovalVerifier::verify(const ChallengeV2 &target_challenge, const 
         helper_bytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(value)));
     }
     if (!approval_record.has_value()) {
-        report_verification_stage("approval_record_v2");
+        report_verification_stage(v4 ? "approval_record_v4" : "approval_record_v2");
         return std::unexpected{Error::denied};
     }
     if (!measure_executable_identity(helper_bytes, 1000U).has_value()) {
-        report_verification_stage("helper_path_v2");
+        report_verification_stage(v4 ? "helper_path_v4" : "helper_path_v2");
         return std::unexpected{Error::denied};
     }
-    const auto approval_purpose =
-        static_cast<std::byte>(expected_record->protocol_version == 4U ? 9U : 7U);
+    const std::string_view purpose_name{onward_approval_helper_purpose(*expected_record)};
+    const auto approval_purpose = approval_helper_purpose_byte(purpose_name);
+    if (!approval_purpose.has_value()) {
+        report_verification_stage(v4 ? "purpose_v4" : "purpose_v2");
+        return std::unexpected{Error::denied};
+    }
     Bytes request{
         std::byte{'P'}, std::byte{'V'}, std::byte{'R'},
-        std::byte{'Q'}, std::byte{1},   approval_purpose,
+        std::byte{'Q'}, std::byte{1},   *approval_purpose,
     };
     if (!append_field(request, enrolled_public_key) || !append_field(request, *approval_record) ||
         !append_field(request, approval.signature)) {
-        report_verification_stage("request_v2");
+        report_verification_stage(v4 ? "request_v4" : "request_v2");
         return std::unexpected{Error::denied};
     }
-    if (!call_offline_helper(request, enrolled_public_key, *approval_record, approval_purpose)
+    if (!call_offline_helper(request, enrolled_public_key, *approval_record, purpose_name)
              .has_value()) {
         return std::unexpected{Error::denied};
     }

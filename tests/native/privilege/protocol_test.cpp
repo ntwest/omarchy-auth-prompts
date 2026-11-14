@@ -773,6 +773,62 @@ auto hex(const privilege::Bytes &data) -> std::string {
            !privilege::approval_record_for_onward_challenge(*v4, v2->selected_key).has_value();
 }
 
+// The PAP 0x04 record refuses, in both directions, a used key over 512 bytes or with a NUL, and
+// refuses a truncated record or one with trailing bytes. The byte form is rebuilt by hand because
+// the encoder refuses to produce the bad keys.
+[[nodiscard]] auto v4_approval_record_negatives_refuse() -> bool {
+    const auto v4 = v4_challenge();
+    if (!v4.has_value()) {
+        return false;
+    }
+    const auto record =
+        privilege::approval_record_for_onward_challenge(*v4, v4->allowed_keys.front());
+    const auto encoded =
+        record.has_value()
+            ? privilege::encode_approval_record_v2(*record)
+            : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::invalid_input}};
+    if (!encoded.has_value() || !privilege::decode_approval_record_v2(*encoded).has_value()) {
+        return false;
+    }
+    // Magic, version, request, route and nonce precede the length-prefixed used key.
+    constexpr std::size_t key_offset{4U + 4U + 16U + 16U + 32U};
+    const auto with_key = [&encoded](const privilege::Bytes &key) {
+        privilege::Bytes result{encoded->begin(),
+                                encoded->begin() + static_cast<std::ptrdiff_t>(key_offset)};
+        const auto size = static_cast<std::uint32_t>(key.size());
+        for (const unsigned int shift : {24U, 16U, 8U, 0U}) {
+            result.push_back(static_cast<std::byte>((size >> shift) & 0xFFU));
+        }
+        result.insert(result.end(), key.begin(), key.end());
+        result.insert(result.end(), encoded->end() - 32, encoded->end());
+        return result;
+    };
+    const privilege::Bytes at_limit(privilege::Limits::maximum_allowed_key_bytes, std::byte{'k'});
+    const privilege::Bytes over_limit(privilege::Limits::maximum_allowed_key_bytes + 1U,
+                                      std::byte{'k'});
+    auto nul_key = bytes("SHA256:fixture-0406");
+    nul_key.at(6U) = std::byte{};
+    auto oversized = *record;
+    oversized.selected_key.value = over_limit;
+    auto nul_record = *record;
+    nul_record.selected_key.value = nul_key;
+    auto truncated = *encoded;
+    truncated.pop_back();
+    auto trailing = *encoded;
+    trailing.push_back(std::byte{});
+    privilege::Bytes truncated_key{encoded->begin(),
+                                   encoded->begin() + static_cast<std::ptrdiff_t>(key_offset + 6U)};
+    return with_key(record->selected_key.value) == *encoded &&
+           privilege::decode_approval_record_v2(with_key(at_limit)).has_value() &&
+           !privilege::decode_approval_record_v2(with_key(over_limit)).has_value() &&
+           !privilege::encode_approval_record_v2(oversized).has_value() &&
+           !privilege::decode_approval_record_v2(with_key(nul_key)).has_value() &&
+           !privilege::encode_approval_record_v2(nul_record).has_value() &&
+           !privilege::decode_approval_record_v2(truncated).has_value() &&
+           !privilege::decode_approval_record_v2(truncated_key).has_value() &&
+           !privilege::decode_approval_record_v2(trailing).has_value();
+}
+
 [[nodiscard]] auto onward_purpose_names_follow_version() -> bool {
     const auto v2 = v2_challenge();
     const auto v4 = v4_challenge();
@@ -932,7 +988,7 @@ auto main() -> int {
                    !v2_records_are_canonical() || !binary_v2_boot_identity_round_trips() ||
                    !v4_records_match_python_vectors() || !v4_negative_vectors_refuse() ||
                    !key_label_vectors_match() || !cross_version_refuses() ||
-                   !onward_purpose_names_follow_version()
+                   !onward_purpose_names_follow_version() || !v4_approval_record_negatives_refuse()
                ? 1
                : 0;
 }
