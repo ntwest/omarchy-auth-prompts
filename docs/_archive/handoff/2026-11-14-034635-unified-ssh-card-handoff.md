@@ -1,17 +1,19 @@
 ---
-kind: handoff
-status: active
-created: "2026-11-14"
+kind: archive
+status: retired
 created_at: "2026-11-14T03:46:35Z"
-owner: ntw
-branch: fix/unify-ordinary-ssh-touch
-scope: unified-ssh-touch
-worktree: /mnt/work/worktrees/omarchy-auth-prompts/unify-ordinary-ssh-touch
-base_commit: d83d4ced09324c2131ce1b90aed50bc3260e231e
-supersedes: ""
-handoff_reason: agent_switch
-host: codex
+owner: "ntw"
+branch: "fix/unify-ordinary-ssh-touch"
+scope: "unified-ssh-touch"
+worktree: "/mnt/work/worktrees/omarchy-auth-prompts/unify-ordinary-ssh-touch"
+base_commit: "d83d4ced09324c2131ce1b90aed50bc3260e231e"
+handoff_reason: "agent_switch"
+host: "codex"
+created: "2026-11-14"
+last_verified: "2026-11-14"
 ---
+
+> **Retired — superseded by `docs/handoff/2026-11-14-042039-unified-ssh-card-diagnostics.md`.**
 
 ## Goal
 
