@@ -28,7 +28,7 @@ Done means each claimed route has a real result. Each result records seat, targe
 
 - Approve a root command with Asus as the seat. Main and Legion are proven seats; Legion passed with key 0406 on 2026-11-14.
 - Run a root command with Asus as the target.
-- Repeat key 0406 on other routes. Legion to basement and main to basement passed with 0406 on 2026-11-14.
+- Repeat key 0406 on other routes. Legion to basement, main to basement and main to Legion passed with 0406 on 2026-11-14.
 - Start from a cold login: a fresh hardware-key SSH login, then a root command.
 - Queue two requests. The first finishes or is cancelled, then the second appears and can finish.
 - Watch for the missing approval popup reported on 2026-11-07. It was never reproduced.
