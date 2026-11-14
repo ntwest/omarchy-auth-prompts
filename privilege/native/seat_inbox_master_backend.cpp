@@ -14,12 +14,17 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <fcntl.h>
 #include <fstream>
-#include <istream>
 #include <limits>
+#include <linux/netlink.h>
+#include <linux/sock_diag.h>
+#include <linux/stat.h>
+#include <linux/unix_diag.h>
 #include <memory>
+#include <netinet/tcp.h>
 #include <openssl/evp.h>
 #include <optional>
 #include <poll.h>
@@ -31,6 +36,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <system_error>
@@ -145,46 +151,210 @@ class Descriptor final {
     return path;
 }
 
-[[nodiscard]] auto listening_socket_inode(const std::string &path) -> std::optional<std::string> {
-    std::ifstream sockets{"/proc/net/unix"};
-    std::optional<std::string> found;
+struct DeviceNumbers final {
+    unsigned int major{};
+    unsigned int minor{};
+};
+
+[[nodiscard]] auto parse_device_numbers(const std::string_view input)
+    -> std::optional<DeviceNumbers> {
+    const std::size_t separator = input.find(':');
+    if (separator == std::string_view::npos ||
+        input.find(':', separator + 1U) != std::string_view::npos) {
+        return std::nullopt;
+    }
+    DeviceNumbers result{};
+    const auto [major_end, major_error] =
+        std::from_chars(input.begin(), input.begin() + separator, result.major);
+    const auto [minor_end, minor_error] =
+        std::from_chars(input.begin() + separator + 1U, input.end(), result.minor);
+    return major_error == std::errc{} && minor_error == std::errc{} &&
+                   major_end == input.data() + separator && minor_end == input.data() + input.size()
+               ? std::optional{result}
+               : std::nullopt;
+}
+
+[[nodiscard]] auto mounted_device_for(const std::filesystem::path &path)
+    -> std::optional<DeviceNumbers> {
+    struct statx metadata{};
+    if (::syscall(SYS_statx, AT_FDCWD, path.c_str(), AT_SYMLINK_NOFOLLOW, STATX_MNT_ID,
+                  &metadata) != 0 ||
+        (metadata.stx_mask & STATX_MNT_ID) == 0U) {
+        return std::nullopt;
+    }
+    std::ifstream mounts{"/proc/self/mountinfo"};
     std::string line;
     std::size_t bytes{};
     constexpr std::size_t maximum_bytes{2'097'152U};
-    while (std::getline(sockets, line)) {
+    while (std::getline(mounts, line)) {
         if (line.size() > maximum_bytes - bytes) {
             return std::nullopt;
         }
         bytes += line.size();
         std::istringstream fields{line};
-        std::array<std::string, 7U> prefix;
-        bool complete = true;
-        for (auto &field : prefix) {
-            if (!(fields >> field)) {
-                complete = false;
-                break;
-            }
-        }
-        std::string name;
-        if (!complete || !std::getline(fields >> std::ws, name) || name != path ||
-            prefix[3] != "00010000" || prefix[4] != "0001") {
-            continue;
-        }
-        std::uint64_t inode{};
-        const auto &number = prefix[6];
-        const auto [end, error] =
-            std::from_chars(number.data(), number.data() + number.size(), inode);
-        if (found || error != std::errc{} || end != number.data() + number.size() || inode == 0U) {
+        std::string mount_id;
+        std::string parent_id;
+        std::string device;
+        if (!(fields >> mount_id >> parent_id >> device)) {
             return std::nullopt;
         }
-        found = "socket:[" + std::to_string(inode) + "]";
+        std::uint64_t parsed_id{};
+        const auto [id_end, id_error] =
+            std::from_chars(mount_id.data(), mount_id.data() + mount_id.size(), parsed_id);
+        const auto parsed_device = parse_device_numbers(device);
+        if (id_error != std::errc{} || id_end != mount_id.data() + mount_id.size() ||
+            !parsed_device) {
+            return std::nullopt;
+        }
+        if (parsed_id == metadata.stx_mnt_id) {
+            return parsed_device;
+        }
     }
-    return sockets.eof() ? found : std::nullopt;
+    return std::nullopt;
+}
+
+[[nodiscard]] auto socket_inode(const std::filesystem::path &target)
+    -> std::optional<std::uint32_t> {
+    const std::string value = target.string();
+    constexpr std::string_view prefix{"socket:["};
+    if (!value.starts_with(prefix) || !value.ends_with(']')) {
+        return std::nullopt;
+    }
+    const std::string_view number{value.data() + prefix.size(), value.size() - prefix.size() - 1U};
+    std::uint64_t parsed{};
+    const auto [end, error] = std::from_chars(number.data(), number.data() + number.size(), parsed);
+    if (number.empty() || error != std::errc{} || end != number.data() + number.size() ||
+        parsed == 0U || parsed > std::numeric_limits<std::uint32_t>::max()) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(parsed);
+}
+
+struct SocketDiagnosticRequest final {
+    nlmsghdr header{};
+    unix_diag_req request{};
+};
+
+[[nodiscard]] auto vfs_matches_published_socket(const std::span<const std::byte> attributes,
+                                                const struct stat &published,
+                                                const DeviceNumbers mounted_device) -> bool {
+    std::size_t offset{};
+    while (offset < attributes.size()) {
+        if (attributes.size() - offset < sizeof(nlattr)) {
+            return false;
+        }
+        nlattr header{};
+        // INVARIANT: bounds above ensure a complete netlink attribute header is copied.
+        std::memcpy(&header, attributes.data() + offset, sizeof(header));
+        if (header.nla_len < sizeof(header) || header.nla_len > attributes.size() - offset) {
+            return false;
+        }
+        if (header.nla_type == UNIX_DIAG_VFS) {
+            if (header.nla_len != sizeof(header) + sizeof(unix_diag_vfs)) {
+                return false;
+            }
+            unix_diag_vfs vfs{};
+            // INVARIANT: the exact checked attribute length holds one unix VFS payload.
+            std::memcpy(&vfs, attributes.data() + offset + sizeof(header), sizeof(vfs));
+            const auto diagnostic_device = static_cast<dev_t>(vfs.udiag_vfs_dev);
+            return vfs.udiag_vfs_ino == published.st_ino &&
+                   ::major(diagnostic_device) == mounted_device.major &&
+                   ::minor(diagnostic_device) == mounted_device.minor;
+        }
+        const std::size_t aligned = NLA_ALIGN(header.nla_len);
+        if (aligned > attributes.size() - offset) {
+            return false;
+        }
+        offset += aligned;
+    }
+    return false;
+}
+
+[[nodiscard]] auto diagnostic_reply_matches_published_socket(const std::span<const std::byte> reply,
+                                                             const std::uint32_t socket,
+                                                             const struct stat &published,
+                                                             const DeviceNumbers mounted_device)
+    -> bool {
+    if (reply.size() < sizeof(nlmsghdr)) {
+        return false;
+    }
+    nlmsghdr header{};
+    // INVARIANT: the checked reply contains a complete netlink header.
+    std::memcpy(&header, reply.data(), sizeof(header));
+    if (header.nlmsg_len != reply.size() || header.nlmsg_seq != 1U ||
+        header.nlmsg_type != SOCK_DIAG_BY_FAMILY ||
+        header.nlmsg_len - sizeof(header) < sizeof(unix_diag_msg)) {
+        return false;
+    }
+    unix_diag_msg diagnostic{};
+    // INVARIANT: the checked message payload contains a complete unix diagnostic header.
+    std::memcpy(&diagnostic, reply.data() + sizeof(header), sizeof(diagnostic));
+    if (diagnostic.udiag_family != AF_UNIX || diagnostic.udiag_type != SOCK_STREAM ||
+        diagnostic.udiag_state != TCP_LISTEN || diagnostic.udiag_ino != socket) {
+        return false;
+    }
+    const auto attributes = reply.subspan(sizeof(header) + sizeof(diagnostic));
+    return vfs_matches_published_socket(attributes, published, mounted_device);
+}
+
+[[nodiscard]] auto listener_matches_published_socket(const std::uint32_t socket,
+                                                     const struct stat &published,
+                                                     const DeviceNumbers mounted_device) -> bool {
+    SocketDiagnosticRequest request{};
+    request.header.nlmsg_len = sizeof(request);
+    request.header.nlmsg_type = SOCK_DIAG_BY_FAMILY;
+    request.header.nlmsg_flags = NLM_F_REQUEST;
+    request.header.nlmsg_seq = 1U;
+    request.request.sdiag_family = AF_UNIX;
+    request.request.udiag_states = std::numeric_limits<std::uint32_t>::max();
+    request.request.udiag_ino = socket;
+    request.request.udiag_show = UDIAG_SHOW_VFS;
+    request.request.udiag_cookie[0] = std::numeric_limits<std::uint32_t>::max();
+    request.request.udiag_cookie[1] = std::numeric_limits<std::uint32_t>::max();
+    const Descriptor netlink{
+        ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_SOCK_DIAG)};
+    sockaddr_nl kernel{};
+    kernel.nl_family = AF_NETLINK;
+    // INVARIANT: sockaddr_nl begins with sa_family and targets the fixed kernel netlink peer.
+    if (netlink.get() < 0 ||
+        ::connect(netlink.get(), reinterpret_cast<const sockaddr *>(&kernel), sizeof(kernel)) !=
+            0 ||
+        ::send(netlink.get(), &request, sizeof(request), 0) !=
+            static_cast<ssize_t>(sizeof(request))) {
+        return false;
+    }
+    pollfd ready{.fd = netlink.get(), .events = POLLIN, .revents = 0};
+    if (::poll(&ready, 1U, 10) != 1) {
+        return false;
+    }
+    const auto ready_events = static_cast<unsigned short>(ready.revents);
+    if ((ready_events & static_cast<unsigned short>(POLLIN)) == 0U) {
+        return false;
+    }
+    std::array<std::byte, 4096U> reply{};
+    sockaddr_nl sender{};
+    socklen_t sender_size{sizeof(sender)};
+    // INVARIANT: sockaddr_nl begins with sa_family and receives only the fixed netlink reply.
+    const ssize_t received = ::recvfrom(netlink.get(), reply.data(), reply.size(), MSG_TRUNC,
+                                        reinterpret_cast<sockaddr *>(&sender), &sender_size);
+    if (received <= 0 || std::cmp_greater(received, reply.size()) ||
+        sender_size != sizeof(sender) || sender.nl_family != AF_NETLINK || sender.nl_pid != 0U ||
+        sender.nl_groups != 0U) {
+        return false;
+    }
+    const auto size = static_cast<std::size_t>(received);
+    return diagnostic_reply_matches_published_socket(std::span<const std::byte>{reply.data(), size},
+                                                     socket, published, mounted_device);
 }
 
 [[nodiscard]] auto master_owns_listener(const SeatInboxRuntimeRecord &record) -> bool {
-    const auto socket = listening_socket_inode(record.control.string());
-    if (!socket) {
+    struct stat published{};
+    if (::lstat(record.control.c_str(), &published) != 0 || !S_ISSOCK(published.st_mode) ||
+        published.st_ino > std::numeric_limits<std::uint32_t>::max()) {
+        return false;
+    }
+    const auto mounted_device = mounted_device_for(record.control);
+    if (!mounted_device) {
         return false;
     }
     std::error_code error;
@@ -192,11 +362,19 @@ class Descriptor final {
                                               error};
     const std::filesystem::directory_iterator end;
     std::size_t count{};
+    std::size_t sockets{};
+    constexpr std::size_t maximum_sockets{128U};
     while (!error && entry != end && count < 4096U) {
         std::error_code link_error;
         const auto target = std::filesystem::read_symlink(entry->path(), link_error);
-        if (!link_error && target.native() == *socket) {
-            return true;
+        const auto inode = link_error ? std::optional<std::uint32_t>{} : socket_inode(target);
+        if (inode) {
+            if (++sockets > maximum_sockets) {
+                return false;
+            }
+            if (listener_matches_published_socket(*inode, published, *mounted_device)) {
+                return true;
+            }
         }
         ++count;
         entry.increment(error);

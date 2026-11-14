@@ -146,7 +146,9 @@ class Runner final : public privilege::SeatInboxControlCommandRunner {
     if (!std::filesystem::create_directory(root, error) || error) {
         return check(false, "create peer fixture");
     }
-    const auto path = (root / "control").string();
+    const auto temporary = root / "control.temporary";
+    const auto published = root / "control";
+    const auto path = temporary.string();
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     std::ranges::copy(path, address.sun_path);
@@ -154,16 +156,17 @@ class Runner final : public privilege::SeatInboxControlCommandRunner {
     bool valid =
         socket >= 0 &&
         ::bind(socket, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0 &&
-        ::listen(socket, 16) == 0;
+        ::listen(socket, 16) == 0 && ::link(temporary.c_str(), published.c_str()) == 0 &&
+        ::unlink(temporary.c_str()) == 0;
     if (valid) {
         privilege::SeatInboxRuntimeRecord record{
             .master = {.uid = ::getuid(), .pid = ::getpid(), .start_identity = 1U},
             .root = root,
-            .control = path,
+            .control = published,
             .borrowed = true,
         };
         valid = check(privilege::detail::seat_inbox_borrowed_peer_matches_for_testing(record),
-                      "matching kernel peer accepted");
+                      "published OpenSSH control path maps to the inherited kernel listener");
         ++record.master.pid;
         valid = check(!privilege::detail::seat_inbox_borrowed_peer_matches_for_testing(record),
                       "a socket cannot claim another process") &&
