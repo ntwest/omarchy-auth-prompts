@@ -31,7 +31,7 @@ Finish ordinary touch-only SSH with remote root approval over the same persisten
 1. Main to Legion also passed at 06:31, master PID 818988 unchanged. Retest routes with Legion or Asus as the approving seat, owner present, one at a time. Only main runs the `fb7fe4a` seat service; install it on another seat only if a test there fails and its log names no step.
 2. The cause of the earlier failures is not proved. See the rollout record's section on 2026-11-14.
 3. `pkexec` from an agent whose process descends from an SSH login finds no polkit agent and exits 127. Run it through `systemd-run --user --wait --pipe` so polkit uses the desktop session.
-4. Design with the owner: `privilege-ssh` holds an authentication turn while connecting to an unreachable host, so herdr's retries to an offline Asus delay root cards and logins by up to 10 s each. See the rollout record's section on the unreachable host.
+4. Done on main: `c9bcbf4` stops an SSH login to an unreachable server from taking a queue turn. Install it on Legion, basement and Asus when convenient. Herdr's own retry pause is a separate change in `/mnt/work/projects/herdr-worktrees/remote-reconnect-pause`, uncommitted, awaiting the owner.
 
 ## Failed approaches
 

@@ -114,7 +114,7 @@ Which earlier fault the passing runs avoided is not proved. Between the failed 2
 
 The Legion card opened about 5 seconds after the command started. The owner first saw an "SSH connection pending" notification for an SSH login to `ntw@omarchy-asus-l203m`. Herdr opens its remote bridges through `privilege-ssh`, and the Asus was offline, last seen on Tailscale about 53 minutes earlier. Herdr retried that bridge about every 2 minutes 11 seconds from 06:18, eleven times by 06:31. Each attempt held an authentication-queue turn for up to its 10-second `ConnectTimeout` and showed the notification. The attempt from 06:31:08 to 06:31:16 overlapped the Legion test, which started at 06:31:14. The card opened at 06:31:19.
 
-Any request that needs the key waits behind such an attempt: root cards, SSH logins and pkexec. A likely fix is for `privilege-ssh` to take its turn only after the remote SSH server answers. It is not yet designed or implemented.
+Any request that needs the key waits behind such an attempt: root cards, SSH logins and pkexec. Commit `c9bcbf4` fixes this in the `auth-turn` ssh gate. Before it registers a login, the gate probes a direct TCP connect to the resolved host and port, with the login's `ConnectTimeout` capped at 10 seconds under one deadline. A login whose server does not answer takes no turn and shows no notification. ProxyCommand and ProxyJump routes keep the old behavior. User release `c9bcbf4` was installed on main at about 06:45; the other machines still run `fb7fe4a`. Herdr's next Asus retry, at 06:46:08, took no queue turn and showed no notification.
 
 ## Retained recovery state
 
