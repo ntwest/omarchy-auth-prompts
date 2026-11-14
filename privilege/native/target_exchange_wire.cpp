@@ -579,9 +579,9 @@ auto target_execution_result_for_challenge(const TargetExchangeOperation operati
         execution.request_id.value != prepared.challenge.request_id.value) {
         return std::unexpected{Error::denied};
     }
-    const auto approval_record = approval_record_v2_for_challenge(prepared.challenge);
-    if (!approval_record.has_value()) {
-        return std::unexpected{approval_record.error()};
+    const auto digest = onward_challenge_digest(prepared.challenge);
+    if (!digest.has_value()) {
+        return std::unexpected{digest.error()};
     }
     return TargetExecutionResult{
         .operation = operation,
@@ -590,7 +590,7 @@ auto target_execution_result_for_challenge(const TargetExchangeOperation operati
                 .request_id = prepared.challenge.request_id,
                 .route_id = prepared.challenge.route_id,
                 .target_nonce = prepared.challenge.target_nonce,
-                .challenge_digest = approval_record->challenge_digest,
+                .challenge_digest = *digest,
                 .outcome = execution.outcome,
             },
     };

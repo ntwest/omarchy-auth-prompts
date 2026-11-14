@@ -2,6 +2,8 @@
 
 #include "types.hpp"
 
+#include <span>
+
 namespace omarchy::privilege {
 
 [[nodiscard]] auto encode_challenge(const Challenge &challenge) -> Result<Bytes>;
@@ -19,6 +21,23 @@ namespace omarchy::privilege {
 [[nodiscard]] auto encode_approval_record_v2(const ApprovalRecordV2 &record) -> Result<Bytes>;
 [[nodiscard]] auto decode_approval_record_v2(ByteView record) -> Result<ApprovalRecordV2>;
 [[nodiscard]] auto approval_record_v2_for_challenge(const ChallengeV2 &challenge)
+    -> Result<ApprovalRecordV2>;
+[[nodiscard]] auto is_challenge_v4(const ChallengeV2 &challenge) noexcept -> bool;
+// True for 1 to 8 keys, each 1 to 512 non-NUL bytes, strictly ascending bytewise.
+[[nodiscard]] auto valid_allowed_keys(std::span<const HardwareKeyFingerprint> keys) noexcept
+    -> bool;
+// True for 1 to 16 bytes of [0-9A-Za-z_-].
+[[nodiscard]] auto valid_key_label(ByteView label) noexcept -> bool;
+// SHA-256 over the key-set domain, the count and the length-prefixed keys, as "SHA256:" plus
+// unpadded base64. The keys must already be valid and sorted.
+[[nodiscard]] auto key_set_fingerprint(std::span<const HardwareKeyFingerprint> keys)
+    -> Result<HardwareKeyFingerprint>;
+// SHA-256 of the exact framed v2 or v4 challenge.
+[[nodiscard]] auto onward_challenge_digest(const ChallengeV2 &challenge) -> Result<ChallengeDigest>;
+// Binds a record to the framed challenge and the key that signs it: a v2 challenge fixes the key
+// and a v4 challenge allows any listed key. Any other key is invalid_input.
+[[nodiscard]] auto approval_record_for_onward_challenge(const ChallengeV2 &challenge,
+                                                        const HardwareKeyFingerprint &key)
     -> Result<ApprovalRecordV2>;
 // PIV\x01 binds the immutable invocation before the target chooses its preflight nonce.  The
 // encoder and decoder are pure and canonical, so a relay can reject a changed invocation before

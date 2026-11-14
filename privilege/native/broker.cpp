@@ -1249,6 +1249,8 @@ template <std::size_t Size>
     case SignedPurpose::route:
     case SignedPurpose::approval:
     case SignedPurpose::approval_v2:
+    case SignedPurpose::challenge_v4:
+    case SignedPurpose::approval_v4:
         return nullptr;
     }
     return nullptr;

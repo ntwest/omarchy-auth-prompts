@@ -1884,6 +1884,8 @@ claim_for_v2_challenge(const privilege::RootPolicy &policy, const privilege::Rou
         .attested_original_caller = claim.original_caller(),
         .execution_uid = 0U,
         .selected_key = route.route.selected_key,
+        .allowed_keys = {},
+        .hint_key = {.value = {}},
         .administrator_policy = {.digest = administrator_policy_for(route)},
         .origin_proof_binding = claim.origin_proof_binding(),
         .invocation = source.invocation,

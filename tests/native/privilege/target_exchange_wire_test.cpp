@@ -114,6 +114,8 @@ struct Fixture final {
         .attested_original_caller = attestation.requester_caller,
         .execution_uid = 0U,
         .selected_key = {.value = bytes("SHA256:0406")},
+        .allowed_keys = {},
+        .hint_key = {.value = {}},
         .administrator_policy = {.digest = bytes("administrator-policy-v1")},
         .origin_proof_binding = *binding,
         .invocation = invocation,

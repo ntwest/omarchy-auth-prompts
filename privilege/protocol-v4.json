@@ -175,5 +175,5 @@
       "reason": "purpose 6 under version 4"
     }
   ],
-  "cross_version": "v2 codecs reject v4 frames and PAP\\u0004; v4 codecs reject v2 frames (purpose 6 under version 4, and a v2 body under version 4) and PAP\\u0002"
+  "cross_version": "the version-2 entry points refuse a v4 body under a v2 header, and the reverse; v4 codecs reject v2 frames (purpose 6 under version 4, and a v2 body under version 4) and magic PAP 0x02, and v2 codecs reject magic PAP 0x04"
 }

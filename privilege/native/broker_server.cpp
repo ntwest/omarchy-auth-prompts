@@ -3341,8 +3341,8 @@ struct BrokerStatusServer::Impl final {
             return std::unexpected{Error::expired};
         }
         const auto remaining = total_remaining - signer_reserve;
-        const auto approval = approval_record_v2_for_challenge(retained->challenge);
-        if (!approval.has_value() || remaining <= std::chrono::nanoseconds{0} ||
+        const auto digest = onward_challenge_digest(retained->challenge);
+        if (!digest.has_value() || remaining <= std::chrono::nanoseconds{0} ||
             remaining > retained->challenge.approval_deadline ||
             remaining > policy->limits().maximum_approval_lifetime) {
             return std::unexpected{Error::denied};
@@ -3357,7 +3357,7 @@ struct BrokerStatusServer::Impl final {
                 .request_id = request.request_id,
                 .route_id = request.route_id,
                 .seat_nonce = request.seat_nonce,
-                .challenge_digest = approval->challenge_digest,
+                .challenge_digest = *digest,
                 .target_boot_identity = policy->boot_identity(),
                 .remaining_lifetime = remaining,
             },
@@ -3890,17 +3890,17 @@ struct BrokerStatusServer::Impl final {
             return encode_direct_queued_prepare_bind_reply(DirectQueuedPrepareBindReply{
                 InteractiveCommandWireRefusal{.error = bound.error()}});
         }
-        const auto approval = approval_record_v2_for_challenge(request->challenge.challenge);
-        if (!approval.has_value()) {
+        const auto digest = onward_challenge_digest(request->challenge.challenge);
+        if (!digest.has_value()) {
             return encode_direct_queued_prepare_bind_reply(DirectQueuedPrepareBindReply{
-                InteractiveCommandWireRefusal{.error = approval.error()}});
+                InteractiveCommandWireRefusal{.error = digest.error()}});
         }
         return encode_direct_queued_prepare_bind_reply(
             DirectQueuedPrepareBindReply{DirectQueuedPrepareBindSuccess{
                 .request_id = request->request_id,
                 .route_id = request->route_id,
                 .target_nonce = request->challenge.challenge.target_nonce,
-                .challenge_digest = approval->challenge_digest,
+                .challenge_digest = *digest,
             }});
     }
 

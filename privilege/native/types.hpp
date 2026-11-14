@@ -86,6 +86,8 @@ enum class SignedPurpose {
     // Purpose five belongs exclusively to the detached recovery-status protocol.
     challenge_v2 = 5,
     approval_v2 = 6,
+    challenge_v4 = 7,
+    approval_v4 = 8,
 };
 
 enum class ScopeState {
@@ -156,6 +158,8 @@ struct Limits final {
     static constexpr auto maximum_approval_duration = std::chrono::seconds{600};
     static constexpr std::size_t maximum_pending_jobs_per_uid{16U};
     static constexpr std::size_t maximum_active_routes_per_uid{8U};
+    static constexpr std::size_t maximum_allowed_keys{8U};
+    static constexpr std::size_t maximum_allowed_key_bytes{512U};
 };
 
 struct ProfileId final {
@@ -234,14 +238,19 @@ struct ChallengeV2 final {
     MachineIdentity seat;
     ProcessIdentity attested_original_caller;
     UserId execution_uid{};
+    // A v2 challenge sets selected_key and leaves allowed_keys and hint_key empty. A v4 challenge
+    // leaves selected_key empty, lists 1 to 8 strictly ascending keys and names one as the hint.
     HardwareKeyFingerprint selected_key;
+    std::vector<HardwareKeyFingerprint> allowed_keys;
+    HardwareKeyFingerprint hint_key;
     AdministratorPolicy administrator_policy;
     OriginProofBindingDigest origin_proof_binding;
     Invocation invocation;
 };
 
 // PAP\x02 has the same fixed identity binding as PAP\x01, but its digest is SHA-256 of the
-// framed ChallengeV2 bytes. Its magic and protocol version make cross-version reuse fail closed.
+// framed ChallengeV2 bytes. PAP\x04 answers a v4 challenge and its selected_key is the listed key
+// that signed. Magic and protocol version make cross-version reuse fail closed.
 struct ApprovalRecordV2 final {
     ProtocolVersion protocol_version{};
     RequestId request_id;

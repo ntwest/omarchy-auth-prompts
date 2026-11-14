@@ -1758,6 +1758,8 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
         .attested_original_caller = preflight.original_caller(),
         .execution_uid = 0U,
         .selected_key = selected_key,
+        .allowed_keys = {},
+        .hint_key = {.value = {}},
         .administrator_policy = {.digest = std::move(administrator_policy)},
         .origin_proof_binding = *recomputed_origin_binding,
         .invocation = invocation,

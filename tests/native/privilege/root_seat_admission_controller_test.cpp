@@ -144,6 +144,8 @@ template <std::size_t Size>
         .attested_original_caller = {.uid = 1000U, .pid = 44, .start_identity = 55U},
         .execution_uid = 0U,
         .selected_key = {.value = bytes("SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")},
+        .allowed_keys = {},
+        .hint_key = {.value = {}},
         .administrator_policy = {.digest = bytes("1000")},
         .origin_proof_binding = {.value = privilege::Bytes(32U, std::byte{5})},
         .invocation = invocation(),

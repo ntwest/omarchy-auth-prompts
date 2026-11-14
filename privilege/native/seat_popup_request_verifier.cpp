@@ -646,16 +646,16 @@ auto AuthenticatedTargetExchange::admit(const ByteView target_live_proof_record,
     const auto challenge = retained_begin_is_valid(*policy_, begin_, *signature_verifier_);
     const auto probe = decode_target_admission_probe_record(target_live_proof_record);
     const RouteEnrollment *const route = policy_->find_route(begin_.route_id);
-    const auto approval = challenge.has_value()
-                              ? approval_record_v2_for_challenge(*challenge)
-                              : Result<ApprovalRecordV2>{std::unexpected{challenge.error()}};
+    const auto digest = challenge.has_value()
+                            ? onward_challenge_digest(*challenge)
+                            : Result<ChallengeDigest>{std::unexpected{challenge.error()}};
     if (!challenge.has_value() || !probe.has_value() || route == nullptr ||
         target_live_proof_signature.empty() ||
-        target_live_proof_signature.size() > Limits::maximum_frame_bytes || !approval.has_value() ||
+        target_live_proof_signature.size() > Limits::maximum_frame_bytes || !digest.has_value() ||
         probe->request_id.value != challenge->request_id.value ||
         probe->route_id.value != begin_.route_id.value ||
         probe->seat_nonce.value != begin_.seat_nonce.value ||
-        probe->challenge_digest.value != approval->challenge_digest.value ||
+        probe->challenge_digest.value != digest->value ||
         probe->target_boot_identity.value != challenge->broker_boot_identity.value ||
         probe->remaining_lifetime <= std::chrono::nanoseconds{} ||
         probe->remaining_lifetime > challenge->approval_deadline ||
@@ -819,8 +819,8 @@ auto RootSeatPopupRequestVerifier::verify(const SeatPopupAdmissionRequest &reque
     }
     const auto requester = account_resolver_->name_for(challenge->attested_original_caller.uid);
     const auto execution = account_resolver_->name_for(challenge->execution_uid);
-    const auto approval = approval_record_v2_for_challenge(*challenge);
-    if (!requester.has_value() || !execution.has_value() || !approval.has_value() ||
+    const auto digest = onward_challenge_digest(*challenge);
+    if (!requester.has_value() || !execution.has_value() || !digest.has_value() ||
         *requester != Bytes{std::byte{'n'}, std::byte{'t'}, std::byte{'w'}} ||
         *execution != Bytes{std::byte{'r'}, std::byte{'o'}, std::byte{'o'}, std::byte{'t'}} ||
         challenge->broker_boot_identity.value.size() != 32U ||
@@ -843,7 +843,7 @@ auto RootSeatPopupRequestVerifier::verify(const SeatPopupAdmissionRequest &reque
     return VerifiedSeatPopupAdmission{
         .request_id = challenge->request_id,
         .route_id = challenge->route_id,
-        .target_challenge_digest = approval->challenge_digest,
+        .target_challenge_digest = *digest,
         .card =
             {
                 .request_id = challenge->request_id,

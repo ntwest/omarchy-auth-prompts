@@ -6,8 +6,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <limits>
 #include <optional>
+#include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -18,6 +21,7 @@ namespace {
 
 constexpr ProtocolVersion version{1U};
 constexpr ProtocolVersion version_v2{2U};
+constexpr ProtocolVersion version_v4{4U};
 constexpr std::array approval_magic{
     std::byte{'P'},
     std::byte{'A'},
@@ -29,6 +33,12 @@ constexpr std::array approval_v2_magic{
     std::byte{'A'},
     std::byte{'P'},
     std::byte{0x02},
+};
+constexpr std::array approval_v4_magic{
+    std::byte{'P'},
+    std::byte{'A'},
+    std::byte{'P'},
+    std::byte{0x04},
 };
 constexpr std::array invocation_magic{
     std::byte{'P'},
@@ -44,6 +54,16 @@ constexpr std::array origin_proof_binding_magic{
 };
 constexpr std::uint8_t challenge_v2_wire_purpose{
     static_cast<std::uint8_t>(SignedPurpose::challenge_v2) + 1U,
+};
+constexpr std::uint8_t challenge_v4_wire_purpose{
+    static_cast<std::uint8_t>(SignedPurpose::challenge_v4) + 1U,
+};
+constexpr std::array key_set_domain{
+    std::byte{'o'}, std::byte{'m'}, std::byte{'a'}, std::byte{'r'}, std::byte{'c'}, std::byte{'h'},
+    std::byte{'y'}, std::byte{'-'}, std::byte{'p'}, std::byte{'r'}, std::byte{'i'}, std::byte{'v'},
+    std::byte{'i'}, std::byte{'l'}, std::byte{'e'}, std::byte{'g'}, std::byte{'e'}, std::byte{'-'},
+    std::byte{'k'}, std::byte{'e'}, std::byte{'y'}, std::byte{'-'}, std::byte{'s'}, std::byte{'e'},
+    std::byte{'t'}, std::byte{'-'}, std::byte{'v'}, std::byte{'1'},
 };
 
 class Reader final {
@@ -170,12 +190,24 @@ void append_u64(Bytes &output, std::uint64_t value) {
         return true;
     case SignedPurpose::challenge_v2:
     case SignedPurpose::approval_v2:
+    case SignedPurpose::challenge_v4:
+    case SignedPurpose::approval_v4:
         return false;
     }
 }
 
-[[nodiscard]] auto v2_purpose_is_valid(SignedPurpose purpose) -> bool {
-    return purpose == SignedPurpose::challenge_v2;
+[[nodiscard]] auto is_v4_challenge_header(const ProtocolVersion protocol_version,
+                                          const SignedPurpose purpose) -> bool {
+    return protocol_version == version_v4 && purpose == SignedPurpose::challenge_v4;
+}
+
+[[nodiscard]] auto is_v2_challenge_header(const ProtocolVersion protocol_version,
+                                          const SignedPurpose purpose) -> bool {
+    return protocol_version == version_v2 && purpose == SignedPurpose::challenge_v2;
+}
+
+[[nodiscard]] auto allowed_key_is_valid(const ByteView key) -> bool {
+    return nonempty_without_nul(key) && key.size() <= Limits::maximum_allowed_key_bytes;
 }
 
 [[nodiscard]] auto invocation_is_valid(const Invocation &invocation) -> bool {
@@ -260,10 +292,17 @@ void append_array(Bytes &output, const std::array<std::byte, Size> &value) {
     return static_cast<SignedPurpose>(*raw - 1U);
 }
 
-[[nodiscard]] auto read_v2_purpose(Reader &reader) -> std::optional<SignedPurpose> {
+// Accepts the v2 or the v4 challenge byte; the caller still pairs it with the protocol version.
+[[nodiscard]] auto read_onward_purpose(Reader &reader) -> std::optional<SignedPurpose> {
     const auto raw = reader.u8();
-    return raw.has_value() && *raw == challenge_v2_wire_purpose
-               ? std::optional<SignedPurpose>{SignedPurpose::challenge_v2}
+    if (!raw.has_value()) {
+        return std::nullopt;
+    }
+    if (*raw == challenge_v2_wire_purpose) {
+        return SignedPurpose::challenge_v2;
+    }
+    return *raw == challenge_v4_wire_purpose
+               ? std::optional<SignedPurpose>{SignedPurpose::challenge_v4}
                : std::nullopt;
 }
 
@@ -298,6 +337,22 @@ template <std::size_t Size>
            add_with_frame_limit(size, field.size());
 }
 
+[[nodiscard]] auto add_key_selection_with_frame_limit(std::size_t &size,
+                                                      const ChallengeV2 &challenge) -> bool {
+    if (challenge.protocol_version != version_v4) {
+        return add_field_with_frame_limit(size, challenge.selected_key.value);
+    }
+    if (!add_with_frame_limit(size, sizeof(std::uint32_t))) {
+        return false;
+    }
+    for (const auto &key : challenge.allowed_keys) {
+        if (!add_field_with_frame_limit(size, key.value)) {
+            return false;
+        }
+    }
+    return add_field_with_frame_limit(size, challenge.hint_key.value);
+}
+
 [[nodiscard]] auto challenge_v2_payload_size(const ChallengeV2 &challenge)
     -> std::optional<std::size_t> {
     const Invocation &invocation = challenge.invocation;
@@ -315,7 +370,7 @@ template <std::size_t Size>
         !add_with_frame_limit(size, sizeof(std::int32_t)) ||
         !add_with_frame_limit(size, sizeof(std::uint64_t)) ||
         !add_with_frame_limit(size, sizeof(std::uint32_t)) ||
-        !add_field_with_frame_limit(size, challenge.selected_key.value) ||
+        !add_key_selection_with_frame_limit(size, challenge) ||
         !add_field_with_frame_limit(size, challenge.administrator_policy.digest) ||
         !add_with_frame_limit(size, 32U) || !add_with_frame_limit(size, sizeof(std::uint32_t))) {
         return std::nullopt;
@@ -337,9 +392,23 @@ template <std::size_t Size>
     return size;
 }
 
+// A v2 challenge fixes one selected key and carries no list. A v4 challenge carries no selected
+// key; its hint must be one of the listed keys.
+[[nodiscard]] auto key_selection_is_valid(const ChallengeV2 &challenge, const bool v4) -> bool {
+    if (!v4) {
+        return challenge.allowed_keys.empty() && challenge.hint_key.value.empty() &&
+               field_is_valid(challenge.selected_key.value);
+    }
+    return challenge.selected_key.value.empty() && valid_allowed_keys(challenge.allowed_keys) &&
+           std::ranges::any_of(challenge.allowed_keys, [&challenge](const auto &key) {
+               return key.value == challenge.hint_key.value;
+           });
+}
+
 [[nodiscard]] auto challenge_v2_is_valid(const ChallengeV2 &challenge) -> bool {
-    if (challenge.protocol_version != version_v2 || !v2_purpose_is_valid(challenge.purpose) ||
-        !nonzero_identifier(challenge.request_id.value) ||
+    const bool v4 = is_v4_challenge_header(challenge.protocol_version, challenge.purpose);
+    if ((!v4 && !is_v2_challenge_header(challenge.protocol_version, challenge.purpose)) ||
+        !key_selection_is_valid(challenge, v4) || !nonzero_identifier(challenge.request_id.value) ||
         !nonzero_identifier(challenge.route_id.value) ||
         !nonzero_identifier(challenge.target_nonce.value) ||
         challenge.attested_original_caller.uid == 0U ||
@@ -355,16 +424,46 @@ template <std::size_t Size>
            field_is_valid(challenge.requester.pinned_key) &&
            field_is_valid(challenge.target.pinned_key) &&
            field_is_valid(challenge.seat.pinned_key) &&
-           field_is_valid(challenge.selected_key.value) &&
            field_is_valid(challenge.administrator_policy.digest) &&
            invocation_is_valid(challenge.invocation);
 }
 
 [[nodiscard]] auto approval_record_v2_is_valid(const ApprovalRecordV2 &record) -> bool {
-    return record.protocol_version == version_v2 && nonzero_identifier(record.request_id.value) &&
+    const bool v4 = record.protocol_version == version_v4;
+    return (v4 || record.protocol_version == version_v2) &&
+           nonzero_identifier(record.request_id.value) &&
            nonzero_identifier(record.route_id.value) &&
            nonzero_identifier(record.target_nonce.value) &&
-           field_is_valid(record.selected_key.value) && valid_digest(record.challenge_digest.value);
+           field_is_valid(record.selected_key.value) &&
+           (!v4 || record.selected_key.value.size() <= Limits::maximum_allowed_key_bytes) &&
+           valid_digest(record.challenge_digest.value);
+}
+
+void append_unpadded_base64(Bytes &output, const ByteView input) {
+    constexpr std::string_view alphabet{
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"};
+    std::size_t index{};
+    for (; index + 3U <= input.size(); index += 3U) {
+        const auto group = (std::to_integer<std::uint32_t>(input[index]) << 16U) |
+                           (std::to_integer<std::uint32_t>(input[index + 1U]) << 8U) |
+                           std::to_integer<std::uint32_t>(input[index + 2U]);
+        for (const unsigned int shift : {18U, 12U, 6U, 0U}) {
+            output.push_back(static_cast<std::byte>(alphabet[(group >> shift) & 0x3FU]));
+        }
+    }
+    const std::size_t remaining = input.size() - index;
+    if (remaining == 0U) {
+        return;
+    }
+    auto group = std::to_integer<std::uint32_t>(input[index]) << 16U;
+    if (remaining == 2U) {
+        group |= std::to_integer<std::uint32_t>(input[index + 1U]) << 8U;
+    }
+    output.push_back(static_cast<std::byte>(alphabet[(group >> 18U) & 0x3FU]));
+    output.push_back(static_cast<std::byte>(alphabet[(group >> 12U) & 0x3FU]));
+    if (remaining == 2U) {
+        output.push_back(static_cast<std::byte>(alphabet[(group >> 6U) & 0x3FU]));
+    }
 }
 
 [[nodiscard]] auto sha256(ByteView input) -> Result<Bytes> {
@@ -763,8 +862,9 @@ auto encode_challenge_v2(const ChallengeV2 &challenge) -> Result<Bytes> {
     const Invocation &invocation = challenge.invocation;
     Bytes payload;
     payload.reserve(*payload_size);
-    append_u32(payload, version_v2);
-    append_u8(payload, challenge_v2_wire_purpose);
+    const bool v4 = challenge.protocol_version == version_v4;
+    append_u32(payload, challenge.protocol_version);
+    append_u8(payload, v4 ? challenge_v4_wire_purpose : challenge_v2_wire_purpose);
     append_array(payload, challenge.request_id.value);
     append_array(payload, challenge.target_nonce.value);
     append_field(payload, challenge.broker_boot_identity.value);
@@ -778,7 +878,15 @@ auto encode_challenge_v2(const ChallengeV2 &challenge) -> Result<Bytes> {
     append_u32(payload, static_cast<std::uint32_t>(challenge.attested_original_caller.pid));
     append_u64(payload, challenge.attested_original_caller.start_identity);
     append_u32(payload, challenge.execution_uid);
-    append_field(payload, challenge.selected_key.value);
+    if (v4) {
+        append_u32(payload, static_cast<std::uint32_t>(challenge.allowed_keys.size()));
+        for (const auto &key : challenge.allowed_keys) {
+            append_field(payload, key.value);
+        }
+        append_field(payload, challenge.hint_key.value);
+    } else {
+        append_field(payload, challenge.selected_key.value);
+    }
     append_field(payload, challenge.administrator_policy.digest);
     append_view(payload, challenge.origin_proof_binding.value);
     append_u32(payload, static_cast<std::uint32_t>(invocation.argv.size()));
@@ -815,7 +923,7 @@ auto decode_challenge_v2(const ByteView frame) -> Result<ChallengeV2> {
     }
     Reader reader{*payload_bytes};
     const auto decoded_version = reader.u32();
-    const auto purpose = read_v2_purpose(reader);
+    const auto purpose = read_onward_purpose(reader);
     const auto request_id = read_identifier(reader);
     const auto target_nonce = read_nonce(reader);
     const auto boot = reader.field();
@@ -829,11 +937,34 @@ auto decode_challenge_v2(const ByteView frame) -> Result<ChallengeV2> {
     const auto caller_pid = reader.i32();
     const auto caller_start = reader.u64();
     const auto execution_uid = reader.u32();
-    const auto selected_key = reader.field();
+    const bool v4 = purpose.has_value() && *purpose == SignedPurpose::challenge_v4;
+    std::optional<Bytes> selected_key;
+    std::vector<HardwareKeyFingerprint> allowed_keys;
+    std::optional<Bytes> hint_key;
+    if (v4) {
+        const auto key_count = reader.u32();
+        if (!key_count.has_value() || *key_count < 1U ||
+            *key_count > Limits::maximum_allowed_keys) {
+            return std::unexpected{Error::invalid_input};
+        }
+        allowed_keys.reserve(*key_count);
+        for (std::uint32_t index{}; index < *key_count; ++index) {
+            auto key = reader.field();
+            if (!key.has_value()) {
+                return std::unexpected{Error::invalid_input};
+            }
+            allowed_keys.push_back({std::move(*key)});
+        }
+        hint_key = reader.field();
+        selected_key = Bytes{};
+    } else {
+        selected_key = reader.field();
+        hint_key = Bytes{};
+    }
     const auto administrator_policy = reader.field();
     const auto origin_binding = reader.take(32U);
     const auto argument_count = reader.u32();
-    if (!decoded_version.has_value() || *decoded_version != version_v2 || !purpose.has_value() ||
+    if (!decoded_version.has_value() || !purpose.has_value() || !hint_key.has_value() ||
         !request_id.has_value() || !target_nonce.has_value() || !boot.has_value() ||
         !policy_generation.has_value() || !route_id.has_value() || !deadline.has_value() ||
         !requester.has_value() || !target.has_value() || !seat.has_value() ||
@@ -885,7 +1016,9 @@ auto decode_challenge_v2(const ByteView frame) -> Result<ChallengeV2> {
                 .start_identity = *caller_start,
             },
         .execution_uid = *execution_uid,
-        .selected_key = {*selected_key},
+        .selected_key = {std::move(*selected_key)},
+        .allowed_keys = std::move(allowed_keys),
+        .hint_key = {std::move(*hint_key)},
         .administrator_policy = {*administrator_policy},
         .origin_proof_binding = {Bytes{origin_binding->begin(), origin_binding->end()}},
         .invocation =
@@ -915,6 +1048,7 @@ auto encode_approval_record_v2(const ApprovalRecordV2 &record) -> Result<Bytes> 
     if (!approval_record_v2_is_valid(record)) {
         return std::unexpected{Error::invalid_input};
     }
+    const bool v4 = record.protocol_version == version_v4;
     std::size_t record_size{};
     if (!add_with_frame_limit(record_size, approval_v2_magic.size()) ||
         !add_with_frame_limit(record_size, sizeof(std::uint32_t)) ||
@@ -926,8 +1060,12 @@ auto encode_approval_record_v2(const ApprovalRecordV2 &record) -> Result<Bytes> 
     }
     Bytes result;
     result.reserve(record_size);
-    append_array(result, approval_v2_magic);
-    append_u32(result, version_v2);
+    if (v4) {
+        append_array(result, approval_v4_magic);
+    } else {
+        append_array(result, approval_v2_magic);
+    }
+    append_u32(result, record.protocol_version);
     append_array(result, record.request_id.value);
     append_array(result, record.route_id.value);
     append_array(result, record.target_nonce.value);
@@ -943,7 +1081,11 @@ auto decode_approval_record_v2(const ByteView record) -> Result<ApprovalRecordV2
     }
     Reader reader{record};
     const auto magic = reader.take(4U);
-    if (!magic.has_value() || !std::ranges::equal(*magic, approval_v2_magic)) {
+    if (!magic.has_value()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const bool v4 = std::ranges::equal(*magic, approval_v4_magic);
+    if (!v4 && !std::ranges::equal(*magic, approval_v2_magic)) {
         return std::unexpected{Error::invalid_input};
     }
     const auto decoded_version = reader.u32();
@@ -952,9 +1094,9 @@ auto decode_approval_record_v2(const ByteView record) -> Result<ApprovalRecordV2
     const auto target_nonce = read_nonce(reader);
     const auto selected_key = reader.field();
     const auto digest = reader.take(32U);
-    if (!decoded_version.has_value() || *decoded_version != version_v2 || !request_id.has_value() ||
-        !route_id.has_value() || !target_nonce.has_value() || !selected_key.has_value() ||
-        !digest.has_value() || !reader.finished()) {
+    if (!decoded_version.has_value() || *decoded_version != (v4 ? version_v4 : version_v2) ||
+        !request_id.has_value() || !route_id.has_value() || !target_nonce.has_value() ||
+        !selected_key.has_value() || !digest.has_value() || !reader.finished()) {
         return std::unexpected{Error::invalid_input};
     }
     ApprovalRecordV2 decoded{
@@ -970,10 +1112,60 @@ auto decode_approval_record_v2(const ByteView record) -> Result<ApprovalRecordV2
                : Result<ApprovalRecordV2>{std::unexpected{Error::invalid_input}};
 }
 
-auto approval_record_v2_for_challenge(const ChallengeV2 &challenge) -> Result<ApprovalRecordV2> {
-    if (!challenge_v2_is_valid(challenge)) {
+auto is_challenge_v4(const ChallengeV2 &challenge) noexcept -> bool {
+    return challenge.protocol_version == version_v4;
+}
+
+auto valid_allowed_keys(const std::span<const HardwareKeyFingerprint> keys) noexcept -> bool {
+    if (keys.empty() || keys.size() > Limits::maximum_allowed_keys) {
+        return false;
+    }
+    const auto bytewise_less = [](const HardwareKeyFingerprint &left,
+                                  const HardwareKeyFingerprint &right) {
+        return std::ranges::lexicographical_compare(left.value, right.value);
+    };
+    return std::ranges::all_of(keys,
+                               [](const auto &key) { return allowed_key_is_valid(key.value); }) &&
+           std::ranges::adjacent_find(keys, std::not_fn(bytewise_less)) == keys.end();
+}
+
+auto valid_key_label(const ByteView label) noexcept -> bool {
+    constexpr std::size_t maximum_label_bytes{16U};
+    return !label.empty() && label.size() <= maximum_label_bytes &&
+           std::ranges::all_of(label, [](const std::byte byte) {
+               const auto character = std::to_integer<unsigned int>(byte);
+               return (character >= '0' && character <= '9') ||
+                      (character >= 'A' && character <= 'Z') ||
+                      (character >= 'a' && character <= 'z') || character == '_' ||
+                      character == '-';
+           });
+}
+
+auto key_set_fingerprint(const std::span<const HardwareKeyFingerprint> keys)
+    -> Result<HardwareKeyFingerprint> {
+    if (!valid_allowed_keys(keys)) {
         return std::unexpected{Error::invalid_input};
     }
+    Bytes preimage;
+    append_array(preimage, key_set_domain);
+    append_u8(preimage, 0U);
+    append_u32(preimage, static_cast<std::uint32_t>(keys.size()));
+    for (const auto &key : keys) {
+        append_field(preimage, key.value);
+    }
+    const auto digest = sha256(ByteView{preimage});
+    if (!digest.has_value()) {
+        return std::unexpected{digest.error()};
+    }
+    Bytes fingerprint;
+    for (const char character : std::string_view{"SHA256:"}) {
+        fingerprint.push_back(static_cast<std::byte>(character));
+    }
+    append_unpadded_base64(fingerprint, *digest);
+    return HardwareKeyFingerprint{std::move(fingerprint)};
+}
+
+auto onward_challenge_digest(const ChallengeV2 &challenge) -> Result<ChallengeDigest> {
     const auto frame = encode_challenge_v2(challenge);
     if (!frame.has_value()) {
         return std::unexpected{frame.error()};
@@ -982,14 +1174,39 @@ auto approval_record_v2_for_challenge(const ChallengeV2 &challenge) -> Result<Ap
     if (!digest.has_value()) {
         return std::unexpected{digest.error()};
     }
+    return ChallengeDigest{*digest};
+}
+
+auto approval_record_for_onward_challenge(const ChallengeV2 &challenge,
+                                          const HardwareKeyFingerprint &key)
+    -> Result<ApprovalRecordV2> {
+    const bool v4 = is_challenge_v4(challenge);
+    const bool key_matches =
+        v4 ? std::ranges::any_of(challenge.allowed_keys,
+                                 [&key](const auto &allowed) { return allowed.value == key.value; })
+           : key.value == challenge.selected_key.value;
+    if (!key_matches) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto digest = onward_challenge_digest(challenge);
+    if (!digest.has_value()) {
+        return std::unexpected{digest.error()};
+    }
     return ApprovalRecordV2{
-        .protocol_version = version_v2,
+        .protocol_version = challenge.protocol_version,
         .request_id = challenge.request_id,
         .route_id = challenge.route_id,
         .target_nonce = challenge.target_nonce,
-        .selected_key = challenge.selected_key,
-        .challenge_digest = {*digest},
+        .selected_key = key,
+        .challenge_digest = *digest,
     };
+}
+
+auto approval_record_v2_for_challenge(const ChallengeV2 &challenge) -> Result<ApprovalRecordV2> {
+    if (is_challenge_v4(challenge)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return approval_record_for_onward_challenge(challenge, challenge.selected_key);
 }
 
 } // namespace omarchy::privilege
