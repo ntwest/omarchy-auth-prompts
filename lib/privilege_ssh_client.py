@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from privilege_borrowed_ssh import BorrowedMasterProvider
     from privilege_cli import PrivilegeCLIResponse
     from privilege_cli_runtime import ProductionPrivilegeRuntime
+    from privilege_client import OpenRouteEnrollment
     from privilege_connection import ConnectionStatus
     from privilege_enrollment import SelectedRoute
 
@@ -417,7 +418,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = tuple(sys.argv[1:] if argv is None else argv)
     parsed = parse_supported_ssh(arguments)
     if parsed is not None:
-        resolved = _resolve_session(parsed)
+        resolved = resolve_session(parsed)
         if resolved is not None:
             session_runtime = _BoundOrdinarySession(resolved)
             coordinator = SourceRouteCoordinator(
@@ -724,7 +725,7 @@ def _port(text: str) -> int | None:
     return value if 0 < value <= 65_535 else None
 
 
-def _resolve_session(command: ParsedSSHCommand) -> ResolvedSession | None:
+def resolve_session(command: ParsedSSHCommand) -> ResolvedSession | None:
     """Resolve only an enrolled alias through SSH config; never probe credentials."""
     from privilege_enrollment import EnrollmentError, load_production_enrollment
 
@@ -765,12 +766,13 @@ def _resolve_session(command: ParsedSSHCommand) -> ResolvedSession | None:
         or (command.port is not None and command.port != port)
     ):
         return None
-    key_label = os.environ.get("OMARCHY_PRIVILEGE_SSH_KEY", "0407")
+    override = os.environ.get("OMARCHY_PRIVILEGE_SSH_KEY")
     try:
         enrollment = load_production_enrollment()
         for target in ("main", "laptop", "basement", "asus"):
             if target == enrollment.local_machine:
                 continue
+            key_label = override or DEFAULT_KEY_LABEL
             selected = enrollment.select_by_key_label(
                 requester=target,
                 target=target,
@@ -778,6 +780,10 @@ def _resolve_session(command: ParsedSSHCommand) -> ResolvedSession | None:
                 key_label=key_label,
             )
             if selected.host.address == hostname and selected.host.port == port:
+                if override is None:
+                    key_label, selected = _plugged_key_route(
+                        enrollment, target, key_label, selected
+                    )
                 session_nonce = os.urandom(32)
                 return ResolvedSession(
                     SessionHint(
@@ -796,6 +802,41 @@ def _resolve_session(command: ParsedSSHCommand) -> ResolvedSession | None:
     except EnrollmentError, OSError, ValueError:
         return None
     return None
+
+
+DEFAULT_KEY_LABEL = "0407"
+KEY_LABELS = ("0406", "0407")
+
+
+def _plugged_key_route(
+    enrollment: OpenRouteEnrollment,
+    target: str,
+    key_label: str,
+    selected: SelectedRoute,
+) -> tuple[str, SelectedRoute]:
+    """Prefer the enrolled key that is plugged in; keep `selected` when that is unknown."""
+    from privilege_enrollment import EnrollmentError
+
+    routes: dict[str, SelectedRoute] = {}
+    for label in KEY_LABELS:
+        with suppress(EnrollmentError):
+            routes[label] = enrollment.select_by_key_label(
+                requester=target,
+                target=target,
+                seat=enrollment.local_machine,
+                key_label=label,
+            )
+    try:
+        from plugged_key import plugged_label
+
+        chosen = plugged_label(
+            {label: route.host.identity_file for label, route in routes.items()}
+        )
+    except Exception:  # the key choice is best effort: never let it break ordinary ssh
+        return key_label, selected
+    if chosen is None or chosen not in routes:
+        return key_label, selected
+    return chosen, routes[chosen]
 
 
 def _control_path(value: str | None) -> Path | None:

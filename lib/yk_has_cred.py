@@ -47,13 +47,13 @@ def _socket_alive(path: str) -> bool:
     return True
 
 
-def _wanted(keyfile: str) -> tuple[str | None, int | None, bool]:
-    """(aaguid, optional serial, whether keyfile is the first entry in the map)."""
+def map_entries() -> list[tuple[str, Path, int | None]]:
+    """The valid (aaguid, keyfile, optional serial) lines of the map, in order; [] when unreadable."""
     try:
         lines = map_path().read_text().splitlines()
     except OSError:
-        return None, None, False
-    first = True
+        return []
+    entries: list[tuple[str, Path, int | None]] = []
     for line in lines:
         parts = line.split()
         if line.lstrip().startswith("#") or len(parts) not in (2, 3):
@@ -64,9 +64,16 @@ def _wanted(keyfile: str) -> tuple[str | None, int | None, bool]:
             continue
         if serial is not None and serial <= 0:
             continue
-        if Path(parts[1]).expanduser() == Path(keyfile).expanduser():
-            return parts[0], serial, first
-        first = False
+        entries.append((parts[0], Path(parts[1]).expanduser(), serial))
+    return entries
+
+
+def _wanted(keyfile: str) -> tuple[str | None, int | None, bool]:
+    """(aaguid, optional serial, whether keyfile is the first entry in the map)."""
+    wanted = Path(keyfile).expanduser()
+    for index, (aaguid, path, serial) in enumerate(map_entries()):
+        if path == wanted:
+            return aaguid, serial, index == 0
     return None, None, False
 
 

@@ -16,8 +16,17 @@ from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import plugged_key
+import privilege_enrollment
 import privilege_ssh_client as module
 import pytest
+from privilege_enrollment import (
+    KeyEnrollment,
+    MachineEnrollment,
+    PrivilegeEnrollment,
+    RouteEnrollment,
+)
+from privilege_protocol import PublicKey
 from privilege_ssh_client import (
     ParsedSSHCommand,
     PrivateControlListener,
@@ -41,7 +50,7 @@ from privilege_ssh_session import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from privilege_cli import PrivilegeCLIResponse
 
@@ -526,7 +535,7 @@ def test_main_uses_the_enrolled_carrier_instead_of_the_raw_ssh_argv(
             control_path=Path("/home/ntw/.ssh/cm-ntw@basement:22"),
         )
 
-    monkeypatch.setattr(module, "_resolve_session", resolve)
+    monkeypatch.setattr(module, "resolve_session", resolve)
     monkeypatch.setattr(module.subprocess, "run", run)
 
     assert module.main(("basement",)) == 0
@@ -737,3 +746,139 @@ def test_two_listeners_serialize_one_route_then_allow_the_waiting_session(
         assert acquired.wait(timeout=1.0)
         second.finish(replace(observation, attempt_nonce=second_attempt))
         thread.join(timeout=1.0)
+
+
+def _security_key(seed: int) -> tuple[str, str]:
+    import base64
+    import hashlib
+    import struct
+
+    kind = b"sk-ssh-ed25519@openssh.com"
+    blob = b"".join(
+        (struct.pack(">I", len(kind)), kind, struct.pack(">I", 32), bytes((seed,)) * 32,
+         struct.pack(">I", 4), b"ssh:")
+    )
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+    return f"{kind.decode()} {base64.b64encode(blob).decode()}", fingerprint
+
+
+def _two_key_enrollment() -> PrivilegeEnrollment:
+    public_0406, print_0406 = _security_key(6)
+    public_0407, print_0407 = _security_key(7)
+
+    def route(target: str, index: int) -> RouteEnrollment:
+        return RouteEnrollment(
+            route_id=bytes((index,)) * 16,
+            requester=target,
+            target=target,
+            seat="laptop",
+            allowed_fingerprints=(print_0406, print_0407),
+            address=f"omarchy-{target}",
+            port=22,
+            host_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFIXTUREKEYFORTESTINGONLY1234567890 t",
+            identity_files={
+                print_0406: Path("/home/ntw/.ssh/id_ed25519_sk_ntw_0406"),
+                print_0407: Path("/home/ntw/.ssh/id_ed25519_sk_ntw_0407"),
+            },
+        )
+
+    targets = ("main", "basement", "asus")
+    return PrivilegeEnrollment(
+        machines={
+            name: MachineEnrollment(name, name.title(), PublicKey(name[0].encode() * 51))
+            for name in ("laptop", *targets)
+        },
+        keys={
+            print_0406: KeyEnrollment(print_0406, "0406", public_0406),
+            print_0407: KeyEnrollment(print_0407, "0407", public_0407),
+        },
+        routes={(name, name, "laptop"): route(name, index) for index, name in enumerate(targets, 1)},
+        local_machine="laptop",
+        policy_generation=3,
+    )
+
+
+def _ssh_g(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        output = f"hostname omarchy-basement\nport 22\ncontrolpath {tmp_path}/cm-ntw@b:22\n"
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout=output)
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+
+
+def test_ordinary_ssh_asks_for_the_plugged_in_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A seat with only key 0406 plugged in must not be asked to sign with 0407's credential."""
+    enrollment = _two_key_enrollment()
+    seen: list[dict[str, Path]] = []
+
+    def plugged_label(identity_files: Mapping[str, Path]) -> str | None:
+        seen.append(dict(identity_files))
+        return "0406"
+
+    monkeypatch.delenv("OMARCHY_PRIVILEGE_SSH_KEY", raising=False)
+    monkeypatch.setattr(privilege_enrollment, "load_production_enrollment", lambda: enrollment)
+    monkeypatch.setattr(plugged_key, "plugged_label", plugged_label)
+    _ssh_g(monkeypatch, tmp_path)
+    resolved = module.resolve_session(ParsedSSHCommand(host="basement", port=None, command=("true",), tty_mode="default"))
+    assert resolved is not None
+    assert resolved.hint.key_label == "0406"
+    assert resolved.selected_route is not None
+    assert resolved.selected_route.key.label == "0406"
+    assert seen == [{
+        "0406": Path("/home/ntw/.ssh/id_ed25519_sk_ntw_0406"),
+        "0407": Path("/home/ntw/.ssh/id_ed25519_sk_ntw_0407"),
+    }]
+
+
+def test_an_unknown_plugged_key_keeps_the_default(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    enrollment = _two_key_enrollment()
+    monkeypatch.delenv("OMARCHY_PRIVILEGE_SSH_KEY", raising=False)
+    monkeypatch.setattr(privilege_enrollment, "load_production_enrollment", lambda: enrollment)
+    def plugged_label(_files: Mapping[str, Path]) -> str | None:
+        return None
+
+    monkeypatch.setattr(plugged_key, "plugged_label", plugged_label)
+    _ssh_g(monkeypatch, tmp_path)
+    resolved = module.resolve_session(ParsedSSHCommand(host="basement", port=None, command=("true",), tty_mode="default"))
+    assert resolved is not None
+    assert resolved.hint.key_label == "0407"
+
+
+def test_the_key_override_wins_without_looking_at_the_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    enrollment = _two_key_enrollment()
+
+    def plugged_label(_files: Mapping[str, Path]) -> str | None:
+        raise AssertionError("the override must not read the plugged key")
+
+    monkeypatch.setenv("OMARCHY_PRIVILEGE_SSH_KEY", "0407")
+    monkeypatch.setattr(privilege_enrollment, "load_production_enrollment", lambda: enrollment)
+    monkeypatch.setattr(plugged_key, "plugged_label", plugged_label)
+    _ssh_g(monkeypatch, tmp_path)
+    resolved = module.resolve_session(ParsedSSHCommand(host="basement", port=None, command=("true",), tty_mode="default"))
+    assert resolved is not None
+    assert resolved.hint.key_label == "0407"
+
+
+def test_a_failing_key_check_keeps_ordinary_ssh_working(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    enrollment = _two_key_enrollment()
+
+    def plugged_label(_files: Mapping[str, Path]) -> str | None:
+        raise RuntimeError("key check failed")
+
+    monkeypatch.delenv("OMARCHY_PRIVILEGE_SSH_KEY", raising=False)
+    monkeypatch.setattr(privilege_enrollment, "load_production_enrollment", lambda: enrollment)
+    monkeypatch.setattr(plugged_key, "plugged_label", plugged_label)
+    _ssh_g(monkeypatch, tmp_path)
+    resolved = module.resolve_session(
+        ParsedSSHCommand(host="basement", port=None, command=("true",), tty_mode="default")
+    )
+    assert resolved is not None
+    assert resolved.hint.key_label == "0407"

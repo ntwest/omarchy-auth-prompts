@@ -44,6 +44,7 @@ class Reading:
     bio: bool = False                # `bioEnroll` among the options: fingers enrolled on the key
     uv_retries: int | None = None    # fingerprint tries left ("uv retries: N"); None: undefined
     client_pin: bool | None = None   # `clientPin` (a PIN is set) / `noclientPin` (none); None: no PIN support
+    aaguid: str | None = None        # the authenticator model (32 hex digits); None: not reported
 
 
 REAL_SYSFS_HIDRAW = "/sys/class/hidraw"
@@ -148,7 +149,8 @@ def single_device_reading() -> Reading | None:
         return None
     usb, plug = identity if identity is not None else ("", "")
     return Reading(device=found[0], retries=retries, usb=usb, plug=plug, bio=parse_bio(info),
-                   uv_retries=parse_uv_retries(info), client_pin=parse_client_pin(info))
+                   uv_retries=parse_uv_retries(info), client_pin=parse_client_pin(info),
+                   aaguid=parse_aaguid(info))
 
 
 def _store() -> Path:
@@ -199,6 +201,14 @@ def plugged_reading() -> tuple[str, bool | None] | None:
     return (plug if isinstance(plug, str) else "", value if isinstance(value, bool) else None)
 
 
+def plugged_aaguid() -> str | None:
+    """The one plugged-in FIDO device's AAGUID from its latest reading during this plug-in, or None.
+    Opens no device."""
+    rec = _plugged_record()
+    value = rec.get("aaguid") if rec is not None else None
+    return value if isinstance(value, str) else None
+
+
 def plugged_pin_set() -> bool | None:
     """Whether the one plugged-in FIDO device's latest reading (the gate's or the polkit companion's),
     during this plug-in, said a PIN is set: True, False (`noclientPin`), or None (no reading, no PIN
@@ -226,6 +236,8 @@ def check_replug(reading: Reading) -> bool:
         record["uv_retries"] = reading.uv_retries
     if reading.client_pin is not None:
         record["client_pin"] = reading.client_pin
+    if reading.aaguid is not None:
+        record["aaguid"] = reading.aaguid
     records[reading.usb] = record
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
