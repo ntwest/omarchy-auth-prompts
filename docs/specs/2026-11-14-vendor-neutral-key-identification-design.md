@@ -443,6 +443,13 @@ Run each step with no `pkexec` pending and `auth-turn list` empty. Say before ea
 2. Is one extra touch acceptable in Phase 1 when the launcher guess is wrong? The alternative is to ship Phase 1 only together with the Phase 2 PIN-backed check.
 3. Should Phase 2's automatic version gate in the boot proof be required before any route is flagged, or is the manual gate enough for the owner's four machines?
 
+## Deviations recorded during Phase 1 planning
+
+The [Phase 1 plan](../plans/2026-11-14-key-choice-phase-1.md) departs from this spec in these ways, by controller ruling on 2026-11-14:
+
+- **One PIN for every handle try.** "Seat steps, state and timing" says the PIN buffer is wiped after each attempt. Instead, one claimed PIN serves every handle try in one approval, and it is wiped once when signing ends, on every exit path. A retry with the next handle needs the same PIN; asking again would cost the owner a PIN entry per wrong guess. The cost is that the PIN stays in root memory at most until the approval deadline, not per attempt.
+- **`used_key` is in the approval record, not the signed outcome.** "The seat signs only v2 records" and "Target, launcher and seat checks" say the signed outcome names the key. The target's signed result, `StatusOutcome` (`privilege/native/status_protocol.hpp:32-38`), has no key field; lines 288 and 851 of `target_exchange_wire.cpp` are the approve request. Phase 1 carries `used_key` in the hardware-signed `PAP\x04` approval record, and tests check that record. Adding the key to `StatusOutcome` would widen the status protocol beyond Phase 1; status replies do not name the key.
+
 ## Adversarial Review
 
 **Date:** 2026-11-14. **Reviewer:** one independent design reviewer. **Scope:** the previous draft of this spec. Each finding and its resolution:

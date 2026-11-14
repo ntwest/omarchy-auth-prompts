@@ -37,7 +37,7 @@ last_verified: "2026-11-14"
 ## Review Focus
 
 1. **Policy order is not sorted order.** `lib/privilege_enrollment_builder.py:407` renders `allowed_keys` in label order (0406, 0407), not fingerprint order. The target must sort, and the seat must compare as a sorted set. Test owner: Task 6 and Task 8.
-2. **A v4 challenge reaches code that still reads `selected_key`.** It must refuse; it must never treat the empty key as a wildcard. Test owner: Task 2 (`job_key_is_usable`) and Task 10 (`SeatControllerV2` refuses).
+2. **A v4 challenge reaches code that still reads `selected_key`.** It must refuse; it must never treat the empty key as a wildcard. Test owner: Task 6 (`job_key_is_usable`) and Task 10 (`SeatControllerV2` refuses).
 3. **The helper exits non-zero with no diagnostic record.** This happens on a crash or `exec` failure. The seat must stop, not try the next handle. Test owner: Task 9.
 4. **A flagged route with more than 8 allowed keys, or a label the card cannot show.** The target refuses to issue; it never truncates. Test owner: Task 6.
 5. **An old client's open frame without the key-scope byte.** A new broker treats it as the full route set; a malformed trailing byte refuses. Test owner: Task 5.
@@ -52,9 +52,9 @@ last_verified: "2026-11-14"
 | Python codecs | `lib/privilege_protocol_v2.py`, `lib/privilege_protocol.py` | user release, and bundled into root `privilege-inbox-approval` and `privilege-scoped-relay` |
 | Native codecs | `privilege/native/types.hpp`, `protocol.{hpp,cpp}` | root native binaries |
 | Reviewed helper | `privilege/crypto/approval-helper.c`, `privilege/lab/reviewed-artifacts.lock.json` | root crypto helpers |
-| Policy, lease, target | `broker.{hpp,cpp}`, `broker_wire.cpp`, `broker_server.cpp`, `launcher.{hpp,cpp}`, `offline_verifier.cpp`, `target_exchange_wire.cpp` | root native |
+| Policy, lease, target | `broker.{hpp,cpp}`, `broker_wire.cpp`, `broker_server.{hpp,cpp}`, `current_policy_witness.{hpp,cpp}`, `launcher.{hpp,cpp}`, `offline_verifier.cpp`, `target_exchange_wire.cpp` | root native |
 | Seat | `seat_popup_request_verifier.cpp`, `seat_challenge_verifier.cpp`, `seat_inbox_controller_{main,runtime}.cpp`, `popup_admission.{hpp,cpp}`, `seat_popup_service.cpp`, `seat_context_socket.cpp`, `seat_hardware_signer.{hpp,cpp}`, `root_seat_admission_controller.{hpp,cpp}`, `seat_fido_census.{hpp,cpp}` (new) | root native |
-| Python seat path | `lib/privilege_challenge_v2.py`, `privilege_inbox_approval_entry.py`, `privilege_root_seat_controller.py`, `privilege_seat_approval_session.py`, `privilege_inbox_dispatch.py`, `privilege_inbox_helper_entry.py`, `privilege_seat_admission_wire.py`, `privilege_seat_admission_client.py`, `privilege_popup_card_wire.py`, `privilege_popup_context_socket.py`, `privilege_popup_verifier.py`, `privilege_popup_verifier_entry.py` | root bundles `privilege-inbox-approval`, `privilege-popup-verify` |
+| Python seat path | `lib/privilege_challenge_v2.py`, `privilege_inbox_approval_entry.py`, `privilege_root_seat_controller.py`, `privilege_seat_approval_session.py`, `privilege_inbox_dispatch.py`, `privilege_inbox_helper_entry.py`, `privilege_seat_admission_wire.py`, `privilege_seat_admission_client.py`, `privilege_popup_card_wire.py`, `privilege_popup_context_socket.py`, `privilege_popup_verifier.py`, `privilege_popup_verifier_entry.py`, `privilege_seat_v2.py`, `privilege_inbox_freshness_wire.py`, `privilege_direct_queued_controller.py` | root bundles `privilege-inbox-approval`, `privilege-popup-verify` |
 | Requester Python | `lib/privilege_route_client.py`, `privilege_client.py`, `privilege_cli.py`, `privilege_cli_runtime.py`, `privilege_remote_broker.py`, `privilege_ssh_client.py` | user release; `privilege_route_client` also feeds root relays |
 | Card | `ssh-askpass/plugin/PrivilegeModel.js`, `test-privilege-model.js`, `tests/fixtures/auth-card/tst_auth_card.qml` | user release |
 
@@ -84,16 +84,7 @@ User release and root bundles (Python only). Nothing issues v4 yet.
   - `validate_allowed_keys(keys: tuple[bytes, ...]) -> None` raises `ProtocolV2Error`.
   - `key_set_fingerprint(keys: tuple[bytes, ...]) -> bytes` returns 50 ASCII bytes.
   - `is_challenge_v4(challenge: ChallengeV2) -> bool`.
-
-- [ ] **Step 1: Write `privilege/protocol-v4.json`**
-
-Model it on `protocol-v2.json`. Required keys:
-- `version: 4`, `purposes {challenge_v4: 8, approval_v4: 9}`, and `namespaces`.
-- `fields`: the v2 list with `selected_key` replaced by `allowed_key_count:u32be 1..8`, `allowed_keys:count u32be-length-prefixed 1..512-byte strings, strictly ascending bytewise`, and `hint_key:u32be-length-prefixed, equal to one listed key`.
-- `approval_record`: magic `50415004`, with `used_key` in the key slot.
-- `key_set_fingerprint`: the preimage rule below, plus a vector.
-- `golden_vector_hex` for the challenge, `approval_record.golden_vector_hex`, and `negative_vectors` (format of `seat_controller_role_record.negative_vectors`): `unsorted`, `duplicate`, `empty_list` (count 0), `nine_keys`, `hint_not_listed`, `empty_key`, `oversized_key` (513), `trailing`, `truncation`, `v2_purpose_byte` (purpose 6 under version 4).
-- `cross_version`: v2 codecs reject v4 frames and `PAP\u0004`; v4 rejects v2.
+  - `valid_key_label(label: bytes) -> bool`: true iff the label is 1 to 16 bytes of `[0-9A-Za-z_-]`. This is the one label rule. Tasks 8 and 9 use the native copy; Task 11 mirrors it in the popup-verify bundle and Task 12 in JS, each tested against the same `key_labels` vectors.
 
 Key-set fingerprint, the one algorithm the signatures do not fix:
 
@@ -103,92 +94,170 @@ preimage = b"omarchy-privilege-key-set-v1" + b"\x00" + u32be(len(keys))
 fingerprint = b"SHA256:" + base64.b64encode(sha256(preimage)).rstrip(b"=")   # 7 + 43 = 50 bytes
 ```
 
-Use the fixture from `tests/test_privilege_protocol_v2.py:43-72`, with `allowed_keys=(b"SHA256:fixture-0406", b"SHA256:fixture-0407")` and `hint_key=b"SHA256:fixture-0407"`. Write the vectors only after the Step 3 encoder passes the structural tests. Task 2's native test is the independent parity check.
+Test helpers this task defines in `tests/test_privilege_protocol_v2.py`:
+- `_KEY_0406 = b"SHA256:fixture-0406"` and `_KEY_0407 = b"SHA256:fixture-0407"`.
+- `_challenge_v4(**changes) -> ChallengeV2`: the existing `_challenge()` fixture (:43-72) with `protocol_version=4`, `purpose=SignaturePurposeV2.CHALLENGE_V4`, `selected_key=b""`, `allowed_keys=(_KEY_0406, _KEY_0407)` and `hint_key=_KEY_0407`, then `dataclasses.replace(..., **changes)`.
+- `_schema_v4() -> dict`: reads `privilege/protocol-v4.json` the way `_schema()` (:83-91) reads v2.
+- `_apply(vector: dict) -> bytes`: starts from the golden challenge frame and applies `operation` `replace` (write `value_hex` at `offset`), `append` or `truncate` (drop `offset` bytes from the end), the semantics of `seat_controller_role_record.negative_vectors` in `protocol-v2.json`.
+- `_mutate(rng: random.Random, frame: bytes) -> bytes`: replaces one byte at a random offset with a different random byte.
 
-- [ ] **Step 2: Write the failing tests** in `tests/test_privilege_protocol_v2.py`, reading `protocol-v4.json` the way `_schema()` (:83-91) reads v2.
+- [ ] **Step 1: Write the failing structural tests.** They need no JSON yet.
 
 ```python
-def test_v4_challenge_round_trip_matches_the_cross_language_vector() -> None:
-    frame = encode_challenge_v2(_challenge_v4())
-    assert frame.hex() == _schema_v4()["golden_vector_hex"]
-    assert decode_challenge_v2(frame) == _challenge_v4()
+def test_v4_challenge_round_trips() -> None:
+    challenge = _challenge_v4()
+    assert decode_challenge_v2(encode_challenge_v2(challenge)) == challenge
 
 def test_v4_approval_record_names_the_used_key() -> None:
-    record = approval_record_for_onward_challenge(_challenge_v4(), b"SHA256:fixture-0406")
-    assert record.protocol_version == 4 and record.selected_key == b"SHA256:fixture-0406"
-    assert encode_approval_record_v2(record).hex() == _schema_v4()["approval_record"]["golden_vector_hex"]
+    record = approval_record_for_onward_challenge(_challenge_v4(), _KEY_0406)
+    assert record.protocol_version == 4 and record.selected_key == _KEY_0406
+    assert decode_approval_record_v2(encode_approval_record_v2(record)) == record
+    assert encode_approval_record_v2(record)[:4] == b"PAP\x04"
     with pytest.raises(ProtocolV2Error):
         approval_record_for_onward_challenge(_challenge_v4(), b"SHA256:other")
 
+@pytest.mark.parametrize("keys", [
+    (),                                            # empty
+    (_KEY_0407, _KEY_0406),                        # unsorted
+    (_KEY_0406, _KEY_0406),                        # duplicate
+    tuple(b"SHA256:k%d" % i for i in range(9)),    # nine keys
+    (b"",),                                        # empty key
+    (b"x" * 513,),                                 # oversized key
+    (b"SHA256:fix\x00ture",),                      # NUL inside a key
+])
+def test_v4_refuses_invalid_allowed_keys(keys) -> None:
+    with pytest.raises(ProtocolV2Error):
+        encode_challenge_v2(_challenge_v4(allowed_keys=keys, hint_key=keys[0] if keys else b""))
+
+def test_v4_refuses_hint_not_listed() -> None:
+    with pytest.raises(ProtocolV2Error):
+        encode_challenge_v2(_challenge_v4(hint_key=b"SHA256:other"))
+
+def test_cross_version_refuses_v4_under_v2_and_v2_under_v4() -> None:
+    v4_record = encode_approval_record_v2(approval_record_for_onward_challenge(_challenge_v4(), _KEY_0406))
+    v2_record = encode_approval_record_v2(approval_record_v2_for_challenge(_challenge()))
+    with pytest.raises(ProtocolV2Error):
+        decode_approval_record_v2(b"PAP\x02" + v4_record[4:])     # version field still says 4
+    with pytest.raises(ProtocolV2Error):
+        decode_approval_record_v2(b"PAP\x04" + v2_record[4:])     # version field still says 2
+    with pytest.raises(ProtocolV2Error):
+        approval_record_v2_for_challenge(_challenge_v4())
+    v4_frame = encode_challenge_v2(_challenge_v4())
+    v2_frame = encode_challenge_v2(_challenge())
+    with pytest.raises(ProtocolV2Error):
+        decode_challenge_v2(v4_frame[:8] + b"\x06" + v4_frame[9:])           # purpose 6 under version 4
+    with pytest.raises(ProtocolV2Error):
+        decode_challenge_v2(v2_frame[:4] + (4).to_bytes(4, "big") + v2_frame[8:])  # v2 body under version 4
+
+def test_key_set_fingerprint_shape_and_order() -> None:
+    value = key_set_fingerprint((_KEY_0406, _KEY_0407))
+    assert len(value) == 50 and value.startswith(b"SHA256:")
+    with pytest.raises(ProtocolV2Error):
+        key_set_fingerprint((_KEY_0407, _KEY_0406))
+
+@pytest.mark.parametrize("label", [b"0406", b"A_b-9", b"abcdefghijklmnop"])
+def test_valid_key_label_accepts(label) -> None:
+    assert valid_key_label(label)
+
+@pytest.mark.parametrize("label", [b"", b"abcdefghijklmnopq", b"04 06", b"04.06", b"04/06", b"0406\x00", "é".encode()])
+def test_valid_key_label_refuses(label) -> None:
+    assert not valid_key_label(label)
+```
+
+The frame offsets follow the layout in `protocol-v2.json`: a u32 payload length, then the u32 version at offset 4, then the purpose byte at offset 8.
+
+- [ ] **Step 2: Run** `uv run --python /usr/bin/python3 pytest -q tests/test_privilege_protocol_v2.py -k "v4 or cross_version or key_set or key_label"`. Expected: FAIL at import or attribute.
+
+- [ ] **Step 3: Implement** the Interfaces in `lib/privilege_protocol_v2.py`, and `BrokerPurpose.CHALLENGE_V4` in `lib/privilege_protocol.py`. `_validate_challenge` (:211-241) branches on the version. The decoder rejects a v2 frame with non-empty v4 fields and a v4 frame with a `selected_key`.
+
+- [ ] **Step 4: Run** the Step 2 command and the whole `tests/test_privilege_protocol_v2.py`. Expected: PASS, with existing v2 tests unchanged.
+
+- [ ] **Step 5: Generate and pin `privilege/protocol-v4.json`** from the Step 3 encoder. Model it on `protocol-v2.json`. Required keys:
+  - `version: 4`, `purposes {challenge_v4: 8, approval_v4: 9}`, and `namespaces`.
+  - `fields`: the v2 list with `selected_key` replaced by `allowed_key_count:u32be 1..8`, `allowed_keys:count u32be-length-prefixed 1..512-byte non-NUL strings, strictly ascending bytewise`, and `hint_key:u32be-length-prefixed, equal to one listed key`.
+  - `golden_vector_hex`: `encode_challenge_v2(_challenge_v4()).hex()`.
+  - `approval_record`: magic `50415004`, `used_key` in the key slot, and `golden_vector_hex` for `approval_record_for_onward_challenge(_challenge_v4(), _KEY_0406)`.
+  - `key_set_fingerprint`: the preimage rule above and `vector` for `(_KEY_0406, _KEY_0407)`.
+  - `key_labels`: `valid_hex` and `invalid_hex`, the Step 1 label cases as hex.
+  - `negative_vectors` against the golden challenge, with offsets computed from the encoder: `unsorted`, `duplicate`, `empty_list` (count 0), `nine_keys`, `hint_not_listed`, `empty_key`, `oversized_key` (513), `nul_in_key`, `trailing`, `truncation`, `v2_purpose_byte` (purpose 6 under version 4).
+  - `cross_version`: v2 codecs reject v4 frames and `PAP\u0004`; v4 rejects v2.
+
+  Then add the JSON-pinned tests. Task 2's native test is the independent parity check on the same vectors.
+
+```python
+def test_v4_challenge_matches_the_cross_language_vector() -> None:
+    assert encode_challenge_v2(_challenge_v4()).hex() == _schema_v4()["golden_vector_hex"]
+
+def test_v4_approval_record_matches_the_cross_language_vector() -> None:
+    record = approval_record_for_onward_challenge(_challenge_v4(), _KEY_0406)
+    assert encode_approval_record_v2(record).hex() == _schema_v4()["approval_record"]["golden_vector_hex"]
+
+def test_key_set_fingerprint_matches_vector() -> None:
+    assert key_set_fingerprint((_KEY_0406, _KEY_0407)).decode() == _schema_v4()["key_set_fingerprint"]["vector"]
+
+def test_key_label_vectors() -> None:
+    labels = _schema_v4()["key_labels"]
+    assert all(valid_key_label(bytes.fromhex(v)) for v in labels["valid_hex"])
+    assert not any(valid_key_label(bytes.fromhex(v)) for v in labels["invalid_hex"])
+
 @pytest.mark.parametrize("vector", _schema_v4()["negative_vectors"], ids=lambda v: v["name"])
-def test_v4_list_decoder_refuses_each_negative_vector(vector) -> None:
+def test_v4_decoder_refuses_each_negative_vector(vector) -> None:
     with pytest.raises(ProtocolV2Error):
         decode_challenge_v2(_apply(vector))
 
-def test_v4_list_decoder_survives_random_mutation() -> None:
-    rng = random.Random(4)            # stdlib fuzz, 2000 single-byte mutations of the golden frame
+def test_v4_decoder_survives_random_mutation() -> None:
+    rng = random.Random(4)
+    golden = bytes.fromhex(_schema_v4()["golden_vector_hex"])
     for _ in range(2000):
-        mutated = _mutate(rng, bytes.fromhex(_schema_v4()["golden_vector_hex"]))
+        mutated = _mutate(rng, golden)
         try:
             decoded = decode_challenge_v2(mutated)
         except ProtocolV2Error:
             continue
         assert encode_challenge_v2(decoded) == mutated   # anything accepted is canonical
-
-def test_cross_version_refuses_v4_under_v2_and_v2_under_v4() -> None:
-    # PAP\x04 bytes with version patched to 2 fail; PAP\x02 bytes with magic patched to PAP\x04 fail;
-    # approval_record_v2_for_challenge(v4 challenge) raises.
-
-def test_key_set_fingerprint_matches_vector_and_is_order_checked() -> None:
-    keys = (b"SHA256:fixture-0406", b"SHA256:fixture-0407")
-    assert key_set_fingerprint(keys).decode() == _schema_v4()["key_set_fingerprint"]["vector"]
-    assert len(key_set_fingerprint(keys)) == 50
-    with pytest.raises(ProtocolV2Error):
-        key_set_fingerprint(tuple(reversed(keys)))
 ```
 
-- [ ] **Step 3: Run** `uv run --python /usr/bin/python3 pytest -q tests/test_privilege_protocol_v2.py -k "v4 or cross_version or key_set"`. Expected: FAIL at import or attribute.
+- [ ] **Step 6: Run** `uv run --python /usr/bin/python3 pytest -q tests/test_privilege_protocol_v2.py`. Expected: PASS.
 
-- [ ] **Step 4: Implement** the Interfaces above in `lib/privilege_protocol_v2.py`, and `BrokerPurpose.CHALLENGE_V4` in `lib/privilege_protocol.py`. `_validate_challenge` (:211-241) branches on the version. The decoder rejects a v2 frame with non-empty v4 fields and a v4 frame with a `selected_key`. Then generate and pin the vectors in Step 1.
-
-- [ ] **Step 5: Run** the Step 3 command and the whole `tests/test_privilege_protocol_v2.py`. Expected: PASS, with existing v2 tests unchanged.
-
-- [ ] **Step 6: Commit** `privilege: add onward protocol v4 contract and Python codec`.
+- [ ] **Step 7: Run** `make gate` and `make test`, then commit `privilege: add onward protocol v4 contract and Python codec`.
 
 ### Task 2: Native v4 codec and digest-only callers
 
 Root native. v2 behavior is unchanged.
 
 **Files:**
-- Modify: `privilege/native/types.hpp:81-89, 147-159, 223-252`, `protocol.hpp`, `protocol.cpp:21-50, 177-178, 263-266, 755-995`
+- Modify: `privilege/native/types.hpp:81-89, 147-159, 223-252`, `protocol.hpp`, `protocol.cpp:21-50, 164-178, 263-266, 755-995`
+- Modify, enum switches with no `default`: `protocol.cpp:164-175` (`v1_purpose_is_valid`) and `broker.cpp:1240-1252` (`signing_purpose_text`). clang-tidy runs with `-warnings-as-errors='*'` (`gate.sh:415`), so both must name the new values in this task.
 - Modify, digest only: `broker_server.cpp:3344, 3893`, `inbox_freshness_wire.cpp:88`, `seat_popup_request_verifier.cpp:650, 822`, `target_exchange_wire.cpp:582`
-- Test: `tests/native/privilege/protocol_test.cpp`, `tests/native/privilege/launcher_test.cpp`
+- Test: `tests/native/privilege/protocol_test.cpp`
 
 **Interfaces:**
 - Consumes: `privilege/protocol-v4.json` (Task 1).
 - Produces (C++):
   - `SignedPurpose::challenge_v4 = 7`, `SignedPurpose::approval_v4 = 8`. Wire bytes are enum + 1, so 8 and 9.
   - `Limits::maximum_allowed_keys{8U}`, `Limits::maximum_allowed_key_bytes{512U}`.
-  - `ChallengeV2` gains `std::vector<HardwareKeyFingerprint> allowed_keys;` and `HardwareKeyFingerprint hint_key;`, with the same invariants as Task 1.
+  - `ChallengeV2` gains `std::vector<HardwareKeyFingerprint> allowed_keys;` and `HardwareKeyFingerprint hint_key;`, declared directly after `selected_key` (`types.hpp:237`) and in that order, so designated initializers read `.selected_key, .allowed_keys, .hint_key, .administrator_policy`. Same invariants as Task 1.
   - `encode_challenge_v2` and `decode_challenge_v2` handle both versions; `encode_approval_record_v2` and `decode_approval_record_v2` handle `PAP\x02` and `PAP\x04`.
   - `[[nodiscard]] auto is_challenge_v4(const ChallengeV2 &) noexcept -> bool;`
   - `[[nodiscard]] auto valid_allowed_keys(std::span<const HardwareKeyFingerprint>) noexcept -> bool;`
   - `[[nodiscard]] auto onward_challenge_digest(const ChallengeV2 &) -> Result<ChallengeDigest>;`
   - `[[nodiscard]] auto approval_record_for_onward_challenge(const ChallengeV2 &, const HardwareKeyFingerprint &key) -> Result<ApprovalRecordV2>;`
   - `[[nodiscard]] auto key_set_fingerprint(std::span<const HardwareKeyFingerprint>) -> Result<HardwareKeyFingerprint>;`
+  - `[[nodiscard]] auto valid_key_label(ByteView) noexcept -> bool;`, the Task 1 label rule.
   - `approval_record_v2_for_challenge` returns `Error::invalid_input` for a v4 challenge.
+  - `v1_purpose_is_valid` returns false for both new values. `signing_purpose_text` returns `nullptr` for both, so nothing can sign v4 yet; Task 3 owns the real mapping.
 
 - [ ] **Step 1: Write the failing tests** in `protocol_test.cpp`. Add `v4_vectors_from_schema()`, which reads `privilege/protocol-v4.json` through the `__FILE__` path, like `approval_vector_from_schema()` (:112-136). Then add these checks, called from `main` next to `v2_records_are_canonical()` (:523):
   - `v4_records_match_python_vectors()`: the challenge, approval and key-set hex equal the JSON values.
-  - `v4_negative_vectors_refuse()`: every `negative_vectors` entry fails `decode_challenge_v2`.
+  - `v4_negative_vectors_refuse()`: every `negative_vectors` entry fails `decode_challenge_v2`, including `nul_in_key`.
+  - `key_label_vectors_match()`: every `key_labels.valid_hex` passes `valid_key_label` and every `invalid_hex` fails.
   - `cross_version_refuses()`: `PAP\x04` with version 2 fails, `approval_record_v2_for_challenge(v4)` fails, and `onward_challenge_digest(v2)` equals the old `approval_record_v2_for_challenge(v2)->challenge_digest`.
-  - In `launcher_test.cpp`: `job_key_is_usable(challenge_v4.selected_key) == false`.
 
-- [ ] **Step 2: Run** `cd privilege/native && cmake --preset gate && cmake --build --preset gate --target privilege_protocol_test privilege_launcher_test`. Expected: compile failure on the new names.
+- [ ] **Step 2: Run** `cd privilege/native && cmake --preset gate && cmake --build --preset gate --target privilege_protocol_test`. Expected: compile failure on the new names.
 
 - [ ] **Step 3: Implement** the Interfaces. Base64 for `key_set_fingerprint` is a local unpadded encoder in `protocol.cpp`; do not link the launcher library. Replace each digest-only `approval_record_v2_for_challenge(...)->challenge_digest` call listed under Files with `onward_challenge_digest(...)`.
 
-- [ ] **Step 4: Run** `ctest --preset gate -R '^privilege_(protocol|launcher|target_exchange_wire|inbox_freshness_wire|seat_popup_request_verifier|broker_server)_test$'`. Expected: PASS.
+- [ ] **Step 4: Build and run** the tests for every file this task touched: `cmake --build --preset gate --target privilege_protocol_test privilege_target_exchange_wire_test privilege_inbox_freshness_wire_test privilege_seat_popup_request_verifier_test privilege_broker_server_test privilege_broker_test && ctest --preset gate -R '^privilege_(protocol|target_exchange_wire|inbox_freshness_wire|seat_popup_request_verifier|broker_server|broker)_test$'`. Expected: PASS.
 
 - [ ] **Step 5: Run** `privilege/native/gate.sh all`, `make gate` and `make test`, then commit `privilege: decode onward v4 records natively`.
 
@@ -198,9 +267,10 @@ Root crypto helpers. The spec's change surface omits this file, but the helper r
 
 **Files:**
 - Modify: `privilege/crypto/approval-helper.c:332-348, 392-412, 415-450, 464-465, 526, 540`
-- Modify: `privilege/native/offline_verifier.cpp:194-198`, `seat_hardware_signer.cpp:317`, `broker.cpp:1240-1252`, `seat_popup_request_verifier.cpp:354, 473`, `seat_challenge_verifier.cpp:444-508`, `seat_inbox_controller_main.cpp:149-150`. Each one picks the purpose name and byte from the record version.
+- Modify: `privilege/native/offline_verifier.cpp:194-198`, `seat_hardware_signer.cpp:317`, `seat_popup_request_verifier.cpp:354, 473`, `seat_challenge_verifier.cpp:444-508`, `seat_inbox_controller_main.cpp:149-150`. Each one picks the purpose name and byte from the record version.
+- Modify: `privilege/native/broker.cpp:1240-1252` (`signing_purpose_text`). This task alone owns the purpose-name mapping: `challenge_v4` maps to `"challenge-v4"`, and `approval_v4` stays `nullptr` like `approval_v2`, because brokers never sign approvals. Task 6 consumes it and does not edit it.
 - Modify: `privilege/lab/reviewed-artifacts.lock.json` (the 10 `review24-*` hashes)
-- Test: `tests/test_privilege_crypto.py`
+- Test: `tests/test_privilege_crypto.py`, `tests/native/privilege/protocol_test.cpp`
 
 **Interfaces:**
 - Produces:
@@ -208,7 +278,10 @@ Root crypto helpers. The spec's change surface omits this file, but the helper r
   - `privilege-sign --purpose approval-v4` signs only a canonical `PAP\x04` record.
   - `privilege-verify --role approval --purpose approval-v4` requires `sk_application == "ssh:ntw"` and both UP and UV flags, as for 7.
   - `--role broker --purpose challenge-v4` parses the v4 challenge.
-- C++: `[[nodiscard]] auto onward_challenge_helper_purpose(const ChallengeV2 &) noexcept -> const char *` and `onward_approval_helper_purpose(const ApprovalRecordV2 &)`, both in `protocol.hpp`.
+- C++, in `protocol.hpp`:
+  - `[[nodiscard]] auto onward_challenge_helper_purpose(const ChallengeV2 &) noexcept -> const char *;` returns `"challenge-v2"` or `"challenge-v4"`.
+  - `[[nodiscard]] auto onward_approval_helper_purpose(const ApprovalRecordV2 &) noexcept -> const char *;` returns `"approval-v2"` or `"approval-v4"`.
+  - `[[nodiscard]] auto onward_challenge_signed_purpose(const ChallengeV2 &) noexcept -> SignedPurpose;` returns `challenge_v2` or `challenge_v4`. Task 6 uses it where the target signs and re-verifies its own challenge.
 
 - [ ] **Step 1: Write the failing tests**, modeled on `test_v2_broker_challenge_with_raw_boot_identity_uses_exact_schema_and_namespace` (:1127) and `test_v2_approval_signer_and_verifier_require_pap2_up_uv` (:1213):
   - `test_v4_broker_challenge_signs_and_verifies_under_challenge_v4`, using the Task 1 golden frame.
@@ -216,10 +289,11 @@ Root crypto helpers. The spec's change surface omits this file, but the helper r
   - `test_v4_challenge_parser_refuses_negative_vectors`: every JSON negative vector fails `--role broker --purpose challenge-v4`.
 
   All three use `_require_crypto_proof()`.
+  - Native `onward_purpose_names_follow_version()` in `protocol_test.cpp`: for the v2 fixture the three helpers return `"challenge-v2"`, `"approval-v2"` and `SignedPurpose::challenge_v2`; for the v4 fixture `"challenge-v4"`, `"approval-v4"` and `SignedPurpose::challenge_v4`.
 
 - [ ] **Step 2: Build the proof helper** from an OpenSSH 10.6p1 tree whose hash matches `privilege/crypto/upstream.lock`; `build.sh` checks it. One existing copy is `/mnt/work/worktrees/omarchy-auth-prompts/architecture-review-20261107/.seat-agent-build/upstream/openssh-10.6p1`. Run `privilege/crypto/build.sh --mode proof --source <tree> --output .privilege-build/crypto/review24-proof`. Then run `OMARCHY_PRIVILEGE_CRYPTO_PROOF=$PWD/.privilege-build/crypto/review24-proof uv run --python /usr/bin/python3 pytest -q tests/test_privilege_crypto.py -k v4`. Expected: FAIL.
 
-- [ ] **Step 3: Implement** the C changes. `parse_challenge` with `expected == 8` reads the list where v2 reads `selected_key` (the first of the two fields at :437). It applies the Task 1 list rules and the hint-membership rule, and otherwise follows the `expected == 6` branches. `parse_approval` with purpose 9 uses `"PAP\004"`, version 4 and the purpose-7 nonzero checks. Native callers pick the name with the two helpers in Interfaces.
+- [ ] **Step 3: Implement** the C changes. `parse_challenge` with `expected == 8` changes one spot. Line 437 is a loop that reads two length-prefixed fields after `execution_uid` (the last `take_u32` on :436): first `selected_key`, then `administrator_policy`. For purpose 8, read the list and `hint_key` in place of that first field, then read `administrator_policy` with `field_ok` as before. It applies the Task 1 list rules and the hint-membership rule, and otherwise follows the `expected == 6` branches. `parse_approval` with purpose 9 uses `"PAP\004"`, version 4 and the purpose-7 nonzero checks. Native callers pick the name with the two helpers in Interfaces.
 
 - [ ] **Step 4: Run** the Step 2 pytest command. Expected: PASS. (`privilege/crypto/crypto_suite.sh` runs only inside the QEMU lab guest, `privilege/lab/guest-run.sh:1899`; it is not part of this task.)
 
@@ -232,23 +306,24 @@ Root crypto helpers. The spec's change surface omits this file, but the helper r
 Root native.
 
 **Files:**
-- Modify: `privilege/native/broker.hpp:97-106` (`RouteEnrollment`), `broker.cpp:383-387` (`JsonValue`), the `JsonParser` literal handling, `broker.cpp:1643-1700` (route parser), `broker.cpp:1457` (`root_policies_equal`)
-- Test: `tests/native/privilege/broker_test.cpp`
+- Modify: `privilege/native/broker.hpp:97-106` (`RouteEnrollment`), `broker.cpp:383-387` (`JsonValue`), the `JsonParser` literal handling, `broker.cpp:1643-1700` (route parser), `broker.cpp:1457` (`root_policies_equal`), `current_policy_witness.cpp:148-165` (`same_route`)
+- Test: `tests/native/privilege/broker_test.cpp`, and `tests/native/privilege/broker_server_test.cpp` for the witness (it already includes `current_policy_witness`)
 
 **Interfaces:**
 - Produces:
   - `RouteEnrollment::seat_key_choice` (`bool`, default `false`).
   - `JsonValue::value` gains `bool`, with `[[nodiscard]] auto as_bool(const JsonValue &) -> const bool *`.
   - The route field list gains `"seat_key_choice"`. The field is optional, must be a JSON boolean, and is absent by default.
-  - `root_policies_equal` compares it.
+  - `root_policies_equal` and the witness's `same_route` (`current_policy_witness.cpp:148`) both compare it. `same_route` is file-local and reached only through `same_root_policy` (:169), so expose `namespace detail { [[nodiscard]] auto same_root_policy_for_testing(const RootPolicy &, const RootPolicy &) -> bool; }` in `current_policy_witness.hpp`.
 
 - [ ] **Step 1: Write the failing tests**, using the fixture style of `broker_test.cpp`:
   - `policy_accepts_seat_key_choice_true_and_false`.
   - `policy_rejects_non_boolean_seat_key_choice`: `"true"`, `1` and `null` all give `invalid_input`.
   - `policy_still_rejects_unknown_route_fields`: `"seat_key_choice_v2": true` is refused. This pins the strict-parser behavior that makes the rollout order matter.
   - `policies_differing_only_in_seat_key_choice_are_not_equal`.
+  - `witness_policies_differ_on_seat_key_choice` (in `broker_server_test.cpp`): `detail::same_root_policy_for_testing` returns false for two policies equal except for the flag, and true for two identical ones.
   - `boolean_literals_are_refused_where_a_string_is_required`: for example `"selected_key": true`.
-- [ ] **Step 2: Run** `ctest --preset gate -R '^privilege_broker_test$'` after building. Expected: FAIL.
+- [ ] **Step 2: Run** `cmake --build --preset gate --target privilege_broker_test privilege_broker_server_test && ctest --preset gate -R '^privilege_broker(_server)?_test$'`. Expected: FAIL.
 - [ ] **Step 3: Implement.** Add `true` and `false` literals to the parser. Every existing `as_string`, `as_number`, `as_array` and `as_object` returns null for a bool, so old fields refuse it unchanged.
 - [ ] **Step 4: Run** the Step 2 command. Expected: PASS.
 - [ ] **Step 5: Run** `privilege/native/gate.sh all`, `make gate` and `make test`, then commit `privilege: parse the seat_key_choice route flag`.
@@ -260,7 +335,7 @@ Root native and user Python. Narrowing must reach the target, which writes the l
 **Files:**
 - Modify: `privilege/native/broker.hpp:178-182` (`OpenRequest`), `broker.hpp:225-234` (`RouteLease`), `broker_wire.cpp:400-467` (open encode and decode), `broker.cpp:2617-2640` (`Broker::open`)
 - Modify: `lib/privilege_route_client.py:159-169`, `lib/privilege_client.py:428-433`, `lib/privilege_cli.py:231, 260`, `lib/privilege_cli_runtime.py:279-293`, `lib/privilege_remote_broker.py:286`, `lib/privilege_ssh_client.py:769-800`
-- Test: `tests/native/privilege/broker_wire_test.cpp`, `tests/native/privilege/broker_test.cpp`, `tests/test_privilege_route_client.py`, `tests/test_privilege_cli.py`, `tests/test_privilege_ssh_client.py`
+- Test: `tests/native/privilege/broker_wire_test.cpp`, `tests/native/privilege/broker_test.cpp`, `tests/test_privilege_route_client.py`, `tests/test_privilege_cli.py`, `tests/test_privilege_cli_runtime.py`, `tests/test_privilege_ssh_client.py`
 
 **Interfaces:**
 - Produces (C++): `enum class LeaseKeyScope : std::uint8_t { route_set = 0, selected_only = 1 };`. `OpenRequest::key_scope` and `RouteLease::key_scope` both default to `route_set`.
@@ -268,7 +343,9 @@ Root native and user Python. Narrowing must reach the target, which writes the l
 - Produces (Python):
   - `OpenRoute.only_selected_key: bool = False`.
   - `encode_open` appends `b"\x01"` only when it is true.
-  - CLI `privilege-seat open ... --only-key` sets it.
+  - CLI `privilege-seat open ... --only-key` sets `ParsedRequest.only_selected_key: bool = False` (`lib/privilege_cli.py`, parsed beside `--key` at :231).
+  - `privilege_client.py:429` builds the local `OpenRoute` with `only_selected_key=request.only_selected_key`.
+  - The counterpart open in `PrivilegeCLIRuntime._open` (`privilege_cli_runtime.py:254`) builds `OpenRoute(lease.route_id, lease.remaining_lifetime_ns, lease.selected_key, only_selected_key=request.only_selected_key)` at :280. The scope comes from the caller's `ParsedRequest`, which `_open` already receives; the broker's lease reply carries no scope and is not changed.
   - `resolve_session` passes `--only-key` exactly when `OMARCHY_PRIVILEGE_SSH_KEY` is set. An override not in `KEY_LABELS` (`privilege_ssh_client.py:808`) raises before any open.
 
 - [ ] **Step 1: Write the failing tests:**
@@ -280,7 +357,8 @@ Root native and user Python. Narrowing must reach the target, which writes the l
   - Python `test_override_unknown_label_refuses` (`OMARCHY_PRIVILEGE_SSH_KEY=0499`).
   - Python `test_override_opens_with_only_key`: the open argv contains `--key 0407 --only-key`.
   - Python `test_no_override_keeps_plugged_key_guess_without_only_key`.
-- [ ] **Step 2: Run** the native build with `ctest -R '^privilege_broker(_wire)?_test$'`, and `uv run --python /usr/bin/python3 pytest -q tests/test_privilege_route_client.py tests/test_privilege_cli.py tests/test_privilege_ssh_client.py`. Expected: FAIL.
+  - Python `test_open_passes_only_key_to_both_local_and_counterpart_open` in `tests/test_privilege_cli_runtime.py`: with a fake `RouteClient`, `--only-key` makes both recorded `OpenRoute` values carry `only_selected_key=True`, and without it both carry `False`.
+- [ ] **Step 2: Run** `cmake --build --preset gate --target privilege_broker_test privilege_broker_wire_test && ctest --preset gate -R '^privilege_broker(_wire)?_test$'`, and `uv run --python /usr/bin/python3 pytest -q tests/test_privilege_route_client.py tests/test_privilege_cli.py tests/test_privilege_cli_runtime.py tests/test_privilege_ssh_client.py`. Expected: FAIL.
 - [ ] **Step 3: Implement** the Interfaces. `Broker::open` stores `key_scope` with the lease. It still checks the key with `route_enrollment_allows` (:2624).
 - [ ] **Step 4: Run** the Step 2 commands. Expected: PASS.
 - [ ] **Step 5: Run** `privilege/native/gate.sh all`, `make gate` and `make test`, then commit `privilege: let an explicit key override narrow the route lease`.
@@ -293,14 +371,19 @@ Root native.
 
 **Files:**
 - Modify: `privilege/native/launcher.hpp:241-245`, `launcher.cpp:1662-1772` (`prepare_onward_job`), `broker.cpp:2411-2423` (`onward_lease_key_locked`, which also returns the scope), `broker.cpp:2462-2530` (`prepare_and_sign_onward_internal`)
+- Modify, target signing path: `broker.cpp:1175-1235` (`challenge_v2_matches_claim`, which today requires `protocol_version == 2`, purpose `challenge_v2` and `selected_key` in `allowed_keys` at :1192-1210), and `broker.cpp:1774-1805` (`sign_target_challenge_v2`, which signs at :1795 and re-verifies at :1800 under a hard-coded `SignedPurpose::challenge_v2`). Without these, every v4 challenge is refused before signing.
+- Modify: `broker.hpp`, declaring `onward_list_matches_route`
 - Test: `tests/native/privilege/launcher_test.cpp`, `tests/native/privilege/broker_test.cpp`
 
 **Interfaces:**
-- Consumes: `RouteEnrollment::seat_key_choice` (Task 4), `RouteLease::key_scope` (Task 5), and `valid_allowed_keys` and `is_challenge_v4` (Task 2).
+- Consumes: `RouteEnrollment::seat_key_choice` (Task 4), `RouteLease::key_scope` (Task 5), `valid_allowed_keys` and `is_challenge_v4` (Task 2), and `onward_challenge_signed_purpose` plus the `signing_purpose_text` mapping (Task 3; this task does not edit the mapping).
 - Produces:
   - `struct OnwardKeyChoice final { HardwareKeyFingerprint hint; std::vector<HardwareKeyFingerprint> allowed; };` in `launcher.hpp`. An empty `allowed` means v2.
   - `[[nodiscard]] auto onward_key_choice(const RouteEnrollment &, const HardwareKeyFingerprint &lease_key, LeaseKeyScope) -> Result<OnwardKeyChoice>;`
   - `Launcher::prepare_onward_job(..., const OnwardKeyChoice &keys)` replaces the `selected_key` parameter.
+  - `[[nodiscard]] auto onward_list_matches_route(const RouteEnrollment &, const ChallengeV2 &) -> bool;` in `broker.hpp`: true iff `allowed_keys` equals `sorted(route.allowed_keys)`, or is exactly one member of it, and `hint_key` is listed. Task 8 (seat) and this task (target) both use it.
+  - `challenge_v2_matches_claim` accepts either v2 as today, or `protocol_version == 4`, purpose `challenge_v4`, `enrollment->seat_key_choice`, empty `selected_key` and `onward_list_matches_route`. Every other check is unchanged.
+  - `sign_target_challenge_v2` signs and re-verifies under `onward_challenge_signed_purpose(request.challenge)`.
 
 `onward_key_choice` rules:
 - Flag off: `{lease_key, {}}`.
@@ -316,10 +399,15 @@ Root native.
   - `flag_on_selected_only_prepares_single_key_list`.
   - `hint_is_the_lease_key`.
   - `nine_allowed_keys_refuse_to_prepare`. This is Review Focus 4.
-  - `v4_job_challenge_key_is_empty_so_v2_guards_refuse`.
-  - `broker_signs_v4_challenge_under_challenge_v4`, using the test signer seam that `broker_test` already uses for v2.
-- [ ] **Step 2: Run** after building: `ctest --preset gate -R '^privilege_(launcher|broker)_test$'`. Expected: FAIL.
-- [ ] **Step 3: Implement.** `prepare_onward_job` builds `ChallengeV2{.protocol_version = 4U, .purpose = SignedPurpose::challenge_v4, ..., .selected_key = {}, .allowed_keys = keys.allowed, .hint_key = keys.hint}` when `keys.allowed` is non-empty, and keeps the v2 literal (:1746-1764) otherwise. `signing_purpose_text` (`broker.cpp:1240`) maps `challenge_v4` to `"challenge-v4"`.
+  - `v4_job_challenge_key_is_empty_so_v2_guards_refuse`: `job_key_is_usable(v4_challenge.selected_key) == false`. This is the only test of that assertion (Review Focus 2).
+  - `broker_signs_v4_challenge_under_challenge_v4`, using the test signer seam that `broker_test` already uses for v2. Assert the signer saw purpose `challenge_v4` and the verify step used the same purpose.
+  - `claim_match_accepts_v4_on_flagged_route`.
+  - `claim_match_refuses_v4_on_unflagged_route`.
+  - `claim_match_refuses_v4_with_key_outside_route_set` and `claim_match_refuses_v4_with_two_of_three_keys`.
+  - `claim_match_still_accepts_v2_unchanged`.
+  - `onward_list_matches_route_cases`: the full sorted set, a single member, reversed policy order, a non-member, a hint not listed.
+- [ ] **Step 2: Run** `cmake --build --preset gate --target privilege_launcher_test privilege_broker_test && ctest --preset gate -R '^privilege_(launcher|broker)_test$'`. Expected: FAIL.
+- [ ] **Step 3: Implement.** `prepare_onward_job` builds `ChallengeV2{.protocol_version = 4U, .purpose = SignedPurpose::challenge_v4, ..., .selected_key = {}, .allowed_keys = keys.allowed, .hint_key = keys.hint, ...}` when `keys.allowed` is non-empty, and keeps the v2 literal (:1746-1764) otherwise. Then make the two target-signing changes in Interfaces.
 - [ ] **Step 4: Run** the Step 2 command. Expected: PASS.
 - [ ] **Step 5: Run** `privilege/native/gate.sh all`, `make gate` and `make test`, then commit `privilege: issue onward v4 challenges on flagged routes`.
 
@@ -328,7 +416,7 @@ Root native.
 Root native.
 
 **Files:**
-- Modify: `privilege/native/offline_verifier.cpp:354-425`, `target_exchange_wire.cpp:282-302, 731, 830-860`, `broker_server.cpp:3092-3170` (`approve_target`), `launcher.cpp:1041-1050` (`held_approval_frame`), `launcher.cpp:1464-1474` (`job_challenge_key`, `receipt_key_matches_job`), `launcher.hpp:193-201`
+- Modify: `privilege/native/offline_verifier.cpp:354-425`, `target_exchange_wire.cpp:282-302, 731, 830-860`, `broker_server.hpp`, `broker_server.cpp:3092-3170` (`approve_target`), `launcher.cpp:1041-1050` (`held_approval_frame`), `launcher.cpp:1464-1474` (`job_challenge_key`, `receipt_key_matches_job`), `launcher.hpp:193-201`
 - Test: `tests/native/privilege/launcher_test.cpp`, `tests/native/privilege/target_exchange_wire_test.cpp`, `tests/native/privilege/broker_server_test.cpp`
 
 **Interfaces:**
@@ -339,20 +427,22 @@ Root native.
   - `canonical_approval` (`target_exchange_wire.cpp:293`) accepts `protocol_version` 2 with `approval_v2`, or 4 with `approval_v4`.
   - `decode_approve_request` decodes both record magics.
   - `OfflineApprovalVerifier::verify(const ChallengeV2 &, ...)`, v4 branch. It requires all of: `approval.selected_key` (the used key) is in `target_challenge.allowed_keys`; it equals `route.selected_key` (set by `approve_target`); the enrolled public key matches it; the expected record is `approval_record_for_onward_challenge(challenge, used)`; and the helper purpose is `approval-v4`.
-  - `approve_target`, v4 branch. It requires the used key to be in the retained challenge's list and in `enrollment->allowed_keys` at approval time, then sets `job_route.selected_key = approval.selected_key` (today :3136).
+  - `[[nodiscard]] auto approval_key_allowed(const RouteEnrollment &current, const ChallengeV2 &retained, const HardwareKeyFingerprint &used) -> bool;` in `broker_server.hpp`. For v2 it is today's check (:3127-3130). For v4 it requires `used` in `retained.allowed_keys` and in `current.allowed_keys`.
+  - `approve_target` calls `approval_key_allowed` in place of the inline check, then sets `job_route.selected_key = approval.selected_key` (today :3136).
 
 - [ ] **Step 1: Write the failing tests:**
   - `v4_receipt_with_either_listed_key_commits`.
   - `v4_receipt_key_outside_list_refuses`.
-  - `v4_receipt_key_removed_from_policy_since_issue_refuses`: reload the policy with 0406 removed, then approve with 0406. The refusal is either `authority_before_verify` (the policy file changed) or `route_key`; assert it is refused and that no commit happens.
+  - `approval_key_allowed_refuses_key_missing_from_current_policy`: a direct test of the new pure check. The retained challenge lists 0406 and 0407, the current enrollment lists only 0407, and `approval_key_allowed(enrollment, challenge, key_0406)` is false while `key_0407` is true. This exercises the at-approval-time `allowed_keys` rule on its own; end to end it is shadowed by the policy-equality check below.
+  - `v4_approval_after_policy_file_change_refuses_at_authority`: rewrite the policy file with 0406 removed, then approve with 0406. Assert the refusal stage is `authority_before_verify` and no commit happens.
   - Downgrade and replay:
     - `v4_receipt_against_v2_challenge_refuses`.
     - `v2_receipt_against_v4_challenge_refuses`.
     - `v4_record_replayed_under_other_route_or_nonce_refuses`.
   - `approve_request_without_up_uv_flags_refuses`: the flags byte other than `0x03` is refused at `target_exchange_wire.cpp:840`.
-  - `receipt_key_equals_record_used_key`: after commit, the receipt's `key_` equals the decoded `PAP\x04` key. This is "the outcome key equals the record's `used_key`". The target's signed result (`StatusOutcome`, `status_protocol.hpp:32-38`) carries no key, so the hardware-signed record is the signed outcome that names it.
+  - `receipt_key_equals_record_used_key`: after commit, the receipt's `key_` equals the `used_key` decoded from the committed `PAP\x04` record. Per the recorded deviation, the key lives in the hardware-signed `PAP\x04` record; the target's signed result (`StatusOutcome`, `status_protocol.hpp:32-38`) carries no key and is not changed, so the tests check the record.
   - `flag_lowered_with_pending_v4_job_refuses_then_v2_after_reload`: with a v4 job pending, change the root policy file to flag off. `approve_target` then refuses, because `has_current_policy_and_authority` (`broker_server.cpp:1562-1583`) sees a different policy, and the job settles `NotStarted`. A broker built from the new policy prepares v2.
-- [ ] **Step 2: Run** after building: `ctest --preset gate -R '^privilege_(launcher|target_exchange_wire|broker_server)_test$'`. Expected: FAIL.
+- [ ] **Step 2: Run** `cmake --build --preset gate --target privilege_launcher_test privilege_target_exchange_wire_test privilege_broker_server_test && ctest --preset gate -R '^privilege_(launcher|target_exchange_wire|broker_server)_test$'`. Expected: FAIL.
 - [ ] **Step 3: Implement** the Interfaces. Keep the v2 code paths byte-for-byte.
 - [ ] **Step 4: Run** the Step 2 command. Expected: PASS.
 - [ ] **Step 5: Run** `privilege/native/gate.sh all`, `make gate` and `make test`, then commit `privilege: accept a v4 receipt from any listed key`.
@@ -363,13 +453,13 @@ Root native.
 
 **Files:**
 - Modify: `privilege/native/seat_popup_request_verifier.cpp:149-154, 519-541, 800-866`, `popup_admission.{hpp,cpp}:59-76, 387-398, 475-481, 617-700`, `seat_popup_service.{hpp,cpp}:162-172, 212-227, 303, 460`, `seat_context_socket.cpp:42-47, 308-324, 647-710`, `seat_inbox_controller_runtime.cpp:92-100, 262-273`
-- Modify: `privilege/protocol-v4.json`, adding `card_record_v2` and `verifier_context_v2` vectors
+- Modify: `privilege/protocol-v4.json`, adding `card_record_v2` and `verifier_context_v2` vectors, each with `negative_vectors` (format as in Task 1): `label_bad_charset` (`04.06`), `label_17_bytes`, `label_empty`, `nine_labels`, `duplicate_label`, `nonempty_selected_label_with_list`, `trailing`, `truncation`
 - Test: `tests/native/privilege/seat_popup_request_verifier_test.cpp`, `popup_admission_test.cpp`, `seat_popup_service_test.cpp`, `seat_context_socket_test.cpp`, `seat_inbox_controller_runtime_test.cpp`
 
 **Interfaces:**
-- Consumes: `is_challenge_v4`, `key_set_fingerprint` (Task 2); `RootPolicy::label_for_displayed_key` (`broker.hpp:149`).
+- Consumes: `is_challenge_v4`, `key_set_fingerprint`, `valid_key_label` (Task 2); `onward_list_matches_route` (Task 6); `RootPolicy::label_for_displayed_key` (`broker.hpp:149`).
 - Produces:
-  - `[[nodiscard]] auto seat_list_matches_policy(const RouteEnrollment &, const ChallengeV2 &) -> bool`. True iff `allowed_keys` equals `sorted(route.allowed_keys)`, or is one member of it, and `hint_key` is listed.
+  - Card and context labels must pass `valid_key_label`; a label that fails refuses the admission rather than being shown.
   - `PopupAdmissionCard` gains `std::vector<Bytes> allowed_key_labels;`. A v4 card has an empty `selected_key_label`, 1 to 8 labels in list order, and `key_fingerprint == key_set_fingerprint(list)`. Its magic is `PUC\x02`; `PUC\x01` is unchanged.
   - `PopupAdmission.selected_key` for v4 holds the key-set fingerprint. It fits the 50-byte `popup_fingerprint_ok` slot in the signed `PUA` record (`approval-helper.c:250-258, 286`), so the helper does not change.
   - `PopupVerifierContext` gains `std::vector<Bytes> allowed_key_labels`. The context response is `PVCR\x02` when the list is non-empty, with an empty label blob followed by `u8 count` and the labels.
@@ -388,23 +478,25 @@ Root native.
   - `puc1_bytes_unchanged`.
   - `pvcr2_round_trip_empty_label_and_list`.
   - `pvcr1_unchanged`.
-  - `pvcr2_refuses_nine_labels_or_17_byte_label`.
+  - `puc2_negative_vectors_refuse` and `pvcr2_negative_vectors_refuse`: every JSON negative vector for each record fails to decode.
+  - `v4_policy_label_with_bad_charset_refuses_admission`: a root-policy label `04.06` for a listed key refuses before the card opens.
   - `inbox_runtime_v4_hint_must_equal_selector`.
-- [ ] **Step 2: Run** after building: `ctest --preset gate -R '^privilege_(seat_popup_request_verifier|popup_admission|seat_popup_service|seat_context_socket|seat_inbox_controller_runtime)_test$'`. Expected: FAIL.
-- [ ] **Step 3: Implement.** `challenge_matches` (:519-541) accepts `protocol_version` 2 with `challenge_v2` and the existing `route_allows`, or 4 with `challenge_v4` and `seat_list_matches_policy`. The label for each listed key comes from `label_for_displayed_key`. In v4, `valid_verified_request` (`seat_popup_service.cpp:212-227`) and the consume check (`popup_admission.cpp:475-481`) compare the card fingerprint with `key_set_fingerprint` of the verified list instead of resolving one label.
+- [ ] **Step 2: Run** `cmake --build --preset gate --target privilege_seat_popup_request_verifier_test privilege_popup_admission_test privilege_seat_popup_service_test privilege_seat_context_socket_test privilege_seat_inbox_controller_runtime_test && ctest --preset gate -R '^privilege_(seat_popup_request_verifier|popup_admission|seat_popup_service|seat_context_socket|seat_inbox_controller_runtime)_test$'`. Expected: FAIL.
+- [ ] **Step 3: Implement.** `challenge_matches` (:519-541) accepts `protocol_version` 2 with `challenge_v2` and the existing `route_allows`, or 4 with `challenge_v4` and `onward_list_matches_route`. The label for each listed key comes from `label_for_displayed_key`. In v4, `valid_verified_request` (`seat_popup_service.cpp:212-227`) and the consume check (`popup_admission.cpp:475-481`) compare the card fingerprint with `key_set_fingerprint` of the verified list instead of resolving one label.
 - [ ] **Step 4: Run** the Step 2 command. Expected: PASS.
 - [ ] **Step 5: Run** `privilege/native/gate.sh all`, `make gate` and `make test`, then commit `privilege: admit v4 challenges at the seat with a label-less card`.
 
 ### Task 9: Seat signer tries the allowed handles
 
-Root native. This is the only new native file in the plan.
+Root native. This task creates the plan's only new native unit: three files, `seat_fido_census.hpp`, `seat_fido_census.cpp` and its test.
 
 **Files:**
-- Create: `privilege/native/seat_fido_census.hpp`, `seat_fido_census.cpp`, and add them to `CMakeLists.txt` and to both file lists in `gate.sh` (`run_format` :308, `run_lint` :410)
+- Create: `privilege/native/seat_fido_census.hpp`, `privilege/native/seat_fido_census.cpp`, `tests/native/privilege/seat_fido_census_test.cpp`. Add a library target and the `privilege_seat_fido_census_test` executable and `add_test` to `CMakeLists.txt`, and all three files to both file lists in `gate.sh` (`run_format` :308, `run_lint` :410).
 - Modify: `privilege/native/root_seat_admission_controller.hpp:23-28`, `root_seat_admission_controller.cpp:353-417`, `seat_hardware_signer.hpp`, `seat_hardware_signer.cpp:36-50, 189-280, 396-443`
-- Test: `tests/native/privilege/seat_fido_census_test.cpp` (new), `seat_hardware_signer_test.cpp`, `root_seat_admission_controller_test.cpp`
+- Test: `tests/native/privilege/seat_fido_census_test.cpp` (created above), `seat_hardware_signer_test.cpp`, `root_seat_admission_controller_test.cpp`
 
 **Interfaces:**
+- Consumes: `approval_record_for_onward_challenge`, `valid_key_label` (Task 2); `onward_approval_helper_purpose` (Task 3), which `run_helper` now uses instead of the fixed `"approval-v2"` at :317.
 - Produces (census, sysfs only, never opens `/dev/hidraw*`):
   - `struct FidoDeviceIdentity final { std::string usb_path; std::uint32_t busnum{}; std::uint32_t devnum{}; std::uint16_t vendor{}; std::uint16_t product{}; std::string serial; };`
   - `struct FidoCensus final { std::string boot_id; std::vector<FidoDeviceIdentity> devices; };`
@@ -435,9 +527,9 @@ return denied
 ```
 
 `RootSeatHardwareSigner::sign_listed` does three things in order. It holds `hardware_mutex_` for the whole loop, keeping the existing `try_to_lock`. It takes the census once and passes `device_count` and a `device_unchanged` closure that re-takes and compares the census. Before any helper run, it checks `verify_root_owned_hardware_key_binding` for every listed key. A missing handle fails closed.
-- The label rule for handles becomes 1 to 16 bytes of `[0-9A-Za-z_-]`, replacing the `0406`/`0407` literals at :419-425.
+- The label rule for handles becomes `valid_key_label`, replacing the `0406`/`0407` literals at :419-425.
 - `collect` (:244-280) returns `SeatHelperOutcome` so the diagnostic reaches the loop. The existing `sign()` keeps returning `Result<Bytes>`.
-- The PIN is the one buffer claimed at `root_seat_admission_controller.cpp:385`. Every try reuses it, and `WipePin` erases it once after the loop.
+- The PIN is the one buffer claimed at `root_seat_admission_controller.cpp:385`. Every handle try in this approval reuses it. The `WipePin` scope (:392-403) encloses the whole `sign_listed` call, so the buffer is erased exactly once when signing ends, on every exit path: signature, wrong PIN, other helper failure, cancel, device change, expiry, binding failure and exception. This is a recorded deviation from the spec's "wiped after each attempt": a retry with the next handle needs the same PIN, and asking again would cost the owner a PIN entry per wrong guess. The PIN stays in root memory at most until the approval deadline.
 
 - [ ] **Step 1: Write the failing tests.** Census, against a temp fake sysfs tree:
   - `census_counts_only_fido_usage_page`.
@@ -461,8 +553,9 @@ return denied
   - `mutex_released_after_failure_allows_next_sign`.
   - `controller_v4_returns_pap4_naming_the_signing_key`.
   - `controller_v2_path_unchanged`.
-  - `pin_wiped_once_after_all_tries`: inspect the buffer through the existing fake `HardwareSigner` (:584).
-- [ ] **Step 2: Run** after building: `ctest --preset gate -R '^privilege_(seat_fido_census|seat_hardware_signer|root_seat_admission_controller)_test$'`. Expected: FAIL.
+  - `pin_reused_across_tries_and_wiped_once`: through the existing fake `HardwareSigner` (:584), the fake sees the same PIN bytes on the first and second try, and the controller's buffer is all zero after `sign_approval` returns.
+  - `pin_wiped_on_every_exit_path`: parameterized over signature, wrong PIN (-43), missing diagnostic, cancel, device change, under-10-s expiry and a missing handle binding. Each case ends with the controller's PIN buffer all zero.
+- [ ] **Step 2: Run** `cmake --preset gate && cmake --build --preset gate --target privilege_seat_fido_census_test privilege_seat_hardware_signer_test privilege_root_seat_admission_controller_test && ctest --preset gate -R '^privilege_(seat_fido_census|seat_hardware_signer|root_seat_admission_controller)_test$'`. Expected: FAIL.
 - [ ] **Step 3: Implement** the Interfaces.
 - [ ] **Step 4: Run** the Step 2 command. Expected: PASS.
 - [ ] **Step 5: Run** `privilege/native/gate.sh all`, `make gate` and `make test`, then commit `privilege: try each listed handle on the one plugged key`.
@@ -472,7 +565,7 @@ return denied
 Root bundles `privilege-inbox-approval` and `privilege-popup-verify`, and the user release.
 
 **Files:**
-- Modify: `lib/privilege_challenge_v2.py:52-149`, `lib/privilege_inbox_approval_entry.py:53-76`, `lib/privilege_root_seat_controller.py:219-225`, `lib/privilege_seat_approval_session.py:193-199`, `lib/privilege_inbox_dispatch.py:165, 564-571`, `lib/privilege_inbox_helper_entry.py:217`, `lib/privilege_inbox_freshness_wire.py:216`, `lib/privilege_direct_queued_controller.py:388`, `lib/privilege_seat_admission_wire.py:74`, `lib/privilege_seat_admission_client.py`
+- Modify: `lib/privilege_protocol_v2.py` (the shared helper below), `lib/privilege_challenge_v2.py:52-149`, `lib/privilege_inbox_approval_entry.py:53-76`, `lib/privilege_root_seat_controller.py:219-225`, `lib/privilege_seat_approval_session.py:193-199`, `lib/privilege_inbox_dispatch.py:165, 564-571`, `lib/privilege_inbox_helper_entry.py:217`, `lib/privilege_inbox_freshness_wire.py:216`, `lib/privilege_direct_queued_controller.py:388`, `lib/privilege_seat_admission_wire.py:74`, `lib/privilege_seat_admission_client.py`, `lib/privilege_seat_v2.py:240-285`
 - Test: the matching `tests/test_privilege_*.py` files, plus `tests/test_privilege_seat_v2.py`; the bundle build test lives in `tests/test_privilege_inbox_approval_entry.py`
 
 **Interfaces:**
@@ -480,8 +573,10 @@ Root bundles `privilege-inbox-approval` and `privilege-popup-verify`, and the us
 - Produces:
   - `ChallengeV2Enrollment` gains `allowed_keys: tuple[bytes, ...]`.
   - `NativeChallengeV2Verifier._matches` accepts v4 under `BrokerPurpose.CHALLENGE_V4` when the list equals `tuple(sorted(enrollment.allowed_keys))`, or is one member, and the hint is listed.
-  - The returned-record checks become `record == approval_record_for_onward_challenge(challenge, record.selected_key)`. For v4 that requires the key to be listed.
-  - Digest-only sites call `onward_challenge_digest`.
+  - One shared helper in `lib/privilege_protocol_v2.py`: `approval_record_matches_challenge(challenge: ChallengeV2, record: ApprovalRecordV2) -> bool`. It returns true iff `record == approval_record_for_onward_challenge(challenge, record.selected_key)`, and false when that raises `ProtocolV2Error`. For v4 that requires the key to be listed.
+  - The three returned-record sites call it and nothing else: `privilege_root_seat_controller.py:219`, `privilege_seat_approval_session.py:199` and `privilege_inbox_dispatch.py:569`. None keeps its own copy of the comparison.
+  - The four digest-only sites call `onward_challenge_digest`: `privilege_inbox_dispatch.py:165`, `privilege_inbox_helper_entry.py:217`, `privilege_inbox_freshness_wire.py:216` and `privilege_direct_queued_controller.py:388`.
+  - `SeatControllerV2.run` (`privilege_seat_v2.py`) stays v2-only. It raises `UnknownV2EnrolledKey` for a v4 challenge with an explicit `is_challenge_v4` check before `_key_label(roster, challenge.selected_key)` at :248, instead of relying on the empty fingerprint failing the roster lookup.
   - `enrolled_inbox_route` selects the route by `challenge.hint_key` for v4.
 
 - [ ] **Step 1: Write the failing tests:**
@@ -491,7 +586,8 @@ Root bundles `privilege-inbox-approval` and `privilege-popup-verify`, and the us
   - `test_root_seat_controller_refuses_pap4_for_unlisted_key`.
   - `test_inbox_dispatch_accepts_pap4_for_listed_key`.
   - `test_inbox_approval_entry_selects_route_by_hint`.
-  - `test_seat_controller_v2_refuses_v4_challenge`. This is Review Focus 2: `privilege_seat_v2._key_label(b"")` refuses.
+  - `test_approval_record_matches_challenge` in `tests/test_privilege_protocol_v2.py`: true for a v2 record and for a v4 record with either listed key; false for an unlisted key, a v2 record against the v4 challenge, a v4 record against the v2 challenge, and a record with another nonce.
+  - `test_seat_controller_v2_refuses_v4_challenge` in `tests/test_privilege_seat_v2.py`: `SeatControllerV2.run` with a v4 challenge raises `UnknownV2EnrolledKey` and never reaches the signer. This is Review Focus 2. Separately, `_key_label(roster, b"")` raises `UnknownV2EnrolledKey`, pinning the fallback.
   - `test_inbox_approval_bundle_builds_with_v4_imports`.
 - [ ] **Step 2: Run** `uv run --python /usr/bin/python3 pytest -q` on those files. Expected: FAIL.
 - [ ] **Step 3: Implement** the Interfaces.
@@ -518,11 +614,13 @@ Root bundle `privilege-popup-verify`, and the user release.
   - `test_puc2_matches_native_vector`.
   - `test_puc1_unchanged`.
   - `test_pvcr2_matches_native_vector`.
+  - `test_puc2_negative_vectors_refuse` and `test_pvcr2_negative_vectors_refuse`: every Task 8 JSON negative vector for each record raises.
+  - `test_card_label_rule_matches_key_label_vectors`: `_valid_key_label` accepts every `key_labels.valid_hex` and refuses every `invalid_hex` from `protocol-v4.json`.
   - `test_v4_expectation_requires_same_label_list`.
   - `test_verifier_entry_emits_keylabels_only_for_v4`.
   - `test_popup_verifier_bundle_still_builds`.
 - [ ] **Step 2: Run** `uv run --python /usr/bin/python3 pytest -q` on those files. Expected: FAIL.
-- [ ] **Step 3: Implement** the Interfaces. The 0406/0407 checks at `privilege_popup_card_wire.py:189`, `privilege_popup_context_socket.py:227` and `privilege_popup_verifier.py:101` stay for the v2 forms only.
+- [ ] **Step 3: Implement** the Interfaces. The popup-verify bundle (`privilege/packaging/build-popup-verifier.py:23`) does not include `privilege_protocol_v2`, so `privilege_popup_card_wire.py` carries its own `_valid_key_label` and the context socket imports it from there; do not add a module to the bundle. The 0406/0407 checks at `privilege_popup_card_wire.py:189`, `privilege_popup_context_socket.py:227` and `privilege_popup_verifier.py:101` stay for the v2 forms only.
 - [ ] **Step 4: Run** the Step 2 command. Expected: PASS.
 - [ ] **Step 5: Run** `make gate` and `make test`, then commit `privilege: pass the allowed key labels to the card`.
 
@@ -553,7 +651,7 @@ User release.
   - The details include "Allowed keys: 0406, 0407".
   - `rows(v4("pin")).seat === "Approve on Laptop"`.
   - Every existing v2 assertion still holds.
-  - Negative cases: `keyLabels` on a payload whose `keyLabel` is "0406"; nine labels; a duplicate label; a 17-byte label; `keyLabel: ""` with no `keyLabels`.
+  - Negative cases: `keyLabels` on a payload whose `keyLabel` is "0406"; nine labels; a duplicate label; a 17-byte label; an empty label; labels with a bad character (`04.06`, `04 06`, `04/06`, `é`); `keyLabel: ""` with no `keyLabels`. These are the `key_labels.invalid_hex` cases from `protocol-v4.json`, written as JS strings.
 
   In `tst_auth_card.qml`, add `test_remote_v4_touch_uses_generic_text`, modeled on `test_remote_touch_keeps_command_and_uses_icon` (:68-75).
 - [ ] **Step 2: Run** `cd ssh-askpass/plugin && node test-privilege-model.js`, and `make test-ui`. Expected: FAIL.
@@ -621,7 +719,7 @@ No artifacts.
   - Policy flag and strict parser: Task 4.
   - Narrowing: Task 5.
   - The target writes the exact sorted set: Task 6.
-  - Membership in target, launcher and seat: Tasks 7, 8 and 10.
+  - Membership in target, launcher and seat: Tasks 6 (target signing path), 7, 8 and 10.
   - Seat sequence, timing, device count and identity, mutex and PIN: Task 9.
   - Context wire and card: Tasks 8, 11 and 12.
   - Rollback with requests pending: Task 7.
@@ -635,4 +733,6 @@ No artifacts.
   - The device identity has no AAGUID, because that needs CTAP `getInfo`.
   - "Touch again" and "Approved with key" are deferred.
   - Pending v4 requests are refused on a flag change, not finished.
+  - One claimed PIN serves every handle try in one approval and is wiped once when signing ends, on every exit path (Task 9). The spec says "after each attempt"; a retry needs the same PIN, and re-asking would cost a PIN entry per wrong guess. The PIN stays in root memory at most until the approval deadline.
+  - `used_key` is carried in the hardware-signed `PAP\x04` record, not in the target's signed `StatusOutcome`, which has no key field (`status_protocol.hpp:32-38`). Tests check the record (Task 7). Adding the key to the outcome would widen the status protocol beyond Phase 1.
   - The authentication turn is held by the existing Python session around the whole `sign_approval` call (`lib/privilege_root_seat_session.py:42-50`). The retries happen inside that call, so the turn needs no change.
