@@ -3,10 +3,12 @@ kind: architecture
 status: active
 owner: ntw
 created: 2026-11-06
-last_verified: 2026-11-07
+last_verified: 2026-11-13
 ---
 
 # Four-machine installation and verified behavior
+
+The latest installation is user release `fb7fe4a` with root controller `cf2c66b` on all four machines. The [November 13 rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) owns its exact hashes, current policy generations and acceptance limits. The rest of this document preserves the November 7 checkpoint, including its uses of “current” and “now”.
 
 Remote root approval is installed on four machines. Main has approved root commands on Legion and basement through the normal installed `privilege-seat` CLI with key 0407. On November 7, ordinary SSH from main also completed a laptop root `/usr/bin/true` request with exit zero, without manual route opening.
 

@@ -3,10 +3,22 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-07
+last_verified: 2026-11-13
 ---
 
 # Current authentication delivery state
+
+## Ordinary SSH rollout, November 13
+
+User release `fb7fe4a` and root controller `cf2c66b` are installed on all four machines. All user manifests show no drift. The final root installer verified all 42 root hashes and loaded service hashes. Main, Legion and Asus remain approval seats; basement remains a target only.
+
+Ordinary SSH now keeps the configured login identity and borrows the persistent connection for root approval. Desktop and new Bash shells select the installed integration. The final Python gate and 4,711 Python tests passed, together with JavaScript, shell and 20 Qt checks. The native gate passed 199 clang-tidy inputs and 92 tests.
+
+Policy generations are main 4, Legion 3, basement 2 and Asus 2. Live ordinary-SSH root-command acceptance is blocked before the approval card appears. Authenticated recovery proved the supported Bash test did not start. A later test reached main's seat service, which cancelled at `claim_pin` because the card never claimed its verifier context. User release `fb7fe4a` fixes the 0644 runtime lock and logs the failing card step; its root diagnostics are built but not installed. The [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) owns exact artifacts, retained backups, startup failures and remaining acceptance.
+
+The remaining sections preserve the November 7 checkpoint. The November 13 record above supplies the latest installed versions and verification results.
+
+## November 7 operational checkpoint
 
 Remote root approval is installed on main, Legion, basement, and Asus. Main was restored to enabled generation three after package maintenance exposed a recovery failure. Its broker and seat service are running. Main-to-Legion cancellation after PIN submission returned promptly, and a fresh approved request succeeded in the same ordinary SSH shell. Routes and authentication turns were empty after both.
 

@@ -36,7 +36,7 @@ The native seat service requires the dedicated master's exact command line. Add 
 
 The new record retains the existing private runtime files, process identity, socket device and inode, boot identity, route key and deadline. It adds `transport:"borrowed"` and an absolute `borrowed_control` path. Its deadline is at most ten minutes.
 
-The native verifier checks non-writable parent directories, a private socket, the kernel-reported peer user, the installed SSH executable and a fixed no-authentication control check. It also requires the live master to hold the unique listening socket named in the kernel's Unix socket table. This supports persistent masters that inherit their listener after a fork. The dedicated command-line equality check remains required for version-one records.
+The native verifier checks non-writable parent directories, a private socket, the kernel-reported peer user, the installed SSH executable and a fixed no-authentication control check. It also requires the live master to hold the listener whose filesystem inode and mount device match the published socket. Linux socket diagnostics provide that identity even when OpenSSH publishes its socket through a temporary hard link. This also supports persistent masters that inherit their listener after a fork. The dedicated command-line equality check remains required for version-one records.
 
 The root signing identity remains enrolled and independent of the login identity. Native broker command authorization and target-signed outcome verification remain unchanged.
 
