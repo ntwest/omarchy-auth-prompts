@@ -439,7 +439,13 @@ class ManagedMasterProvider:
             raise ConnectionError(
                 status.reason or "retained SSH connection is unavailable"
             )
-        connected = self.connect()
+        connected = self.connect(
+            lifetime_seconds=(
+                _COMMAND_LIFETIME_LIMIT_SECONDS
+                if self._transport == "borrowed"
+                else DEFAULT_CONNECTION_LIFETIME_SECONDS
+            )
+        )
         if connected.lease is None:
             raise ConnectionError(
                 connected.reason or "retained SSH connection did not open"

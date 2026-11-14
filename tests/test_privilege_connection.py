@@ -597,6 +597,52 @@ def test_expired_borrowed_master_refuses_to_bind_a_replacement_master(
     assert provider.closed == []
 
 
+def test_borrowed_ensure_opens_a_lifetime_that_allows_the_requested_command(
+    tmp_path: Path,
+) -> None:
+    """Borrowed transports have enough bounded time without using private defaults."""
+    clock = _Clock()
+    control = Path("/home/ntw/.ssh/cm-ntw@basement:22")
+
+    @dataclass
+    class BoundedBorrowedProvider(_Provider):
+        @override
+        def open_connection(
+            self, *, plan: PrivateRoutePlan, lifetime_seconds: int
+        ) -> PrivilegeSshLease:
+            if lifetime_seconds > 600:
+                raise ValueError("borrowed lifetime exceeds native limit")
+            lease = super().open_connection(
+                plan=plan, lifetime_seconds=lifetime_seconds
+            )
+            return replace(lease, paths=replace(lease.paths, control=control))
+
+    provider = BoundedBorrowedProvider(tmp_path / "runtime", clock, [], [], [])
+    manager = privilege_connection.ManagedMasterProvider(
+        selected_route=_selected_route(),
+        askpass="/usr/bin/askpass",
+        transport="borrowed",
+        borrowed_control=control,
+        provider=provider,
+        runtime_root=tmp_path / "runtime",
+        clock=clock,
+        uid=1000,
+        boot_id=lambda: "boot-1",
+        inspector=_Inspector(),
+        validator=lambda plan, lease: None,
+        witnesser=_witnesses,
+        cleanup=_cleanup,
+    )
+
+    lease = manager.ensure(
+        plan=PrivateRoutePlan.from_selected_route(_selected_route()),
+        lifetime_seconds=300,
+    )
+
+    assert provider.opened == [600]
+    assert lease.deadline_monotonic - clock.value == 600
+
+
 def test_borrowed_provider_preserves_a_v1_private_record_for_explicit_cleanup(
     tmp_path: Path,
 ) -> None:
