@@ -159,6 +159,7 @@ class Descriptor final {
            left.seat_broker.pinned_key == right.seat_broker.pinned_key &&
            left.caller_uids == right.caller_uids &&
            left.administrator_uids == right.administrator_uids &&
+           left.seat_key_choice == right.seat_key_choice &&
            left.allowed_keys.size() == right.allowed_keys.size() &&
            std::ranges::equal(left.allowed_keys, right.allowed_keys,
                               [](const HardwareKeyFingerprint &x, const HardwareKeyFingerprint &y) {
@@ -523,6 +524,12 @@ namespace {
 }
 
 } // namespace
+
+namespace detail {
+auto same_root_policy_for_testing(const RootPolicy &left, const RootPolicy &right) -> bool {
+    return same_root_policy(left, right);
+}
+} // namespace detail
 
 auto capture_current_policy_witness() -> Result<CurrentPolicyWitness> {
     const auto lock = acquire_lifecycle_read_lock();

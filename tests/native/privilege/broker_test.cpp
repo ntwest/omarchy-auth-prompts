@@ -1597,6 +1597,91 @@ extern "C" long wrapped_syscall(long number, ...) {
                  "trickle refused");
 }
 
+[[nodiscard]] auto policy_with_route_field(const std::string_view tail) -> privilege::Bytes {
+    auto document = binary_identity_policy_text();
+    const privilege::Bytes anchor = bytes(R"("route_seconds":600})");
+    const auto found = std::ranges::search(document, anchor);
+    if (found.begin() == document.end()) {
+        return {};
+    }
+    const privilege::Bytes replacement =
+        bytes((std::string{R"("route_seconds":600)"} + std::string{tail} + "}").c_str());
+    const auto offset = found.begin() - document.begin();
+    document.erase(found.begin(), found.end());
+    document.insert(document.begin() + offset, replacement.begin(), replacement.end());
+    return document;
+}
+
+[[nodiscard]] auto seat_key_choice_of(const privilege::Bytes &document) -> std::optional<bool> {
+    const auto parsed = privilege::parse_root_policy_document(document);
+    const privilege::RouteEnrollment *const route =
+        parsed.has_value() ? parsed->find_route(route_id(std::byte{0x01})) : nullptr;
+    if (route == nullptr) {
+        return std::nullopt;
+    }
+    return route->seat_key_choice;
+}
+
+[[nodiscard]] auto policy_accepts_seat_key_choice_true_and_false() -> bool {
+    return check(seat_key_choice_of(binary_identity_policy_text()) == std::optional{false},
+                 "an absent seat_key_choice defaults to false") &&
+           check(seat_key_choice_of(policy_with_route_field(R"(,"seat_key_choice":true)")) ==
+                     std::optional{true},
+                 "seat_key_choice true parses") &&
+           check(seat_key_choice_of(policy_with_route_field(R"(,"seat_key_choice":false)")) ==
+                     std::optional{false},
+                 "seat_key_choice false parses");
+}
+
+[[nodiscard]] auto policy_rejects_non_boolean_seat_key_choice() -> bool {
+    const auto refused = [](const std::string_view tail) {
+        const auto parsed = privilege::parse_root_policy_document(policy_with_route_field(tail));
+        return !parsed.has_value() && parsed.error() == privilege::Error::invalid_input;
+    };
+    return check(refused(R"(,"seat_key_choice":"true")"), "string seat_key_choice refused") &&
+           check(refused(R"(,"seat_key_choice":1)"), "numeric seat_key_choice refused") &&
+           check(refused(R"(,"seat_key_choice":null)"), "null seat_key_choice refused") &&
+           check(refused(R"(,"seat_key_choice":tru)"), "truncated literal refused");
+}
+
+[[nodiscard]] auto policy_still_rejects_unknown_route_fields() -> bool {
+    const auto parsed = privilege::parse_root_policy_document(
+        policy_with_route_field(R"(,"seat_key_choice_v2":true)"));
+    return check(!parsed.has_value() && parsed.error() == privilege::Error::invalid_input,
+                 "an unknown route field is still refused");
+}
+
+[[nodiscard]] auto policies_differing_only_in_seat_key_choice_are_not_equal() -> bool {
+    const auto off = privilege::parse_root_policy_document(binary_identity_policy_text());
+    const auto off_again = privilege::parse_root_policy_document(binary_identity_policy_text());
+    const auto on = privilege::parse_root_policy_document(
+        policy_with_route_field(R"(,"seat_key_choice":true)"));
+    return check(off.has_value() && off_again.has_value() && on.has_value(),
+                 "equality fixtures parse") &&
+           check(privilege::root_policies_equal(*off, *off_again),
+                 "identical policies are equal") &&
+           check(!privilege::root_policies_equal(*off, *on),
+                 "policies differing only in seat_key_choice are not equal");
+}
+
+[[nodiscard]] auto boolean_literals_are_refused_where_a_string_is_required() -> bool {
+    auto document = binary_identity_policy_text();
+    const privilege::Bytes anchor =
+        bytes(R"("selected_key":"SHA256:NSsP0D2efcQ6gimZM7mZa71eiN8u76JkBjZZLFRZtm0")");
+    const auto found = std::ranges::search(document, anchor);
+    const bool located = found.begin() != document.end();
+    if (located) {
+        const privilege::Bytes replacement = bytes(R"("selected_key":true)");
+        const auto offset = found.begin() - document.begin();
+        document.erase(found.begin(), found.end());
+        document.insert(document.begin() + offset, replacement.begin(), replacement.end());
+    }
+    const auto parsed = privilege::parse_root_policy_document(document);
+    return check(located, "selected_key fixture is located") &&
+           check(!parsed.has_value() && parsed.error() == privilege::Error::invalid_input,
+                 "a boolean is refused where a string is required");
+}
+
 [[nodiscard]] auto origin_record_matches_protocol_vector() -> bool {
     privilege::OriginAttestation attestation;
     for (std::size_t index{}; index < attestation.route_id.value.size(); ++index) {
@@ -2603,8 +2688,9 @@ auto wait_for_child(const int child) -> void {
     };
     const privilege::RequestId other_scope{.value = {std::byte{0x92}}};
 
-    // The enrolled default key of this fixture route is 0406. The lease below was opened with the
-    // other allowed key, and the method must report the lease key rather than the default.
+    // The enrolled default key of this fixture route is 0406. The lease below was
+    // opened with the other allowed key, and the method must report the lease key
+    // rather than the default.
     install_lease("SHA256:fixture-0407");
     const auto non_default =
         (*broker)->interactive_scope_selected_key_internal(route, held_scope.request_id, launcher);
@@ -2727,7 +2813,8 @@ auto wait_for_child(const int child) -> void {
            check(denied(expired), "onward lease lookup refuses an expired lease") &&
            check(denied(unscoped), "onward lease lookup refuses a lease without a scope") &&
            check(default_key.has_value() && default_key->value == key("SHA256:fixture-0406").value,
-                 "onward lease lookup still returns the default key for a default lease");
+                 "onward lease lookup still returns the default key for a "
+                 "default lease");
 }
 
 [[nodiscard]] auto interactive_child_deadline_is_bounded_by_parent_and_six_hundred_seconds()
@@ -2924,10 +3011,12 @@ queued_command_revocation_assertions(const QueuedCommandRevocationEvidence &evid
         broker.query_queued_interactive_readiness_internal(owner, request, ticket, route, true);
     return check(readiness.has_value() &&
                      readiness->phase == privilege::QueuedInteractiveReadinessPhase::waiting,
-                 "dispatch alone does not tell the original caller to attach its turn") &&
+                 "dispatch alone does not tell the original caller to attach its "
+                 "turn") &&
            check(prepared.has_value() &&
                      prepared->phase == privilege::QueuedInteractiveReadinessPhase::prepared,
-                 "a retained target controller permits original-owner turn attachment");
+                 "a retained target controller permits original-owner turn "
+                 "attachment");
 }
 
 [[nodiscard]] auto queued_command_read_requires_the_saved_live_controller() -> bool {
@@ -4253,6 +4342,11 @@ auto main() -> int {
                    policy_refuses_invalid_enrollment() &&
                    binary_policy_ids_require_canonical_hex() && request_operation_is_closed() &&
                    policy_parser_and_secure_file_admission() &&
+                   policy_accepts_seat_key_choice_true_and_false() &&
+                   policy_rejects_non_boolean_seat_key_choice() &&
+                   policy_still_rejects_unknown_route_fields() &&
+                   policies_differing_only_in_seat_key_choice_are_not_equal() &&
+                   boolean_literals_are_refused_where_a_string_is_required() &&
                    origin_record_matches_protocol_vector() &&
                    origin_record_decoder_is_canonical() && origin_and_commit_ordering() &&
                    isolated_disabled_runtime_broker_operations() &&

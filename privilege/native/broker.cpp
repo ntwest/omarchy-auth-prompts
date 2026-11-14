@@ -383,7 +383,7 @@ using JsonArray = std::vector<JsonValue>;
 using JsonObject = std::vector<std::pair<std::string, JsonValue>>;
 
 struct JsonValue final {
-    std::variant<std::string, std::uint64_t, JsonArray, JsonObject> value;
+    std::variant<std::string, std::uint64_t, bool, JsonArray, JsonObject> value;
 };
 
 class JsonParser final {
@@ -517,8 +517,30 @@ class JsonParser final {
         }
     }
 
+    [[nodiscard]] auto consume_literal(const std::string_view literal) noexcept -> bool {
+        if (input_.size() - position_ < literal.size()) {
+            return false;
+        }
+        for (std::size_t index{}; index < literal.size(); ++index) {
+            if (static_cast<char>(std::to_integer<unsigned char>(input_[position_ + index])) !=
+                literal[index]) {
+                return false;
+            }
+        }
+        position_ += literal.size();
+        return true;
+    }
+
     [[nodiscard]] auto parse_value() -> Result<JsonValue> {
         switch (peek()) {
+        case 't':
+            return consume_literal("true")
+                       ? Result<JsonValue>{JsonValue{.value = true}}
+                       : Result<JsonValue>{std::unexpected{Error::invalid_input}};
+        case 'f':
+            return consume_literal("false")
+                       ? Result<JsonValue>{JsonValue{.value = false}}
+                       : Result<JsonValue>{std::unexpected{Error::invalid_input}};
         case '"': {
             auto value = parse_string();
             return value.has_value() ? Result<JsonValue>{JsonValue{.value = std::move(*value)}}
@@ -556,6 +578,10 @@ class JsonParser final {
     return std::get_if<std::uint64_t>(&value.value);
 }
 
+[[nodiscard]] auto as_bool(const JsonValue &value) -> const bool * {
+    return std::get_if<bool>(&value.value);
+}
+
 [[nodiscard]] auto member(const JsonObject &object, const std::string_view name)
     -> const JsonValue * {
     const auto found =
@@ -583,6 +609,20 @@ auto only_fields(const JsonObject &object, const std::initializer_list<std::stri
         result.push_back(static_cast<std::byte>(static_cast<unsigned char>(character)));
     }
     return result;
+}
+
+// An absent field is false. A present field must be a JSON boolean.
+[[nodiscard]] auto optional_bool(const JsonObject &object, const std::string_view name)
+    -> Result<bool> {
+    const JsonValue *const value = member(object, name);
+    if (value == nullptr) {
+        return false;
+    }
+    const bool *const flag = as_bool(*value);
+    if (flag == nullptr) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return *flag;
 }
 
 [[nodiscard]] auto base64_value(const char character) -> std::optional<std::uint8_t> {
@@ -1473,6 +1513,7 @@ auto root_policies_equal(const RootPolicy &left, const RootPolicy &right) noexce
                first.seat_broker.pinned_key == second.seat_broker.pinned_key &&
                first.caller_uids == second.caller_uids &&
                first.administrator_uids == second.administrator_uids &&
+               first.seat_key_choice == second.seat_key_choice &&
                first.allowed_keys.size() == second.allowed_keys.size() &&
                std::ranges::equal(
                    first.allowed_keys, second.allowed_keys,
@@ -1656,6 +1697,7 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
                                                                        "caller_uids",
                                                                        "administrator_uids",
                                                                        "route_seconds",
+                                                                       "seat_key_choice",
                                                                    })) {
             return std::unexpected{Error::invalid_input};
         }
@@ -1668,6 +1710,7 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
         const auto seat_broker = required_broker_public_key(*route_object, "seat_broker");
         const auto selected_key = required_string(*route_object, "selected_key");
         const auto duration = required_number(*route_object, "route_seconds");
+        const auto choice = optional_bool(*route_object, "seat_key_choice");
         const auto keys = parse_keys(*route_object);
         const auto callers = parse_uids(*route_object, "caller_uids");
         const auto administrators = parse_uids(*route_object, "administrator_uids");
@@ -1675,7 +1718,7 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
             !seat.has_value() || !requester_broker.has_value() || !target_broker.has_value() ||
             !seat_broker.has_value() || !selected_key.has_value() || !duration.has_value() ||
             *duration > *route_seconds || !keys.has_value() || !callers.has_value() ||
-            !administrators.has_value()) {
+            !administrators.has_value() || !choice.has_value()) {
             return std::unexpected{Error::invalid_input};
         }
         const auto identifier = parse_route_id(*id_text);
@@ -1700,6 +1743,7 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
             .allowed_keys = *keys,
             .caller_uids = *callers,
             .administrator_uids = *administrators,
+            .seat_key_choice = *choice,
         });
     }
     return RootPolicy::create(std::move(configuration));

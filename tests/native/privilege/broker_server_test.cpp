@@ -272,7 +272,8 @@ template <std::size_t Size>
 }
 
 [[nodiscard]] auto closed_factory_policy(const std::chrono::seconds route_lifetime,
-                                         const std::size_t maximum_pending)
+                                         const std::size_t maximum_pending,
+                                         const bool seat_key_choice = false)
     -> privilege::Result<privilege::RootPolicy> {
     const privilege::HardwareKeyFingerprint selected{.value = bytes("closed-key")};
     privilege::Route route{
@@ -302,6 +303,7 @@ template <std::size_t Size>
                     .allowed_keys = {selected},
                     .caller_uids = {1'000U},
                     .administrator_uids = {1'000U},
+                    .seat_key_choice = seat_key_choice,
                 },
             },
         .displayed_keys = {},
@@ -1701,9 +1703,11 @@ class EnabledStatusRuntimeFixture final {
            check(!held_denied.has_value() && !route_denied.has_value() &&
                      !dead_denied.has_value() && !disconnected_denied.has_value() &&
                      !ambiguous_denied.has_value(),
-                 "held stale disconnected and ambiguous controller records are refused") &&
+                 "held stale disconnected and ambiguous controller records are "
+                 "refused") &&
            check(!half_closed_denied.has_value() && half_closed_byte_still_parked,
-                 "half-closed parked socket is refused without consuming queued data") &&
+                 "half-closed parked socket is refused without consuming queued "
+                 "data") &&
            check(current_still_parked && ::fcntl(current_socket.get(), F_GETFD) >= 0 &&
                      ::fcntl(parked_socket.get(), F_GETFD) >= 0,
                  "lookup neither consumes nor moves unrelated parked sockets");
@@ -2184,9 +2188,9 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
     }
     pollfd ended{.fd = relay.get(), .events = POLLIN, .revents = 0};
     std::byte byte{};
-    return check(
-               ::poll(&ended, 1U, 20) == 1 && ::recv(relay.get(), &byte, 1U, MSG_DONTWAIT) == 0,
-               "parent cancellation closes the retained relay so seat readiness cannot survive") &&
+    return check(::poll(&ended, 1U, 20) == 1 && ::recv(relay.get(), &byte, 1U, MSG_DONTWAIT) == 0,
+                 "parent cancellation closes the retained relay so seat "
+                 "readiness cannot survive") &&
            check(::send(foreign_sender.get(), &byte, 1U, MSG_NOSIGNAL) == 1 &&
                      ::recv(foreign_receiver.get(), &byte, 1U, MSG_DONTWAIT) == 1,
                  "cancellation preserves an unrelated socket");
@@ -2246,7 +2250,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
         response.has_value() ? std::get_if<privilege::InteractiveCommandWireRefusal>(&*response)
                              : nullptr;
     return check(refusal != nullptr && refusal->error == privilege::Error::unsupported_operation,
-                 "unconfigured queued command cancellation is a typed unsupported refusal") &&
+                 "unconfigured queued command cancellation is a typed "
+                 "unsupported refusal") &&
            check((*server)->has_client(),
                  "queued command cancellation refusal preserves the connection");
 }
@@ -2276,7 +2281,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
         response.has_value() ? std::get_if<privilege::InteractiveCommandWireRefusal>(&*response)
                              : nullptr;
     return check(refusal != nullptr && refusal->error == privilege::Error::unsupported_operation,
-                 "unconfigured queued command query is a typed unsupported refusal") &&
+                 "unconfigured queued command query is a typed unsupported "
+                 "refusal") &&
            check((*server)->has_client(), "queued command query refusal preserves the connection");
 }
 
@@ -3055,7 +3061,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
     const auto after_restart = (*server)->maintenance_status_internal();
     if (!check(!restart.has_value() && !after_restart.admission_closed &&
                    !after_restart.scopes_closed,
-               "restart without current authority refuses without changing runtime")) {
+               "restart without current authority refuses without changing "
+               "runtime")) {
         return false;
     }
     const auto first = (*server)->quiesce_for_maintenance_internal();
@@ -3084,7 +3091,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
     return check(quiesced.has_value() && quiesced->admission_closed && quiesced->scopes_closed &&
                      quiesced->active_committed_jobs == 0U && status.admission_closed &&
                      status.scopes_closed && status.active_committed_jobs == 0U,
-                 "admission-handoff failure closes without regular maintenance transition");
+                 "admission-handoff failure closes without regular maintenance "
+                 "transition");
 }
 
 [[nodiscard]] auto maintenance_wire_refuses_nonroot_without_latching() -> bool {
@@ -3135,7 +3143,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                      refusal->operation == privilege::LifecycleSettlementOperation::settle &&
                      refusal->error == privilege::Error::denied && !status.admission_closed &&
                      !status.scopes_closed && status.active_committed_jobs == 0U,
-                 "a nonroot lifecycle settlement frame is denied without latching admission");
+                 "a nonroot lifecycle settlement frame is denied without "
+                 "latching admission");
 }
 
 [[nodiscard]] auto closed_runtime_refuses_root_lifecycle_settlement_without_ledger() -> bool {
@@ -3178,7 +3187,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                   : 1);
     }
     return check(wait_for_owned_child_for(child, std::chrono::seconds{2}),
-                 "closed runtime refuses root lifecycle settlement without a retained ledger");
+                 "closed runtime refuses root lifecycle settlement without a "
+                 "retained ledger");
 }
 
 [[nodiscard]] auto closed_runtime_starts_closed_and_refuses_public_frames() -> bool {
@@ -3364,8 +3374,9 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                  "closed runtime refuses nonroot admission handoff");
 }
 
-// This fails if a prepared replacement opens a second outcomes lock or allows normal startup
-// pruning to discard the terminal record before the pending activation is acknowledged.
+// This fails if a prepared replacement opens a second outcomes lock or allows
+// normal startup pruning to discard the terminal record before the pending
+// activation is acknowledged.
 [[nodiscard]] auto prepared_closed_runtime_retains_the_original_outcomes_lock() -> bool {
     const TemporaryDirectory directory;
     const int child = ::fork();
@@ -3430,7 +3441,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                   : 1);
     }
     return check(wait_for_owned_child_for(child, std::chrono::seconds{2}),
-                 "prepared replacement retains terminal outcomes and its original OFD lock");
+                 "prepared replacement retains terminal outcomes and its "
+                 "original OFD lock");
 }
 
 [[nodiscard]] auto closed_runtime_rejects_changed_prepared_or_root_evidence() -> bool {
@@ -3552,7 +3564,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                          binding, changed_boot) &&
                      !privilege::BrokerStatusServerTestAccess::closed_runtime_binding_matches(
                          binding, changed_prepared_record),
-                 "closed runtime rejects changed prepared and root evidence without "
+                 "closed runtime rejects changed prepared and root evidence "
+                 "without "
                  "hardware") &&
            check(privilege::BrokerStatusServerTestAccess::closed_runtime_factory_evidence_matches(
                      *retained, *current, factory_binding, factory_witness) &&
@@ -3562,12 +3575,15 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                      !privilege::BrokerStatusServerTestAccess::
                          closed_runtime_factory_evidence_matches(*retained, *changed_limit,
                                                                  factory_binding, factory_witness),
-                 "closed factory rejects same-generation route and limit replacement") &&
+                 "closed factory rejects same-generation route and limit "
+                 "replacement") &&
            check(factory_server.has_value(),
-                 "closed factory accepts harness-supplied verified maintenance evidence") &&
+                 "closed factory accepts harness-supplied verified maintenance "
+                 "evidence") &&
            check(!root_mismatch.has_value() && !authority_mismatch.has_value() &&
                      !witness_rejected.has_value(),
-                 "closed factory rejects mismatched root, authority, and witness evidence");
+                 "closed factory rejects mismatched root, authority, and witness "
+                 "evidence");
 }
 
 [[nodiscard]] auto reviewed_profile_mapping_allows_only_the_exact_program() -> bool {
@@ -3675,6 +3691,18 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                  "execution mapping");
 }
 
+[[nodiscard]] auto witness_policies_differ_on_seat_key_choice() -> bool {
+    const auto off = closed_factory_policy(std::chrono::seconds{60}, 1U, false);
+    const auto off_again = closed_factory_policy(std::chrono::seconds{60}, 1U, false);
+    const auto on = closed_factory_policy(std::chrono::seconds{60}, 1U, true);
+    return check(off.has_value() && off_again.has_value() && on.has_value(),
+                 "seat key choice policies build") &&
+           check(privilege::detail::same_root_policy_for_testing(*off, *off_again),
+                 "identical witness policies match") &&
+           check(!privilege::detail::same_root_policy_for_testing(*off, *on),
+                 "witness policies differing only in seat_key_choice do not match");
+}
+
 } // namespace
 
 auto main() -> int {
@@ -3727,6 +3755,7 @@ auto main() -> int {
         closed_runtime_refuses_nonroot_admission_handoff() &&
         prepared_closed_runtime_retains_the_original_outcomes_lock() &&
         closed_runtime_rejects_changed_prepared_or_root_evidence() &&
-        reviewed_profile_mapping_allows_only_the_exact_program();
+        reviewed_profile_mapping_allows_only_the_exact_program() &&
+        witness_policies_differ_on_seat_key_choice();
     return passed ? 0 : 1;
 }

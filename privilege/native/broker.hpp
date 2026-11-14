@@ -103,6 +103,8 @@ struct RouteEnrollment final {
     std::vector<HardwareKeyFingerprint> allowed_keys;
     std::vector<UserId> caller_uids;
     std::vector<UserId> administrator_uids;
+    // The seat may offer the route's allowed keys for the user to choose from.
+    bool seat_key_choice{false};
 };
 
 // Root-owned mapping for the short label shown by the privilege panel. The panel may supply a

@@ -51,6 +51,11 @@ verify_published_witness_for_active_handoff_with_lock(const LifecycleWriteLock &
                                                   const PreparedAuthorityInstance &prepared)
     -> Result<void>;
 
+namespace detail {
+[[nodiscard]] auto same_root_policy_for_testing(const RootPolicy &left, const RootPolicy &right)
+    -> bool;
+} // namespace detail
+
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_RECORD_TEST_HARNESS
 struct LifecycleRecordTestPaths final {
     std::filesystem::path witness;
