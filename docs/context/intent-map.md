@@ -16,7 +16,7 @@ This is the full list of open work, with the source of each item. The [roadmap](
 | --- | --- | --- |
 | Legion or Asus as the approving seat | Untested. Main is the only proven seat. If a retest there fails and its log names no step, install the `fb7fe4a` seat service on that machine first. | Unified SSH touch plan; [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
 | Asus as target | Untested. | Ordinary SSH entry plan |
-| Key 0406 | Untested. Every result used key 0407. | Ordinary SSH entry plan |
+| Key 0406 | Fixed in source on 2026-11-14 (`55f9658`, `af82215`, `9122e4b`): the launcher asks for the plugged-in key and target and seat accept any enrolled key of the route. Needs the user release on each seat and a root rollout on each machine, then a live test. | Ordinary SSH entry plan |
 | Cold login then root | Untested: a fresh hardware-key SSH login followed by a root command. | Unified SSH touch plan |
 | Two queued requests | The unit test passes; the live queue is untested. | Post-PIN cancellation plan |
 | Disconnect, expiry, locked seat | Untested. | Post-PIN cancellation plan |
@@ -59,6 +59,7 @@ This is the full list of open work, with the source of each item. The [roadmap](
 | Boot unlock (M4) | Phases 1A to 5. Only phase 0 is done; no boot code exists. | [M4 design](../superpowers/specs/2026-10-09-m4-boot-unlock-design.md), [M4 plan](../superpowers/plans/2026-10-10-m4-boot-unlock.md), [LUKS overview](../../plans/luks.md) |
 | Manual USB reset | Check the physical voltage cutoff, and whether a reset recovers a wedged applet. | [Local authentication architecture](../architecture/local-authentication.md) |
 | Upstream and distribution | Decide whether to send the Quickshell report; upstream PR #800 and issue #1016 now exist. Recheck the lock-asymmetry draft against current versions and try the second key. Prototype the interrupted pam-u2f wait. Send the locked-and-remote report. Decide whether to finish the root-owned dialog patch and pacman hook. | [Quickshell report](../../handoffs/quickshell-polkit-queue-upstream-report.md), [lock asymmetry](../../plans/upstream-lock-asymmetry.md), [pam-u2f](../../plans/pam-u2f.md), [locked and remote](../../plans/security-locked-and-remote.md) |
+| Any FIDO2 key | Identify keys by credential, not YubiKey model or serial. Approvals accept any enrolled key of the route and the seat chooses at signing time; with two keys plugged in, touch to choose with clear card steps. U2F-only keys for touch-only SSH login only. Owner decisions are recorded; the design is a draft awaiting review and physical tests with a U2F-only key and a second USB-A key. | [Vendor-neutral key identification design](../specs/2026-11-14-vendor-neutral-key-identification-design.md) |
 | Contention watch | Decide whether `fido-contention-watch` should be ported to main. Investigate the third-helper anomaly seen during the Quickshell patch work. | [Device contention](../../plans/device-contention.md) |
 
 The wording for a key timeout and for a second key's PIN needs a confirmed requirement before it blocks delivery.
