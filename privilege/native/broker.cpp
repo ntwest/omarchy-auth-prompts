@@ -1650,6 +1650,26 @@ auto onward_key_choice(const RouteEnrollment &enrollment, const HardwareKeyFinge
     return OnwardKeyChoice{.hint = lease_key, .allowed = std::move(allowed)};
 }
 
+auto onward_challenge_matches_key_choice(const ChallengeV2 &challenge, const OnwardKeyChoice &keys)
+    -> bool {
+    const auto same_key = [](const HardwareKeyFingerprint &left,
+                             const HardwareKeyFingerprint &right) {
+        return left.value == right.value;
+    };
+    if (keys.hint.value.empty()) {
+        return false;
+    }
+    if (keys.allowed.empty()) {
+        return challenge.protocol_version == 2U &&
+               challenge.purpose == SignedPurpose::challenge_v2 &&
+               same_key(challenge.selected_key, keys.hint) && challenge.allowed_keys.empty() &&
+               challenge.hint_key.value.empty();
+    }
+    return challenge.protocol_version == 4U && challenge.purpose == SignedPurpose::challenge_v4 &&
+           challenge.selected_key.value.empty() && same_key(challenge.hint_key, keys.hint) &&
+           std::ranges::equal(challenge.allowed_keys, keys.allowed, same_key);
+}
+
 auto onward_list_matches_route(const RouteEnrollment &enrollment, const ChallengeV2 &challenge)
     -> bool {
     const auto &listed = challenge.allowed_keys;
@@ -2661,6 +2681,12 @@ auto Broker::prepare_and_sign_onward_internal(
         pending_requests_.erase(job->request_id.value);
         return target_prepare_failure<PreparedOnwardChallenge>("approval_challenge",
                                                                challenge.error());
+    }
+    // The claim match accepts any single route member, so the target also requires the held
+    // challenge to carry exactly the keys chosen from this lease before it signs.
+    if (!onward_challenge_matches_key_choice(*challenge, *keys)) {
+        pending_requests_.erase(job->request_id.value);
+        return target_prepare_failure<PreparedOnwardChallenge>("key_choice", Error::denied);
     }
     const auto signed_challenge =
         sign_target_challenge_v2(policy_, TargetChallengeV2SigningRequest{

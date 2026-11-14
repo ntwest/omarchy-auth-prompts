@@ -550,15 +550,45 @@ auto prepared_onward_fixture(const privilege::HardwareKeyFingerprint &lease_key)
     return challenge;
 }
 
+auto from_hex(const std::string_view hex) -> privilege::Bytes {
+    const auto nibble = [](const char digit) -> unsigned int {
+        if (digit >= '0' && digit <= '9') {
+            return static_cast<unsigned int>(digit - '0');
+        }
+        return static_cast<unsigned int>(digit - 'a' + 10);
+    };
+    privilege::Bytes result;
+    result.reserve(hex.size() / 2U);
+    for (std::size_t index{}; index + 1U < hex.size(); index += 2U) {
+        result.push_back(
+            static_cast<std::byte>((nibble(hex[index]) << 4U) | nibble(hex[index + 1U])));
+    }
+    return result;
+}
+
+// The exact CHG2 frame base 0764ea6 encoded for prepared_onward_fixture with lease key 0407,
+// captured by building that commit's protocol.cpp. A change to the v2 key fields or the v2
+// encoder changes these bytes.
+constexpr std::string_view pre_key_choice_v2_frame =
+    "0000013d000000020601000000000000000000000000000000020000000000000000000000000000"
+    "000000000000000000000000000000000000000004626f6f74000000000000000103000000000000"
+    "0000000000000000000000001bf08eb0000000000972657175657374657200000006746172676574"
+    "0000000473656174000003e800000064000000000000000100000000000000135348413235363a66"
+    "6978747572652d303430370000000431303030242424242424242424242424242424242424242424"
+    "2424242424242424242424000000020000000b2f7573722f62696e2f6964000000022d750000000b"
+    "2f7573722f62696e2f696400000005313a323a33000000012f000000204242424242424242424242"
+    "424242424242424242424242424242424242424242000000000b666978747572652d6b6579000003"
+    "e8";
+
 auto flag_off_prepares_v2_exactly_as_before() -> bool {
     const auto lease_key = onward_key("SHA256:fixture-0407");
-    const auto before = privilege::encode_challenge_v2(prepared_onward_fixture(lease_key));
+    const auto expected = from_hex(pre_key_choice_v2_frame);
     auto challenge = prepared_onward_fixture(lease_key);
     const auto applied =
         privilege::set_onward_challenge_keys(challenge, {.hint = lease_key, .allowed = {}});
     const auto after = privilege::encode_challenge_v2(challenge);
-    return check(applied.has_value() && before.has_value() && after.has_value() &&
-                     *after == *before && challenge.protocol_version == 2U &&
+    return check(expected.size() == 321U && applied.has_value() && after.has_value() &&
+                     *after == expected && challenge.protocol_version == 2U &&
                      challenge.purpose == privilege::SignedPurpose::challenge_v2 &&
                      challenge.selected_key.value == lease_key.value &&
                      challenge.allowed_keys.empty() && challenge.hint_key.value.empty(),

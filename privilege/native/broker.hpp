@@ -973,5 +973,10 @@ class CommitmentSequencer final {
 // checks it before showing a card.
 [[nodiscard]] auto onward_list_matches_route(const RouteEnrollment &enrollment,
                                              const ChallengeV2 &challenge) -> bool;
+// True when a challenge carries exactly the keys of one lease's choice: for v2, the hint as its
+// selected key and no list; for v4, the same list in the same order and the same hint. The target
+// checks this on its own held challenge before signing it.
+[[nodiscard]] auto onward_challenge_matches_key_choice(const ChallengeV2 &challenge,
+                                                       const OnwardKeyChoice &keys) -> bool;
 
 } // namespace omarchy::privilege

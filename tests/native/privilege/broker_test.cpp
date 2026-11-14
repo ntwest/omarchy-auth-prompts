@@ -4685,6 +4685,75 @@ class RefusingOnwardPrecommitBinder final : public privilege::OnwardPrecommitBin
            check(!matches({}, key_0406), "an empty list does not match") &&
            check(!matches({key_0406, key_0406}, key_0406), "a duplicated list does not match");
 }
+[[nodiscard]] auto signing_refuses_a_challenge_that_differs_from_the_lease_choice() -> bool {
+    const auto key_0406 = key("SHA256:fixture-0406");
+    const auto key_0407 = key("SHA256:fixture-0407");
+    auto flagged = enrollment(std::byte{0x01});
+    flagged.seat_key_choice = true;
+    flagged.allowed_keys = {key_0407, key_0406};
+    auto unflagged = flagged;
+    unflagged.seat_key_choice = false;
+    const auto narrowed =
+        privilege::onward_key_choice(flagged, key_0407, privilege::LeaseKeyScope::selected_only);
+    const auto whole =
+        privilege::onward_key_choice(flagged, key_0407, privilege::LeaseKeyScope::route_set);
+    const auto v2 =
+        privilege::onward_key_choice(unflagged, key_0407, privilege::LeaseKeyScope::route_set);
+    if (!narrowed.has_value() || !whole.has_value() || !v2.has_value()) {
+        return check(false, "lease key choices for the pre-sign check");
+    }
+    // The challenge a correct launcher holds for a choice, then one changed by mutate.
+    const auto held = [](const privilege::OnwardKeyChoice &keys, auto mutate) {
+        privilege::ChallengeV2 challenge{};
+        challenge.selected_key = keys.hint;
+        if (!privilege::set_onward_challenge_keys(challenge, keys).has_value()) {
+            return std::optional<privilege::ChallengeV2>{};
+        }
+        mutate(challenge);
+        return std::optional<privilege::ChallengeV2>{challenge};
+    };
+    const auto matches = [](const std::optional<privilege::ChallengeV2> &challenge,
+                            const privilege::OnwardKeyChoice &keys) {
+        return challenge.has_value() &&
+               privilege::onward_challenge_matches_key_choice(*challenge, keys);
+    };
+    const auto unchanged = [](privilege::ChallengeV2 &) {};
+    const auto full_set = whole->allowed;
+    // Each of these passes onward_list_matches_route, so only the pre-sign check refuses it.
+    const auto widened =
+        held(*narrowed, [&full_set](auto &candidate) { candidate.allowed_keys = full_set; });
+    const auto other_member = held(*narrowed, [&key_0406](auto &candidate) {
+        candidate.allowed_keys = {key_0406};
+        candidate.hint_key = key_0406;
+    });
+    const auto wrong_hint =
+        held(*whole, [&key_0406](auto &candidate) { candidate.hint_key = key_0406; });
+    const auto narrowed_whole =
+        held(*whole, [&key_0407](auto &candidate) { candidate.allowed_keys = {key_0407}; });
+    const auto v2_other_key =
+        held(*v2, [&key_0406](auto &candidate) { candidate.selected_key = key_0406; });
+    const auto v4_for_v2 = held(*whole, unchanged);
+    const auto v2_for_v4 = held(*v2, unchanged);
+    const bool lists_match_route = widened.has_value() && other_member.has_value() &&
+                                   wrong_hint.has_value() &&
+                                   privilege::onward_list_matches_route(flagged, *widened) &&
+                                   privilege::onward_list_matches_route(flagged, *other_member) &&
+                                   privilege::onward_list_matches_route(flagged, *wrong_hint);
+    return check(matches(held(*narrowed, unchanged), *narrowed) &&
+                     matches(held(*whole, unchanged), *whole) && matches(held(*v2, unchanged), *v2),
+                 "the pre-sign check accepts the challenge built from the lease choice") &&
+           check(lists_match_route, "the mismatched lists all pass the route list check") &&
+           check(!matches(widened, *narrowed),
+                 "the pre-sign check refuses the full set for a selected-only lease") &&
+           check(!matches(other_member, *narrowed),
+                 "the pre-sign check refuses a different single member") &&
+           check(!matches(wrong_hint, *whole), "the pre-sign check refuses a wrong hint") &&
+           check(!matches(narrowed_whole, *whole),
+                 "the pre-sign check refuses a single member for a route-set lease") &&
+           check(!matches(v2_other_key, *v2), "the pre-sign check refuses another v2 key") &&
+           check(!matches(v4_for_v2, *v2) && !matches(v2_for_v4, *whole),
+                 "the pre-sign check refuses a version that differs from the choice");
+}
 } // namespace
 
 auto main() -> int {
@@ -4715,6 +4784,7 @@ auto main() -> int {
                    origin_attestation_signing_is_policy_bound() &&
                    onward_key_choice_follows_policy_and_lease() &&
                    onward_list_matches_route_cases() &&
+                   signing_refuses_a_challenge_that_differs_from_the_lease_choice() &&
                    target_challenge_signer_isolated_fixture() &&
                    target_challenge_v2_signer_binds_claimed_origin_fixture()
                ? 0
