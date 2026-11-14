@@ -1497,30 +1497,30 @@ auto RootPolicy::find_route(const RouteId &id) const noexcept -> const RouteEnro
     return found == routes_.end() ? nullptr : &*found;
 }
 
+auto route_enrollments_equal(const RouteEnrollment &first, const RouteEnrollment &second) noexcept
+    -> bool {
+    const Route &a = first.route;
+    const Route &b = second.route;
+    return a.id.value == b.id.value && a.profile.value == b.profile.value &&
+           a.requester.pinned_key == b.requester.pinned_key &&
+           a.target.pinned_key == b.target.pinned_key && a.seat.pinned_key == b.seat.pinned_key &&
+           a.selected_key.value == b.selected_key.value &&
+           a.policy_generation == b.policy_generation &&
+           a.remaining_lifetime == b.remaining_lifetime &&
+           first.requester_broker.pinned_key == second.requester_broker.pinned_key &&
+           first.target_broker.pinned_key == second.target_broker.pinned_key &&
+           first.seat_broker.pinned_key == second.seat_broker.pinned_key &&
+           first.caller_uids == second.caller_uids &&
+           first.administrator_uids == second.administrator_uids &&
+           first.seat_key_choice == second.seat_key_choice &&
+           first.allowed_keys.size() == second.allowed_keys.size() &&
+           std::ranges::equal(first.allowed_keys, second.allowed_keys,
+                              [](const HardwareKeyFingerprint &x, const HardwareKeyFingerprint &y) {
+                                  return x.value == y.value;
+                              });
+}
+
 auto root_policies_equal(const RootPolicy &left, const RootPolicy &right) noexcept -> bool {
-    const auto same_route = [](const RouteEnrollment &first, const RouteEnrollment &second) {
-        const Route &a = first.route;
-        const Route &b = second.route;
-        return a.id.value == b.id.value && a.profile.value == b.profile.value &&
-               a.requester.pinned_key == b.requester.pinned_key &&
-               a.target.pinned_key == b.target.pinned_key &&
-               a.seat.pinned_key == b.seat.pinned_key &&
-               a.selected_key.value == b.selected_key.value &&
-               a.policy_generation == b.policy_generation &&
-               a.remaining_lifetime == b.remaining_lifetime &&
-               first.requester_broker.pinned_key == second.requester_broker.pinned_key &&
-               first.target_broker.pinned_key == second.target_broker.pinned_key &&
-               first.seat_broker.pinned_key == second.seat_broker.pinned_key &&
-               first.caller_uids == second.caller_uids &&
-               first.administrator_uids == second.administrator_uids &&
-               first.seat_key_choice == second.seat_key_choice &&
-               first.allowed_keys.size() == second.allowed_keys.size() &&
-               std::ranges::equal(
-                   first.allowed_keys, second.allowed_keys,
-                   [](const HardwareKeyFingerprint &x, const HardwareKeyFingerprint &y) {
-                       return x.value == y.value;
-                   });
-    };
     const BrokerLimits &a = left.limits();
     const BrokerLimits &b = right.limits();
     return left.boot_identity().value == right.boot_identity().value &&
@@ -1531,7 +1531,7 @@ auto root_policies_equal(const RootPolicy &left, const RootPolicy &right) noexce
            a.maximum_pending_jobs_per_uid == b.maximum_pending_jobs_per_uid &&
            a.maximum_active_routes_per_uid == b.maximum_active_routes_per_uid &&
            left.routes().size() == right.routes().size() &&
-           std::ranges::equal(left.routes(), right.routes(), same_route) &&
+           std::ranges::equal(left.routes(), right.routes(), route_enrollments_equal) &&
            left.displayed_keys().size() == right.displayed_keys().size() &&
            std::ranges::equal(left.displayed_keys(), right.displayed_keys(),
                               [](const DisplayedHardwareKeyEnrollment &first,

@@ -1602,7 +1602,8 @@ extern "C" long wrapped_syscall(long number, ...) {
     const privilege::Bytes anchor = bytes(R"("route_seconds":600})");
     const auto found = std::ranges::search(document, anchor);
     if (found.begin() == document.end()) {
-        return {};
+        std::cerr << "policy_with_route_field: anchor not found\n";
+        std::exit(1);
     }
     const privilege::Bytes replacement =
         bytes((std::string{R"("route_seconds":600)"} + std::string{tail} + "}").c_str());
@@ -1641,7 +1642,9 @@ extern "C" long wrapped_syscall(long number, ...) {
     return check(refused(R"(,"seat_key_choice":"true")"), "string seat_key_choice refused") &&
            check(refused(R"(,"seat_key_choice":1)"), "numeric seat_key_choice refused") &&
            check(refused(R"(,"seat_key_choice":null)"), "null seat_key_choice refused") &&
-           check(refused(R"(,"seat_key_choice":tru)"), "truncated literal refused");
+           check(refused(R"(,"seat_key_choice":tru)"), "truncated literal refused") &&
+           check(refused(R"(,"seat_key_choice":True)"), "capitalised literal refused") &&
+           check(refused(R"(,"seat_key_choice":truex)"), "literal with trailing text refused");
 }
 
 [[nodiscard]] auto policy_still_rejects_unknown_route_fields() -> bool {
@@ -2688,9 +2691,8 @@ auto wait_for_child(const int child) -> void {
     };
     const privilege::RequestId other_scope{.value = {std::byte{0x92}}};
 
-    // The enrolled default key of this fixture route is 0406. The lease below was
-    // opened with the other allowed key, and the method must report the lease key
-    // rather than the default.
+    // The enrolled default key of this fixture route is 0406. The lease below was opened with the
+    // other allowed key, and the method must report the lease key rather than the default.
     install_lease("SHA256:fixture-0407");
     const auto non_default =
         (*broker)->interactive_scope_selected_key_internal(route, held_scope.request_id, launcher);
@@ -2813,8 +2815,7 @@ auto wait_for_child(const int child) -> void {
            check(denied(expired), "onward lease lookup refuses an expired lease") &&
            check(denied(unscoped), "onward lease lookup refuses a lease without a scope") &&
            check(default_key.has_value() && default_key->value == key("SHA256:fixture-0406").value,
-                 "onward lease lookup still returns the default key for a "
-                 "default lease");
+                 "onward lease lookup still returns the default key for a default lease");
 }
 
 [[nodiscard]] auto interactive_child_deadline_is_bounded_by_parent_and_six_hundred_seconds()
@@ -3011,12 +3012,10 @@ queued_command_revocation_assertions(const QueuedCommandRevocationEvidence &evid
         broker.query_queued_interactive_readiness_internal(owner, request, ticket, route, true);
     return check(readiness.has_value() &&
                      readiness->phase == privilege::QueuedInteractiveReadinessPhase::waiting,
-                 "dispatch alone does not tell the original caller to attach its "
-                 "turn") &&
+                 "dispatch alone does not tell the original caller to attach its turn") &&
            check(prepared.has_value() &&
                      prepared->phase == privilege::QueuedInteractiveReadinessPhase::prepared,
-                 "a retained target controller permits original-owner turn "
-                 "attachment");
+                 "a retained target controller permits original-owner turn attachment");
 }
 
 [[nodiscard]] auto queued_command_read_requires_the_saved_live_controller() -> bool {

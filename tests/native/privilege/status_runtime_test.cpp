@@ -208,12 +208,35 @@ class FixturePolicyReader final : public privilege::StatusRuntimePolicyReader {
                  "unknown proof route has no session");
 }
 
+[[nodiscard]] auto status_runtime_policy_match_sees_seat_key_choice() -> bool {
+    const auto policy = policy_with_two_target_pins();
+    if (!policy.has_value()) {
+        return false;
+    }
+    auto flipped_routes = policy->routes();
+    flipped_routes.front().seat_key_choice = !flipped_routes.front().seat_key_choice;
+    const auto flipped = privilege::RootPolicy::create({
+        .boot_identity = policy->boot_identity(),
+        .profile = policy->profile(),
+        .policy_generation = policy->policy_generation(),
+        .limits = policy->limits(),
+        .routes = std::move(flipped_routes),
+        .displayed_keys = {},
+    });
+    return check(flipped.has_value(), "flag-flipped policy builds") &&
+           check(privilege::status_runtime_policy_matches(*policy, *policy),
+                 "identical policies match") &&
+           check(!privilege::status_runtime_policy_matches(*policy, *flipped),
+                 "a policy differing only in seat_key_choice does not match");
+}
+
 } // namespace
 
 auto main() -> int {
     return system_nonce_is_full_length_and_nonzero() &&
                    steady_clock_is_monotonic_and_nonnegative() &&
-                   route_pins_and_policy_drift_are_not_interchangeable()
+                   route_pins_and_policy_drift_are_not_interchangeable() &&
+                   status_runtime_policy_match_sees_seat_key_choice()
                ? 0
                : 1;
 }

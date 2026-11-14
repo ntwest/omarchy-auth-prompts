@@ -107,6 +107,11 @@ struct RouteEnrollment final {
     bool seat_key_choice{false};
 };
 
+// The one field-by-field comparison of two route enrollments. Every policy comparison uses it so
+// that a new RouteEnrollment field is compared everywhere or nowhere.
+[[nodiscard]] auto route_enrollments_equal(const RouteEnrollment &first,
+                                           const RouteEnrollment &second) noexcept -> bool;
+
 // Root-owned mapping for the short label shown by the privilege panel. The panel may supply a
 // label for lookup, but it never chooses the fingerprint associated with that label.
 struct DisplayedHardwareKeyEnrollment final {

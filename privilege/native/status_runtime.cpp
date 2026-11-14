@@ -48,26 +48,6 @@ auto RootOwnedStatusRuntimePolicyReader::load() const -> Result<RootPolicy> {
 auto status_runtime_policy_matches(const RootPolicy &expected, const RootPolicy &current) -> bool {
     const BrokerLimits &left = expected.limits();
     const BrokerLimits &right = current.limits();
-    const auto same_route = [](const RouteEnrollment &a, const RouteEnrollment &b) {
-        return a.route.id.value == b.route.id.value &&
-               a.route.profile.value == b.route.profile.value &&
-               a.route.requester.pinned_key == b.route.requester.pinned_key &&
-               a.route.target.pinned_key == b.route.target.pinned_key &&
-               a.route.seat.pinned_key == b.route.seat.pinned_key &&
-               a.route.selected_key.value == b.route.selected_key.value &&
-               a.route.policy_generation == b.route.policy_generation &&
-               a.route.remaining_lifetime == b.route.remaining_lifetime &&
-               a.requester_broker.pinned_key == b.requester_broker.pinned_key &&
-               a.target_broker.pinned_key == b.target_broker.pinned_key &&
-               a.seat_broker.pinned_key == b.seat_broker.pinned_key &&
-               a.allowed_keys.size() == b.allowed_keys.size() &&
-               std::ranges::equal(
-                   a.allowed_keys, b.allowed_keys,
-                   [](const HardwareKeyFingerprint &left, const HardwareKeyFingerprint &right) {
-                       return left.value == right.value;
-                   }) &&
-               a.caller_uids == b.caller_uids && a.administrator_uids == b.administrator_uids;
-    };
     return expected.boot_identity().value == current.boot_identity().value &&
            expected.profile().value == current.profile().value &&
            expected.policy_generation() == current.policy_generation() &&
@@ -76,7 +56,7 @@ auto status_runtime_policy_matches(const RootPolicy &expected, const RootPolicy 
            left.maximum_pending_jobs_per_uid == right.maximum_pending_jobs_per_uid &&
            left.maximum_active_routes_per_uid == right.maximum_active_routes_per_uid &&
            expected.routes().size() == current.routes().size() &&
-           std::ranges::equal(expected.routes(), current.routes(), same_route);
+           std::ranges::equal(expected.routes(), current.routes(), route_enrollments_equal);
 }
 
 auto status_runtime_session_policy(const RootPolicy &policy, const RouteId &route_id,
