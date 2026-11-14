@@ -14,9 +14,9 @@ This is the full list of open work, with the source of each item. The [roadmap](
 
 | Need | State | Source |
 | --- | --- | --- |
-| Legion or Asus as the approving seat | Untested. Main is the only proven seat. If a retest there fails and its log names no step, install the `fb7fe4a` seat service on that machine first. | Unified SSH touch plan; [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
+| Asus as the approving seat | Untested. Legion passed on 2026-11-14 with key 0406 (main to basement and Legion to basement now pass). Asus needs root `9122e4b` and user `74efb15` first. | Unified SSH touch plan; [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
 | Asus as target | Untested. | Ordinary SSH entry plan |
-| Key 0406 | Fixed in source on 2026-11-14 (`55f9658`, `af82215`, `9122e4b`): the launcher asks for the plugged-in key and target and seat accept any enrolled key of the route. Needs the user release on each seat and a root rollout on each machine, then a live test. | Ordinary SSH entry plan |
+| Key 0406 | Passed on 2026-11-14: Legion approved a root command on basement with 0406 (`55f9658`, `af82215`, `9122e4b`, `74efb15`). Other routes with 0406 are untested. | [Rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
 | Cold login then root | Untested: a fresh hardware-key SSH login followed by a root command. | Unified SSH touch plan |
 | Two queued requests | The unit test passes; the live queue is untested. | Post-PIN cancellation plan |
 | Disconnect, expiry, locked seat | Untested. | Post-PIN cancellation plan |
@@ -25,7 +25,7 @@ This is the full list of open work, with the source of each item. The [roadmap](
 
 ## Machine and UI checks
 
-- Install user release `c9bcbf4` on Legion, basement and Asus. Main has it.
+- Install root `9122e4b` on Asus, and the current user release on basement and Asus. Main and Legion run user `74efb15`; main, Legion and basement run root `9122e4b`.
 - Open a fresh local password dialog on Legion. This came from the November 4 simplification plan.
 - Reload and inspect the card on basement and Asus.
 

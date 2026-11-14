@@ -16,9 +16,9 @@ Architecture docs own built behavior: [local authentication](../docs/architectur
 
 | Area | State on 2026-11-14 | Open |
 | --- | --- | --- |
-| Local queue and polkit | Shared turns, SSH gate, PAM waiter and polkit companion run on all four machines. An SSH login to a server that does not answer takes no turn; this is installed on main only (`c9bcbf4`). | Install `c9bcbf4` on Legion, basement and Asus. Arbitrary FIDO programs still do not take turns. |
+| Local queue and polkit | Shared turns, SSH gate, PAM waiter and polkit companion run on all four machines. An SSH login to a server that does not answer takes no turn; this is installed on main and Legion (`74efb15`). | Install it on basement and Asus. Arbitrary FIDO programs still do not take turns. |
 | Shared authentication card | Polkit, SSH and remote root share one card. | Check the card after a reload on basement and Asus. |
-| Ordinary SSH root approval | User release `fb7fe4a` and root `cf2c66b` on all four machines. Main also runs seat service `fb7fe4a`. Ordinary SSH keeps its login identity and borrows the persistent connection. Root commands passed from main to basement and from main to Legion on 2026-11-14. | Legion or Asus approving, Asus as target, key 0406, queue and failure cases. |
+| Ordinary SSH root approval | Root `9122e4b` on main, Legion and basement; Asus still on `cf2c66b`. User `74efb15` on main and Legion, `fb7fe4a` on basement and Asus. Ordinary SSH keeps its login identity, borrows the persistent connection and asks for the plugged-in key; the root side accepts any enrolled key of the route. Root commands passed from main to basement and Legion, and from Legion to basement with key 0406, on 2026-11-14. | Asus approving and as target, 0406 on other routes, queue and failure cases. |
 | Remote privilege core | Broker, enrollment, inbox, direct path, lifecycle and status recovery are built. Policy generations are main 4, Legion 3, basement 2 and Asus 2. | Recovery and crash acceptance. |
 | Delegated SSH signing | Built. Main-to-Legion and delegated Legion-to-main demonstrations passed. | Its [physical runbook](ssh-seat-signing-live-validation.md). |
 
@@ -26,9 +26,9 @@ Architecture docs own built behavior: [local authentication](../docs/architectur
 
 Done means each claimed route has a real result. Each result records seat, target, physical key, command, output, exit status and cancellation. Untested cells stay visible.
 
-- Approve a root command with Legion as the seat, then with Asus. Main is the only proven seat. If a retest fails and its log names no step, install the `fb7fe4a` seat service on that machine first.
+- Approve a root command with Asus as the seat. Main and Legion are proven seats; Legion passed with key 0406 on 2026-11-14.
 - Run a root command with Asus as the target.
-- Repeat with key 0406. All results so far used key 0407.
+- Repeat key 0406 on other routes. Legion to basement passed with 0406 on 2026-11-14.
 - Start from a cold login: a fresh hardware-key SSH login, then a root command.
 - Queue two requests. The first finishes or is cancelled, then the second appears and can finish.
 - Watch for the missing approval popup reported on 2026-11-07. It was never reproduced.
@@ -38,7 +38,7 @@ Administrative root SSH, software-key guests and diagnostic wrappers do not coun
 
 ## 2. Finish the remaining machine checks
 
-- Install user release `c9bcbf4` on Legion, basement and Asus.
+- Install root `9122e4b` on Asus, and user release `74efb15` on basement and Asus.
 - Open a fresh local password dialog on Legion.
 - Reload and look at the card on basement and Asus while their queues are idle.
 

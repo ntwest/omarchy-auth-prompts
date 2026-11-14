@@ -116,6 +116,20 @@ The Legion card opened about 5 seconds after the command started. The owner firs
 
 Any request that needs the key waits behind such an attempt: root cards, SSH logins and pkexec. Commit `c9bcbf4` fixes this in the `auth-turn` ssh gate. Before it registers a login, the gate probes a direct TCP connect to the resolved host and port, with the login's `ConnectTimeout` capped at 10 seconds under one deadline. A login whose server does not answer takes no turn and shows no notification. ProxyCommand and ProxyJump routes keep the old behavior. User release `c9bcbf4` was installed on main at about 06:45; the other machines still run `fb7fe4a`. Herdr's next Asus retry, at 06:46:08, took no queue turn and showed no notification.
 
+## Legion approves with key 0406 on 2026-11-14
+
+At 12:04:14 a root command from Legion to basement, approved on Legion with key 0406, printed `0` and exited 0. Legion's seat service logged `seat-context claimed` at 12:04:23. It was the first approval from a seat other than main and the first with key 0406. The log is `/tmp/auth-ordinary-root-legion-seat-6.log` on Legion.
+
+Three defects blocked it, found in runs 1 to 5:
+
+- Ordinary SSH always asked for key 0407 unless `OMARCHY_PRIVILEGE_SSH_KEY` was set. In run 1 at 10:07, with 0406 plugged in, the seat helper failed at signing (`seat-hardware stage=7 error=-4`) and the request ended "outcome is unknown; do not replay" (request `641b6d9b731c9c61cf20f30909e5bc80`). Commits `55f9658` and `af82215` make the launcher ask for the plugged-in key, identified by YubiKey serial through `~/.ssh/yubikey-aaguids`, read once per plug-in inside an authentication turn.
+- Target and seat native code pinned the route's default key (0407) although root policy allows both. The target's launcher built every challenge for 0407 and its commit guard required 0407; inbox registration and the seat inbox supervisor used the default. Commit `9122e4b` makes every job, challenge, registration, receipt check and seat inbox controller use the key the route lease was opened with.
+- A session that failed after recording its borrowed connection left the record behind; every later session on that route and key was refused within a second (runs 4 and 5). Run 6 passed after the record from run 4 was moved aside to `/run/user/1000/omarchy-auth-prompts/stale-20261114/` on Legion. Commit `74efb15` retires such records.
+
+Runs 2 and 3 timed out at the SSH login; the card asked for a PIN after a refused or missed touch. A plain `ssh -v` login from Legion afterwards signed with presence only (`flags 0x01`).
+
+Root `9122e4b` was installed on basement at 11:56 (root SSH from main), on Legion at 11:57 (root SSH from main) and on main at 12:34 (`pkexec-queued`). Each verified all 42 hashes, proved zero committed jobs, kept generations (main 4, Legion 3, basement 2) and raised no routes. Backups are under `/var/lib/omarchy-privilege-staging/manual-rollout-9122e4b/`. The payload is `f34a5ba072ed690bcf7dac834b0f8b8be87b821c31d2353150d10a591b6bc5dd`. User release `74efb15` is on main and Legion. Asus still runs root `cf2c66b` and user `fb7fe4a`; basement runs user `fb7fe4a`.
+
 ## Retained recovery state
 
 Each final root installation retains its previous files and rollback script under `/var/lib/omarchy-privilege-staging/manual-rollout-cf2c66b/`. Earlier `e943195` and `fc1e6cc` backups remain available. User releases `fc1e6cc`, `e943195` and `42fc1cd` remain retained.

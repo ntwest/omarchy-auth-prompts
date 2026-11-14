@@ -8,12 +8,12 @@ last_verified: 2026-11-14
 
 # Current authentication delivery state
 
-Ordinary SSH root approval works with main as the approving seat. On 2026-11-14, root commands from main passed on basement at 06:25 and on Legion at 06:31. Each time the card opened on main, the owner approved, the command ran as root, and the persistent SSH master kept the same PID. Other seats and targets are untested.
+Ordinary SSH root approval works from main and from Legion. On 2026-11-14, root commands approved on main passed on basement at 06:25 and on Legion at 06:31. At 12:04 a root command approved on Legion with key 0406 passed on basement. Asus as a seat or target is untested.
 
 ## Installed versions
 
-- User release `fb7fe4a` is on all four machines. Main runs `c9bcbf4` instead, installed at about 06:45 on 2026-11-14. With it, an SSH login to a server that does not answer takes no authentication turn.
-- Root controller `cf2c66b` is on all four machines. Main also runs approval-seat service `fb7fe4a`, installed at 06:23 on 2026-11-14.
+- Root `9122e4b` is on main, Legion and basement: the root side approves with any key enrolled for the route. Asus still runs root `cf2c66b`.
+- User release `74efb15` is on main and Legion. Basement and Asus run `fb7fe4a`.
 - Policy generations: main 4, Legion 3, basement 2, Asus 2.
 - Main, Legion and Asus are approval seats. Basement is a target only.
 
