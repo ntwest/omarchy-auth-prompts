@@ -1,6 +1,6 @@
 ---
 kind: handoff
-status: "active"
+status: "retired"
 created: "2026-11-02"
 created_at: "2026-11-02T01:12:41Z"
 owner: "ntw"
@@ -30,7 +30,7 @@ The owner asked for small verified pieces until a genuine Broker-owned original-
 
 ## Done
 
-Source commit `982306a7b43d096fc28d775c78c94888e4164117` is the common source for the five final guest cases. The [bounded proof report](../proof/2026-11-01-direct-queued-software-seat-proof.md) gives the A–K decision and exact case paths. The companion SHA-256 manifest pins 5,440 files across all 25 attempt archives, plus the final gate logs and source-commit record.
+Source commit `982306a7b43d096fc28d775c78c94888e4164117` is the common source for the five final guest cases. The [bounded proof report](../../proof/2026-11-01-direct-queued-software-seat-proof.md) gives the A–K decision and exact case paths. The companion SHA-256 manifest pins 5,440 files across all 25 attempt archives, plus the final gate logs and source-commit record.
 
 The positive `/usr/bin/true` case finished with code 0 and two retained empty streams. The `/usr/bin/ls` case delivered exact nonempty stdout and stderr to the original requester, both EOF, and the expected native code 2. The guest's reviewed `AUTH_ADMIN` mapping and profile inventory were recovered read-only from the retained disk and matched by hash.
 
@@ -85,9 +85,9 @@ The archive manifest was generated and checked against all 5,440 files. The outp
 
 ## Documentation after this checkpoint
 
-The November 2 documentation migration promotes completed implementation into [remote privilege architecture](../architecture/remote-privilege.md) and [seat-signing architecture](../architecture/seat-signing.md). Seven completed plans are retired with a [decision record](../context/decisions.md). Broader plans remain partial. The [current-state digest](../context/current-state.md) and [intent map](../context/intent-map.md) are the current reading path. This documentation change neither expands the accepted proof nor changes the source anchor above.
+The November 2 documentation migration promotes completed implementation into [remote privilege architecture](../../architecture/remote-privilege.md) and [seat-signing architecture](../../architecture/seat-signing.md). Seven completed plans are retired with a [decision record](../../context/decisions.md). Broader plans remain partial. The [current-state digest](../../context/current-state.md) and [intent map](../../context/intent-map.md) are the current reading path. This documentation change neither expands the accepted proof nor changes the source anchor above.
 
-The owner then authorized the [inbox and CLI integration build](../plans/2026-11-02-inbox-cli-integration.md). Its source includes genuine PICV, root-supervised controller/relay processes, bounded freshness, ordinary CLI dispatch, interactive entry, original-requester output, and detached status. Native gates pass; fresh runtime acceptance remains in progress. Continue from that plan and the current-state digest before using the older next-step list below. This later source work does not expand the five guests' accepted claims.
+The owner then authorized the inbox and CLI integration build (now [remote privilege architecture](../../architecture/remote-privilege.md)). Its source includes genuine PICV, root-supervised controller/relay processes, bounded freshness, ordinary CLI dispatch, interactive entry, original-requester output, and detached status. Native gates pass; fresh runtime acceptance remains in progress. Continue from that plan and the current-state digest before using the older next-step list below. This later source work does not expand the five guests' accepted claims.
 
 ## Resume steps
 

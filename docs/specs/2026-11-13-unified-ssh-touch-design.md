@@ -46,5 +46,5 @@ Tests must cover configured touch-only identity selection, persistent connection
 
 Run the Python gate and project suite before committing. Review the transport changes before installing. Preserve the currently installed release for rollback. Live checks must serialize hardware-key use and root approval.
 
-This extends the [ordinary SSH design](2026-11-06-ordinary-ssh-root-approval-design.md).
-The [implementation plan](../plans/2026-11-13-unified-ssh-touch.md) tracks the work.
+This extends the [ordinary SSH architecture](../architecture/ordinary-ssh.md).
+The implementation plan is retired; the [ordinary SSH architecture](../architecture/ordinary-ssh.md) describes what was built.

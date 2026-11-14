@@ -371,7 +371,7 @@ Item {
   }
 
   // The flow beginFlow last ran for: the header must name the request a touch approves, whatever
-  // order Quickshell signals a queued request in (handoffs/2026-10-06-polkit-dialog-flow-change-guard.md).
+  // order Quickshell signals a queued request in (docs/architecture/local-authentication.md).
   property var begunFlow: null
 
   function beginFlow() {

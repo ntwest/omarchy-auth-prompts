@@ -3,60 +3,73 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-07
+last_verified: 2026-11-14
 ---
 
 # Remaining authentication work
 
-Ordinary SSH entry is implemented on all four machines. Main-to-Legion post-PIN cancellation and a fresh approved request now pass in one surviving shell. Concurrent queue progression and the wider failure matrix remain next. The [roadmap](../../plans/README.md) owns delivery order and completion criteria. The [deployment architecture](../architecture/remote-privilege-deployment.md) owns installed state and accepted tests.
+This is the full list of open work, with the source of each item. The [roadmap](../../plans/README.md) sets the order. Plans whose work is built were retired on 2026-11-14; their open items moved here, and the [decision log](decisions.md#2026-11-14--retired-built-specs-and-plans) names each one.
 
-## Active work
+## Ordinary SSH acceptance
 
-| Priority | Need | State |
+| Need | State | Source |
 | --- | --- | --- |
-| 1 | Complete ordinary SSH approval acceptance. | The installed main-to-Legion repair passed post-PIN cancellation and a following approved `/usr/bin/true` request in one surviving shell. Main is generation three and Legion generation two. Concurrent queue progression, expiry, disconnect, locked-seat and wider matrix cases remain open. The cold connection/key dialog can continue to timeout after disconnect. |
-| 2 | Four-machine live acceptance. | Asus target, physical root approvals from Legion/Asus, key 0406, fresh Legion local password, and basement/Asus cached UI checks remain open. Twelve enrolled routes are not twelve verified routes. |
-| 3 | Clear failures and proven queue advancement. | Missing requester directory fixed on all four. Retain receipt IDs and distinguish pre-queue refusal, waiting, cancellation, expiry and unknown execution. Test two sequential approvals. |
-| 4 | Recovery and release acceptance. | Interactive descendants, replacement-process status, controller loss, concurrent lifecycle work, crash/reboot and integrated rollback remain incomplete. Freeze matching source/runtime manifests. |
+| Legion or Asus as the approving seat | Untested. Main is the only proven seat. If a retest there fails and its log names no step, install the `fb7fe4a` seat service on that machine first. | Unified SSH touch plan; [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
+| Asus as target | Untested. | Ordinary SSH entry plan |
+| Key 0406 | Untested. Every result used key 0407. | Ordinary SSH entry plan |
+| Cold login then root | Untested: a fresh hardware-key SSH login followed by a root command. | Unified SSH touch plan |
+| Two queued requests | The unit test passes; the live queue is untested. | Post-PIN cancellation plan |
+| Disconnect, expiry, locked seat | Untested. | Post-PIN cancellation plan |
+| Missing approval popup | Reported on 2026-11-07; never reproduced, cause unproved. | [Cancellation acceptance](../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) |
+| Cause of the November 13 failures | Unproved. The November 14 passes do not show which fault they removed. | [Rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
 
-## Completed bounded work
+## Machine and UI checks
 
-- Shared UI, inline Details, keyboard controls, process provenance and optional agent text: [UI architecture](../architecture/authentication-ui.md).
-- Native inbox/CLI composition, command output ownership and repeatable direct approval: [protocol architecture](../architecture/remote-privilege.md).
-- Main-seat root approval on Legion and basement with key 0407, generation-two installation, startup repairs and retained history: [deployment architecture](../architecture/remote-privilege-deployment.md).
-- Main-to-Legion and delegated Legion-to-main SSH demonstrations: [SSH-signing architecture](../architecture/seat-signing.md). Its [physical runbook](../../plans/ssh-seat-signing-live-validation.md) remains open.
+- Install user release `c9bcbf4` on Legion, basement and Asus. Main has it.
+- Open a fresh local password dialog on Legion. This came from the November 4 simplification plan.
+- Reload and inspect the card on basement and Asus.
 
-## Deferred and rejected directions
+## Failures, recovery and release
 
-Onward root execution through a requester distinct from the target is deferred. Normal SSH into a target followed by a target-local root request does not require that separate feature. Broader SSH-signing cases, full two-key/twelve-route coverage, crash/reboot and rollback need their own results.
+- Recover status from a replacement process. Status recovery has only run from the original process.
+- Clean up a stale requester.
+- Controller loss, original-requester loss, crash and reboot, and concurrent lifecycle handoffs.
+- Integrated rollback, and the onboarding order for a fresh machine.
+- A disposable-VM proof of the interactive scope: process tree, terminal hangup and resize, and sibling isolation. `privilege/lab/interactive_scope_suite.cpp` has the cases, but no pass on current source is recorded.
+- Three code findings from the [November 3 work review](../research/2026-11-03-remote-privilege-work-review.md) remain:
+  - `privilege/packaging/install-root.py` creates its staging lock with `O_EXCL`, so a crash leaves the lock behind.
+  - `lib/privilege_cli_runtime.py` closes routes one at a time.
+  - `privilege/lab/upgrade-pair-enrollment.py` captures stderr.
 
-An upgrader or reinstall tool is not a delivery prerequisite. The owner chose manual deployment. Existing upgrade source is retained; wholesale deletion is deferred. Preserve older dirty `remote-auth-bridge` and `auth-plugin-spec` worktrees and reconcile them selectively.
+## Deferred
 
-Boot unlock, key-manager/PAM profiles, root-owned dialog distribution, upstream reporting and the herdr connection opener remain [separate product tracks](../../plans/README.md).
+- **Onward root execution:** the output relay for a requester distinct from the target is not built. Only the purpose code and controller role exist. A target-local root request over ordinary SSH does not need it.
+- **Upgrader and reinstall tools:** the owner chose manual deployment on 2026-11-04. The existing upgrade source stays; deleting it is deferred.
+- **Desktop connection opener:** a requested opener for SSH connections from the desktop or herdr is not built. Herdr's own reconnect behavior belongs to herdr.
+- **Older worktrees:** keep the `remote-auth-bridge` and `auth-plugin-spec` worktrees and reconcile them selectively.
 
-The [local authentication architecture](../architecture/local-authentication.md) captures implemented C1/C2 behavior. Its remaining local product work is:
+## Separate product tracks
 
-| Track | Remaining work and evidence |
-| --- | --- |
-| Lock-screen authentication | Design and implement the key/PIN flow, password fallback, shared UI and queue participation. The [lock-screen request](../../plans/lock-screen.md) is still a proposal. |
-| Recovery and profiles | Resolve retry gating, two-key recovery, profile/PIN policy and key-manager requirements. The [key-only investigation](../../plans/key-only-failures.md) predates the implemented fallback notice. |
-| Manual USB reset | Verify physical voltage cutoff and recovery of an actively wedged applet. Existing restricted reset source alone does not establish either. |
-| Distribution and upstream | Decide whether to finish root-owned dialog packaging; recheck current upstream versions and report disposition. The [lock-asymmetry draft](../../plans/upstream-lock-asymmetry.md) is not evidence of submission. |
+| Track | Open work | Source |
+| --- | --- | --- |
+| Delegated SSH signing | Every case in the final section of the runbook. | [Live runbook](../../plans/ssh-seat-signing-live-validation.md) |
+| SSH key mesh | Step 3 is open: main `--keys`, and the basement-to-main, laptop-to-main and laptop-to-basement keys. 0407's handle still has to be fetched on the laptop. Main's basement `Match host` lines need the new keys. Step 5, retiring the old keys, is also open. | [Mesh plan](../../plans/ssh-mesh-design.md) |
+| Profiles and recovery | Choose a retry-gating option and decide whether key-only polkit stacks should exist. Decide how the key manager writes them, and run the key-only live test. | [Key-only investigation](../../plans/key-only-failures.md), [key manager](../../plans/key-manager.md), [PAM proposal](../proposals/omarchy-pam-profiles.md) |
+| Lock screen | Design and build the key and PIN flow, password fallback, shared card and queue participation. | [Lock-screen request](../../plans/lock-screen.md) |
+| Boot unlock (M4) | Phases 1A to 5. Only phase 0 is done; no boot code exists. | [M4 design](../superpowers/specs/2026-10-09-m4-boot-unlock-design.md), [M4 plan](../superpowers/plans/2026-10-10-m4-boot-unlock.md), [LUKS overview](../../plans/luks.md) |
+| Manual USB reset | Check the physical voltage cutoff, and whether a reset recovers a wedged applet. | [Local authentication architecture](../architecture/local-authentication.md) |
+| Upstream and distribution | Decide whether to send the Quickshell report; upstream PR #800 and issue #1016 now exist. Recheck the lock-asymmetry draft against current versions and try the second key. Prototype the interrupted pam-u2f wait. Send the locked-and-remote report. Decide whether to finish the root-owned dialog patch and pacman hook. | [Quickshell report](../../handoffs/quickshell-polkit-queue-upstream-report.md), [lock asymmetry](../../plans/upstream-lock-asymmetry.md), [pam-u2f](../../plans/pam-u2f.md), [locked and remote](../../plans/security-locked-and-remote.md) |
+| Contention watch | Decide whether `fido-contention-watch` should be ported to main. Investigate the third-helper anomaly seen during the Quickshell patch work. | [Device contention](../../plans/device-contention.md) |
 
-Optional timeout explanations and second-key PIN wording need requirement confirmation before becoming delivery blockers. The [dialog history](../../plans/dialog.md) retains their earlier context.
+The wording for a key timeout and for a second key's PIN needs a confirmed requirement before it blocks delivery.
 
 ## Needs owner decision
 
-The implemented ordinary-SSH default selects the root-enrolled source seat and configured enrolled key. A selected remote request refuses if setup fails; it never switches silently to local authentication or another seat. Different selection or fallback behavior would require an explicit policy decision. An SSH environment variable cannot establish root authority. The [ordinary-SSH architecture](../architecture/ordinary-ssh.md) records these boundaries.
+- **Unreviewed specs:** the [unified SSH touch design](../specs/2026-11-13-unified-ssh-touch-design.md), the [seat-signing design](../../plans/ssh-seat-signing-design.md) and the [reuse design](../../plans/ssh-seat-signing-reuse-design.md) are built but have no review record. They cannot retire until one exists. Their code reviews do not count as a review of the spec.
+- **`lib/privilege_entry_runtime.py`:** it ships with 21 tests, but `privilege-seat run` does not use it. Keep it or remove it.
+- **Seat selection:** ordinary SSH selects the root-enrolled source seat and its configured key. A selected remote request refuses on setup failure and never falls back. Any other behavior needs an explicit policy decision.
+- **Older policy choices:** what to do with the private lock-screen finding. Also remote-session PAM policy, the final profile and PIN policy, restoring `system-auth`, and the second-key PIN placeholder.
 
-Older unresolved policy choices remain: disposition of the private lock-screen finding, remote-session PAM policy, final authentication profile/PIN policy, restoring `system-auth`, and the second-key PIN placeholder. This migration does not decide them.
+## Documentation governance
 
-## Legacy-unverified sweep
-
-The scoped migration began with ten stale warnings, zero errors and no legacy-unverified findings. Default docgraph discovery omits some `plans/` and `machines/` material, and no `docgraph.toml` workflow is configured. This is not a completed repository-wide legacy audit. Historical stale warnings outside this migration remain separate debt.
-
-## November 7 cancellation acceptance findings
-
-The [post-PIN cancellation plan](../plans/2026-11-07-post-pin-cancellation.md) tracks the installed repair and remaining cases. The [acceptance record](../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) retains exact terminal markers and their limits. In the initial tests, two ordinary-SSH root requests completed in one surviving Legion shell. A cancelled card returned status 69. On a subsequent request, the owner reported only a waiting notification and no approval popup before a key touch. Later terminal results alone do not establish correct approval presentation or cancellation recovery.
-
-Source review confirmed that the installed candidate's pre-repair reply listener closed after receiving the PIN, while the card still offered Cancel during touch wait. The installed repair retains cancellation through signing. Later main-to-Legion tests passed post-PIN cancellation and a fresh approved request in the same shell. A separately reproduced QML null-details error has a source fix and an isolated regression test; it is not yet the established cause of the missing popup. The queue and route list were empty when the final test session closed.
+There is no `docgraph.toml`. Default discovery skips parts of `plans/` and `machines/`, so docgraph coverage of this repo is incomplete. The 2026-11-14 check reported 13 stale warnings and no errors before this cleanup.

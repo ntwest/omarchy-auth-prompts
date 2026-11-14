@@ -14,7 +14,7 @@ The current enrollment covers four targets and three approval seats at generatio
 
 The simplified feature is installed and working on main and the laptop. Main approved repeated root commands with physical key 0407 through the ordinary installed CLI. Output `0`, exit statuses zero and one, cancellation, route reopening, busy restart refusal, and approval after idle restart all passed on November 4.
 
-The owner resumed work under the [simplification plan](../../plans/2026-11-04-remote-privilege-simplification.md) and selected manual deployment. No upgrade or reinstall tool was used. The [architecture](../../architecture/remote-privilege.md#manual-operation-on-main-and-the-laptop) now owns the operating procedure. The November 3 review and upgrade evidence below remain historical checkpoints, not instructions to resume that work.
+The owner resumed work under the simplification plan (`docs/plans/2026-11-04-remote-privilege-simplification.md`, removed 2026-11-14; in Git at `ce94c33`) and selected manual deployment. No upgrade or reinstall tool was used. The [architecture](../../architecture/remote-privilege.md#manual-operation-on-main-and-the-laptop) now owns the operating procedure. The November 3 review and upgrade evidence below remain historical checkpoints, not instructions to resume that work.
 
 This accepts the main-seat/laptop-requester-and-target route with key 0407. Other physical-key routes, onward execution, crash/reboot, and the complete product matrix remain separate work.
 
@@ -56,7 +56,7 @@ On November 4, both shells were restarted, and screenshots confirm that real Pol
 
 The November 4 project suite passed 4,392 Python tests with 171 skips, JavaScript and shell checks, and 11 Qt behavior checks. Ruff and basedpyright passed. The preview suite produced 135 fresh captures across 66 states, including narrow and short-screen probes. Focused packaging and input-guard tests passed after restoring preview backdrop compatibility. Three production QML components compiled without instantiating an extra Polkit agent. These checks do not repeat physical-key acceptance.
 
-The updated contact sheet is `/home/ntw/Pictures/shared-auth-ui-2026-11-04/contact-sheet.png`. The [architecture](../../architecture/remote-privilege.md#shared-authentication-presentation) owns the shared component boundary. The [implementation plan](../../plans/2026-11-04-shared-auth-ui.md) records the completed runtime checks.
+The updated contact sheet is `/home/ntw/Pictures/shared-auth-ui-2026-11-04/contact-sheet.png`. The [architecture](../../architecture/remote-privilege.md#shared-authentication-presentation) owns the shared component boundary. The implementation plan (`docs/plans/2026-11-04-shared-auth-ui.md`, removed 2026-11-14; in Git at `ce94c33`) records the completed runtime checks.
 
 ## Completed source and bounded acceptance
 
@@ -68,7 +68,7 @@ Earlier failed component guests remain failed. Their stdout-duplication problem 
 
 ## Next integration and acceptance
 
-The [inbox and CLI integration build](../../plans/2026-11-02-inbox-cli-integration.md) now supplies source for native PICV registration, a supervised seat controller and relay, bounded freshness exchanges, ordinary CLI dispatch, interactive entry, the original-requester wrapper, and detached status. The default CLI uses the enrolled runtime and refuses missing root generation or unavailable transport. Native verification passed, but full runtime acceptance remains open.
+The inbox and CLI integration build (`docs/plans/2026-11-02-inbox-cli-integration.md`, removed 2026-11-14; in Git at `ce94c33`) now supplies source for native PICV registration, a supervised seat controller and relay, bounded freshness exchanges, ordinary CLI dispatch, interactive entry, the original-requester wrapper, and detached status. The default CLI uses the enrolled runtime and refuses missing root generation or unavailable transport. Native verification passed, but full runtime acceptance remains open.
 
 The install-preparation project run passed 3,908 Python tests with 171 skips in 278.66 seconds. JavaScript and shell tests also passed. Ruff and basedpyright passed. Native format, strict build, whole-project tidy, and all 85 CTests passed. Both language reviews found no remaining actionable production findings after corrections and rechecks. These source checks do not extend the five accepted guests' runtime claims.
 
@@ -82,7 +82,7 @@ The six orphan advisories are resolved by links from the architecture index. Str
 
 ## Root upgrade source and acceptance
 
-The owner approved building and testing the [root upgrade](../../specs/2026-11-02-remote-privilege-root-upgrade-design.md), then installing the full feature. The [implementation plan](../../plans/2026-11-02-remote-privilege-root-upgrade.md) stays active. Its final gates and real guest acceptance must pass before any live root or user activation.
+The owner approved building and testing the root upgrade (`docs/specs/2026-11-02-remote-privilege-root-upgrade-design.md`, removed 2026-11-14; in Git at `ce94c33`), then installing the full feature. The implementation plan (`docs/plans/2026-11-02-remote-privilege-root-upgrade.md`, removed 2026-11-14; in Git at `ce94c33`) stays active. Its final gates and real guest acceptance must pass before any live root or user activation.
 
 The working source includes the pinned bootstrap, journaled coordinator, native settlement producers, legacy guard, and paired service retirement. The [architecture](../../architecture/remote-privilege.md#root-upgrades-keep-admission-closed-during-replacement) records their contracts. Later fixes preserve original namespace descriptors, remove only verified stale sockets after zero-job auditing, and safely reprepare policy at an unchanged epoch. Plan-bound historical mask records bridge verified old and target policy publication. Recovery rejects bytes outside those two verified versions.
 
@@ -128,4 +128,4 @@ Preserve all proof archives, their committed hashes, and every collector's `acce
 
 The user's pre-existing untracked `privilege/native/build/` is outside this session's ownership. Live deployment changed only the reviewed feature artifacts described above. Preserve unrelated work and SSH sessions; no push or merge is part of this delivery.
 
-The [active handoff](../../handoff/2026-11-02-011241-direct-queued-proof-accepted.md) remains active. The [migration decisions](../../context/decisions.md) explain which completed plans were retired and which unfinished plans remain open.
+The [active handoff](../handoff/2026-11-02-011241-direct-queued-proof-accepted.md) remains active. The [migration decisions](../../context/decisions.md) explain which completed plans were retired and which unfinished plans remain open.

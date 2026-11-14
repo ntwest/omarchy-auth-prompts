@@ -3,7 +3,7 @@ kind: architecture
 status: active
 owner: ntw
 created: 2026-11-06
-last_verified: 2026-11-06
+last_verified: 2026-11-14
 ---
 
 # Shared authentication card
@@ -19,6 +19,20 @@ When the requesting process is missing, the title is the operation from the acti
 The compact card has no Cancel or Approve buttons. Escape cancels. Enter submits only when the current controller state accepts keyboard input. Key touch continues through the existing authentication controller. Touch and biometric states use the icon. Critical warnings and verified remote commands remain visible.
 
 Details is a button that expands the same window downward and may widen it. The top edge stays anchored within the screen. The summary and authentication control stay visible. Details can collapse again; long text supports keyboard scrolling. A new request clears secrets and collapses Details. Preview cards cannot submit credentials, and expired remote requests disable PIN input.
+
+## A card that appears ignores keys briefly
+
+Each time a polkit card appears, it ignores keys for 400 milliseconds and then clears its field. A card that takes the keyboard while the user types elsewhere must not take an Escape, which would cancel the request, or a password's first letters. While the guard is on, Enter and Escape do nothing and the field is read-only. The SSH and root cards do not use the guard.
+
+Evidence: [canonical card](../../auth-ui/AuthCard.qml) `inputGuard`, [Polkit adapter](../../polkit-dialog/PolkitAgent.qml) and `inputGuardMs` in [PolkitModel.js](../../polkit-dialog/PolkitModel.js). Verified 2026-11-14 by source inspection.
+
+## Tries lines warn before a PIN blocks
+
+With exactly one key plugged in, the SSH and polkit PIN prompts show the key's remaining PIN tries under the field. Four or more read "N PIN tries left" in a muted style. Two or three read "Only N PIN tries left" as a warning. One or none reads "Last PIN attempt — another mistake blocks the key" as critical. With no reading or two keys, the line is empty.
+
+On the SSH card, a key with a fingerprint sensor shows "N fingerprint tries left" on the touch view instead. Three wrong PINs in a row block the key until it is replugged, and the turn queue posts that reminder separately.
+
+Evidence: `pinNote` and `fingerNote` in [AskpassModel.js](../../ssh-askpass/plugin/AskpassModel.js) and its twin `pinTriesNote` in [PolkitModel.js](../../polkit-dialog/PolkitModel.js). Tests: [SSH card model](../../ssh-askpass/plugin/test-model.js) and [polkit card model](../../polkit-dialog/test-model.js). Verified 2026-11-14 by source inspection.
 
 ## Details separates sources of information
 
@@ -55,5 +69,5 @@ Main and Legion completed real SSH and local approval demonstrations. The later 
 
 - Code: [canonical card](../../auth-ui/AuthCard.qml), [Polkit adapter](../../polkit-dialog/PolkitAgent.qml), [SSH adapter](../../ssh-askpass/plugin/shell.qml), [root adapter](../../ssh-askpass/privilege-plugin/shell.qml), [agent context](../../lib/agent_context.py), and [remote job context](../../lib/seat_request_details.py).
 - Tests: [Qt card behavior](../../tests/fixtures/auth-card/tst_auth_card.qml), [presentation models](../../tests/test-auth-presentation.js), [agent context](../../tests/test_agent_context.py), and [remote prompt context](../../tests/test_seat_prompt_context.py).
-- Lifecycle: the [completed UI plan](../plans/2026-11-04-shared-auth-ui.md) is a retirement pointer; current truth lives here.
-- Verified: November 6, 2026, from existing source, gate results and recorded live demonstrations. Broader acceptance remains in the [roadmap](../../plans/README.md).
+- Lifecycle: the completed UI plan was removed on 2026-11-14; current truth lives here.
+- Verified: November 6, 2026, from existing source, gate results and recorded live demonstrations. The input guard and tries-line sections were verified 2026-11-14 by source inspection. Broader acceptance remains in the [roadmap](../../plans/README.md).

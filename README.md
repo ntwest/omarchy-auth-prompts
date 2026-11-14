@@ -180,7 +180,7 @@ The source refuses `BatchMode=yes` SSH without a live ControlMaster only when th
 
 ## One turn for every prompt
 
-The [remote privilege approval design](plans/remote-privilege-approval-design.md) defines approval from either main or laptop with either owner key. Its [remaining implementation plan](docs/superpowers/plans/2026-10-23-remote-privilege-approval.md) covers the broader product. Delegated SSH signing and remote polkit approval remain separate services with separate acceptance.
+The [remote privilege architecture](docs/architecture/remote-privilege.md) describes approval from an enrolled seat with either owner key. The [roadmap](plans/README.md) holds the remaining acceptance work. Delegated SSH signing and remote polkit approval remain separate services with separate acceptance.
 
 Two prompts must never be live at once: a PIN typed into the wrong one costs a YubiKey PIN retry
 (3 in a row block the key until replugged, 8 permanently) or an account password attempt, a touch
@@ -231,7 +231,7 @@ can approve the wrong request, and concurrent access wedges the FIDO applet for 
 - **Polkit vs polkit is NOT serial in Quickshell 0.3.1.** It activates a second request at once,
   replacing the live one, and deleting it when the first finishes: its `pkexec` hangs (the "lost
   request"). `pkexec-queued` covers our own callers. See
-  `docs/superpowers/specs/2026-10-05-auth-prompt-queue-review.md`.
+  `docs/architecture/local-authentication.md`.
 
 ### Install, test mode, uninstall
 

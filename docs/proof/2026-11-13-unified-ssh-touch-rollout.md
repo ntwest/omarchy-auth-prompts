@@ -18,7 +18,7 @@ Ordinary SSH keeps the configured login identity and persistent connection. Each
 
 The desktop helper selects the installed SSH integration. A managed Bash initializer adds a directory containing only the SSH launcher before the noninteractive early return. Existing terminals need a new shell to pick up this selection.
 
-The [design](../specs/2026-11-13-unified-ssh-touch-design.md) and [plan](../plans/2026-11-13-unified-ssh-touch.md) describe the supported scope.
+The [design](../specs/2026-11-13-unified-ssh-touch-design.md) and plan (retired 2026-11-14; in Git at `ce94c33`) describe the supported scope.
 
 ## Installed root artifacts
 
@@ -84,7 +84,7 @@ The shell plugin was loaded and reported capability version 3, and the installed
 
 Commit `fb7fe4a` adds bounded diagnostics. The card now logs when its verifier gate refuses, times out, or rejects or opens a verified card. The root service logs which `claim_pin` step failed, the guard's lock state, and verifier-context refusals and claims. Only stage numbers, error codes, lock states, lengths and booleans are logged.
 
-The user-level part is installed on all four machines. The root part is built but not installed.
+The user-level part is installed on all four machines. The root part is built but not installed. It was later installed on main at 06:23 on 2026-11-14; see below.
 
 The full native gate passed at `fb7fe4a`: format, build, strict clang-tidy and 92 tests. The `pkexec-queued` shell suite passed twice, and its new lock checks fail against the old wrapper. One independent review found no blocking defects. Its test-strength note was fixed before commit.
 

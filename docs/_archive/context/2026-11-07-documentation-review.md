@@ -14,19 +14,19 @@ The coordinator already contains the principal architecture migration and workin
 
 The primary checkout is master `363c859` with existing staged and unstaged owner work. Its October 31 architecture and roadmap describe an older checkpoint. The coordinator at `e8b9c3730e0aa0ee7bd331ae1ad29b1df45ad32f` includes master and is 828 commits ahead. It already contains four architecture documents, context documents and retirement decisions. Repeating the older migration would recreate obsolete work.
 
-This pass uses isolated branch `docs/architecture-review-20261107`, based on that coordinator. The [decision log](decisions.md) retains prior promotion and retirement history. No primary-checkout files, live installation, service or authentication policy changed.
+This pass uses isolated branch `docs/architecture-review-20261107`, based on that coordinator. The [decision log](../../context/decisions.md) retains prior promotion and retirement history. No primary-checkout files, live installation, service or authentication policy changed.
 
 ## Promotion and retention decisions
 
 | Documents | Outcome | Reason and remaining work |
 | --- | --- | --- |
-| C1/C2 designs, implementation plans and fingerprint addendum | Behavior promoted to [local authentication architecture](../architecture/local-authentication.md); originals retained. | Source and tests establish implementation. Plans lack metadata; specs also lack required review sections. Retirement remains incomplete until provenance is reconciled. |
-| Ordinary-SSH design and implementation plan | Behavior promoted to [ordinary-SSH architecture](../architecture/ordinary-ssh.md); originals retained. | The source and installed main-to-Legion success are established; repeated-request, cancellation and broader acceptance are incomplete. |
+| C1/C2 designs, implementation plans and fingerprint addendum | Behavior promoted to [local authentication architecture](../../architecture/local-authentication.md); originals retained. | Source and tests establish implementation. Plans lack metadata; specs also lack required review sections. Retirement remains incomplete until provenance is reconciled. |
+| Ordinary-SSH design and implementation plan | Behavior promoted to [ordinary-SSH architecture](../../architecture/ordinary-ssh.md); originals retained. | The source and installed main-to-Legion success are established; repeated-request, cancellation and broader acceptance are incomplete. |
 | Earlier seat-signing implementation and privilege/UI plans | Existing coordinator retirement decisions retained. | Already migrated; no duplicate retirement or deletion in this pass. |
-| Dialog, contention, key-only and locked/remote investigations | Historical evidence retained; residual work recorded in the [intent map](intent-map.md). | Implemented mitigation does not close upstream, retry-policy, distribution or physical recovery questions. |
+| Dialog, contention, key-only and locked/remote investigations | Historical evidence retained; residual work recorded in the [intent map](../../context/intent-map.md). | Implemented mitigation does not close upstream, retry-policy, distribution or physical recovery questions. |
 | Boot, key-manager and lock-screen proposals | Retained as separate work. | No boot implementation exists in this candidate. Lock-screen key/PIN and management-product requirements remain open. |
 
-The [roadmap](../../plans/README.md) supplies execution order. The [current-state digest](current-state.md) and [deployment architecture](../architecture/remote-privilege-deployment.md) distinguish recorded installation from accepted physical routes. This review ran no new hardware acceptance tests.
+The [roadmap](../../../plans/README.md) supplies execution order. The [current-state digest](../../context/current-state.md) and [deployment architecture](../../architecture/remote-privilege-deployment.md) distinguish recorded installation from accepted physical routes. This review ran no new hardware acceptance tests.
 
 ## Governance work remains incomplete
 

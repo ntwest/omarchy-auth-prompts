@@ -2,8 +2,7 @@
 # pkexec-queued: pkexec, but one at a time, in the same queue as security-key ssh logins.
 # Callers wait for each other before polkit sees them, which avoids Quickshell 0.3.1's
 # overlapping-request bug (a second polkit request replaces the live one and is then deleted,
-# leaving its pkexec hanging). See docs/superpowers/specs/2026-10-05-auth-prompt-queue-review.md
-# and docs/superpowers/specs/2026-10-05-c1-ssh-turns-design.md.
+# leaving its pkexec hanging). See docs/architecture/local-authentication.md.
 #
 # The turn: `auth-turn register` + `auth-turn wait` (the shared turn list), then pkexec.lock, then
 # the entry is marked "locked" and lives exactly while that lock is held. pkexec inherits the lock,

@@ -10,11 +10,11 @@ description: >
   authfile, hidraw, key didn't work, ykman.
 ---
 
-# Security keys on office-tower-omarchy
+# Security keys on the Omarchy machines
 
-Load `office-tower-omarchy` for the machine, `my-machines` for the cross-machine rules. The
-plans and history live in `~/machine-configuration-omarchy-tower/yubikey/`; this skill is the
-operating manual.
+Load the machine's own skill (for example `omarchy-main`) for hardware and mounts. Current
+behavior is in `docs/architecture/local-authentication.md` and `docs/architecture/authentication-ui.md`
+in this repository; this skill is the operating manual.
 
 ## The one rule that matters
 
@@ -61,7 +61,7 @@ open. It also does not matter: both keys are registered in the authfile, so eith
 **Run root commands as `pkexec-queued <command>`**, not bare `pkexec`. Quickshell 0.3.1's polkit
 agent does not queue: a second request that arrives while one is open replaces it, and when the
 first finishes the second is deleted and its `pkexec` hangs (the "lost request"; see
-`docs/superpowers/specs/2026-10-05-auth-prompt-queue-review.md`). `pkexec-queued` (`bin/` here,
+`docs/architecture/local-authentication.md`). `pkexec-queued` (`bin/` here,
 installed as `~/.local/bin/pkexec-queued`) takes a turn in the shared turn list for the
 authentication only (pkexec's close-on-exec sweep releases it when the command starts). It prints
 a waiting line when another request or an ssh login is open, and exits 75 after 10 min without
@@ -71,15 +71,17 @@ Quickshell is fixed.
 
 A caller waiting for the lock has no dialog and has not reached polkit: cancel it by stopping the
 process (Ctrl-C, or kill the command); it exits and runs nothing, and the queue carries on. Or let
-its dialog come up and press Escape. The ssh dialog shows a "Next: ..." line for waiting callers;
-the polkit dialog does not yet (C2).
+its dialog come up and press Escape. The ssh dialog shows a "Next: ..." line for waiting callers.
+The polkit card says when another program holds the key ("Key in use by ssh — waiting"); see
+`docs/architecture/local-authentication.md`.
 
 ## ssh logins take turns (C1)
 
 `auth-turn list` shows the queue: one active entry (`ssh` or `pkexec`), the rest waiting. Every ssh
 that may use a security key registers a turn from the `Include` in `~/.ssh/config` before it touches
 the key, and waits (up to 2 min, then it is stopped with a notification) while another prompt is
-live. A login over an existing ControlMaster takes no turn.
+live. A login over an existing ControlMaster takes no turn, and neither does a login whose server
+does not answer a direct TCP connect within its ConnectTimeout (at most 10 s).
 
 - Still run `ssh -O check old-tower` before any `ssh old-tower`, and never start a security-key
   login (`yk-ssh -fN old-tower`) without telling the user a dialog is coming, or while a `pkexec`
@@ -93,8 +95,8 @@ live. A login over an existing ControlMaster takes no turn.
 - Installed tools change only through `install.py` (`make install`, `make uninstall`). Never edit
   `~/.local/bin/*` or the plugin copies in `~/.config/omarchy/plugins/` by hand: the next install
   overwrites them and `install.py status` reports the drift.
-- Not yet (C2): the wrong-PIN notification, polkit waiting behind an ssh login's key use, the root
-  PAM waiter.
+- C2 is installed: the wrong-PIN notification, polkit waiting behind an ssh login's key use, and the
+  root PAM waiter all work.
 
 ## Batch root work
 
@@ -297,7 +299,7 @@ open lasts microseconds), so it counts inotify events and only names processes b
 | | |
 |---|---|
 | Plans, milestones, decisions | `yubikey/plans/README.md` |
-| Dialog design and settings | `yubikey/plans/dialog.md` |
+| Dialog design and settings | `docs/architecture/authentication-ui.md` |
 | Silent-failure diagnosis, the 2026-09-20 incident | `yubikey/plans/key-only-failures.md` |
 | Dialog source (canonical) | `yubikey/polkit-dialog/` |
 | Keys, history, the 2026-09-14 rollback | `yubikey/README.md` |

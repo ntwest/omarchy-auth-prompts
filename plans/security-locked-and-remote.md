@@ -245,6 +245,6 @@ questions: how the script finds the caller's session under `sudo` (PAM_TTY, the 
 under polkit's helper (the subject process); control values checked against `pam.conf(5)`. Test
 from the laptop over SSH, with a root shell kept open and the PAM files copied aside.
 
-**Alternatives to skipping the key:** [remote-ssh-auth.md](remote-ssh-auth.md) compares using the
+**Alternatives to skipping the key:** `plans/remote-ssh-auth.md` (retired 2026-11-14; in Git at `ce94c33`) compares using the
 laptop's key (pam_u2f `manual` mode, or agent forwarding with pam_rssh), TOTP with touch, and
 rejected options, with a recommended order and five open questions. On hold since 2026-09-16.

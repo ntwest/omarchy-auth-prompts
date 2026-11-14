@@ -54,7 +54,7 @@ A second review found a concurrent close race between cold-open completion and a
 
 The Qt checks also verify that Cancel remains available after PIN submission enters the touch phase. That verifies the UI signal only; native enforcement needs its separate regression and installed acceptance.
 
-At this initial checkpoint, the [repair plan](../plans/2026-11-07-post-pin-cancellation.md) kept native cancellation and physical acceptance open. Post-PIN cancellation passed in the final installed series below. Concurrent physical queue advancement, missing-popup reproduction, disconnect, expiry and locked-seat cases remain open. No unknown request may be replayed.
+At this initial checkpoint, the repair plan (retired 2026-11-14; now [ordinary-SSH architecture](../architecture/ordinary-ssh.md)) kept native cancellation and physical acceptance open. Post-PIN cancellation passed in the final installed series below. Concurrent physical queue advancement, missing-popup reproduction, disconnect, expiry and locked-seat cases remain open. No unknown request may be replayed.
 
 ## Reviewed source verification
 

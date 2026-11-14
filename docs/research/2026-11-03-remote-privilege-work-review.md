@@ -42,7 +42,7 @@ I also built a test environment. It contains desktop package installation, a rea
 
 A filename-based inventory at review time contains 15 upgrade production files, 19 upgrade lab files, and 23 upgrade test files. Together they contain 38,059 physical lines. This counts current files selected by upgrade-related names. It is not a count of newly added code or the complete feature.
 
-Sources: [upgrade design](../specs/2026-11-02-remote-privilege-root-upgrade-design.md), [upgrade plan](../plans/2026-11-02-remote-privilege-root-upgrade.md), [coordinator](../../privilege/packaging/upgrade.py), [native upgrade guard](../../privilege/native/upgrade_guard.cpp), and [paired guest setup](../../privilege/lab/upgrade-pair-guest.sh).
+Sources: upgrade design and plan (retired 2026-11-07, removed 2026-11-14; in Git at `ce94c33`), [coordinator](../../privilege/packaging/upgrade.py), [native upgrade guard](../../privilege/native/upgrade_guard.cpp), and [paired guest setup](../../privilege/lab/upgrade-pair-guest.sh).
 
 ## Why this took so long
 

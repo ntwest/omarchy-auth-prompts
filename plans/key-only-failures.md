@@ -29,7 +29,7 @@ key-only round fails at once and Quickshell's instant retry spins until the brow
 (about 30 s if nobody touches it). Worst case for the loop.
 
 **A key in use elsewhere.** pam_u2f's libfido2 waits at most 21 s for a locked key, then fails to
-open it (see [dialog.md](dialog.md)). Without a password module that round fails; Quickshell's
+open it (see [the authentication UI architecture](../docs/architecture/authentication-ui.md)). Without a password module that round fails; Quickshell's
 instant retry opens the device again and waits another 21 s, so repeated rounds effectively wait for
 the holder to finish (about 29 s if nobody touches it). Not tested with a key-only stack.
 

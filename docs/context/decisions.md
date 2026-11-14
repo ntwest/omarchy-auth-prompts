@@ -3,7 +3,7 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-06
+last_verified: 2026-11-14
 ---
 
 # Documentation migration decisions
@@ -38,7 +38,7 @@ Removal commit: not committed. This worktree contains the reviewable migration c
 
 - Decision: retain the feasibility report, accepted proof report, immutable evidence archives, and historical handoffs. Keep the broad privilege spec, eight partial integration/component plans, and physical runbook live.
 - Rationale: exact source hashes, experiment limits, failed attempts, and unresolved contracts must remain recoverable. Retiring completed implementation checklists must not erase physical or product requirements.
-- Evidence: the [current-state digest](current-state.md), [partial delivery plan](../plans/2026-10-29-remote-privilege-parallel-delivery.md), and [physical runbook](../../plans/ssh-seat-signing-live-validation.md).
+- Evidence: the [current-state digest](current-state.md), partial delivery plan (`docs/plans/2026-10-29-remote-privilege-parallel-delivery.md`, removed 2026-11-14; in Git at `ce94c33`), and [physical runbook](../../plans/ssh-seat-signing-live-validation.md).
 - Remaining work: the [intent map](intent-map.md). Older authentication-policy decisions remain unresolved; this migration does not decide them.
 
 ## Migration check scope
@@ -53,13 +53,13 @@ A future full governance migration needs explicit document includes for `plans/*
 - Decision: root-rendered `seat-inbox-v1.json` supplies the exact route, key, generation, broker pins, SSH host, selected public key, and connection-record locator. The root seat service independently checks live process and file evidence before issuing SIC. A user's connection record never authorizes the master.
 - Decision: the original requester retains submission, the actual turn descriptor, output readers, and receipt queries. The same frontend uses a separate bounded PIF socket and a new session nonce for each command. Neither a lost result nor detached status recovery resubmits a command.
 - Rationale: challenge bytes, cached records, display labels, and caller-selected processes cannot become authority. These decisions preserve the reviewed ownership and freshness boundaries while composing the production entry points.
-- Evidence: [enrollment renderer](../../lib/privilege_enrollment_builder.py), [root master checks](../../privilege/native/seat_inbox_master_backend.cpp), [original-requester runtime](../../lib/privilege_queued_runtime.py), and [integration plan](../plans/2026-11-02-inbox-cli-integration.md).
+- Evidence: [enrollment renderer](../../lib/privilege_enrollment_builder.py), [root master checks](../../privilege/native/seat_inbox_master_backend.cpp), [original-requester runtime](../../lib/privilege_queued_runtime.py), and integration plan (`docs/plans/2026-11-02-inbox-cli-integration.md`, removed 2026-11-14; in Git at `ce94c33`).
 
 ## 2026-11-02 — Upgrade existing root enrollment before activating the full feature
 
 The owner approved building and testing the root upgrade path, followed by the full installation. Initial enrollment keeps its no-overwrite behavior. The upgrade preserves existing keys, identities, route grants, outcomes, and monotonic generations; it does not add routes or participants.
 
-The [architecture](../architecture/remote-privilege.md#root-upgrades-keep-admission-closed-during-replacement) records the implemented source contracts. The [active upgrade plan](../plans/2026-11-02-remote-privilege-root-upgrade.md) retains exact legacy compatibility guests, matched artifacts, and supervised installation as acceptance gates. An inventory capture or passing source test cannot substitute for those results.
+The [architecture](../architecture/remote-privilege.md#root-upgrades-keep-admission-closed-during-replacement) records the implemented source contracts. The active upgrade plan (`docs/plans/2026-11-02-remote-privilege-root-upgrade.md`, removed 2026-11-14; in Git at `ce94c33`) retains exact legacy compatibility guests, matched artifacts, and supervised installation as acceptance gates. An inventory capture or passing source test cannot substitute for those results.
 
 The earlier documentation migration was committed in `411946f2cc7760a61f083559292c7eeb5d64e679`. The earlier “not committed” line records its draft checkpoint; it no longer describes the current migration state. The new upgrade work remains separate from that commit and has not been deployed.
 
@@ -71,7 +71,7 @@ Historical runtime-mask transitions bind the approved plan, completed native rec
 
 The executable size limit is separately bounded at 64 MiB. Report limits remain 4 MiB. Both policy preparer invocation paths execute a retained verified file descriptor, so increasing the executable bound does not reopen pathname substitution.
 
-The isolated paired fixture uses the approved main/main/laptop topology and an anonymous QEMU socketpair. It uses no host network bridge, NAT, or listener. Actual software-key enrollment remains fixture evidence. It remains separate from PAP2, committed-job conservation, physical-key acceptance, and deployment. Phase1 transport collection alone does not prove guest success. Both guest scripts failed before publishing public facts. The [active upgrade plan](../plans/2026-11-02-remote-privilege-root-upgrade.md) keeps those gates open.
+The isolated paired fixture uses the approved main/main/laptop topology and an anonymous QEMU socketpair. It uses no host network bridge, NAT, or listener. Actual software-key enrollment remains fixture evidence. It remains separate from PAP2, committed-job conservation, physical-key acceptance, and deployment. Phase1 transport collection alone does not prove guest success. Both guest scripts failed before publishing public facts. The active upgrade plan (`docs/plans/2026-11-02-remote-privilege-root-upgrade.md`, removed 2026-11-14; in Git at `ce94c33`) keeps those gates open.
 
 ## 2026-11-03 — Separate completed root-upgrade cases from paired feature acceptance
 
@@ -95,7 +95,7 @@ Both screens are now confirmed available for authorized root dialogs. Main's rea
 
 ## 2026-11-04 — Use manual deployment and restart without policy replacement
 
-The owner replaced the earlier upgrade direction with supervised manual deployment. The [simplification plan](../plans/2026-11-04-remote-privilege-simplification.md) and [operating architecture](../architecture/remote-privilege.md#manual-operation-on-main-and-the-laptop) supersede that operational choice. Earlier dated entries remain historical evidence. Do not build an upgrader or reinstall tool for normal operation.
+The owner replaced the earlier upgrade direction with supervised manual deployment. The simplification plan (`docs/plans/2026-11-04-remote-privilege-simplification.md`, removed 2026-11-14; in Git at `ce94c33`) and [operating architecture](../architecture/remote-privilege.md#manual-operation-on-main-and-the-laptop) supersede that operational choice. Earlier dated entries remain historical evidence. Do not build an upgrader or reinstall tool for normal operation.
 
 Keep the existing broker, enrollment, physical keys, checked transport, and reviewed policy. Restart preserves the policy epoch. A root-only broker check refuses busy replacement before changing mode or scopes; idle replacement closes admission before proceeding. This preserves the original caller of a committed command.
 
@@ -161,4 +161,51 @@ The accepted live scope is main approving laptop requester/target commands with 
 - Supersedes: The earlier checkpoint's claim that ordinary SSH entry and seat selection are unbuilt. Source entry is now installed; wider acceptance remains open. Its other authority and manual-deployment constraints still apply.
 - Rationale: C1/C2 source is implemented, and the November 7 ordinary-SSH release has bounded live acceptance. Stale roadmap and intent text must not recreate completed implementation work.
 - Retained evidence: Original C1/C2 designs, plans and reviews, ordinary-SSH design/plan, and deployment records. No new retirement or deletion occurred.
-- Remaining work: Physical and recovery acceptance remains in `plans/README.md` and `docs/context/intent-map.md`. Legacy metadata/review provenance and workflow coverage remain incomplete; see `docs/context/2026-11-07-documentation-review.md`.
+- Remaining work: Physical and recovery acceptance remains in `plans/README.md` and `docs/context/intent-map.md`. Legacy metadata/review provenance and workflow coverage remain incomplete; see `docs/_archive/context/2026-11-07-documentation-review.md`.
+
+## 2026-11-14 — Retired built specs and plans
+
+- Decision: remove every spec and plan whose behavior is built or replaced, after promoting what is still true into the architecture docs. Open items moved to the [intent map](intent-map.md) and the [roadmap](../../plans/README.md). Proof records, research reports, physical runbooks and unbuilt plans stay.
+- Correction: the four docs recorded as retired on 2026-11-07 were never removed from the tree. They are removed now.
+- Evidence: source and test inspection on 2026-11-14 by three reviewers, one per area. Their promotions are in [local authentication](../architecture/local-authentication.md), [authentication UI](../architecture/authentication-ui.md), [ordinary SSH](../architecture/ordinary-ssh.md), [seat signing](../architecture/seat-signing.md), [remote privilege](../architecture/remote-privilege.md) and [deployment](../architecture/remote-privilege-deployment.md).
+- Spec review gate: a spec retires only with a real review record. The C1, C2 and prompt-queue designs have separate review files, retired with them. The ordinary SSH design and the root-upgrade design have an in-file Adversarial Review section. The remote privilege approval design's review is in Git: `4e8f489` "Resolve Astra findings in remote privilege design", with owner approval in `d4729fa`. Three built specs have no review record and stay live: the unified SSH touch design and the two seat-signing designs.
+- Bytes: every removed file is in Git at parent `ce94c33`. Removal commit: the commit that adds this entry on branch `docs/cleanup-20261114`.
+
+| Old path | Outcome | Superseded by | Remaining work |
+| --- | --- | --- | --- |
+| `docs/superpowers/specs/2026-10-05-auth-prompt-queue-design.md` | Superseded by C1/C2 (says so itself). Review file below. | [Local authentication](../architecture/local-authentication.md) | None |
+| `docs/superpowers/specs/2026-10-05-auth-prompt-queue-review.md` | Review record; its Quickshell finding is promoted. | [Local authentication](../architecture/local-authentication.md) | None |
+| `docs/superpowers/specs/2026-10-05-c1-ssh-turns-design.md` | Implemented, merge `5be83d2`. Reviewed in the file below (`2b475fc`, `182744f`). | [Local authentication](../architecture/local-authentication.md) | None |
+| `docs/superpowers/specs/2026-10-05-c1-ssh-turns-review.md` | Review record. | [Local authentication](../architecture/local-authentication.md) | None |
+| `docs/superpowers/specs/2026-10-06-c2-key-busy-turns-design.md` | Implemented, merge `ae16d83`. Reviewed in the file below (`8b4b630`); addendum review recorded in `880972b`. | [Local authentication](../architecture/local-authentication.md) | None |
+| `docs/superpowers/specs/2026-10-06-c2-key-busy-turns-review.md` | Review record. | [Local authentication](../architecture/local-authentication.md) | None |
+| `docs/superpowers/plans/2026-10-05-c1-ssh-turns.md` | Implemented. | [Local authentication](../architecture/local-authentication.md) | None |
+| `docs/superpowers/plans/2026-10-06-c2-key-busy-turns.md` | Implemented. | [Local authentication](../architecture/local-authentication.md) | None |
+| `docs/superpowers/plans/2026-10-07-c2-fingerprint-addendum.md` | Implemented; the 300 ms hold-back became 1000 ms. | [Local authentication](../architecture/local-authentication.md) | None |
+| `docs/superpowers/plans/2026-10-23-remote-privilege-approval.md` | Implemented; its 600 s default and two-seat topology are outdated. | [Remote privilege](../architecture/remote-privilege.md) | Physical matrix, recovery: intent map |
+| `docs/plans/2026-10-29-remote-privilege-parallel-delivery.md` | Superseded coordination plan; tasks A–E built. | [Remote privilege](../architecture/remote-privilege.md) | Physical matrix, onward (deferred), recovery: intent map |
+| `docs/plans/2026-10-29-privilege-entry-runtime.md` | Implemented in `lib/privilege_entry_runtime.py`. | [Remote privilege](../architecture/remote-privilege.md) | Keep-or-remove decision: intent map |
+| `docs/plans/2026-10-29-privilege-interactive-scope.md` | Implemented; the explicit subshell was replaced by the per-command scope. | [Remote privilege](../architecture/remote-privilege.md) | VM proof: intent map |
+| `docs/plans/2026-10-29-privilege-native-integration.md` | Tasks 1–3 built; task 4, onward output relay, not built. | [Remote privilege](../architecture/remote-privilege.md) | Onward relay: deferred in intent map |
+| `docs/plans/2026-10-29-privilege-lifecycle-recovery.md` | Implemented. | [Remote privilege](../architecture/remote-privilege.md) | Crash, reboot, handoffs, rollback, onboarding: intent map |
+| `docs/plans/2026-10-29-privilege-native-lifecycle.md` | Implemented. | [Remote privilege](../architecture/remote-privilege.md) | As above |
+| `docs/plans/2026-10-29-privilege-prompt-consistency.md` | Superseded by the shared card. | [Authentication UI](../architecture/authentication-ui.md) | None |
+| `docs/plans/2026-10-29-privilege-status-recovery.md` | Implemented in `lib/privilege_status_runtime.py`. | [Remote privilege](../architecture/remote-privilege.md) | Replacement-process status: intent map |
+| `docs/plans/2026-11-02-inbox-cli-integration.md` | Implemented; fresh-guest acceptance overtaken by installed tests. | [Remote privilege](../architecture/remote-privilege.md) | None |
+| `docs/plans/2026-11-02-remote-privilege-root-upgrade.md` | Retired 2026-11-07; file removed now. | [Remote privilege](../architecture/remote-privilege.md) | None |
+| `docs/plans/2026-11-03-supervised-feature-reinstall.md` | Retired 2026-11-07; file removed now. | [Remote privilege](../architecture/remote-privilege.md) | None |
+| `docs/specs/2026-11-02-remote-privilege-root-upgrade-design.md` | Retired 2026-11-07; file removed now. | [Remote privilege](../architecture/remote-privilege.md) | None |
+| `docs/plans/2026-11-04-remote-privilege-simplification.md` | Implemented. | [Deployment](../architecture/remote-privilege-deployment.md) | Fresh Legion password dialog: intent map |
+| `docs/plans/2026-11-04-shared-auth-ui.md` | Retired 2026-11-07; file removed now. | [Authentication UI](../architecture/authentication-ui.md) | None |
+| `docs/specs/2026-11-06-ordinary-ssh-root-approval-design.md` | Implemented; its separate root-identity carrier was replaced by the borrowed connection. | [Ordinary SSH](../architecture/ordinary-ssh.md) | None |
+| `docs/plans/2026-11-06-ordinary-ssh-entry-implementation.md` | Implemented; two unticked test boxes were done in practice. | [Ordinary SSH](../architecture/ordinary-ssh.md) | Asus target, Legion/Asus seats, key 0406: intent map |
+| `docs/plans/2026-11-07-post-pin-cancellation.md` | Implemented and accepted on main to Legion. | [Ordinary SSH](../architecture/ordinary-ssh.md) | Queue, disconnect, expiry, locked seat: intent map |
+| `docs/plans/2026-11-13-unified-ssh-touch.md` | Implemented and installed. | [Ordinary SSH](../architecture/ordinary-ssh.md) | Other seats, cold login, `c9bcbf4` rollout: intent map |
+| `plans/remote-privilege-approval-design.md` | Implemented; durable rules promoted. | [Remote privilege](../architecture/remote-privilege.md) | None |
+| `plans/remote-ssh-auth.md` | Superseded by remote privilege approval. | [Remote privilege](../architecture/remote-privilege.md) | None |
+| `plans/ssh-login-keys.md` | Superseded; option 1 was chosen on 2026-10-08. | [SSH mesh plan](../../plans/ssh-mesh-design.md) | Mesh steps: intent map |
+| `plans/dialog.md` | Implemented or superseded. | [Authentication UI](../architecture/authentication-ui.md) | Timeout and second-key wording, root-owned patch: intent map |
+| `handoffs/2026-10-05-quickshell-polkit-queue-patch.md` | Implemented; build 0.3.1-1.4 installed. | [Local authentication](../architecture/local-authentication.md) | Third-helper anomaly: intent map |
+| `handoffs/2026-10-06-polkit-dialog-flow-change-guard.md` | Implemented in `723039a`; live-tested 2026-10-07. | [Local authentication](../architecture/local-authentication.md) | None |
+
+Also archived, not deleted: the [November 7 documentation review](../_archive/context/2026-11-07-documentation-review.md) and the November 2 direct-queued handoff, now under `docs/_archive/handoff/`.

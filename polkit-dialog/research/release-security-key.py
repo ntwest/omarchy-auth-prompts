@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Release security keys held by a cancelled polkit request.
 
-RESEARCH, NOT USED by the dialog. Kept for the upstream write-up (see ../../plans/dialog.md). Tested
+RESEARCH, NOT USED by the dialog. Kept for the upstream write-up (see ../../docs/architecture/authentication-ui.md; old plans/dialog.md is in Git at ce94c33). Tested
 2026-09-16: detaching the HID driver ends the helper's wait at once, but the key's firmware keeps
 waiting; the USB reset added for that made the key refuse FIDO requests until its own timeout, and
 the user could not confirm the blinking stopped. Touching the key is the safe way to end an orphaned

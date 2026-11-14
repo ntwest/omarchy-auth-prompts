@@ -1,7 +1,7 @@
 # SSH between all three machines: design
 
 Status: **design approved 2026-10-08, revised after review the same day, not started.** Decides
-[ssh-login-keys.md](ssh-login-keys.md): **option 1, two YubiKey keys everywhere, from one list.**
+`plans/ssh-login-keys.md` (retired 2026-11-14; in Git at `ce94c33`): **option 1, two YubiKey keys everywhere, from one list.**
 Option 3 (Tailscale SSH) was rejected so that a login always needs the physical key: with it,
 whoever controls the Tailscale account or its policy could grant a shell on every machine.
 
@@ -97,4 +97,4 @@ omarchy-main can always be rolled back at its console with `install-ssh.sh --rol
 
 ## Out of scope
 
-`sudo`/`pkexec` over SSH: [remote-ssh-auth.md](remote-ssh-auth.md).
+`sudo`/`pkexec` over SSH: [remote privilege architecture](../docs/architecture/remote-privilege.md).

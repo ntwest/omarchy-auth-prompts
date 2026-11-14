@@ -3,18 +3,18 @@ kind: architecture
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-07
+last_verified: 2026-11-14
 ---
 
 # Remote privilege approval and retained command ownership
 
-Main approves real root commands on Legion and basement through the installed CLI and physical key 0407. All four machines are enrolled as targets, with main, Legion and Asus as approval seats. Ordinary enrolled SSH supports per-command remote approval; main-to-Legion `/usr/bin/true` passed without manual route opening. The [deployment architecture](remote-privilege-deployment.md) records installed versions, successful tests and limits; the [roadmap](../../plans/README.md) records remaining delivery work.
+A root command on one enrolled machine can be approved with a hardware key on another. All four machines are enrolled as targets, and main, Legion and Asus are approval seats. Main approves real root commands on Legion and basement with physical key 0407, both through the `privilege-seat` CLI and from an ordinary SSH session that reuses its existing connection. The [deployment architecture](remote-privilege-deployment.md) records installed versions, successful tests and limits. The [roadmap](../../plans/README.md) records remaining delivery work.
 
 ## Agent Index
 
-- Read when: changing direct queued commands, approval ownership, output binding, or checked transport reuse.
-- Evidence: source `982306a7b43d096fc28d775c78c94888e4164117` and the [accepted proof](../proof/2026-11-01-direct-queued-software-seat-proof.md).
-- Remaining work: [intent map](../context/intent-map.md); [native integration](../plans/2026-10-29-privilege-native-integration.md).
+- Read when: changing direct queued commands, approval ownership, output binding, inbox registration, lifecycle operations, or checked transport reuse.
+- Evidence: the source and tests named under each section, and the [bounded guest proof](../proof/2026-11-01-direct-queued-software-seat-proof.md).
+- Remaining work: [roadmap](../../plans/README.md) and [intent map](../context/intent-map.md).
 - Boundary: component implementation, guest acceptance, physical acceptance, and deployment are separate results.
 - Operating evidence: [installed topology and acceptance](remote-privilege-deployment.md).
 
@@ -30,7 +30,23 @@ Fresh enrollment may join a positive policy generation. A generation above one r
 
 Create any missing empty polkit source directories before freezing a fresh policy snapshot. Preserve existing directories and their permissions. Otherwise the first namespace setup can create an empty directory in place of a recorded absence and change the source measurement.
 
-The November 6 rollout uses manual enrollment, not a new upgrader or reinstall tool. Main and Legion advanced from generation one to two through the native maintenance operation after verified zero-job retirement. Their broker identities were retained. Completed command outcomes were retained, and historical settled authentication records were archived. The [current state](../context/current-state.md#four-machine-rollout) records installed artifacts and the exact live-test coverage.
+Enrollment and root installation are manual, supervised operations. There is no upgrader or reinstall tool on the normal path. Each machine keeps its own policy generation; a seat and a target need not share one. The [deployment architecture](remote-privilege-deployment.md) records each machine's generation and how it got there.
+
+## Stock polkit runs against a measured policy image
+
+Polkitd, its libraries and `/usr/bin/pkexec` stay stock. No blanket allow rule is installed. The target broker starts stock `pkexec` as `ntw` and answers only its own process's polkit challenge.
+
+Remote approval needs a reviewed policy profile whose supported requests cannot retain authorization. The image builder packs the reviewed polkit sources into a SquashFS image, and the native policy-image check compares the image's fs-verity SHA-256 digest with the enrolled value. A policy source that changes after review causes drift. Remote approval then stays unavailable until a reviewed image is prepared and activated through the lifecycle helper.
+
+Each target maps only reviewed executables to polkit actions. A program outside those mappings is not supported for remote approval. For example, basement's six reviewed mappings exclude `/usr/bin/env`.
+
+## The seat signs the complete invocation
+
+Every broker has its own root-only software identity key. Its public key is pinned in enrollment next to the SSH host pin. A seat verifies the target broker's signature even when a user-level relay carries the request, so SSH encryption alone never proves a peer is the root broker.
+
+The approval signature covers the full invocation. The fixed crypto helper accepts approval signatures only from a security key with application `ssh:ntw`, and only when both the user-presence and user-verification flags are set. It refuses a security key for a broker signature. Each signature purpose has its own SSHSIG namespace, so a signature for one purpose cannot be replayed as another.
+
+The OutcomeStore keeps terminal command records for at most 30 days.
 
 ## Manual operation on main and the laptop
 
@@ -63,11 +79,11 @@ Target operations use fresh verified one-shot sockets. The notification socket o
 
 The connection manager retains a dedicated ordinary-user SSH master. Reuse checks its enrolled host and broker pins, selected key, boot and process identity, private files, and socket. It never adopts an unrelated master or silently renews an expired connection.
 
-Privilege transport defaults to 3,600 seconds and permits at most 86,400 seconds. The narrow direct command path creates fresh 120-second approval routes for each invocation. A connection with insufficient remaining lifetime refuses instead of extending its deadline.
+Privilege transport defaults to 3,600 seconds and permits at most 86,400 seconds. A per-command transport, including one borrowed from an ordinary SSH connection, permits at most 600 seconds. The narrow direct command path creates fresh 120-second approval routes for each invocation. A connection with insufficient remaining lifetime refuses instead of extending its deadline.
 
 `privilege-connection connect`, `status`, and `disconnect` manage this transport. Status can perform a control check without opening a master or authenticating. Disconnect closes only the verified owned connection. It cannot undo an already committed root command.
 
-The [October 29 live record](../_archive/handoff/2026-10-29-085836-reusable-connection-live-verified.md) records two distinct laptop approvals sharing one master, signed and root-confirmed exit 0, route cleanup, and explicit disconnect. That older narrow path does not establish the newer ordinary-SSH product composition.
+The [October 29 live record](../_archive/handoff/2026-10-29-085836-reusable-connection-live-verified.md) is the first evidence that two approvals can share one master. That narrow path does not establish the later ordinary-SSH composition.
 
 ## The original requester keeps command output
 
@@ -97,11 +113,17 @@ PIRO/PIOS and PIPB/PIPV carry structural messages with zero descriptors. Their c
 
 Binding or pump-start failure prevents seat opening and target approval. Completion drains through EOF before request-owned teardown. Output loss or cleanup failure marks output incomplete while preserving any verified signed terminal result and command exit status. It never permits replay.
 
-The general entry adapter validates authoritative classification and scope before output preflight, transport verification, or invocation preparation. It borrows parent routes and creates fresh per-command requests. Signed nonzero exits, signals, confirmed nonexecution, and unknown outcomes remain distinct. The installed CLI has passed bounded main-seat tests against Legion and basement. Broader runtime acceptance remains in the [roadmap](../../plans/README.md).
+## Exit status maps only from signed results
+
+The client reports a command's exit status only from a verified terminal result. An exit code passes through unchanged. A signal becomes `128 + signal` only at the CLI process boundary. Confirmed nonexecution, `NOT_STARTED`, returns 69. A known exit or signal survives output loss: the command status is kept with a diagnostic, output is marked incomplete, and the client returns 74. With no terminal result, the installed CLI also returns 74, with the diagnostic that the outcome is unknown and must not be resubmitted. Interrupting the CLI returns 130. Nothing is retried, status is not queried automatically, and local authentication is never tried as a fallback.
+
+The installed `privilege-seat run` path uses the original-requester queued runtime described under inbox registration. A separate general entry adapter, `PrivilegeEntryRuntime`, ships in the user release and is component-tested, but the CLI does not dispatch through it. It applies the same mapping and raises an unknown-outcome error instead of returning 74 when no terminal result exists. It checks classification, borrowed scope freshness and output capability before transport verification or invocation preparation. It never opens, renews or closes the borrowed parent routes, and each command gets a fresh request and approval.
 
 ## Interactive launch and status have component boundaries
 
 The native interactive backend validates policy witnesses, absolute deadlines, and PTY or ordered-pipe descriptors. Python launch, acknowledgement, release, and exit codecs preserve the native identity tuple. A prepared reply is not proof of released execution. Complete ordinary CLI/scoped-shell and terminal/descendant acceptance remain open.
+
+Interactive launch puts the command tree in a fresh root-owned cgroup. Classification uses the kernel peer record and the observed cgroup inode, so a sibling holding copied descriptors, environment values or route bytes stays outside the scope. Expiry, a different broker instance, or an uncertain classification makes scoped descendants refuse; they never fall back to local authentication. Only an explicit close returns a process to local routing.
 
 Detached status adapters separate the pinned target relay from the original-requester proof relay. A fixed checked native helper verifies status. The production resolver selects both relays independently from existing checked masters. It takes generation from root-owned v3 enrollment. Failure remains Unknown without command submission, route creation, or implicit authentication. Replacement-process runtime acceptance remains open.
 
@@ -109,15 +131,19 @@ Detached status adapters separate the pinned target relay from the original-requ
 
 The native Broker retains the exact held frontend and separately verified relay. It captures the relay's kernel identity during PICQ and verifies the seat-root SIC claim before PICV succeeds. Pending PICV queries keep the original socket and deadline. Neither a prepared scope nor a live SSH master permits release without matching registration.
 
+Registration is asynchronous. While the same challenge is pending, PICV returns a typed unavailable reply. The frontend polls every 25 milliseconds inside the original held deadline, with at most `ceil(remaining_seconds / 0.025) + 1` attempts. Expiry, any other refusal, a malformed reply, a changed binding or a disconnect closes the held session. It never repeats PILS, PICH, PICQ, PICS, command submission or approval.
+
 The seat root service supervises fixed controller and relay executables. It checks retained pidfds, executable identities, the enrolled route/key/generation, and the existing SSH master's exact process, socket, configuration, host pin, and selected public key. User connection records locate that master; they do not authorize it. The root-issued SIC uses only purpose `0xbb`.
 
-After release, a separate operation socket from the same frontend carries bounded PIF messages. Each command binds route, scope, inbox nonce, fresh session nonce, request, target nonce, and the canonical signed target PREPARE tuple. Boot, observation, admission, approval, cancellation, and result messages stay distinct. The original requester attaches its actual authentication-turn descriptor. It confirms that descriptor once before approval dispatch. Program output remains on its original two writers.
+After release, a separate operation socket from the same frontend carries bounded PIF messages. Each command binds route, scope, inbox nonce, fresh session nonce, request, target nonce, and the canonical signed target PREPARE tuple. Boot, observation, admission, approval, cancellation, and result messages stay distinct. Program output remains on its original two writers.
+
+PIF messages use their own persistent notification socket, never the PILS interactive control socket, so asynchronous frames cannot race terminal queries. Each destination holds at most one pending frame. A full buffer, EAGAIN, EOF or role loss revokes the session and keeps committed native outcomes. Before a seat opens a card, the relay sends a PIFA admission probe; the frontend answers only with the target's signed admission result for the same request and seat nonce. No synthetic admission success exists.
+
+The original requester owns its authentication turn. It polls a read-only PIRT query every 25 milliseconds until native state reports the command prepared. It then takes the turn lock, attaches the turn once, and sends one PITA confirmation for the same request, ticket and route. Native accepts PITA only from that original owner and only after the turn is attached. The frontend waits for the turn-confirmed phase before it deposits the seat approval. A lost or uncertain turn exchange ends the request as Unknown and is never repeated.
 
 The ordinary CLI uses root-owned v3 generation and explicit enrolled routes. Open requires genuine controller readiness. Enter borrows an existing route; run and launch use an existing checked SSH master without opening or renewing one. Remote command arguments travel in a bounded hex frame, then undergo local enrollment checks before a fresh scope starts. The wrapper replaces itself with the original-requester runtime after remote classification and never falls back to local authentication.
 
-The [integration plan](../plans/2026-11-02-inbox-cli-integration.md) tracks current gates and fresh guest work. November 4 and November 6 live checks establish bounded installed operation for main-seat/Legion-target and main-seat/basement-target routes with key 0407. Onward and broader lifecycle acceptance remain separate.
-
-Prompt models preserve verified remote command, requester, target, selected key, expiry, and state. Request identifiers and fingerprints have separate diagnostics rows. Local polkit displays only its available context. SSH login presentation remains distinct from root-command approval. The retained ledger records 71 offscreen captures and an independent sampled visual review; complete installed-shell acceptance remains open.
+Installed live checks cover the main-seat routes to Legion and basement with key 0407; the [deployment architecture](remote-privilege-deployment.md#acceptance-and-its-limits) lists them. Onward execution and broader lifecycle acceptance remain separate.
 
 ## Authentication and lifecycle records preserve uncertainty
 
@@ -127,27 +153,21 @@ Lifecycle services start with command admission closed. Enabled publication alon
 
 Maintenance preserves committed jobs. Active committed jobs block replacement rather than being killed. Reactivation supports later epochs and requires quiescence, verified witnesses, a durable pending transaction, enabled publication, and acknowledged admission. Rollback writes disabled state before removing the installed marker. Boot-guard failure returns to maintenance.
 
-The [October 31 lifecycle record](../_archive/handoff/2026-10-31-203512-activation-prerequisites-integrated.md) records five fresh guests covering activation, sequential duplicate refusal, three artifact-drift refusals, and actual reply EPIPE recovery. No committed job existed in those lifecycle cases. Concurrent handoffs, crash/reboot, successful-reply dispatch ordering, full rollback, and fresh-onboarding ordering remain separate acceptance work.
+The fixed lifecycle helper accepts only `reactivate`, `restart`, `boot-guard`, `maintenance`, `disable`, `rollback` and `recover-to-disabled`. The boot unit runs `boot-guard`, not an unconditional disable.
+
+Recovery does not depend on a running broker. A systemd-activated recovery socket accepts one fixed five-byte request. The recovery service first proves from root-owned enrollment, procfs and persisted scope records that its kernel peer is outside every managed scope. Only then does it ask stock polkit for the non-retained `org.omarchy.privilege.recover` action, which requires administrator authentication. On success it runs only the fixed `recover-to-disabled` operation.
+
+The [October 31 lifecycle record](../_archive/handoff/2026-10-31-203512-activation-prerequisites-integrated.md) is the bounded guest evidence for activation, duplicate refusal, artifact drift and reply-failure recovery. Concurrent handoffs, crash/reboot, successful-reply dispatch ordering, full rollback, and fresh-onboarding ordering have no acceptance result yet.
 
 ## Five guests establish the bounded direct proof
 
-All five final guests used source `982306a7b43d096fc28d775c78c94888e4164117` and the production Broker as sole OutcomeStore owner.
+Five isolated guests on one frozen source proved the Broker-owned direct path with software keys. They covered a successful command, retained nonempty output with a nonzero exit, original-owner and frontend loss before commit, and frontend loss after commit with the root child surviving. The [proof report](../proof/2026-11-01-direct-queued-software-seat-proof.md) and its [manifest](../proof/2026-11-01-direct-queued-attempts.sha256) own the source hash, cases and archive paths.
 
-| Case | Accepted observation |
-| --- | --- |
-| `/usr/bin/true` | Exit 0, two retained empty streams, EOF, and settled authentication. |
-| Reviewed `/usr/bin/ls` | Exact nonempty stdout and stderr, EOF on both, expected exit 2, and settled authentication. |
-| Original owner dies before commit | No child; native cancellation and settled authentication. |
-| Frontend dies before commit | No child; native cancellation and settled authentication. |
-| Frontend dies after commit | The same root `/usr/bin/sleep 10` child survives observed frontend SIGKILL, exits 0, and settles truthfully. |
-
-The [proof report](../proof/2026-11-01-direct-queued-software-seat-proof.md) owns the A–K decision and exact archive paths. The [manifest](../proof/2026-11-01-direct-queued-attempts.sha256) pins 5,440 files across all 25 retained attempts and three final gate records. Every collector retains `accepted:false`; collection alone is not acceptance.
-
-The committed manifest detects later changes. It cannot detect malicious same-UID host changes made before sealing. Software keys, no-NIC guests, and reviewed guest policy establish no physical-key, real-SSH, onward, crash/reboot, or deployment acceptance. Earlier failed Launcher/component attempts remain failed historical evidence.
+That proof used software keys, no-NIC guests and reviewed guest policy. It establishes no physical-key, real-SSH, onward, crash/reboot or deployment acceptance.
 
 ## Root upgrades keep admission closed during replacement
 
-Root-upgrade source remains available but is outside the selected manual operating process. It includes a coordinator, native settlement clients, a legacy closure guard, and an isolated bootstrap. The [superseded upgrade plan](../plans/2026-11-02-remote-privilege-root-upgrade.md) retains historical guest evidence. Its unfinished upgrader work is not a delivery prerequisite. Initial enrollment still refuses existing destinations.
+Root-upgrade source remains in the tree but is outside the manual operating process the owner chose on 2026-11-04. It includes a coordinator, native settlement clients, a legacy closure guard, and an isolated bootstrap. The [decision log](../context/decisions.md) records why the upgrader left the delivery path; its unfinished work is not a delivery prerequisite. Initial enrollment still refuses existing destinations. The contracts below describe that retained source.
 
 Plan preparation reads the old runtime before using target policy. It preserves the existing administrator enrollment and derives a missing inbox configuration only from existing routes. The operator pins a shared target generation above both machines’ authenticated counters. Each local jump must stay within 16 advances. The target user release is pinned separately from the active release.
 
@@ -175,21 +195,11 @@ Mask release first validates that transition and fsyncs a fixed release journal.
 
 Native executable verification has a dedicated 64 MiB bound. Reports retain their 4 MiB limit. Live and preview policy preparation execute the retained no-follow, hash-verified descriptor, preserving the selected inode through execution.
 
-Activation releases only recorded runtime masks after verified native preparation. The Broker then starts closed and must acknowledge the existing admission handoff. Native acknowledgement takes precedence over a stale Python journal. The matched 13-case root-upgrade matrix exercises these contracts, including genuine old-lifecycle disable followed by upgrade. Its bounded results do not establish paired PAP2, active committed-job conservation, participant-generation mismatch, physical acceptance, or deployment. See the [historical upgrade evidence](../_archive/context/2026-11-06-remote-privilege-state.md).
-
-## Evidence
-
-- Code: [connection manager](../../lib/privilege_connection.py), [original requester](../../lib/privilege_queued_requester_client.py), [frontend preparation](../../lib/privilege_direct_queued_controller.py), [wire codecs](../../lib/privilege_direct_queued_wire.py), and [output observer](../../lib/privilege_prepared_output.py).
-- Native ownership: [queued command](../../privilege/native/queued_command.hpp), [Broker](../../privilege/native/broker.cpp), [server](../../privilege/native/broker_server.cpp), [controller](../../privilege/native/target_controller.cpp), and [Launcher](../../privilege/native/launcher.cpp).
-- Tests: [wire vectors](../../tests/test_privilege_direct_queued_wire.py), [output ordering](../../tests/test_privilege_prepared_output.py), [entry runtime](../../tests/test_privilege_entry_runtime.py), [server regressions](../../tests/native/privilege/broker_server_test.cpp), and [Launcher regressions](../../tests/native/privilege/launcher_test.cpp).
-- Component boundaries: [interactive scope](../../privilege/native/scope.cpp), [launch codecs](../../lib/privilege_scope_launch.py), [status adapters](../../lib/privilege_status_transport.py), [native status verification](../../lib/privilege_status_native.py), and [prompt model](../../ssh-askpass/plugin/PrivilegeModel.js).
-- Root upgrade source: [native guard](../../privilege/native/upgrade_guard.cpp), [cold runtime and masks](../../privilege/native/lifecycle_cold_runtime.cpp), [live preparation](../../privilege/packaging/prepare-policy.py), and [preview image builder](../../privilege/packaging/build-policy-image.py). Historical acceptance remains in the [superseded upgrade plan](../plans/2026-11-02-remote-privilege-root-upgrade.md) and [checkpoint archive](../_archive/context/2026-11-06-remote-privilege-state.md).
-- Recorded gates: 75 native tests in each final guest; 3,745 Python tests with 171 skips, JavaScript and shell checks, and zero Ruff or basedpyright findings on the frozen source. These are historical gate results, not a new source test run.
-- Verified: 2026-11-02 by read-only source review, retained gate-log inspection, handoff pointer validation, and a successful complete SHA-256 manifest check.
+Activation releases only recorded runtime masks after verified native preparation. The Broker then starts closed and must acknowledge the existing admission handoff. Native acknowledgement takes precedence over a stale Python journal. The matched 13-case root-upgrade matrix exercises these contracts, including genuine old-lifecycle disable followed by upgrade. Its bounded results do not establish paired PAP2, active committed-job conservation, participant-generation mismatch, physical acceptance, or deployment. The [checkpoint archive](../_archive/context/2026-11-06-remote-privilege-state.md) holds that evidence.
 
 ## Post-PIN cancellation stays bound through hardware signing
 
-The source root service retains its authenticated reply endpoint in a move-only PIN lease while hardware signing runs. Its signer guard checks controller state, lock state, deadline and cancellation. A valid cancellation is latched, prevents approval from returning, and uses the existing signer path to stop owned helper processes. PIN and reply buffers are wiped on cleanup. This source repair is not yet installed.
+The source root service retains its authenticated reply endpoint in a move-only PIN lease while hardware signing runs. Its signer guard checks controller state, lock state, deadline and cancellation. A valid cancellation is latched, prevents approval from returning, and uses the existing signer path to stop owned helper processes. PIN and reply buffers are wiped on cleanup. This repair has been installed since 2026-11-07.
 
 After consuming the PIN once, the endpoint accepts only cancellation for the same request and reply key. It retains peer UID and process-start checks. Two pending peer slots, a 250 ms per-peer lifetime and four accepts per check bound its work. The guard checks every retained peer so a silent connection cannot hide a queued cancellation. Undrained queued work or uncertain I/O refuses approval. Verified wrong-bound or malformed frames are discarded.
 
@@ -203,4 +213,18 @@ Local Polkit, SSH askpass and remote root approval use the canonical shared card
 
 The installed ordinary-SSH launcher supplies a private session hint and reverse control socket for supported enrolled calls. Each hinted `pkexec-queued` request opens a transient approval scope. The normal login shell stays outside it. Explicit checked connection and `privilege-seat open` remain available as separate operating commands.
 
-The [ordinary-SSH architecture](ordinary-ssh.md) records selection, refusal, output and cleanup boundaries. Main-to-Legion root `/usr/bin/true` has a recorded live success without manual route opening. Repeated requests, cancellation and full physical coverage remain in the [roadmap](../../plans/README.md). A successful ordinary SSH login alone never authorizes root.
+A supported login reuses the configured login identity and the persistent SSH connection. Each login adds its own approval forwarding, and a root request borrows that connection without another SSH authentication. Root enrollment, command approval and signed outcomes still govern execution.
+
+The [ordinary-SSH architecture](ordinary-ssh.md) records selection, refusal, output and cleanup boundaries. Live results are in the [deployment architecture](remote-privilege-deployment.md#acceptance-and-its-limits). Approval from Legion or Asus, both keys, and the wider failure matrix remain in the [roadmap](../../plans/README.md). A successful ordinary SSH login alone never authorizes root.
+
+## Evidence
+
+- Code: [connection manager](../../lib/privilege_connection.py), [original requester](../../lib/privilege_queued_requester_client.py), [queued runtime](../../lib/privilege_queued_runtime.py), [requester wire](../../lib/privilege_queued_requester_wire.py), [CLI runtime](../../lib/privilege_cli_runtime.py), [frontend preparation](../../lib/privilege_direct_queued_controller.py), [wire codecs](../../lib/privilege_direct_queued_wire.py), [output observer](../../lib/privilege_prepared_output.py), [entry adapter](../../lib/privilege_entry_runtime.py), and [inbox registration polling](../../lib/privilege_scope_client.py).
+- Native ownership: [queued command](../../privilege/native/queued_command.hpp), [Broker](../../privilege/native/broker.cpp), [server](../../privilege/native/broker_server.cpp), [controller](../../privilege/native/target_controller.cpp), [Launcher](../../privilege/native/launcher.cpp), [inbox master checks](../../privilege/native/seat_inbox_master_backend.cpp), [outcome retention](../../privilege/native/outcomes.cpp), and [policy image](../../privilege/native/policy_image.cpp).
+- Signing and policy: [fixed crypto helper](../../privilege/crypto/approval-helper.c), where approval purposes require application `ssh:ntw` with user presence and verification; [policy preparer](../../privilege/packaging/prepare-policy.py); and [image builder](../../privilege/packaging/build-policy-image.py).
+- Lifecycle and recovery: [lifecycle helper](../../privilege/packaging/lifecycle.py), [recovery admission](../../privilege/native/recovery_admission.hpp), [recovery socket](../../privilege/packaging/omarchy-privilege-recovery.socket), and [recovery polkit action](../../privilege/packaging/org.omarchy.privilege.recovery.policy).
+- Component boundaries: [interactive scope](../../privilege/native/scope.cpp), [launch codecs](../../lib/privilege_scope_launch.py), [status runtime](../../lib/privilege_status_runtime.py), [status adapters](../../lib/privilege_status_transport.py), and [native status verification](../../lib/privilege_status_native.py).
+- Root upgrade source: [coordinator](../../privilege/packaging/upgrade.py), [native guard](../../privilege/native/upgrade_guard.cpp), [cold runtime and masks](../../privilege/native/lifecycle_cold_runtime.cpp), and [preview image builder](../../privilege/packaging/build-policy-image.py).
+- Tests: [wire vectors](../../tests/test_privilege_direct_queued_wire.py), [output ordering](../../tests/test_privilege_prepared_output.py), [entry runtime](../../tests/test_privilege_entry_runtime.py) including `test_signed_signal_maps_only_at_process_boundary`, `test_signed_not_started_is_confirmed_nonexecution` and `test_lost_result_after_commitment_never_retries_or_falls_back`, [status runtime](../../tests/test_privilege_status_runtime.py), [lifecycle executor](../../tests/test_privilege_lifecycle_executor.py), [recovery admission](../../tests/native/privilege/recovery_admission_test.cpp), [interactive scope](../../tests/native/privilege/scope_test.cpp) including `interactive_stdio_rejects_wrong_shape_and_unsafe_descriptors`, [server regressions](../../tests/native/privilege/broker_server_test.cpp), and [Launcher regressions](../../tests/native/privilege/launcher_test.cpp).
+- Verified 2026-11-14 by source inspection. No test, installation or authentication ran for this update.
+

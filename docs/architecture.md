@@ -1,67 +1,51 @@
 ---
 kind: architecture
 status: active
-last_verified: 2026-11-07
+last_verified: 2026-11-14
 ---
 
 # Authentication prompts and remote approval architecture
 
-The project now has three layers: local authentication turns, delegated SSH signing, and a separate remote-privilege build. Boot unlock remains a planned fourth layer. The [roadmap](../plans/README.md) records delivery status and the next gates.
+The project has four built layers: local authentication turns, a shared authentication card, delegated SSH signing and remote root approval. Ordinary SSH ties the last one to a plain `ssh` login. Boot unlock is a planned fifth layer with no code yet. The [roadmap](../plans/README.md) holds delivery order; the [current state](context/current-state.md) holds what is installed today.
 
-The remote sections include the November 7 coordinator checkpoint `e8b9c37` and its recorded live results. Local prompt and boot sections retain the earlier comparison of master `363c859`, coordinator `eef71f7`, connection notices `dbf0d8d`, and dated machine records. This documentation review ran no new hardware acceptance.
-
-The [agent context](../CLAUDE.md) records the repository's development and authentication rules.
+The [agent context](../CLAUDE.md) records the development and authentication rules.
 
 ## Local prompts share an authentication turn
 
-The [local authentication architecture](architecture/local-authentication.md) records implemented admission, cancellation, PAM-shape and fallback behavior promoted from the C1/C2 plans.
+Every SSH login, `pkexec-queued` call and polkit request that may use a security key takes a turn, so two programs never wait on the key at once. The SSH gate runs from the SSH config before any key is touched. A login over a live ControlMaster takes no turn, and neither does one whose server does not answer. A root PAM waiter holds `pam_u2f` until its turn comes.
 
-The user-side release owns the turn queue, SSH gate, watchdog, askpass and shell plugins. The SSH config hook admits eligible logins before key access. Connection reuse can avoid a new authentication. Askpass displays the request; the gate and watchdog own its turn and cleanup.
+Discovery reads sysfs and process and lock state; it never probes a key during authentication. Arbitrary FIDO programs do not take turns. User and root parts install separately through `install.py`, which builds versioned releases and restores replaced files on uninstall.
 
-`pkexec-queued` serializes participating privileged callers. C2 adds polkit companion integration and a root PAM waiter before `pam_u2f`. This is implemented in `lib/pam_waiter.py`, `lib/system_apply.py`, `lib/pam_edit.py` and `bin/auth-turn-pam`; it is not the old `fido-wait-free` script. Queue coverage does not make arbitrary FIDO programs cooperate.
+Details: [local authentication architecture](architecture/local-authentication.md).
 
-Discovery reads sysfs and process/lock state rather than probing a key during authentication. Repeated silent password fallback can trigger replug advice. The optional USB-port reset is manual, restricted to a tested port, and not proof that every stuck applet can be recovered.
+## One card for polkit, SSH and remote root
 
-User and root artifacts have separate installation paths. `install.py` builds versioned releases and restores replaced files on uninstall. The root installer manages the PAM waiter and its policies. Shell plugins remain user-writable copies; the older root-owned dialog patch/pacman-hook proposal is not delivered by that root installer.
+Polkit, SSH and remote root share short process and action titles, keyboard controls, inline Details and process attribution. Optional agent text is presentation only. Sharing the card does not merge SSH signing with root authority.
 
-Sources: [project entry point](../README.md), [C2 design](superpowers/specs/2026-10-06-c2-key-busy-turns-design.md), and [C2 fingerprint addendum](superpowers/plans/2026-10-07-c2-fingerprint-addendum.md).
-
-The implemented turn queue follows the [C1 design](superpowers/specs/2026-10-05-c1-ssh-turns-design.md) and [C1 implementation plan](superpowers/plans/2026-10-05-c1-ssh-turns.md). The [C2 implementation plan](superpowers/plans/2026-10-06-c2-key-busy-turns.md) and [C2 review](superpowers/specs/2026-10-06-c2-key-busy-turns-review.md) retain the polkit integration requirements and earlier review findings. Their historical status text does not replace current delivery evidence.
-
-The [PAM profile proposal](proposals/omarchy-pam-profiles.md) describes an upstream alternative that is not implemented here.
+Details: [authentication UI architecture](architecture/authentication-ui.md).
 
 ## Delegated SSH signing is a separate constrained service
 
-Seat signing lets the owner approve an onward SSH authentication at their seated machine. A local supervisor owns a per-job signing agent, pinned requester/destination policy, expiry, signature budget, prompt context and authentication turn. A remote helper runs onward SSH using that job's forwarded socket.
+Seat signing lets the owner approve an onward SSH authentication at the machine where they sit. A local supervisor owns a per-job signing agent with pinned requester and destination policy, expiry, a signature budget and an authentication turn. Lock, expiry, disconnect and cancellation end the signer. They do not revoke a shell that already logged in. Initial policy covers `ntw`, not delegated root.
 
-The outer login uses a separate keyless agent path so its direct key use cannot be mistaken for delegated signing. Missing verified context refuses signing. Lock, expiry, disconnect and cancellation end the signer; they do not revoke a shell that already authenticated. Initial policy supports `ntw`, not delegated root destinations.
+Details: [seat-signing architecture](architecture/seat-signing.md). Physical acceptance is open in the [live runbook](../plans/ssh-seat-signing-live-validation.md).
 
-The pinned OpenSSH build and its optional release bundle are part of this feature's maintenance cost. Production and proof artifacts are distinct. Source completion on master does not establish the complete physical seat/key/target acceptance matrix.
+## Remote root approval has its own root authority
 
-The [seat-signing architecture](architecture/seat-signing.md) records implemented job, session, PIN, and release behavior. The [seat design](../plans/ssh-seat-signing-design.md) and [acceptance runbook](../plans/ssh-seat-signing-live-validation.md) retain requirements and physical cases.
+A root Broker binds one privileged command to reviewed policy, the caller's kernel identity, a fresh approval signed at the seat, and a durable outcome. A reused SSH connection carries the request but grants no command authority. The original requester keeps its output streams, and an uncertain command is never replayed.
 
-## Remote privilege approval has its own root authority
+Details: [remote privilege architecture](architecture/remote-privilege.md). Installed versions, generations and accepted routes: [deployment architecture](architecture/remote-privilege-deployment.md).
 
-The root Broker binds a particular privileged command to reviewed policy, kernel caller identity, a fresh approval, and durable outcomes. Reusable SSH transport supplies no command authority.
+## Ordinary SSH reaches root approval without extra steps
 
-The [remote privilege architecture](architecture/remote-privilege.md) records completed transport reuse, direct queued codecs, prepared output, native execution, and lifecycle prerequisites. Five isolated guests on source `982306a` prove original-requester approval, exact output, precommit refusal, postcommit child survival, and truthful settlement. The [proof report](proof/2026-11-01-direct-queued-software-seat-proof.md) owns the bounded acceptance decision and archive hashes.
+After a plain `ssh ntw@target`, a root request on the target asks the enrolled source seat for approval. SSH keeps the configured login identity and borrows the persistent connection to carry the approval. The login shell stays outside the approval scope, and a failed remote setup refuses rather than falling back to local authentication.
 
-The production Broker remains the only OutcomeStore owner. The original requester retains its output streams; a separate checked frontend cannot replace it. Earlier failed Launcher/component guests remain historical evidence. They no longer describe the current direct path.
+Details: [ordinary SSH architecture](architecture/ordinary-ssh.md).
 
-The installed feature covers four targets and three approval seats at generation two. Main approved normal installed CLI root commands on Legion and basement with key 0407. Ordinary enrolled SSH now opens a transient scope for each hinted root request while leaving the login shell outside that scope. Main-to-Legion `/usr/bin/true` passed without manual route opening. The [deployment architecture](architecture/remote-privilege-deployment.md) records exact versions and acceptance limits. Repeated requests, cancellation and wider physical coverage remain first in the [roadmap](../plans/README.md).
+## Boot unlock cannot depend on the desktop
 
-The [shared UI architecture](architecture/authentication-ui.md) owns the common card, short titles, inline Details, keyboard controls, process attribution and optional application context. Sharing UI does not merge SSH signing and privileged-command authority.
-
-The [intent map](context/intent-map.md) retains missing physical routes, local password/UI checks, interactive/status behavior and crash/reboot acceptance. Historical proof results do not establish complete product acceptance. Older dirty alternative worktrees remain separate inputs.
-
-## Boot unlock cannot depend on the desktop service
-
-M4 plans a Rust key helper and boot coordinator, a Plymouth interface, initramfs integration and a Python remote-unlock client. These must work before the normal user session exists. The key-helper scratch-LUKS proof gates later boot integration. Neither master nor the reviewed coordinator contains a `boot/` implementation.
-
-Sources: [M4 design](superpowers/specs/2026-10-09-m4-boot-unlock-design.md), [phased implementation](superpowers/plans/2026-10-10-m4-boot-unlock.md), and the machine boot plan (`/mnt/work/projects/machine-configuration-omarchy-main/docs/plans/2026-10-09-systemd-boot-unlock.md`).
+M4 plans a Rust key helper and boot coordinator, a Plymouth interface, initramfs integration and a remote-unlock client. They must work before the user session exists. Only phase 0 is done. Sources: the [M4 design](superpowers/specs/2026-10-09-m4-boot-unlock-design.md), the [M4 plan](superpowers/plans/2026-10-10-m4-boot-unlock.md) and the machine boot plan (`/mnt/work/projects/machine-configuration-omarchy-main/docs/plans/2026-10-09-systemd-boot-unlock.md`).
 
 ## Adjacent projects own rollout and reconnect behavior
 
-The machine-config repository owns boot deployment, update rollout, monitoring and machine recovery. Its rollout plan 4 must install the auth-prompts root helper before dependent PAM files. A locked desktop can defer shell restart; its restart-alert design is separate from prompt implementation. Main's unattended reboot remains disabled pending boot unlock.
-
-The SSH pending-connection notice belongs here. It was deployed from `fix/ssh-connection-notices` at `dbf0d8d`; coordinator commit `748c542` carries identical versions of its three runtime modules. Reconnect purpose and retry behavior belong to callers such as herdr. Those caller changes remain proposals in the incident plan (`/mnt/work/projects/machine-configuration-omarchy-main/docs/plans/2026-10-24-basement-down-notifications.md`). They must not be treated as delivered by the queue notice fix.
+The machine-config repository owns boot deployment, update rollout, monitoring and machine recovery. Its rollout must install this project's root helper before dependent PAM files. Reconnect purpose and retry policy belong to callers such as herdr. The SSH "connection pending" notice belongs here.
