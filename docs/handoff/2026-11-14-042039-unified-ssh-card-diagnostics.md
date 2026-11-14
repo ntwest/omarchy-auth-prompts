@@ -28,7 +28,7 @@ Finish ordinary touch-only SSH with remote root approval over the same persisten
 
 ## Not yet done
 
-1. Retest the other routes, owner present, one at a time: main to Legion, and Legion or Asus as the seat. Only main runs the `fb7fe4a` seat service; install it on another seat only if a test there fails and its log names no step.
+1. Main to Legion also passed at 06:31, master PID 818988 unchanged. Retest routes with Legion or Asus as the approving seat, owner present, one at a time. Only main runs the `fb7fe4a` seat service; install it on another seat only if a test there fails and its log names no step.
 2. The cause of the earlier failures is not proved. See the rollout record's section on 2026-11-14.
 3. `pkexec` from an agent whose process descends from an SSH login finds no polkit agent and exits 127. Run it through `systemd-run --user --wait --pipe` so polkit uses the desktop session.
 

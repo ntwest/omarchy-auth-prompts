@@ -8,7 +8,7 @@ created: 2026-11-13
 
 # Ordinary SSH connection reuse rollout
 
-One route now passes. On 2026-11-14 a supported root command from main to basement ran over the existing ordinary SSH connection after the owner approved the card on main. User release `fb7fe4a` is installed on all four machines with no manifest drift. Main also runs the `fb7fe4a` approval-seat service; the other machines keep the `cf2c66b` root set. Other routes have not been retested.
+Two routes now pass. On 2026-11-14 supported root commands from main to basement and from main to Legion ran over the existing ordinary SSH connection after the owner approved each card on main. User release `fb7fe4a` is installed on all four machines with no manifest drift. Main also runs the `fb7fe4a` approval-seat service; the other machines keep the `cf2c66b` root set. Routes approved on Legion or Asus have not been retested.
 
 ## Source and behavior
 
@@ -106,7 +106,9 @@ The first pkexec attempt exited 127 without running anything. The agent process 
 
 At 06:25:09 the test ran `ssh basement` with `pkexec-queued /usr/bin/bash -c 'exec /usr/bin/id -u' APPROVE-SSH-root-check-5`. At 06:25:14 the seat service logged `seat-context claimed` and the card logged `card opened remainingMs=111168`. The owner approved it. The command printed `0` and exited 0. Basement's master was still PID 819300 afterwards. The log is `/tmp/auth-ordinary-root-basement-fb7fe4a-5.log`.
 
-Which earlier fault this run avoided is not proved. Between the failed 21:18 test and this pass, main's `pkexec.lock` became 0600, the desktop session and shell were restarted, and the load was lower. No diagnostic line reported a failure, so the new diagnostics did not need to name one.
+At 06:31:14 the same test ran to Legion with `ssh laptop` and the label `APPROVE-SSH-root-check-legion-1`. The card opened on main at 06:31:19, the owner approved it, and the command printed `0` and exited 0. Legion's master was still PID 818988. The log is `/tmp/auth-ordinary-root-legion-fb7fe4a-1.log`.
+
+Which earlier fault the passing runs avoided is not proved. Between the failed 21:18 test and this pass, main's `pkexec.lock` became 0600, the desktop session and shell were restarted, and the load was lower. No diagnostic line reported a failure, so the new diagnostics did not need to name one.
 
 ## Retained recovery state
 
