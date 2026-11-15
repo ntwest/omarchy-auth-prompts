@@ -73,6 +73,19 @@ TestCase {
         verify(shared.command.length > 0)
         compare(shared.showInput, false)
     }
+    function test_remote_v4_touch_uses_generic_text() {
+        var remote = createTemporaryObject(remoteFactory, tests)
+        var v4 = Object.assign({}, remote.payload, {keyLabel:"", keyLabels:["0406","0407"], expiresInSeconds:90})
+        remote.payload = Object.assign({}, v4, {phase:"pin"})
+        var shared = findChild(remote, "authCard")
+        compare(shared.promptLabel, "Security key PIN")
+        remote.payload = Object.assign({}, v4, {phase:"touch"})
+        verify(shared.iconOnly)
+        verify(shared.command.length > 0)
+        compare(shared.status, "Touch your security key")
+        compare(shared.showInput, false)
+        verify(shared.allDetails.some(function(row) { return row.text === "Allowed keys: 0406, 0407" }))
+    }
     function test_requester_summary_uses_process_identity() {
         card.requestKind = "pkexec"
         card.requestingProcess = {pid:123,start:456,program:"pkexec",requester:"codex (pid 789) in codex",agentContext:{agent:"Unverified name"}}
