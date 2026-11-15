@@ -1,19 +1,22 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-11-15"
+kind: archive
+status: retired
 created_at: "2026-11-15T13:35:26Z"
-owner: ntw
-branch: fix/seat-approval-cancellation-20261115
-scope: seat-key-choice
-worktree: /mnt/work/worktrees/omarchy-auth-prompts/seat-key-choice
-base_commit: 7a97e2ecebf38e9a09b6ab5a144f3d5131e66656
-supersedes: 2026-11-15-005443-key-choice-phase-1-tasks-1-13-done.md
-handoff_reason: material_resume_change
-host: codex
+owner: "ntw"
+branch: "fix/seat-approval-cancellation-20261115"
+scope: "seat-key-choice"
+worktree: "/mnt/work/worktrees/omarchy-auth-prompts/seat-key-choice"
+base_commit: "7a97e2ecebf38e9a09b6ab5a144f3d5131e66656"
+supersedes: "2026-11-15-005443-key-choice-phase-1-tasks-1-13-done.md"
+handoff_reason: "material_resume_change"
+host: "codex"
+created: "2026-11-15"
+last_verified: "2026-11-15"
 ---
 
 # Seat key choice: live acceptance failed; previous runtime restored
+
+> **Retired — superseded by `docs/handoff/2026-11-15-144301-seat-key-choice-installed-final-checks-pending.md`.**
 
 ## Goal
 
