@@ -71,9 +71,9 @@ The config repository is at `56b3b2b`. Its unrelated dirty hardware inventory an
 
 All normal SSH masters were preserved. Their last verified PIDs on main were basement 2706027, Legion 3728008 and Asus 2727155. The source uses the normal user sockets under the user's `.ssh` directory. Existing root control sockets also remain for the three remote machines. Recheck a socket with a sterile mux check before using it. Never initiate authentication as a fallback.
 
-For remote administration, use the installed system SSH with `-F /dev/null`, the explicit existing socket via `-S`, `-oProxyCommand=/usr/bin/false`, `-oBatchMode=yes`, and `-oPubkeyAuthentication=no`. The remote control paths use host components `office-tower-omarchy`, `omarchy-legion-laptop`, and `omarchy-asus-l203m`. Their root socket names use the root account; user socket names use the ordinary account. Remote source clones are under `/tmp/auth-rollout-e943195/source` and are at `cf2c66b`.
+For remote administration, use the installed system SSH with `-F /dev/null`, the explicit existing socket via `-S`, `-oProxyCommand=/usr/bin/false`, `-oBatchMode=yes`, and `-oPubkeyAuthentication=no`. The remote control paths use host components `office-tower-omarchy`, `omarchy-legion-laptop`, and `omarchy-asus-l203m`. Their root socket names use the root account; user socket names use the ordinary account. On each remote machine the source clone is under `/tmp/auth-rollout-e943195/source` (the rollout files are copied to `/mnt/scratch/omarchy-auth-prompts/rollout-evidence-2026-11/auth-rollout-e943195/` on main) and are at `cf2c66b`.
 
-Each machine retains final root backups and `rollback.sh` under `/var/lib/omarchy-privilege-staging/manual-rollout-cf2c66b/`. Earlier backups remain. The candidate and transfer files remain in the worktree's `.privilege-build/rollout-cf2c66b/` and remote `/tmp/auth-rollout-cf2c66b/`. Exact hashes are in the draft proof and expected-hash files in `/tmp`.
+Each machine retains final root backups and `rollback.sh` under `/var/lib/omarchy-privilege-staging/manual-rollout-cf2c66b/`. Earlier backups remain. The candidate and transfer files remain in the worktree's `.privilege-build/rollout-cf2c66b/` and remote `/tmp/auth-rollout-cf2c66b/` (still on each remote machine). Exact hashes are in the draft proof and expected-hash files in `/tmp`.
 
 The main root diagnostic resolved the real session, runtime, Wayland display, compositor instance and Omarchy path. Both sanitized helper probes passed. A second compositor used by another agent's GUI sandbox was correctly excluded by the existing user-unit binding and subsequently exited. Do not stop other agents' sandboxes.
 
@@ -103,9 +103,9 @@ Two remaining hypotheses need evidence, not blind fixes. The native admission-op
 - `/tmp/seat-lock-active-session-probe.cpp`
 - `/tmp/unified-ssh-native-final-gate-fix.log`
 - `/tmp/unified-ssh-entry-diagnostic-full-serial-worker.log`
-- `/tmp/auth-root-main-cf2c66b.log`
-- `/tmp/auth-ordinary-root-basement-cf2c66b-4.log`
-- `/tmp/auth-ordinary-root-basement-cf2c66b-diag3.log`
+- `/mnt/scratch/omarchy-auth-prompts/rollout-evidence-2026-11/auth-root-main-cf2c66b.log`
+- `/mnt/scratch/omarchy-auth-prompts/rollout-evidence-2026-11/auth-ordinary-root-basement-cf2c66b-4.log`
+- `/mnt/scratch/omarchy-auth-prompts/rollout-evidence-2026-11/auth-ordinary-root-basement-cf2c66b-diag3.log`
 
 ## Resume steps
 

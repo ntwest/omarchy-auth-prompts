@@ -440,6 +440,7 @@ Run each step with no `pkexec` pending and `auth-turn list` empty. Say before ea
 ## Open questions for the owner
 
 1. What is the USB-A key's model? Is it the same model as an existing key?
+   **Answered by the owner on 2026-11-13, recorded in the shared project note:** the third key is a YubiKey 5 Nano (USB-A), kept in omarchy-asus-l203m. It must work like 0406 and 0407.
 2. Is one extra touch acceptable in Phase 1 when the launcher guess is wrong? The alternative is to ship Phase 1 only together with the Phase 2 PIN-backed check.
 3. Should Phase 2's automatic version gate in the boot proof be required before any route is flagged, or is the manual gate enough for the owner's four machines?
 

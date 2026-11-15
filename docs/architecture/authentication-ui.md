@@ -34,6 +34,14 @@ On the SSH card, a key with a fingerprint sensor shows "N fingerprint tries left
 
 Evidence: `pinNote` and `fingerNote` in [AskpassModel.js](../../ssh-askpass/plugin/AskpassModel.js) and its twin `pinTriesNote` in [PolkitModel.js](../../polkit-dialog/PolkitModel.js). Tests: [SSH card model](../../ssh-askpass/plugin/test-model.js) and [polkit card model](../../polkit-dialog/test-model.js). Verified 2026-11-14 by source inspection.
 
+## v4 cards show no single key label
+
+A root approval card for protocol v4 names no single key, because the seat chooses the key at signing time. The PIN field reads "Security key PIN" in place of "PIN for key 0407". The touch status reads "Touch your security key" in place of "Touch key 0407", and the touch action line reads "Touch your security key to approve this root command". Details gains one row, "Allowed keys: 0406, 0407", listing the route's keys. The card JSON carries `keyLabel` as an empty string and `keyLabels` as one to eight labels, each made of letters, digits, underscore or hyphen. A v2 card keeps its single key label and has no "Allowed keys" row ([root card model](../../ssh-askpass/plugin/PrivilegeModel.js), [test](../../ssh-askpass/plugin/test-privilege-model.js)).
+
+**Open item: the card cannot say "touch again".** If the first key handle fails, the seat tries the next one and the owner sees a second touch prompt with the same text. The card cannot change its text during a request, so "Touch again to try key N" is deferred to phase 2. A missed touch looks the same as a wrong first guess, because OpenSSH reports both with one error.
+
+Nothing built for v4 is installed, so no live card shows these texts yet. The text checks are model tests in the card test suite. Verified 2026-11-14 by source inspection.
+
 ## Details separates sources of information
 
 Details shows available full action text, exact arguments, process attribution and authentication instructions. Unsafe command arguments use Bash ANSI-C quoting; the original escaped bytes remain available. Missing process metadata is shown as unavailable.
