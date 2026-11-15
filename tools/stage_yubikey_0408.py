@@ -97,6 +97,7 @@ _INBOX_ROUTE_FIELDS: Final = frozenset(
 _INBOX_HOST_FIELDS: Final = frozenset(
     {"id", "address", "port", "public_key", "identity_file", "security_key_public"}
 )
+_BROKER_WIRE_PREFIX: Final = b"\0\0\0\vssh-ed25519\0\0\0 "
 
 
 class StageError(ValueError):
@@ -181,19 +182,25 @@ def _broker_wire(value: object, name: str) -> bytes:
 def _base64_broker(value: object, name: str) -> PublicKey:
     text = _text(value, name)
     try:
-        return PublicKey(base64.b64decode(text, validate=True))
+        wire = base64.b64decode(text, validate=True)
     except ValueError as error:
         raise StageError(f"{name} is not base64") from error
+    if len(wire) != 51 or not wire.startswith(_BROKER_WIRE_PREFIX):
+        raise StageError(f"{name} is not an Ed25519 SSH wire key")
+    return PublicKey(wire)
 
 
-def _public_routes(public: dict[str, object]) -> dict[str, dict[str, object]]:
+def _public_routes(
+    public: dict[str, object],
+) -> tuple[dict[str, dict[str, object]], dict[str, bytes], str]:
     _fields(public, _PUBLIC_FIELDS, "public enrollment")
     if public.get("version") != 3:
         raise StageError("public enrollment is not version 3")
-    _text(public.get("local_machine"), "public local machine")
+    local_machine = _text(public.get("local_machine"), "public local machine")
     _positive_int(public.get("policy_generation"), "public policy generation")
     machines = _list(public.get("machines"), "public machines")
     machine_ids: set[str] = set()
+    machine_pins: dict[str, bytes] = {}
     for item in machines:
         machine = _object(item, "public machine")
         _fields(machine, _PUBLIC_MACHINE_FIELDS, "public machine")
@@ -202,14 +209,11 @@ def _public_routes(public: dict[str, object]) -> dict[str, dict[str, object]]:
             raise StageError("public machines contain a duplicate id")
         machine_ids.add(machine_id)
         _text(machine.get("label"), "public machine label")
-        try:
-            PublicKey(
-                base64.b64decode(
-                    _text(machine.get("broker_public_key"), "broker key"), validate=True
-                )
-            )
-        except ValueError as error:
-            raise StageError("public machine broker key is invalid") from error
+        machine_pins[machine_id] = _base64_broker(
+            machine.get("broker_public_key"), "public machine broker key"
+        ).value
+    if local_machine not in machine_ids:
+        raise StageError("public local machine is not enrolled")
     _exact_keys(public.get("keys"), "public keys")
     result: dict[str, dict[str, object]] = {}
     for item in _list(public.get("routes"), "public routes"):
@@ -242,13 +246,14 @@ def _public_routes(public: dict[str, object]) -> dict[str, dict[str, object]]:
         result[route_id] = route
     if not result:
         raise StageError("public enrollment has no routes")
-    return result
+    return result, machine_pins, local_machine
 
 
 def _policy_routes(
     policy: dict[str, object],
     public: dict[str, object],
     public_routes: dict[str, dict[str, object]],
+    machine_pins: dict[str, bytes],
 ) -> dict[str, dict[str, object]]:
     _fields(policy, _POLICY_FIELDS, "root policy")
     if (
@@ -281,8 +286,14 @@ def _policy_routes(
             _OLD_FINGERPRINTS
         ):
             raise StageError("root allowed keys do not have the reviewed order")
-        for name in ("requester_broker", "target_broker", "seat_broker"):
-            _broker_wire(route.get(name), f"root {name}")
+        for role in ("requester", "target", "seat"):
+            if (
+                _broker_wire(route.get(f"{role}_broker"), f"root {role} broker")
+                != machine_pins[_text(route.get(role), f"root {role}")]
+            ):
+                raise StageError(
+                    "root route broker pin does not match public enrollment"
+                )
         result[route_id] = route
     if set(result) != set(public_routes):
         raise StageError("root policy routes do not exactly match public enrollment")
@@ -293,6 +304,7 @@ def _inbox_0407_routes(
     inbox: dict[str, object],
     public_routes: dict[str, dict[str, object]],
     policy_routes: dict[str, dict[str, object]],
+    local_machine: str,
 ) -> list[dict[str, object]]:
     _fields(inbox, _INBOX_FIELDS, "seat inbox")
     if inbox.get("version") != 1:
@@ -339,6 +351,13 @@ def _inbox_0407_routes(
             raise StageError("inbox record key is not the production route key")
         if selected_text == _KEY_0407["fingerprint"]:
             result.append(route)
+    expected_routes = {
+        route_id
+        for route_id, route in public_routes.items()
+        if route["seat"] == local_machine
+    }
+    if set(by_route) != expected_routes:
+        raise StageError("seat inbox routes do not match the local-seat enrollment")
     for selected in by_route.values():
         if selected != set(_OLD_FINGERPRINTS):
             raise StageError(
@@ -362,9 +381,11 @@ def transform(
     public = _document(public_bytes, "public enrollment", sort_keys=True, newline=True)
     policy = _document(policy_bytes, "root policy", sort_keys=True, newline=True)
     inbox = _document(inbox_bytes, "seat inbox", sort_keys=False, newline=False)
-    public_routes = _public_routes(public)
-    policy_routes = _policy_routes(policy, public, public_routes)
-    inbox_0407_routes = _inbox_0407_routes(inbox, public_routes, policy_routes)
+    public_routes, machine_pins, local_machine = _public_routes(public)
+    policy_routes = _policy_routes(policy, public, public_routes, machine_pins)
+    inbox_0407_routes = _inbox_0407_routes(
+        inbox, public_routes, policy_routes, local_machine
+    )
     keys = _list(public.get("keys"), "public keys")
     routes = _list(public.get("routes"), "public routes")
     keys.append(

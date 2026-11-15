@@ -125,6 +125,11 @@ def _documents(*, with_inbox: bool = True) -> tuple[bytes, bytes, bytes]:
     host_public = _ssh_public(4)
     broker_public = _ssh_public(5)
     broker_wire = base64.b64encode(_broker_wire(5)).decode("ascii")
+    seat = "main" if with_inbox else "laptop"
+    seat_broker_public = broker_public if with_inbox else _ssh_public(6)
+    seat_broker_wire = (
+        broker_wire if with_inbox else base64.b64encode(_broker_wire(6)).decode("ascii")
+    )
     keys: list[dict[str, str]] = [deepcopy(_KEY_0406), deepcopy(_KEY_0407)]
     identities = {
         _KEY_0406["fingerprint"]: "/home/ntw/.ssh/id_ed25519_sk_ntw_0406",
@@ -134,14 +139,27 @@ def _documents(*, with_inbox: bool = True) -> tuple[bytes, bytes, bytes]:
         "version": 3,
         "local_machine": "main",
         "policy_generation": 4,
-        "machines": [{"id": "main", "label": "Main", "broker_public_key": broker_wire}],
+        "machines": [
+            {"id": "main", "label": "Main", "broker_public_key": broker_wire},
+            *(
+                []
+                if with_inbox
+                else [
+                    {
+                        "id": "laptop",
+                        "label": "Laptop",
+                        "broker_public_key": seat_broker_wire,
+                    }
+                ]
+            ),
+        ],
         "keys": keys,
         "routes": [
             {
                 "route_id": route_id,
                 "requester": "main",
                 "target": "main",
-                "seat": "main",
+                "seat": seat,
                 "selected_keys": [_KEY_0406["fingerprint"], _KEY_0407["fingerprint"]],
                 "host": {
                     "address": "main.example",
@@ -163,10 +181,10 @@ def _documents(*, with_inbox: bool = True) -> tuple[bytes, bytes, bytes]:
                 "id": route_id,
                 "requester": "main",
                 "target": "main",
-                "seat": "main",
+                "seat": seat,
                 "requester_broker": broker_public,
                 "target_broker": broker_public,
-                "seat_broker": broker_public,
+                "seat_broker": seat_broker_public,
                 "selected_key": _KEY_0407["fingerprint"],
                 "allowed_keys": [_KEY_0406["fingerprint"], _KEY_0407["fingerprint"]],
                 "caller_uids": [1000],
@@ -269,7 +287,8 @@ def test_transform_preserves_an_empty_local_inbox() -> None:
 
 
 @pytest.mark.parametrize(
-    "invalid", ["noncanonical", "extra", "misbound", "unexpected0408"]
+    "invalid",
+    ["noncanonical", "extra", "misbound", "unexpected0408", "broker_mismatch"],
 )
 def test_transform_refuses_unreviewed_input(invalid: str) -> None:
     tool = _tool()
@@ -287,10 +306,14 @@ def test_transform_refuses_unreviewed_input(invalid: str) -> None:
         value = json.loads(inbox)
         value["routes"][0]["host"]["identity_file"] = _IDENTITY_0408
         inbox = _render(value, sort_keys=False, newline=False)
-    else:
+    elif invalid == "unexpected0408":
         value = json.loads(inbox)
         value["routes"][1]["selected_key"] = _KEY_0408_FINGERPRINT
         inbox = _render(value, sort_keys=False, newline=False)
+    else:
+        value = json.loads(policy)
+        value["routes"][0]["requester_broker"] = _ssh_public(9)
+        policy = _render(value, sort_keys=True, newline=True)
 
     with pytest.raises(tool.StageError):
         tool.transform(public, policy, inbox)
