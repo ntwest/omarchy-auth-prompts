@@ -666,9 +666,18 @@ extern "C" long wrapped_syscall(long number, ...) {
 }
 
 [[nodiscard]] auto key(const char *value) -> privilege::HardwareKeyFingerprint {
-    if (const std::string_view label{value};
-        label == "SHA256:fixture-0406" || label == "SHA256:fixture-0407") {
-        const auto blob = synthetic_hardware_public_key(label == "SHA256:fixture-0406" ? 1U : 33U);
+    if (const std::string_view label{value}; label == "SHA256:fixture-0406") {
+        const auto blob = synthetic_hardware_public_key(1U);
+        return privilege::fingerprint_public_key_blob(blob).value_or(
+            privilege::HardwareKeyFingerprint{});
+    }
+    if (const std::string_view label{value}; label == "SHA256:fixture-0407") {
+        const auto blob = synthetic_hardware_public_key(33U);
+        return privilege::fingerprint_public_key_blob(blob).value_or(
+            privilege::HardwareKeyFingerprint{});
+    }
+    if (const std::string_view label{value}; label == "SHA256:fixture-0408") {
+        const auto blob = synthetic_hardware_public_key(65U);
         return privilege::fingerprint_public_key_blob(blob).value_or(
             privilege::HardwareKeyFingerprint{});
     }
@@ -712,7 +721,7 @@ extern "C" long wrapped_syscall(long number, ...) {
         .requester_broker = broker_identity(1U),
         .target_broker = broker_identity(33U),
         .seat_broker = broker_identity(65U),
-        .allowed_keys = {selected_key, key("SHA256:fixture-0407")},
+        .allowed_keys = {selected_key, key("SHA256:fixture-0407"), key("SHA256:fixture-0408")},
         .caller_uids = {1'000U},
         .administrator_uids = {1'000U},
     };
@@ -739,6 +748,11 @@ extern "C" long wrapped_syscall(long number, ...) {
             .label = bytes("0407"),
             .fingerprint = key("SHA256:fixture-0407"),
             .public_key = synthetic_hardware_public_key(33U),
+        },
+        {
+            .label = bytes("0408"),
+            .fingerprint = key("SHA256:fixture-0408"),
+            .public_key = synthetic_hardware_public_key(65U),
         },
     };
     return result;
@@ -1024,12 +1038,15 @@ extern "C" long wrapped_syscall(long number, ...) {
     const auto *missing = policy->find_route(route_id(std::byte{0x0F}));
     const auto key_0406 = policy->resolve_displayed_key(bytes("0406"));
     const auto key_0407 = policy->resolve_displayed_key(bytes("0407"));
-    const auto unknown_key = policy->resolve_displayed_key(bytes("0408"));
+    const auto key_0408 = policy->resolve_displayed_key(bytes("0408"));
+    const auto unknown_key = policy->resolve_displayed_key(bytes("0409"));
     const auto label_0406 = policy->label_for_displayed_key(key("SHA256:fixture-0406"));
     const auto label_0407 = policy->label_for_displayed_key(key("SHA256:fixture-0407"));
+    const auto label_0408 = policy->label_for_displayed_key(key("SHA256:fixture-0408"));
     const auto unknown_label = policy->label_for_displayed_key(key("SHA256:untrusted"));
     const auto public_0406 = policy->public_key_for_selected(key("SHA256:fixture-0406"));
     const auto public_0407 = policy->public_key_for_selected(key("SHA256:fixture-0407"));
+    const auto public_0408 = policy->public_key_for_selected(key("SHA256:fixture-0408"));
     const auto unknown_public = policy->public_key_for_selected(key("SHA256:untrusted"));
     return check(first != nullptr, "route lookup") &&
            check(missing == nullptr, "unknown route refused") &&
@@ -1037,6 +1054,8 @@ extern "C" long wrapped_syscall(long number, ...) {
                  "enrolled 0406 admitted") &&
            check(privilege::route_enrollment_allows(*first, 1'000U, key("SHA256:fixture-0407")),
                  "enrolled 0407 admitted") &&
+           check(privilege::route_enrollment_allows(*first, 1'000U, key("SHA256:fixture-0408")),
+                 "enrolled 0408 admitted") &&
            check(!privilege::route_enrollment_allows(*first, 1'001U, key("SHA256:fixture-0406")),
                  "caller UID cannot be supplied") &&
            check(!privilege::route_enrollment_allows(*first, 1'000U, key("SHA256:untrusted")),
@@ -1045,18 +1064,23 @@ extern "C" long wrapped_syscall(long number, ...) {
                  "root policy resolves 0406") &&
            check(key_0407.has_value() && key_0407->value == key("SHA256:fixture-0407").value,
                  "root policy resolves 0407") &&
+           check(key_0408.has_value() && key_0408->value == key("SHA256:fixture-0408").value,
+                 "root policy resolves 0408") &&
            check(!unknown_key.has_value(), "unknown displayed key is refused") &&
            check(label_0406.has_value() && *label_0406 == bytes("0406"),
                  "root policy reverses 0406") &&
            check(label_0407.has_value() && *label_0407 == bytes("0407"),
                  "root policy reverses 0407") &&
+           check(label_0408.has_value() && *label_0408 == bytes("0408"),
+                 "root policy reverses 0408") &&
            check(!unknown_label.has_value(), "unknown fingerprint has no display label") &&
-           check(public_0406.has_value() && *public_0406 == synthetic_hardware_public_key(1U) &&
-                     public_0407.has_value() &&
-                     *public_0407 == synthetic_hardware_public_key(33U) &&
-                     !unknown_public.has_value(),
-                 "selected key resolves only to its root-enrolled public wire "
-                 "blob");
+           check(public_0406.has_value() && *public_0406 == synthetic_hardware_public_key(1U),
+                 "0406 resolves to its root-enrolled public wire blob") &&
+           check(public_0407.has_value() && *public_0407 == synthetic_hardware_public_key(33U),
+                 "0407 resolves to its root-enrolled public wire blob") &&
+           check(public_0408.has_value() && *public_0408 == synthetic_hardware_public_key(65U),
+                 "0408 resolves to its root-enrolled public wire blob") &&
+           check(!unknown_public.has_value(), "unrecognized key has no public wire blob");
 }
 
 [[nodiscard]] auto policy_refuses_invalid_enrollment() -> bool {
@@ -1078,7 +1102,7 @@ extern "C" long wrapped_syscall(long number, ...) {
     auto duplicate_display_fingerprint = configuration();
     duplicate_display_fingerprint.displayed_keys[1].fingerprint = key("SHA256:fixture-0406");
     auto unsupported_display_label = configuration();
-    unsupported_display_label.displayed_keys[0].label = bytes("0408");
+    unsupported_display_label.displayed_keys[0].label = bytes("0409");
     auto route_mismatched_display_key = configuration();
     route_mismatched_display_key.displayed_keys[0].fingerprint = key("SHA256:untrusted");
     auto route_missing_displayed_key = configuration();

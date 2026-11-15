@@ -56,7 +56,7 @@ namespace {
         .issuer_broker = {.pinned_key = bytes("broker-key")},
         .issuer_boot_identity = {.value = privilege::Bytes(32U, std::byte{3})},
         .approval_seat = {.pinned_key = bytes("seat-key")},
-        .selected_key_label = bytes("0406"),
+        .selected_key_label = bytes("0408"),
         .selected_key_fingerprint =
             {
                 .value = bytes("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
@@ -131,6 +131,8 @@ class Lookup final : public privilege::detail::VerifierContextLookup {
         return check(false, "response encodes");
     }
     const auto decoded = privilege::decode_verifier_context_response(*encoded);
+    auto unrecognized = expected;
+    unrecognized.selected_key_label = bytes("0409");
     return check(decoded.has_value(), "response decodes") &&
            check(decoded->request_id.value == expected.request_id.value, "response request ID") &&
            check(decoded->request_key == expected.request_key, "response request key") &&
@@ -153,7 +155,9 @@ class Lookup final : public privilege::detail::VerifierContextLookup {
                      decoded->reply_receiver.pid == expected.reply_receiver.pid &&
                      decoded->reply_receiver.start_identity ==
                          expected.reply_receiver.start_identity,
-                 "response reply identity");
+                 "response reply identity") &&
+           check(!privilege::encode_verifier_context_response(unrecognized).has_value(),
+                 "unrecognized response key label is refused");
 }
 
 [[nodiscard]] auto malformed_and_oversized_packets_are_refused() -> bool {

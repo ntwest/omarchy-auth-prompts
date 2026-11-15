@@ -219,6 +219,17 @@ class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
                  "reply deadline must follow admission opening");
 }
 
+[[nodiscard]] auto canonical_card_accepts_0408_and_refuses_0409() -> bool {
+    auto enrolled = card();
+    enrolled.selected_key_label = bytes("0408");
+    auto unrecognized = enrolled;
+    unrecognized.selected_key_label = bytes("0409");
+    return check(privilege::encode_popup_admission_card(enrolled).has_value(),
+                 "0408 card encodes") &&
+           check(!privilege::encode_popup_admission_card(unrecognized).has_value(),
+                 "unrecognized card key label is refused");
+}
+
 [[nodiscard]] auto canonical_admission_record_matches_cross_language_vector() -> bool {
     constexpr std::string_view record_golden{
         "50554101b70101010101010101010101010101010100000020303132333435363738396162636465"
@@ -565,7 +576,8 @@ class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
 } // namespace
 
 auto main() -> int {
-    return canonical_record_refuses_changed_bindings() &&
+    return canonical_card_accepts_0408_and_refuses_0409() &&
+                   canonical_record_refuses_changed_bindings() &&
                    canonical_admission_record_matches_cross_language_vector() &&
                    canonical_card_binds_displayed_context() &&
                    root_signed_record_refuses_key_not_shown_on_card() &&

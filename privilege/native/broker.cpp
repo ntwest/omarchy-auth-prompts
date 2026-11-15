@@ -275,7 +275,14 @@ template <std::size_t Size>
         std::byte{'0'},
         std::byte{'7'},
     };
-    return std::ranges::equal(label, key_0406) || std::ranges::equal(label, key_0407);
+    constexpr std::array<std::byte, 4> key_0408{
+        std::byte{'0'},
+        std::byte{'4'},
+        std::byte{'0'},
+        std::byte{'8'},
+    };
+    return std::ranges::equal(label, key_0406) || std::ranges::equal(label, key_0407) ||
+           std::ranges::equal(label, key_0408);
 }
 
 [[nodiscard]] auto valid_fingerprint_text(const ByteView fingerprint) noexcept -> bool {
@@ -349,7 +356,7 @@ displayed_keys_are_valid(const std::vector<DisplayedHardwareKeyEnrollment> &disp
     if (displayed.empty()) {
         return true;
     }
-    if (displayed.size() > 2U) {
+    if (displayed.size() > 3U) {
         return false;
     }
     const bool entries_valid = std::ranges::all_of(
@@ -785,7 +792,7 @@ auto only_fields(const JsonObject &object, const std::initializer_list<std::stri
 
 [[nodiscard]] auto parse_displayed_keys(const JsonArray &values)
     -> Result<std::vector<DisplayedHardwareKeyEnrollment>> {
-    if (values.size() != 2U) {
+    if (values.size() < 2U || values.size() > 3U) {
         return std::unexpected{Error::invalid_input};
     }
     std::vector<DisplayedHardwareKeyEnrollment> result;

@@ -393,7 +393,8 @@ struct Utf8Sequence final {
            safe_label(card.seat_label) && bytes_are(card.requesting_account, "ntw") &&
            bytes_are(card.execution_account, "root") &&
            (bytes_are(card.selected_key_label, "0406") ||
-            bytes_are(card.selected_key_label, "0407")) &&
+            bytes_are(card.selected_key_label, "0407") ||
+            bytes_are(card.selected_key_label, "0408")) &&
            valid_fingerprint(card.key_fingerprint.value) && valid_argv(card.argv);
 }
 

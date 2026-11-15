@@ -308,6 +308,7 @@ class Reader final {
 [[nodiscard]] auto valid_context(const PopupVerifierContext &value) -> bool {
     const Bytes expected_0406{std::byte{'0'}, std::byte{'4'}, std::byte{'0'}, std::byte{'6'}};
     const Bytes expected_0407{std::byte{'0'}, std::byte{'4'}, std::byte{'0'}, std::byte{'7'}};
+    const Bytes expected_0408{std::byte{'0'}, std::byte{'4'}, std::byte{'0'}, std::byte{'8'}};
     return nonzero(value.request_id.value) && !value.request_key.empty() &&
            value.request_key.size() <= maximum_request_key_bytes &&
            value.target_challenge_digest.value.size() == digest_bytes &&
@@ -318,7 +319,8 @@ class Reader final {
            nonzero(value.issuer_boot_identity.value) && !value.approval_seat.pinned_key.empty() &&
            value.approval_seat.pinned_key.size() <= maximum_machine_identity_bytes &&
            (value.selected_key_label == expected_0406 ||
-            value.selected_key_label == expected_0407) &&
+            value.selected_key_label == expected_0407 ||
+            value.selected_key_label == expected_0408) &&
            valid_fingerprint(value.selected_key_fingerprint.value) &&
            valid_reply_identity(value.reply_receiver);
 }
