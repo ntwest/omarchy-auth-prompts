@@ -748,7 +748,7 @@ auto test_stale_or_regressed_probe_receipt_consumes_the_nonce() -> bool {
         return false;
     }
     FixtureClock clock;
-    clock.value = std::chrono::seconds{13};
+    clock.value = std::chrono::seconds{15};
     const auto stale_exchange = privilege::AuthenticatedTargetExchange::create_for_testing(
         root, *stale_begin, clock, std::make_unique<FixtureSignatureVerifier>());
     clock.value = std::chrono::seconds{9};
@@ -758,13 +758,13 @@ auto test_stale_or_regressed_probe_receipt_consumes_the_nonce() -> bool {
                "stale and regressed exchanges construct")) {
         return false;
     }
-    clock.value = std::chrono::seconds{13};
+    clock.value = std::chrono::seconds{15};
     const auto stale = (*stale_exchange)->admit(*stale_proof, bytes("probe-signature"));
     clock.value = std::chrono::seconds{9};
     const auto regressed = (*regressed_exchange)->admit(*regressed_proof, bytes("probe-signature"));
     clock.value = std::chrono::seconds{11};
     const auto replay = (*regressed_exchange)->admit(*regressed_proof, bytes("probe-signature"));
-    return check(!stale.has_value(), "TAP older than two seconds is refused") &&
+    return check(!stale.has_value(), "TAP at the five-second deadline is refused") &&
            check(!regressed.has_value(), "regressed local receipt time is refused") &&
            check(!replay.has_value(), "failed regressed TAP consumes its one-use nonce");
 }

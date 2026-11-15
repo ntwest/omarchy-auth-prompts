@@ -106,7 +106,6 @@ auto log_admission_failure(const unsigned int stage, const Error error) -> void 
 }
 
 constexpr char root_policy_path[] = "/etc/omarchy-privilege/root-policy-v1.json";
-constexpr auto maximum_begin_lifetime = std::chrono::seconds{2};
 
 class WipePin final {
   public:
@@ -407,10 +406,11 @@ auto RootSeatAdmissionController::prune_locked(const std::chrono::nanoseconds no
     for (auto pending = pending_.begin(); pending != pending_.end();) {
         const bool begin_deadline_overflow =
             pending->second.begin.receipt_at >
-            std::chrono::nanoseconds::max() - maximum_begin_lifetime;
-        const bool stale_begin = !pending->second.admitted &&
-                                 (begin_deadline_overflow ||
-                                  now >= pending->second.begin.receipt_at + maximum_begin_lifetime);
+            std::chrono::nanoseconds::max() - maximum_begin_to_probe_age;
+        const bool stale_begin =
+            !pending->second.admitted &&
+            (begin_deadline_overflow ||
+             now >= pending->second.begin.receipt_at + maximum_begin_to_probe_age);
         const bool stale_admission = pending->second.admitted && now >= pending->second.deadline;
         if (!stale_begin && !stale_admission) {
             ++pending;

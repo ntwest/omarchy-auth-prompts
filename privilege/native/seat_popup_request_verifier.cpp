@@ -731,10 +731,9 @@ auto AuthenticatedTargetExchange::admit(const ByteView target_live_proof_record,
     const auto probe_receipt = clock_.now();
     const auto begin_deadline = deadline_after(begin_.receipt_at, challenge->approval_deadline);
     const auto probe_deadline = deadline_after(probe_receipt, probe->remaining_lifetime);
-    constexpr auto maximum_begin_to_probe_age = std::chrono::seconds{2};
     if (!begin_deadline.has_value() || !probe_deadline.has_value() ||
         probe_receipt < begin_.receipt_at ||
-        probe_receipt - begin_.receipt_at > maximum_begin_to_probe_age) {
+        probe_receipt - begin_.receipt_at >= maximum_begin_to_probe_age) {
         return std::unexpected{Error::expired};
     }
     const auto deadline = std::min(*begin_deadline, *probe_deadline);

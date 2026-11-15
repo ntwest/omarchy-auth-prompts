@@ -11,6 +11,8 @@
 
 namespace omarchy::privilege {
 
+inline constexpr auto maximum_begin_to_probe_age = std::chrono::seconds{5};
+
 class PopupSignedRecordVerifier {
   public:
     virtual ~PopupSignedRecordVerifier() = default;

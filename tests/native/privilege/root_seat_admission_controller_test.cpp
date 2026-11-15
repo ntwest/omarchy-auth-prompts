@@ -615,7 +615,7 @@ class FixtureHardwareSigner final : public privilege::SeatHardwareApprovalSigner
     }
     const privilege::Nonce stale_nonce = stale_started->nonce;
     const auto stale_proof = proof_for(*stale_request, stale_nonce);
-    stale.clock->value += std::chrono::seconds{3};
+    stale.clock->value += std::chrono::seconds{5};
     const auto expired = stale.controller->handle(privilege::SeatAdmissionWireRequest{
         .begin = *stale_request,
         .target_live_proof_record = *stale_proof,
@@ -626,9 +626,49 @@ class FixtureHardwareSigner final : public privilege::SeatHardwareApprovalSigner
            check(std::get_if<privilege::SeatAdmissionWireRefusal>(&locked) != nullptr,
                  "locked seat is refused before popup endpoint") &&
            check(std::get_if<privilege::SeatAdmissionWireRefusal>(&expired) != nullptr,
-                 "TAP after the two-second window is refused") &&
+                 "TAP at the five-second deadline is refused") &&
            check(value.listener->calls == 0U && stale.listener->calls == 0U,
                  "refusal paths do not open popup reply endpoints");
+}
+
+[[nodiscard]] auto test_five_second_begin_window() -> bool {
+    for (const auto delay : {
+             std::chrono::milliseconds{2300},
+             std::chrono::milliseconds{4999},
+             std::chrono::milliseconds{5000},
+             std::chrono::milliseconds{5001},
+         }) {
+        auto value = fixture();
+        const auto request = popup_request(*value.policy);
+        if (!check(request.has_value(), "window test request encodes")) {
+            return false;
+        }
+        const auto started = begin(value, *request);
+        if (!started.has_value()) {
+            static_cast<void>(check(false, "window test begin succeeds"));
+            return false;
+        }
+        const auto proof = proof_for(*request, started->nonce);
+        if (!check(proof.has_value(), "window test proof encodes")) {
+            return false;
+        }
+        value.clock->value += delay;
+        value.controller->tick();
+        const auto response = value.controller->handle(privilege::SeatAdmissionWireRequest{
+            .begin = *request,
+            .target_live_proof_record = *proof,
+            .target_live_proof_signature = bytes("probe-signature"),
+        });
+        const bool within_window = delay < std::chrono::seconds{5};
+        if (!check((std::get_if<privilege::SeatAdmissionWireSuccess>(&response) != nullptr) ==
+                       within_window,
+                   "admission succeeds before five seconds and refuses at or after it") ||
+            !check(value.listener->calls == (within_window ? 1U : 0U),
+                   "only timely admissions open a popup reply endpoint")) {
+            return false;
+        }
+    }
+    return true;
 }
 
 class HardwareSigner final : public privilege::SeatHardwareApprovalSigner {
@@ -1156,7 +1196,7 @@ enum class ExitPath : std::uint8_t {
 
 int main() {
     return test_exact_begin_admit_cancel_and_replay_refusal() &&
-                   test_lock_expiry_and_substitution_refuse() &&
+                   test_lock_expiry_and_substitution_refuse() && test_five_second_begin_window() &&
                    test_retained_challenge_signs_once() &&
                    test_signing_loss_and_failure_consume_approval() &&
                    post_pin_cancellation_stops_signer() &&
