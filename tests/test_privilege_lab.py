@@ -1080,6 +1080,15 @@ def test_admission_serial_attests_root_helper_outside_native_assertions(
         verify_guest_records(serial, "authority-admission", checks, source_hash, seed_hash)
 
 
+def test_admission_requires_v4_authority_proofs() -> None:
+    """The guest must attest real v4 execution and both live policy changes."""
+    assert {
+        "v4_signed_seat_proof_commits_and_finishes_zero",
+        "v4_removed_key_refuses_at_authority_before_verify",
+        "v4_lowered_flag_settles_pending_job_not_started",
+    } <= COMPOSITE_SUITE_CHECKS["authority-admission"]
+
+
 @pytest.mark.parametrize(
     ("version", "evidence"),
     [

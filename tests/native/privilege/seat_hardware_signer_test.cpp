@@ -57,6 +57,7 @@ class Guard final : public privilege::SeatHardwareApprovalGuard {
 // A subprocess fixture, never an authenticator. It checks the actual dedicated descriptor
 // protocol and the sterile environment before returning a recognisable response.
 [[nodiscard]] auto child(const int count, char *const *arguments) -> int {
+    const char *const ssh_sk_helper = ::getenv("SSH_SK_HELPER");
     if (count != 13 || std::string_view{arguments[1]} != "--purpose" ||
         std::string_view{arguments[2]} != "approval-v2" ||
         std::string_view{arguments[3]} != "--handle" ||
@@ -67,8 +68,8 @@ class Guard final : public privilege::SeatHardwareApprovalGuard {
         std::string_view{arguments[10]} != "4" ||
         std::string_view{arguments[11]} != "--diagnostic-fd" ||
         std::string_view{arguments[12]} != "5" || ::getenv("HOME") != nullptr ||
-        ::getenv("SSH_AUTH_SOCK") != nullptr || ::getenv("SSH_SK_HELPER") == nullptr ||
-        std::string_view{::getenv("SSH_SK_HELPER")} != "/usr/lib/ssh/ssh-sk-helper") {
+        ::getenv("SSH_AUTH_SOCK") != nullptr || ssh_sk_helper == nullptr ||
+        std::string_view{ssh_sk_helper} != "/usr/lib/ssh/ssh-sk-helper") {
         return 64;
     }
     char admission{};
@@ -90,8 +91,9 @@ class Guard final : public privilege::SeatHardwareApprovalGuard {
         static_cast<void>(::poll(nullptr, 0U, 10'000));
     }
     if (mode == "refuse") {
-        constexpr std::array<char, 9U> diagnostic_record{'P',  'H',  'D',  '\x01', '\x07',
-                                                         '\0', '\0', '\0', '\x01'};
+        constexpr std::array<char, 9U> diagnostic_record{
+            'P', 'H', 'D', '\x01', '\x07', '\0', '\0', '\0', '\x01',
+        };
         if (::write(5, diagnostic_record.data(), diagnostic_record.size()) !=
             static_cast<ssize_t>(diagnostic_record.size())) {
             return 67;
@@ -436,6 +438,21 @@ struct LoopScript final {
                  "a census change logs stage 22 and nothing else");
 }
 
+[[nodiscard]] auto device_change_after_successful_helper_refuses_signature() -> bool {
+    LoopScript script{Outcomes{signed_by("must-not-return")}};
+    script.change_at_census = 2U;
+    const Guard guard;
+    const std::ostringstream captured;
+    auto *const previous = std::cerr.rdbuf(captured.rdbuf());
+    const auto result = run_loop(script, guard);
+    std::cerr.rdbuf(previous);
+    return check(script.seen.size() == 1U && script.census_checks == 2U && !result.has_value() &&
+                     result.error() == privilege::Error::denied,
+                 "a census change during a successful helper refuses its signature") &&
+           check(captured.str() == "omarchy-privilege seat-hardware stage=22 error=2 exit=0\n",
+                 "a post-helper census change logs stage 22 and nothing else");
+}
+
 [[nodiscard]] auto two_devices_try_only_the_hint() -> bool {
     LoopScript two{Outcomes{refused(7U, -4), signed_by("never")}};
     two.device_count = 2U;
@@ -562,6 +579,7 @@ struct LoopScript final {
            helper_timeout_is_min_120s_and_time_left() &&
            under_10s_left_returns_expired_without_running() &&
            device_change_before_second_try_fails_closed_without_running() &&
+           device_change_after_successful_helper_refuses_signature() &&
            two_devices_try_only_the_hint() && malformed_challenges_never_run() &&
            mutex_released_after_failure_allows_next_sign();
 }

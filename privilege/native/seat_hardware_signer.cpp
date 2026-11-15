@@ -198,11 +198,11 @@ class Child final {
     -> std::optional<SeatHelperDiagnostic> {
     std::array<std::byte, helper_diagnostic_size> record{};
     const ssize_t count = ::read(descriptor, record.data(), record.size());
-    if (count != static_cast<ssize_t>(record.size()) || record[0] != std::byte{'P'} ||
+    if (std::cmp_not_equal(count, record.size()) || record[0] != std::byte{'P'} ||
         record[1] != std::byte{'H'} || record[2] != std::byte{'D'} || record[3] != std::byte{1}) {
         return std::nullopt;
     }
-    const unsigned int stage = std::to_integer<unsigned int>(record[4]);
+    const auto stage = std::to_integer<unsigned int>(record[4]);
     const unsigned int encoded_error = (std::to_integer<unsigned int>(record[5]) << 24U) |
                                        (std::to_integer<unsigned int>(record[6]) << 16U) |
                                        (std::to_integer<unsigned int>(record[7]) << 8U) |
@@ -229,8 +229,16 @@ class Child final {
 }
 
 [[nodiscard]] auto child_exit_code(const int status) -> int {
-    return WIFEXITED(status) ? WEXITSTATUS(status)
-                             : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
+    constexpr unsigned int signal_mask{0x7fU};
+    constexpr unsigned int stopped{0x7fU};
+    constexpr unsigned int exit_code_shift{8U};
+    if (status < 0) {
+        return -1;
+    }
+    const auto encoded = static_cast<unsigned int>(status);
+    const auto signal = encoded & signal_mask;
+    return signal == 0U ? static_cast<int>((encoded >> exit_code_shift) & 0xffU)
+                        : (signal != stopped ? 128 + static_cast<int>(signal) : -1);
 }
 
 auto log_helper_failure(const std::optional<SeatHelperDiagnostic> diagnostic, const int status)
@@ -460,6 +468,41 @@ struct BoundHandle final {
            diagnostic->error == wrong_handle_diagnostic.error;
 }
 
+[[nodiscard]] auto same_key(const HardwareKeyFingerprint &left,
+                            const HardwareKeyFingerprint &right) noexcept -> bool {
+    return left.value == right.value;
+}
+
+[[nodiscard]] auto valid_signing_input(
+    const ChallengeV2 &challenge,
+    const std::function<SeatHelperOutcome(const ApprovalRecordV2 &, std::chrono::milliseconds)>
+        &run_one,
+    const std::function<Result<void>()> &device_unchanged,
+    const std::function<std::chrono::nanoseconds()> &time_left) -> bool {
+    if (!run_one || !device_unchanged || !time_left || !is_challenge_v4(challenge) ||
+        !valid_allowed_keys(challenge.allowed_keys)) {
+        return false;
+    }
+    return std::ranges::any_of(challenge.allowed_keys,
+                               [&challenge](const HardwareKeyFingerprint &key) {
+                                   return same_key(key, challenge.hint_key);
+                               });
+}
+
+[[nodiscard]] auto key_try_order(const ChallengeV2 &challenge, const std::size_t device_count)
+    -> std::vector<const HardwareKeyFingerprint *> {
+    std::vector<const HardwareKeyFingerprint *> order{&challenge.hint_key};
+    if (device_count != 1U) {
+        return order;
+    }
+    for (const HardwareKeyFingerprint &key : challenge.allowed_keys) {
+        if (!same_key(key, challenge.hint_key)) {
+            order.push_back(&key);
+        }
+    }
+    return order;
+}
+
 } // namespace
 
 auto detail::run_seat_hardware_helper_for_testing(const std::filesystem::path &helper,
@@ -477,27 +520,11 @@ auto detail::sign_trying_keys(
         &run_one,
     const std::function<Result<void>()> &device_unchanged, const SeatHardwareApprovalGuard &guard,
     const std::function<std::chrono::nanoseconds()> &time_left) -> Result<SignedSeatKeyApproval> {
-    const auto same_key = [](const HardwareKeyFingerprint &left,
-                             const HardwareKeyFingerprint &right) {
-        return left.value == right.value;
-    };
-    const auto &listed = challenge.allowed_keys;
-    if (!run_one || !device_unchanged || !time_left || !is_challenge_v4(challenge) ||
-        !valid_allowed_keys(listed) ||
-        std::ranges::none_of(listed, [&challenge, &same_key](const HardwareKeyFingerprint &key) {
-            return same_key(key, challenge.hint_key);
-        })) {
+    if (!valid_signing_input(challenge, run_one, device_unchanged, time_left)) {
         return std::unexpected{Error::invalid_input};
     }
     // Pointers into the challenge, which outlives this call and is not modified during it.
-    std::vector<const HardwareKeyFingerprint *> order{&challenge.hint_key};
-    if (device_count == 1U) {
-        for (const HardwareKeyFingerprint &key : listed) {
-            if (!same_key(key, challenge.hint_key)) {
-                order.push_back(&key);
-            }
-        }
-    }
+    const auto order = key_try_order(challenge, device_count);
     std::size_t tries{};
     for (const HardwareKeyFingerprint *const key : order) {
         const std::chrono::nanoseconds left = time_left();
@@ -521,6 +548,10 @@ auto detail::sign_trying_keys(
             std::min<std::chrono::nanoseconds>(maximum_signing_time, left));
         auto outcome = run_one(*record, timeout);
         if (outcome.signature.has_value()) {
+            if (!device_unchanged().has_value()) {
+                log_signer_failure(signer_census_stage, Error::denied);
+                return std::unexpected{Error::denied};
+            }
             if (outcome.signature->empty()) {
                 return std::unexpected{Error::denied};
             }

@@ -859,6 +859,9 @@ lab_relay_native_assertions() {
             broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay
             broker_scoped_relay_rpc_root_artifact_launches
             broker_target_admission_probe_live_scoped_precommit
+            v4_signed_seat_proof_commits_and_finishes_zero
+            v4_removed_key_refuses_at_authority_before_verify
+            v4_lowered_flag_settles_pending_job_not_started
             controller_invalid_capability_reaps_relay_before_return
             requester_origin_proof_scoped_once
             broker_requester_proof_rpc_success_and_replay_refused
@@ -969,7 +972,7 @@ authority() {
     local review=/var/lib/omarchy-privilege/policy/policy.review
     local manifest=/var/lib/omarchy-privilege/policy/profile-manifest.json
     local administrator_enrollment=/etc/omarchy-privilege/administrator-enrollment-v1
-    local directory target relative symlink target_path source_digest review_digest listener_pid native_status marker_file marker_suite requester_origin_marker requester_origin_reader requester_origin_contents requester_origin_status
+    local directory target relative symlink target_path source_digest review_digest listener_pid native_status marker_file marker_suite requester_origin_marker requester_origin_reader requester_origin_contents requester_origin_status absent_directory
     local public_blob=/var/lib/omarchy-privilege-lab/crypto/public-key.blob
     require_lab_guest
     test "$(id -u ntw)" = 1000
@@ -1007,11 +1010,18 @@ authority() {
         ! mountpoint -q /run/omarchy-policy-image
         printf 'enabled\n' >/var/lib/omarchy-privilege/mode
         chmod 0600 /var/lib/omarchy-privilege/mode
+        if [[ $admission == admission ]]; then
+            loginctl enable-linger ntw
+            systemctl start user@1000.service
+            systemctl is-active --quiet user@1000.service
+        fi
         test ! -L /run/user
         install --directory --mode 0755 /run/user
         authority_runtime_parent_ready /run/user
         install --directory --owner ntw --group ntw --mode 0700 /run/user/1000
         install --directory --owner ntw --group ntw --mode 0700 /run/user/1000/omarchy-auth-prompts
+        test "$(stat -c '%u:%g:%a' /run/user/1000)" = 1000:1000:700
+        test "$(stat -c '%u:%g:%a' /run/user/1000/omarchy-auth-prompts)" = 1000:1000:700
         lifecycle_queue_turn_ready /run/user/1000/omarchy-auth-prompts/pkexec.lock "$lifecycle_phase" 1000
         if [[ $admission == admission ]]; then
             public_blob=/var/lib/omarchy-privilege-lab/admission-public-blob
@@ -1038,6 +1048,11 @@ authority() {
     chmod 0600 /var/lib/omarchy-privilege/mode
     install --directory --mode 0700 /run/omarchy-privilege-lab
     : >/run/omarchy-privilege-lab/.nobackup
+    install --directory --mode 0755 /etc/polkit-1/actions /run/polkit-1/actions \
+        /run/polkit-1/rules.d /usr/local/share/polkit-1/actions
+    absent_directory=/usr/local/share/polkit-1/rules.d
+    if test -e "$absent_directory"; then rmdir "$absent_directory"; fi
+    test ! -e "$absent_directory"
     rm -f -- /usr/share/polkit-1/actions/org.omarchy.privilege-lab.authority.policy
     install --mode 0644 /dev/stdin /etc/polkit-1/rules.d/47-omarchy-privilege-lab-authority.rules <<EOF
 polkit.addRule(function(action, subject) {
@@ -1193,7 +1208,8 @@ PY
         tail -n +1 --follow=name --retry --sleep-interval=0.2 "$authority_log" >/dev/ttyS0 &
         authority_tail_pid=$!
     fi
-    if /usr/local/libexec/privilege_authority_suite "$run_mode" "$image" "$enrollment" "$review" "$administrator_enrollment" \
+    if OMARCHY_PRIVILEGE_POLICY_DIAGNOSTIC=1 \
+        /usr/local/libexec/privilege_authority_suite "$run_mode" "$image" "$enrollment" "$review" "$administrator_enrollment" \
         "$public_blob" >"$authority_log" 2>&1; then
         native_status=0
     else

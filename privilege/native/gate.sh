@@ -87,6 +87,9 @@ readonly seat_signing_wire_test="${repository_dir}/tests/native/privilege/seat_s
 readonly root_seat_signing_controller_header="${source_dir}/root_seat_signing_controller.hpp"
 readonly root_seat_signing_controller="${source_dir}/root_seat_signing_controller.cpp"
 readonly root_seat_signing_controller_test="${repository_dir}/tests/native/privilege/root_seat_signing_controller_test.cpp"
+readonly root_seat_admission_controller_header="${source_dir}/root_seat_admission_controller.hpp"
+readonly root_seat_admission_controller="${source_dir}/root_seat_admission_controller.cpp"
+readonly root_seat_admission_controller_test="${repository_dir}/tests/native/privilege/root_seat_admission_controller_test.cpp"
 readonly seat_activation_gate_header="${source_dir}/seat_activation_gate.hpp"
 readonly seat_activation_gate="${source_dir}/seat_activation_gate.cpp"
 readonly seat_activation_gate_test="${repository_dir}/tests/native/privilege/seat_activation_gate_test.cpp"
@@ -138,6 +141,9 @@ readonly seat_key_binding_test="${repository_dir}/tests/native/privilege/seat_ke
 readonly seat_fido_census_header="${source_dir}/seat_fido_census.hpp"
 readonly seat_fido_census="${source_dir}/seat_fido_census.cpp"
 readonly seat_fido_census_test="${repository_dir}/tests/native/privilege/seat_fido_census_test.cpp"
+readonly seat_hardware_signer_header="${source_dir}/seat_hardware_signer.hpp"
+readonly seat_hardware_signer="${source_dir}/seat_hardware_signer.cpp"
+readonly seat_hardware_signer_test="${repository_dir}/tests/native/privilege/seat_hardware_signer_test.cpp"
 readonly seat_service_configuration_header="${source_dir}/seat_service_configuration.hpp"
 readonly seat_service_configuration="${source_dir}/seat_service_configuration.cpp"
 readonly seat_service_configuration_test="${repository_dir}/tests/native/privilege/seat_service_configuration_test.cpp"
@@ -341,6 +347,7 @@ run_format() {
 		"${seat_observation_wire_header}" "${seat_observation_wire}" "${seat_observation_wire_test}" \
 		"${seat_signing_wire_header}" "${seat_signing_wire}" "${seat_signing_wire_test}" \
 		"${root_seat_signing_controller_header}" "${root_seat_signing_controller}" "${root_seat_signing_controller_test}" \
+		"${root_seat_admission_controller_header}" "${root_seat_admission_controller}" "${root_seat_admission_controller_test}" \
 		"${seat_activation_gate_header}" "${seat_activation_gate}" "${seat_activation_gate_test}" \
 		"${seat_admission_socket_header}" "${seat_admission_socket}" "${seat_admission_socket_test}" \
 		"${seat_signing_socket_header}" "${seat_signing_socket}" "${seat_signing_socket_test}" \
@@ -359,6 +366,7 @@ run_format() {
 		"${seat_context_socket_header}" "${seat_context_socket}" "${seat_context_socket_test}" \
 		"${seat_key_binding_header}" "${seat_key_binding}" "${seat_key_binding_test}" \
 		"${seat_fido_census_header}" "${seat_fido_census}" "${seat_fido_census_test}" \
+		"${seat_hardware_signer_header}" "${seat_hardware_signer}" "${seat_hardware_signer_test}" \
 		"${seat_service_configuration_header}" "${seat_service_configuration}" \
 		"${seat_service_configuration_test}" "${seat_service_main}" \
 		"${target_exchange_wire_header}" "${target_exchange_wire}" "${target_exchange_wire_test}" \
@@ -438,6 +446,7 @@ run_lint() {
 		"${seat_observation_wire}" "${seat_observation_wire_test}" \
 		"${seat_signing_wire}" "${seat_signing_wire_test}" \
 		"${root_seat_signing_controller}" "${root_seat_signing_controller_test}" \
+		"${root_seat_admission_controller}" "${root_seat_admission_controller_test}" \
 		"${seat_activation_gate}" "${seat_activation_gate_test}" \
 		"${seat_admission_socket}" "${seat_admission_socket_test}" \
 		"${seat_signing_socket}" "${seat_signing_socket_test}" \
@@ -455,6 +464,7 @@ run_lint() {
 		"${seat_context_socket}" "${seat_context_socket_test}" \
 		"${seat_key_binding}" "${seat_key_binding_test}" \
 		"${seat_fido_census_header}" "${seat_fido_census}" "${seat_fido_census_test}" \
+		"${seat_hardware_signer}" "${seat_hardware_signer_test}" \
 		"${seat_service_configuration}" "${seat_service_configuration_test}" "${seat_service_main}" \
 		"${target_exchange_wire}" "${target_exchange_wire_test}" \
 		"${target_authentication_turn_wire}" "${target_authentication_turn_wire_test}" \

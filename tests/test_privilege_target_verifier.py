@@ -69,13 +69,29 @@ def _challenge() -> ChallengeV2:
     )
 
 
-def _signed_challenge() -> SignedTargetChallenge:
-    challenge = _challenge()
+def _challenge_v4() -> ChallengeV2:
+    return replace(
+        _challenge(),
+        protocol_version=4,
+        purpose=SignaturePurposeV2.CHALLENGE_V4,
+        selected_key=b"",
+        allowed_keys=(b"SHA256:fixture-0406",),
+        hint_key=b"SHA256:fixture-0406",
+    )
+
+
+def _signed_challenge(
+    *,
+    challenge: ChallengeV2 | None = None,
+    signer: PublicKey = _TARGET,
+    signature: bytes = b"target-challenge-signature",
+) -> SignedTargetChallenge:
+    actual = _challenge() if challenge is None else challenge
     return SignedTargetChallenge(
-        challenge=challenge,
-        frame=encode_challenge_v2(challenge),
-        signature=b"target-challenge-signature",
-        signer=_TARGET,
+        challenge=actual,
+        frame=encode_challenge_v2(actual),
+        signature=signature,
+        signer=signer,
         origin_record=b"POR\x01fixture",
         origin_signature=b"origin-signature",
         origin_signer=PublicKey(b"requester-broker"),
@@ -248,6 +264,57 @@ def test_default_adapter_verifies_a_real_offline_target_result_signature(
 
     assert NativeTargetExchangeSignatureVerifier().verify_result(
         result,
+        broker_pin=public_key,
+        route_id=_ROUTE,
+        request_id=_REQUEST,
+    )
+
+
+def test_default_adapter_verifies_v4_challenges_only_in_the_v4_namespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The public target verifier selects the native namespace from the canonical frame."""
+    proof = _require_crypto_proof()
+    key = tmp_path / "target-broker"
+    generated = subprocess.run(
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        capture_output=True,
+        check=False,
+    )
+    assert generated.returncode == 0, generated.stderr.decode(errors="replace")
+    public_key = PublicKey(
+        base64.b64decode(key.with_suffix(".pub").read_text(encoding="utf-8").split()[1])
+    )
+    unsigned = _signed_challenge(challenge=_challenge_v4(), signer=public_key)
+    signed = subprocess.run(
+        [
+            str(proof / "privilege-broker-sign"),
+            "--purpose",
+            "challenge-v4",
+            "--key",
+            str(key),
+        ],
+        input=unsigned.frame,
+        capture_output=True,
+        check=False,
+    )
+    assert signed.returncode == 0, signed.stderr.decode(errors="replace")
+    monkeypatch.setenv(
+        "OMARCHY_PRIVILEGE_VERIFY_HELPER", str(proof / "privilege-verify")
+    )
+    verifier = NativeTargetExchangeSignatureVerifier()
+    signed_v4 = replace(unsigned, signature=signed.stdout)
+
+    assert verifier.verify_challenge(
+        signed_v4,
+        broker_pin=public_key,
+        route_id=_ROUTE,
+        request_id=_REQUEST,
+    )
+    assert not verifier.verify_challenge(
+        _signed_challenge(
+            challenge=_challenge(), signer=public_key, signature=signed.stdout
+        ),
         broker_pin=public_key,
         route_id=_ROUTE,
         request_id=_REQUEST,

@@ -727,8 +727,8 @@ def test_callback_report_requires_exact_four_refusals(tmp_path: Path) -> None:
         PrivilegeVM(CallbackTransport(report)).run_suite("authority-callbacks")
 
 
-def test_admission_report_requires_path_denials_and_broker_proofs(tmp_path: Path) -> None:
-    """Path and broker admission need their own exact check set."""
+def test_admission_report_requires_path_denials_broker_and_v4_proofs(tmp_path: Path) -> None:
+    """Admission accepts only complete path, broker, and V4 proof reports."""
     report = tmp_path / "authority-admission.json"
     checks = {
         "relative_path_refused": True,
@@ -768,9 +768,14 @@ def test_admission_report_requires_path_denials_and_broker_proofs(tmp_path: Path
         "broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay": True,
         "broker_scoped_relay_rpc_root_artifact_launches": True,
         "broker_target_admission_probe_live_scoped_precommit": True,
+        "v4_signed_seat_proof_commits_and_finishes_zero": True,
+        "v4_removed_key_refuses_at_authority_before_verify": True,
+        "v4_lowered_flag_settles_pending_job_not_started": True,
         "controller_invalid_capability_reaps_relay_before_return": True,
         "broker_route_rpc_open_launch_and_close": True,
+        "broker_route_rpc_changed_enrolled_public_key_refused_at_admission": True,
         "broker_route_rpc_policy_drift_refuses_launch": True,
+        "broker_route_rpc_policy_drift_refuses_classify": True,
         "broker_route_rpc_maintenance_closes_scope": True,
         "broker_route_rpc_socket_tamper_refused": True,
         "broker_route_rpc_unauthorized_group_refused": True,
@@ -793,6 +798,25 @@ def test_admission_report_requires_path_denials_and_broker_proofs(tmp_path: Path
     with pytest.raises(ValidationError, match="checks"):
         PrivilegeVM(AdmissionTransport(report)).run_suite("authority-admission")
     contents["checks"]["executable_replacement_refused"] = True
+    for check in (
+        "broker_route_rpc_changed_enrolled_public_key_refused_at_admission",
+        "broker_route_rpc_policy_drift_refuses_classify",
+        "v4_signed_seat_proof_commits_and_finishes_zero",
+        "v4_removed_key_refuses_at_authority_before_verify",
+        "v4_lowered_flag_settles_pending_job_not_started",
+    ):
+        del contents["checks"][check]
+        report.write_text(json.dumps(contents))
+        with pytest.raises(ValidationError, match="checks"):
+            PrivilegeVM(AdmissionTransport(report)).run_suite("authority-admission")
+        contents["checks"][check] = False
+        contents["passed"] = False
+        contents["events"][0]["outcome"] = "failed"
+        report.write_text(json.dumps(contents))
+        assert not PrivilegeVM(AdmissionTransport(report)).run_suite("authority-admission").passed
+        contents["checks"][check] = True
+        contents["passed"] = True
+        contents["events"][0]["outcome"] = "passed"
     del contents["checks"]["broker_target_admission_probe_live_scoped_precommit"]
     report.write_text(json.dumps(contents))
     with pytest.raises(ValidationError, match="checks"):

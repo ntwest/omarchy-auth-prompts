@@ -1330,6 +1330,9 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay
             broker_scoped_relay_rpc_root_artifact_launches
             broker_target_admission_probe_live_scoped_precommit
+            v4_signed_seat_proof_commits_and_finishes_zero
+            v4_removed_key_refuses_at_authority_before_verify
+            v4_lowered_flag_settles_pending_job_not_started
             controller_invalid_capability_reaps_relay_before_return
             requester_origin_proof_scoped_once
             broker_requester_proof_rpc_success_and_replay_refused
