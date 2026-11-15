@@ -43,6 +43,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <sched.h>
 #include <unistd.h>
@@ -206,7 +207,7 @@ class BrokerTestAccess final {
     [[nodiscard]] static auto
     onward_lease_key_for_test(Broker &broker, const RouteEnrollment &enrollment, const UserId uid,
                               const Scope &scope, const std::chrono::steady_clock::time_point now)
-        -> Result<HardwareKeyFingerprint> {
+        -> Result<OnwardLeaseKey> {
         const std::scoped_lock guard{broker.mutex_};
         return broker.onward_lease_key_locked(enrollment, uid, scope, now);
     }
@@ -1621,6 +1622,94 @@ extern "C" long wrapped_syscall(long number, ...) {
                  "trickle refused");
 }
 
+[[nodiscard]] auto policy_with_route_field(const std::string_view tail) -> privilege::Bytes {
+    auto document = binary_identity_policy_text();
+    const privilege::Bytes anchor = bytes(R"("route_seconds":600})");
+    const auto found = std::ranges::search(document, anchor);
+    if (found.begin() == document.end()) {
+        std::cerr << "policy_with_route_field: anchor not found\n";
+        std::exit(1);
+    }
+    const privilege::Bytes replacement =
+        bytes((std::string{R"("route_seconds":600)"} + std::string{tail} + "}").c_str());
+    const auto offset = found.begin() - document.begin();
+    document.erase(found.begin(), found.end());
+    document.insert(document.begin() + offset, replacement.begin(), replacement.end());
+    return document;
+}
+
+[[nodiscard]] auto seat_key_choice_of(const privilege::Bytes &document) -> std::optional<bool> {
+    const auto parsed = privilege::parse_root_policy_document(document);
+    const privilege::RouteEnrollment *const route =
+        parsed.has_value() ? parsed->find_route(route_id(std::byte{0x01})) : nullptr;
+    if (route == nullptr) {
+        return std::nullopt;
+    }
+    return route->seat_key_choice;
+}
+
+[[nodiscard]] auto policy_accepts_seat_key_choice_true_and_false() -> bool {
+    return check(seat_key_choice_of(binary_identity_policy_text()) == std::optional{false},
+                 "an absent seat_key_choice defaults to false") &&
+           check(seat_key_choice_of(policy_with_route_field(R"(,"seat_key_choice":true)")) ==
+                     std::optional{true},
+                 "seat_key_choice true parses") &&
+           check(seat_key_choice_of(policy_with_route_field(R"(,"seat_key_choice":false)")) ==
+                     std::optional{false},
+                 "seat_key_choice false parses");
+}
+
+[[nodiscard]] auto policy_rejects_non_boolean_seat_key_choice() -> bool {
+    const auto refused = [](const std::string_view tail) {
+        const auto parsed = privilege::parse_root_policy_document(policy_with_route_field(tail));
+        return !parsed.has_value() && parsed.error() == privilege::Error::invalid_input;
+    };
+    return check(refused(R"(,"seat_key_choice":"true")"), "string seat_key_choice refused") &&
+           check(refused(R"(,"seat_key_choice":1)"), "numeric seat_key_choice refused") &&
+           check(refused(R"(,"seat_key_choice":null)"), "null seat_key_choice refused") &&
+           check(refused(R"(,"seat_key_choice":tru)"), "truncated literal refused") &&
+           check(refused(R"(,"seat_key_choice":True)"), "capitalised literal refused") &&
+           check(refused(R"(,"seat_key_choice":truex)"), "literal with trailing text refused");
+}
+
+[[nodiscard]] auto policy_still_rejects_unknown_route_fields() -> bool {
+    const auto parsed = privilege::parse_root_policy_document(
+        policy_with_route_field(R"(,"seat_key_choice_v2":true)"));
+    return check(!parsed.has_value() && parsed.error() == privilege::Error::invalid_input,
+                 "an unknown route field is still refused");
+}
+
+[[nodiscard]] auto policies_differing_only_in_seat_key_choice_are_not_equal() -> bool {
+    const auto off = privilege::parse_root_policy_document(binary_identity_policy_text());
+    const auto off_again = privilege::parse_root_policy_document(binary_identity_policy_text());
+    const auto on = privilege::parse_root_policy_document(
+        policy_with_route_field(R"(,"seat_key_choice":true)"));
+    return check(off.has_value() && off_again.has_value() && on.has_value(),
+                 "equality fixtures parse") &&
+           check(privilege::root_policies_equal(*off, *off_again),
+                 "identical policies are equal") &&
+           check(!privilege::root_policies_equal(*off, *on),
+                 "policies differing only in seat_key_choice are not equal");
+}
+
+[[nodiscard]] auto boolean_literals_are_refused_where_a_string_is_required() -> bool {
+    auto document = binary_identity_policy_text();
+    const privilege::Bytes anchor =
+        bytes(R"("selected_key":"SHA256:NSsP0D2efcQ6gimZM7mZa71eiN8u76JkBjZZLFRZtm0")");
+    const auto found = std::ranges::search(document, anchor);
+    const bool located = found.begin() != document.end();
+    if (located) {
+        const privilege::Bytes replacement = bytes(R"("selected_key":true)");
+        const auto offset = found.begin() - document.begin();
+        document.erase(found.begin(), found.end());
+        document.insert(document.begin() + offset, replacement.begin(), replacement.end());
+    }
+    const auto parsed = privilege::parse_root_policy_document(document);
+    return check(located, "selected_key fixture is located") &&
+           check(!parsed.has_value() && parsed.error() == privilege::Error::invalid_input,
+                 "a boolean is refused where a string is required");
+}
+
 [[nodiscard]] auto origin_record_matches_protocol_vector() -> bool {
     privilege::OriginAttestation attestation;
     for (std::size_t index{}; index < attestation.route_id.value.size(); ++index) {
@@ -1908,6 +1997,8 @@ claim_for_v2_challenge(const privilege::RootPolicy &policy, const privilege::Rou
         .attested_original_caller = claim.original_caller(),
         .execution_uid = 0U,
         .selected_key = route.route.selected_key,
+        .allowed_keys = {},
+        .hint_key = {.value = {}},
         .administrator_policy = {.digest = administrator_policy_for(route)},
         .origin_proof_binding = claim.origin_proof_binding(),
         .invocation = source.invocation,
@@ -2167,6 +2258,64 @@ auto wait_for_child(const int child) -> void {
                      std::holds_alternative<privilege::RouteLease>(*internally_closed),
                  "later enrolled UID process closes opener route through root "
                  "lifecycle");
+}
+
+[[nodiscard]] auto lease_records_key_scope() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    auto peer = child_kernel_peer(1000U);
+    if (!broker.has_value() || !peer.has_value()) {
+        return check(false, "broker and peer for key scope lease");
+    }
+    const auto open_with = [&](const std::byte route, const privilege::LeaseKeyScope scope) {
+        return (*broker)->handle(peer->peer(),
+                                 privilege::Request{
+                                     .operation = privilege::BrokerOperation::open,
+                                     .payload =
+                                         privilege::OpenRequest{
+                                             .route_id = route_id(route),
+                                             .requested_lifetime = std::chrono::seconds{60},
+                                             .selected_key = key("SHA256:fixture-0406"),
+                                             .key_scope = scope,
+                                         },
+                                 });
+    };
+    const auto plain = open_with(std::byte{0x01}, privilege::LeaseKeyScope::route_set);
+    const auto narrowed = open_with(std::byte{0x02}, privilege::LeaseKeyScope::selected_only);
+    const auto *const plain_lease =
+        plain.has_value() ? std::get_if<privilege::RouteLease>(&*plain) : nullptr;
+    const auto *const narrowed_lease =
+        narrowed.has_value() ? std::get_if<privilege::RouteLease>(&*narrowed) : nullptr;
+    if (plain_lease == nullptr || narrowed_lease == nullptr) {
+        return check(false, "both key scope leases open");
+    }
+    const auto listed =
+        (*broker)->handle(peer->peer(), privilege::Request{
+                                            .operation = privilege::BrokerOperation::list,
+                                            .payload = privilege::ListRequest{},
+                                        });
+    const auto *const routes =
+        listed.has_value() ? std::get_if<privilege::RouteList>(&*listed) : nullptr;
+    const auto listed_scope = [routes](const std::byte route) {
+        std::optional<privilege::LeaseKeyScope> found;
+        if (routes != nullptr) {
+            for (const auto &lease : routes->leases) {
+                if (lease.route.id.value == route_id(route).value) {
+                    found = lease.key_scope;
+                }
+            }
+        }
+        return found;
+    };
+    return check(plain_lease->key_scope == privilege::LeaseKeyScope::route_set,
+                 "default lease keeps route_set") &&
+           check(narrowed_lease->key_scope == privilege::LeaseKeyScope::selected_only,
+                 "opened lease records selected_only") &&
+           check(listed_scope(std::byte{0x01}) == privilege::LeaseKeyScope::route_set &&
+                     listed_scope(std::byte{0x02}) == privilege::LeaseKeyScope::selected_only,
+                 "stored leases keep their key scope");
 }
 
 [[nodiscard]] auto broker_internal_close_authenticates_before_controller_cleanup() -> bool {
@@ -2695,29 +2844,31 @@ auto wait_for_child(const int child) -> void {
         .deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(
             (now + std::chrono::seconds{60}).time_since_epoch()),
     };
-    const auto install = [&](const char *const selected,
-                             const std::chrono::steady_clock::time_point deadline,
-                             const bool with_scope) {
-        privilege::BrokerTestAccess::remove_route_lease(**broker, route);
-        privilege::BrokerTestAccess::install_route_lease(
-            **broker, {
-                          .route =
-                              {
-                                  .id = route,
-                                  .profile = {.value = bytes("profile-v1")},
-                                  .requester = identity("requester-host"),
-                                  .target = identity("target-host"),
-                                  .seat = identity("seat-host"),
-                                  .selected_key = key(selected),
-                                  .policy_generation = 1U,
-                                  .remaining_lifetime = std::chrono::seconds{60},
-                              },
-                          .owner = peer->peer().process(),
-                          .deadline = deadline,
-                          .scope = with_scope ? std::optional<privilege::Scope>{scope}
-                                              : std::optional<privilege::Scope>{},
-                      });
-    };
+    const auto install =
+        [&](const char *const selected, const std::chrono::steady_clock::time_point deadline,
+            const bool with_scope,
+            const privilege::LeaseKeyScope key_scope = privilege::LeaseKeyScope::route_set) {
+            privilege::BrokerTestAccess::remove_route_lease(**broker, route);
+            privilege::BrokerTestAccess::install_route_lease(
+                **broker, {
+                              .route =
+                                  {
+                                      .id = route,
+                                      .profile = {.value = bytes("profile-v1")},
+                                      .requester = identity("requester-host"),
+                                      .target = identity("target-host"),
+                                      .seat = identity("seat-host"),
+                                      .selected_key = key(selected),
+                                      .policy_generation = 1U,
+                                      .remaining_lifetime = std::chrono::seconds{60},
+                                  },
+                              .owner = peer->peer().process(),
+                              .deadline = deadline,
+                              .scope = with_scope ? std::optional<privilege::Scope>{scope}
+                                                  : std::optional<privilege::Scope>{},
+                              .key_scope = key_scope,
+                          });
+        };
     const auto lookup = [&](const privilege::UserId uid, const privilege::Scope &requested) {
         return privilege::BrokerTestAccess::onward_lease_key_for_test(**broker, *enrollment, uid,
                                                                       requested, now);
@@ -2736,20 +2887,29 @@ auto wait_for_child(const int child) -> void {
     const auto unscoped = lookup(1000U, scope);
     install("SHA256:fixture-0406", now + std::chrono::seconds{60}, true);
     const auto default_key = lookup(1000U, scope);
-    const auto denied = [](const privilege::Result<privilege::HardwareKeyFingerprint> &result) {
+    install("SHA256:fixture-0407", now + std::chrono::seconds{60}, true,
+            privilege::LeaseKeyScope::selected_only);
+    const auto narrowed = lookup(1000U, scope);
+    const auto denied = [](const privilege::Result<privilege::OnwardLeaseKey> &result) {
         return !result.has_value() && result.error() == privilege::Error::denied;
     };
     return check(denied(none), "onward lease lookup refuses a route without a lease") &&
            check(non_default.has_value() &&
-                     non_default->value == key("SHA256:fixture-0407").value &&
-                     non_default->value != enrollment->route.selected_key.value,
+                     non_default->key.value == key("SHA256:fixture-0407").value &&
+                     non_default->key.value != enrollment->route.selected_key.value &&
+                     non_default->scope == privilege::LeaseKeyScope::route_set,
                  "onward lease lookup returns the non-default lease key") &&
            check(denied(stale), "onward lease lookup refuses a stale scope id") &&
            check(denied(other_uid), "onward lease lookup refuses a uid the route does not allow") &&
            check(denied(expired), "onward lease lookup refuses an expired lease") &&
            check(denied(unscoped), "onward lease lookup refuses a lease without a scope") &&
-           check(default_key.has_value() && default_key->value == key("SHA256:fixture-0406").value,
-                 "onward lease lookup still returns the default key for a default lease");
+           check(default_key.has_value() &&
+                     default_key->key.value == key("SHA256:fixture-0406").value &&
+                     default_key->scope == privilege::LeaseKeyScope::route_set,
+                 "onward lease lookup still returns the default key for a default lease") &&
+           check(narrowed.has_value() && narrowed->key.value == key("SHA256:fixture-0407").value &&
+                     narrowed->scope == privilege::LeaseKeyScope::selected_only,
+                 "onward lease lookup returns a narrowed lease's key scope");
 }
 
 [[nodiscard]] auto interactive_child_deadline_is_bounded_by_parent_and_six_hundred_seconds()
@@ -3578,7 +3738,7 @@ queued_command_revocation_assertions(const QueuedCommandRevocationEvidence &evid
 }
 
 [[nodiscard]] auto broker_operations_in_disabled_runtime() -> bool {
-    return broker_route_lifecycle_allows_later_enrolled_process() &&
+    return lease_records_key_scope() && broker_route_lifecycle_allows_later_enrolled_process() &&
            broker_internal_close_authenticates_before_controller_cleanup() &&
            already_closed_scope_revocation_preserves_a_replacement() &&
            broker_route_lifecycle_is_fail_closed() &&
@@ -3948,22 +4108,22 @@ origin_signer_matches_fixture(const privilege::Result<privilege::RootPolicy> &po
         "#!/bin/sh\n"
         "[ \"$1\" = --purpose ] && [ \"$3\" = --key ] || exit 64\n"
         "[ \"$4\" = /var/lib/omarchy-privilege/target-broker ] || exit 64\n"
-        "case \"$2\" in challenge|origin|challenge-v2) ;; *) exit 64 ;; esac\n"
+        "case \"$2\" in challenge|origin|challenge-v2|challenge-v4) ;; *) exit 64 ;; esac\n"
         "printf fixture-$2-signature:; /bin/cat\n";
     constexpr std::string_view verifier =
         "#!/bin/python3\n"
         "import sys\n"
         "request = sys.stdin.buffer.read()\n"
         "if not request.startswith(b'PVRQ\\x01') or request[5] not in (1, 2, "
-        "6):\n"
+        "6, 8):\n"
         "    sys.exit(64)\n"
-        "purposes = {1: b'challenge', 2: b'origin', 6: b'challenge-v2'}\n"
+        "purposes = {1: b'challenge', 2: b'origin', 6: b'challenge-v2', 8: b'challenge-v4'}\n"
         "purpose = purposes[request[5]]\n"
         "expected_key = bytes.fromhex(\n"
         "    "
         "'0000000b7373682d65643235353139000000202122232425262728292a2b2c2d2e2f3"
         "0313233343536373"
-        "8393a3b3c3d3e3f40' if request[5] in (1, 6) else\n"
+        "8393a3b3c3d3e3f40' if request[5] in (1, 6, 8) else\n"
         "    "
         "'0000000b7373682d65643235353139000000200102030405060708090a0b0c0d0e0f1"
         "0111213141516171"
@@ -4121,6 +4281,182 @@ template <typename Mutator>
            });
 }
 
+[[nodiscard]] auto two_key_v2_configuration() -> privilege::RootPolicyConfiguration {
+    auto result = v2_configuration();
+    const auto third_key = key("SHA256:fixture-0408");
+    for (privilege::RouteEnrollment &route : result.routes) {
+        std::erase_if(route.allowed_keys,
+                      [&third_key](const privilege::HardwareKeyFingerprint &candidate) {
+                          return candidate.value == third_key.value;
+                      });
+    }
+    std::erase_if(result.displayed_keys,
+                  [&third_key](const privilege::DisplayedHardwareKeyEnrollment &candidate) {
+                      return candidate.fingerprint.value == third_key.value;
+                  });
+    return result;
+}
+
+// A target v4 challenge for the route's whole set with the enrolled default key as hint, then
+// changed by mutate, signed under a fresh claim.
+template <typename Mutator>
+[[nodiscard]] auto sign_v4_fixture(const privilege::RootPolicy &policy,
+                                   const privilege::RouteEnrollment &route,
+                                   const privilege::KernelPeer &peer,
+                                   const privilege::Challenge &source, Mutator mutate)
+    -> privilege::Result<privilege::SignedChallengeV2> {
+    auto claimed = claim_for_v2_challenge(policy, route, peer, source);
+    if (!claimed.has_value() || *claimed == nullptr || (*claimed)->claim == nullptr) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    V2ClaimFixture &fixture = **claimed;
+    auto challenge = v2_challenge_for(policy, route, *fixture.claim, source);
+    // Built from the route set directly, not through onward_key_choice, so that an unflagged
+    // route still receives a v4 challenge to refuse.
+    privilege::OnwardKeyChoice keys{
+        .hint = route.route.selected_key,
+        .allowed = route.allowed_keys,
+    };
+    std::ranges::sort(keys.allowed, std::ranges::less{}, &privilege::HardwareKeyFingerprint::value);
+    if (!challenge.has_value() ||
+        !privilege::set_onward_challenge_keys(*challenge, keys).has_value()) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    mutate(*challenge);
+    auto signed_challenge =
+        sign_v2_fixture(policy, *challenge, fixture, "/var/lib/omarchy-privilege/target-broker");
+    if (signed_challenge.has_value()) {
+        const auto expected = privilege::encode_challenge_v2(*challenge);
+        const privilege::Bytes prefix = bytes("fixture-challenge-v4-signature:");
+        const privilege::ByteView signature{signed_challenge->signature};
+        // The fixture signer prefixes the purpose it was given, and the fixture verifier accepts
+        // only a signature whose prefix names the purpose it was asked to verify under.
+        if (!expected.has_value() || signed_challenge->frame != *expected ||
+            signature.size() != prefix.size() + expected->size() ||
+            !std::ranges::equal(signature.first(prefix.size()), prefix) ||
+            !std::ranges::equal(signature.subspan(prefix.size()), *expected)) {
+            return std::unexpected{privilege::Error::invalid_input};
+        }
+    }
+    return signed_challenge;
+}
+
+[[nodiscard]] auto v4_refused(const privilege::Result<privilege::SignedChallengeV2> &result)
+    -> bool {
+    return !result.has_value() && result.error() == privilege::Error::denied;
+}
+
+[[nodiscard]] auto target_challenge_v4_child(const privilege::KernelPeer &peer) -> bool {
+    auto flagged_configuration = two_key_v2_configuration();
+    flagged_configuration.routes.front().seat_key_choice = true;
+    const auto flagged = privilege::RootPolicy::create(flagged_configuration);
+    const auto unflagged = privilege::RootPolicy::create(two_key_v2_configuration());
+    auto three_key_configuration = flagged_configuration;
+    const auto outsider = key("SHA256:fixture-0408");
+    for (privilege::RouteEnrollment &route : three_key_configuration.routes) {
+        route.allowed_keys.push_back(outsider);
+    }
+    three_key_configuration.displayed_keys.push_back({
+        .label = bytes("0408"),
+        .fingerprint = outsider,
+        .public_key = synthetic_hardware_public_key(65U),
+    });
+    const auto three_keys = privilege::RootPolicy::create(three_key_configuration);
+    const privilege::RouteEnrollment *const route =
+        flagged.has_value() ? flagged->find_route(route_id(std::byte{0x01})) : nullptr;
+    const privilege::RouteEnrollment *const unflagged_route =
+        unflagged.has_value() ? unflagged->find_route(route_id(std::byte{0x01})) : nullptr;
+    const privilege::RouteEnrollment *const three_key_route =
+        three_keys.has_value() ? three_keys->find_route(route_id(std::byte{0x01})) : nullptr;
+    // The v2 child runs first in the same isolated root and installs the fixture helpers.
+    const bool helpers =
+        std::filesystem::exists("/usr/libexec/omarchy-privilege/privilege-verify") ||
+        write_v2_signer_fixture_files();
+    if (!helpers || route == nullptr || unflagged_route == nullptr || three_key_route == nullptr) {
+        return check(false, "v4 signing fixture policies load");
+    }
+    const auto source = challenge_for(*route);
+    const auto unchanged = [](privilege::ChallengeV2 &) {};
+    const auto signed_v4 = sign_v4_fixture(*flagged, *route, peer, source, unchanged);
+    const bool signed_under_v4 =
+        signed_v4.has_value() && privilege::is_challenge_v4(signed_v4->challenge) &&
+        signed_v4->challenge.allowed_keys.size() == 2U &&
+        signed_v4->challenge.hint_key.value == route->route.selected_key.value;
+    const auto single = sign_v4_fixture(*flagged, *route, peer, source, [route](auto &candidate) {
+        candidate.allowed_keys = {route->route.selected_key};
+    });
+
+    const auto outside_alone =
+        sign_v4_fixture(*flagged, *route, peer, source, [&outsider](auto &candidate) {
+            candidate.allowed_keys = {outsider};
+            candidate.hint_key = outsider;
+        });
+    const auto outside_added =
+        sign_v4_fixture(*flagged, *route, peer, source, [&outsider](auto &candidate) {
+            candidate.allowed_keys.push_back(outsider);
+            std::ranges::sort(candidate.allowed_keys, std::ranges::less{},
+                              &privilege::HardwareKeyFingerprint::value);
+        });
+    const auto two_of_three = sign_v4_fixture(
+        *three_keys, *three_key_route, peer, source, [three_key_route](auto &candidate) {
+            auto sorted = three_key_route->allowed_keys;
+            std::ranges::sort(sorted, std::ranges::less{},
+                              &privilege::HardwareKeyFingerprint::value);
+            sorted.pop_back();
+            if (std::ranges::none_of(sorted, [&candidate](const auto &listed) {
+                    return listed.value == candidate.hint_key.value;
+                })) {
+                candidate.hint_key = sorted.front();
+            }
+            candidate.allowed_keys = std::move(sorted);
+        });
+    const auto three_whole =
+        sign_v4_fixture(*three_keys, *three_key_route, peer, source, [](auto &) {});
+    const auto wrong_purpose = sign_v4_fixture(*flagged, *route, peer, source, [](auto &candidate) {
+        candidate.purpose = privilege::SignedPurpose::challenge_v2;
+    });
+    const auto wrong_version = sign_v4_fixture(
+        *flagged, *route, peer, source, [](auto &candidate) { candidate.protocol_version = 3U; });
+    const auto with_selected =
+        sign_v4_fixture(*flagged, *route, peer, source, [route](auto &candidate) {
+            candidate.selected_key = route->route.selected_key;
+        });
+
+    // claim_match_still_accepts_v2_unchanged, on both a flagged and an unflagged route.
+    const auto v2_signed = [&peer, &source](const privilege::RootPolicy &policy,
+                                            const privilege::RouteEnrollment &enrolled) {
+        auto claimed = claim_for_v2_challenge(policy, enrolled, peer, source);
+        if (!claimed.has_value() || *claimed == nullptr || (*claimed)->claim == nullptr) {
+            return false;
+        }
+        const auto challenge = v2_challenge_for(policy, enrolled, *(*claimed)->claim, source);
+        const auto signed_challenge =
+            challenge.has_value() ? sign_v2_fixture(policy, *challenge, **claimed,
+                                                    "/var/lib/omarchy-privilege/target-broker")
+                                  : privilege::Result<privilege::SignedChallengeV2>{
+                                        std::unexpected{privilege::Error::unavailable}};
+        return signed_challenge.has_value() &&
+               signed_v2_fixture_is_exact(*signed_challenge, *challenge, **claimed);
+    };
+
+    return check(signed_under_v4, "broker signs v4 challenge under challenge_v4") &&
+           check(signed_v4.has_value(), "claim match accepts v4 on flagged route") &&
+           check(single.has_value(), "claim match accepts a single-member v4 list") &&
+           check(three_whole.has_value(), "claim match accepts a three-key route's whole set") &&
+           check(v4_refused(sign_v4_fixture(*unflagged, *unflagged_route, peer, source, unchanged)),
+                 "claim match refuses v4 on unflagged route") &&
+           check(v4_refused(outside_alone), "claim match refuses v4 with key outside route set") &&
+           check(v4_refused(outside_added),
+                 "claim match refuses v4 with the route set plus an outside key") &&
+           check(v4_refused(two_of_three), "claim match refuses v4 with two of three keys") &&
+           check(v4_refused(wrong_purpose), "claim match refuses v4 under the v2 purpose") &&
+           check(v4_refused(wrong_version), "claim match refuses an unknown challenge version") &&
+           check(v4_refused(with_selected), "claim match refuses v4 with a selected key") &&
+           check(v2_signed(*unflagged, *unflagged_route),
+                 "claim match still accepts v2 unchanged on an unflagged route") &&
+           check(v2_signed(*flagged, *route), "claim match still accepts v2 on a flagged route");
+}
+
 [[nodiscard]] auto target_challenge_v2_signer_binds_claimed_origin_fixture() -> bool {
     const std::filesystem::path root = std::filesystem::current_path() /
                                        ("broker-v2-signer-fixture-" + std::to_string(::getpid()));
@@ -4132,7 +4468,10 @@ template <typename Mutator>
     const bool no_backup = write_text_file(root / ".nobackup", "");
     const int child = peer.has_value() && no_backup ? ::fork() : -1;
     if (child == 0) {
-        _exit(enter_isolated_root(root) && target_challenge_v2_child(*peer) ? 0 : 1);
+        _exit(enter_isolated_root(root) && target_challenge_v2_child(*peer) &&
+                      target_challenge_v4_child(*peer)
+                  ? 0
+                  : 1);
     }
     int status{};
     const bool waited = child > 0 && ::waitpid(child, &status, 0) == child;
@@ -4261,6 +4600,202 @@ class RefusingOnwardPrecommitBinder final : public privilege::OnwardPrecommitBin
            check(::geteuid() == 0 || prepared.error() == privilege::Error::denied,
                  "onward admission requires target root");
 }
+[[nodiscard]] auto sorted_keys(std::vector<privilege::HardwareKeyFingerprint> keys)
+    -> std::vector<privilege::HardwareKeyFingerprint> {
+    std::ranges::sort(keys, std::ranges::less{}, &privilege::HardwareKeyFingerprint::value);
+    return keys;
+}
+
+[[nodiscard]] auto same_keys(const std::vector<privilege::HardwareKeyFingerprint> &left,
+                             const std::vector<privilege::HardwareKeyFingerprint> &right) -> bool {
+    return std::ranges::equal(left, right, [](const auto &first, const auto &second) {
+        return first.value == second.value;
+    });
+}
+
+[[nodiscard]] auto onward_key_choice_follows_policy_and_lease() -> bool {
+    const auto low = key("SHA256:fixture-a");
+    const auto high = key("SHA256:fixture-b");
+    const auto key_0406 = key("SHA256:fixture-0406");
+    const auto key_0407 = key("SHA256:fixture-0407");
+    auto unflagged = enrollment(std::byte{0x01});
+    unflagged.allowed_keys = {key_0407, key_0406};
+    auto flagged = unflagged;
+    flagged.seat_key_choice = true;
+
+    const auto off =
+        privilege::onward_key_choice(unflagged, key_0407, privilege::LeaseKeyScope::route_set);
+    const auto off_narrowed =
+        privilege::onward_key_choice(unflagged, key_0407, privilege::LeaseKeyScope::selected_only);
+    // flag_on_prepares_v4_with_sorted_route_set: the policy lists 0407 before 0406.
+    const auto whole =
+        privilege::onward_key_choice(flagged, key_0406, privilege::LeaseKeyScope::route_set);
+    const auto narrowed =
+        privilege::onward_key_choice(flagged, key_0407, privilege::LeaseKeyScope::selected_only);
+    const auto hint =
+        privilege::onward_key_choice(flagged, key_0407, privilege::LeaseKeyScope::route_set);
+    auto descending = flagged;
+    descending.allowed_keys = {high, low};
+    const auto reordered =
+        privilege::onward_key_choice(descending, high, privilege::LeaseKeyScope::route_set);
+    std::vector<privilege::HardwareKeyFingerprint> challenge_list;
+    if (whole.has_value()) {
+        auto challenge = privilege::ChallengeV2{};
+        challenge.selected_key = key_0406;
+        if (privilege::set_onward_challenge_keys(challenge, *whole).has_value()) {
+            challenge_list = challenge.allowed_keys;
+        }
+    }
+
+    auto nine_keys = flagged;
+    nine_keys.allowed_keys.clear();
+    for (char index = '1'; index <= '9'; ++index) {
+        const std::string label = std::string{"SHA256:fixture-"} + index;
+        nine_keys.allowed_keys.push_back(key(label.c_str()));
+    }
+    auto eight_keys = nine_keys;
+    eight_keys.allowed_keys.pop_back();
+    auto duplicated = flagged;
+    duplicated.allowed_keys = {key_0406, key_0406};
+    const auto denied = [](const privilege::Result<privilege::OnwardKeyChoice> &result) {
+        return !result.has_value() && result.error() == privilege::Error::denied;
+    };
+    const auto outsider = key("SHA256:fixture-0408");
+    const auto eight = privilege::onward_key_choice(eight_keys, eight_keys.allowed_keys.front(),
+                                                    privilege::LeaseKeyScope::route_set);
+
+    return check(off.has_value() && off->hint.value == key_0407.value && off->allowed.empty() &&
+                     off_narrowed.has_value() && off_narrowed->allowed.empty(),
+                 "flag off chooses a v2 challenge for the lease key") &&
+           check(whole.has_value() && whole->hint.value == key_0406.value &&
+                     same_keys(whole->allowed, sorted_keys({key_0407, key_0406})) &&
+                     same_keys(challenge_list, sorted_keys({key_0406, key_0407})),
+                 "flag on prepares v4 with sorted route set") &&
+           check(reordered.has_value() && same_keys(reordered->allowed, {low, high}),
+                 "a descending policy list is sorted ascending") &&
+           check(narrowed.has_value() && narrowed->hint.value == key_0407.value &&
+                     same_keys(narrowed->allowed, {key_0407}),
+                 "flag on selected only prepares single key list") &&
+           check(hint.has_value() && hint->hint.value == key_0407.value &&
+                     same_keys(hint->allowed, sorted_keys({key_0406, key_0407})),
+                 "hint is the lease key") &&
+           check(denied(privilege::onward_key_choice(nine_keys, nine_keys.allowed_keys.front(),
+                                                     privilege::LeaseKeyScope::route_set)),
+                 "nine allowed keys refuse to prepare") &&
+           check(denied(privilege::onward_key_choice(nine_keys, nine_keys.allowed_keys.front(),
+                                                     privilege::LeaseKeyScope::selected_only)),
+                 "nine allowed keys refuse even a narrowed lease") &&
+           check(eight.has_value() && eight->allowed.size() == 8U, "eight allowed keys prepare") &&
+           check(denied(privilege::onward_key_choice(duplicated, key_0406,
+                                                     privilege::LeaseKeyScope::route_set)),
+                 "a duplicated route key refuses to prepare") &&
+           check(denied(privilege::onward_key_choice(flagged, outsider,
+                                                     privilege::LeaseKeyScope::route_set)) &&
+                     denied(privilege::onward_key_choice(
+                         flagged, outsider, privilege::LeaseKeyScope::selected_only)) &&
+                     denied(privilege::onward_key_choice(unflagged, outsider,
+                                                         privilege::LeaseKeyScope::route_set)),
+                 "a lease key outside the route set refuses to prepare");
+}
+
+[[nodiscard]] auto onward_list_matches_route_cases() -> bool {
+    const auto key_0406 = key("SHA256:fixture-0406");
+    const auto key_0407 = key("SHA256:fixture-0407");
+    const auto outsider = key("SHA256:fixture-0408");
+    auto route = enrollment(std::byte{0x01});
+    route.seat_key_choice = true;
+    route.allowed_keys = {key_0407, key_0406};
+    const auto sorted = sorted_keys(route.allowed_keys);
+    const auto matches = [&route](std::vector<privilege::HardwareKeyFingerprint> listed,
+                                  const privilege::HardwareKeyFingerprint &hint) {
+        privilege::ChallengeV2 challenge{};
+        challenge.allowed_keys = std::move(listed);
+        challenge.hint_key = hint;
+        return privilege::onward_list_matches_route(route, challenge);
+    };
+    const std::vector<privilege::HardwareKeyFingerprint> reversed{sorted.rbegin(), sorted.rend()};
+    return check(matches(sorted, key_0406) && matches(sorted, key_0407),
+                 "the full sorted route set matches") &&
+           check(matches({key_0406}, key_0406) && matches({key_0407}, key_0407),
+                 "a single member matches") &&
+           check(!matches(reversed, key_0406), "the reversed policy order does not match") &&
+           check(!matches({outsider}, outsider), "a non-member does not match") &&
+           check(!matches(sorted_keys({key_0406, key_0407, outsider}), key_0406),
+                 "the route set plus a non-member does not match") &&
+           check(!matches({key_0406}, key_0407), "a hint not listed does not match") &&
+           check(!matches(sorted, {}), "an empty hint does not match") &&
+           check(!matches({}, key_0406), "an empty list does not match") &&
+           check(!matches({key_0406, key_0406}, key_0406), "a duplicated list does not match");
+}
+[[nodiscard]] auto signing_refuses_a_challenge_that_differs_from_the_lease_choice() -> bool {
+    const auto key_0406 = key("SHA256:fixture-0406");
+    const auto key_0407 = key("SHA256:fixture-0407");
+    auto flagged = enrollment(std::byte{0x01});
+    flagged.seat_key_choice = true;
+    flagged.allowed_keys = {key_0407, key_0406};
+    auto unflagged = flagged;
+    unflagged.seat_key_choice = false;
+    const auto narrowed =
+        privilege::onward_key_choice(flagged, key_0407, privilege::LeaseKeyScope::selected_only);
+    const auto whole =
+        privilege::onward_key_choice(flagged, key_0407, privilege::LeaseKeyScope::route_set);
+    const auto v2 =
+        privilege::onward_key_choice(unflagged, key_0407, privilege::LeaseKeyScope::route_set);
+    if (!narrowed.has_value() || !whole.has_value() || !v2.has_value()) {
+        return check(false, "lease key choices for the pre-sign check");
+    }
+    // The challenge a correct launcher holds for a choice, then one changed by mutate.
+    const auto held = [](const privilege::OnwardKeyChoice &keys, auto mutate) {
+        privilege::ChallengeV2 challenge{};
+        challenge.selected_key = keys.hint;
+        if (!privilege::set_onward_challenge_keys(challenge, keys).has_value()) {
+            return std::optional<privilege::ChallengeV2>{};
+        }
+        mutate(challenge);
+        return std::optional<privilege::ChallengeV2>{challenge};
+    };
+    const auto matches = [](const std::optional<privilege::ChallengeV2> &challenge,
+                            const privilege::OnwardKeyChoice &keys) {
+        return challenge.has_value() &&
+               privilege::onward_challenge_matches_key_choice(*challenge, keys);
+    };
+    const auto unchanged = [](privilege::ChallengeV2 &) {};
+    const auto full_set = whole->allowed;
+    // Each of these passes onward_list_matches_route, so only the pre-sign check refuses it.
+    const auto widened =
+        held(*narrowed, [&full_set](auto &candidate) { candidate.allowed_keys = full_set; });
+    const auto other_member = held(*narrowed, [&key_0406](auto &candidate) {
+        candidate.allowed_keys = {key_0406};
+        candidate.hint_key = key_0406;
+    });
+    const auto wrong_hint =
+        held(*whole, [&key_0406](auto &candidate) { candidate.hint_key = key_0406; });
+    const auto narrowed_whole =
+        held(*whole, [&key_0407](auto &candidate) { candidate.allowed_keys = {key_0407}; });
+    const auto v2_other_key =
+        held(*v2, [&key_0406](auto &candidate) { candidate.selected_key = key_0406; });
+    const auto v4_for_v2 = held(*whole, unchanged);
+    const auto v2_for_v4 = held(*v2, unchanged);
+    const bool lists_match_route = widened.has_value() && other_member.has_value() &&
+                                   wrong_hint.has_value() &&
+                                   privilege::onward_list_matches_route(flagged, *widened) &&
+                                   privilege::onward_list_matches_route(flagged, *other_member) &&
+                                   privilege::onward_list_matches_route(flagged, *wrong_hint);
+    return check(matches(held(*narrowed, unchanged), *narrowed) &&
+                     matches(held(*whole, unchanged), *whole) && matches(held(*v2, unchanged), *v2),
+                 "the pre-sign check accepts the challenge built from the lease choice") &&
+           check(lists_match_route, "the mismatched lists all pass the route list check") &&
+           check(!matches(widened, *narrowed),
+                 "the pre-sign check refuses the full set for a selected-only lease") &&
+           check(!matches(other_member, *narrowed),
+                 "the pre-sign check refuses a different single member") &&
+           check(!matches(wrong_hint, *whole), "the pre-sign check refuses a wrong hint") &&
+           check(!matches(narrowed_whole, *whole),
+                 "the pre-sign check refuses a single member for a route-set lease") &&
+           check(!matches(v2_other_key, *v2), "the pre-sign check refuses another v2 key") &&
+           check(!matches(v4_for_v2, *v2) && !matches(v2_for_v4, *whole),
+                 "the pre-sign check refuses a version that differs from the choice");
+}
 } // namespace
 
 auto main() -> int {
@@ -4275,6 +4810,11 @@ auto main() -> int {
                    policy_refuses_invalid_enrollment() &&
                    binary_policy_ids_require_canonical_hex() && request_operation_is_closed() &&
                    policy_parser_and_secure_file_admission() &&
+                   policy_accepts_seat_key_choice_true_and_false() &&
+                   policy_rejects_non_boolean_seat_key_choice() &&
+                   policy_still_rejects_unknown_route_fields() &&
+                   policies_differing_only_in_seat_key_choice_are_not_equal() &&
+                   boolean_literals_are_refused_where_a_string_is_required() &&
                    origin_record_matches_protocol_vector() &&
                    origin_record_decoder_is_canonical() && origin_and_commit_ordering() &&
                    isolated_disabled_runtime_broker_operations() &&
@@ -4284,6 +4824,9 @@ auto main() -> int {
                    onward_prepare_and_sign_refuses_local_peer() &&
                    target_challenge_signing_is_policy_bound() &&
                    origin_attestation_signing_is_policy_bound() &&
+                   onward_key_choice_follows_policy_and_lease() &&
+                   onward_list_matches_route_cases() &&
+                   signing_refuses_a_challenge_that_differs_from_the_lease_choice() &&
                    target_challenge_signer_isolated_fixture() &&
                    target_challenge_v2_signer_binds_claimed_origin_fixture()
                ? 0

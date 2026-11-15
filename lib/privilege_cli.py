@@ -81,6 +81,7 @@ class ParsedRequest:
     attach_existing: bool
     replace_route: bool
     approval_seat: str | None = None
+    only_selected_key: bool = False
 
 
 class BrokerClient(Protocol):
@@ -213,6 +214,7 @@ def _parse_open(tokens: tuple[str, ...]) -> ParsedRequest:
     ttl = _DEFAULT_ROUTE_TTL_SECONDS
     allowed_targets: list[str] = []
     replace = False
+    only_selected_key = False
     seen: set[str] = set()
     index = 1
     while index < len(tokens):
@@ -221,6 +223,11 @@ def _parse_open(tokens: tuple[str, ...]) -> ParsedRequest:
             if replace:
                 raise CLIError("--replace cannot be repeated")
             replace = True
+            index += 1
+        elif option == "--only-key":
+            if only_selected_key:
+                raise CLIError("--only-key cannot be repeated")
+            only_selected_key = True
             index += 1
         elif option == "--on":
             if option in seen:
@@ -264,6 +271,7 @@ def _parse_open(tokens: tuple[str, ...]) -> ParsedRequest:
         request_id=None,
         attach_existing=False,
         replace_route=replace,
+        only_selected_key=only_selected_key,
     )
 
 

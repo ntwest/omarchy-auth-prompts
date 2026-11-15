@@ -1,5 +1,6 @@
 #include "inbox_freshness_wire.hpp"
 #include "interactive_command_wire.hpp"
+#include "protocol.hpp"
 #include "seat_inbox_controller_runtime.hpp"
 #include "seat_inbox_issuer.hpp"
 #include "seat_inbox_management_wire.hpp"
@@ -146,8 +147,9 @@ constexpr char approval_helper[]{"/usr/libexec/omarchy-privilege/privilege-inbox
     const auto helper_digest = runtime::executable_digest(approval_helper, true);
     if (!initialization || !challenge || !helper_digest ||
         *helper_digest != context.helper_digest ||
-        !verify(context.target_broker, challenge->frame, challenge->signature, "challenge-v2",
-                std::byte{6}) ||
+        !verify(context.target_broker, challenge->frame, challenge->signature,
+                privilege::onward_challenge_helper_purpose(challenge->challenge),
+                privilege::onward_challenge_wire_purpose(challenge->challenge)) ||
         !verify(context.requester_broker, envelope.origin_sidecar_record,
                 envelope.origin_sidecar_signature, "origin", std::byte{2})) {
         return false;

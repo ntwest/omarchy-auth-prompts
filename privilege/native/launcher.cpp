@@ -636,93 +636,89 @@ auto build_pkexec_arguments(const Invocation &invocation, std::vector<std::strin
     return arguments.size() == invocation.argv.size() + 4U;
 }
 
-auto start_held_pair(JobRecord &record) -> bool {
-    std::vector<std::string> words;
-    std::vector<char *> arguments;
-    if (!build_pkexec_arguments(record.invocation, words, arguments)) {
-        report_launcher_start_stage("arguments", 0);
-        return false;
-    }
-    Descriptor lease = open_maintenance_lease();
-    if (!lease.valid()) {
-        return false;
-    }
-    if (!held_pair_requirements_ready(record)) {
-        report_launcher_start_stage("authentication_turn", 0);
-        return false;
-    }
+struct HeldPairDescriptors final {
+    Descriptor barrier_read;
+    Descriptor barrier_write;
+    Descriptor status_read;
+    Descriptor status_write;
+    Descriptor child_status;
+    Descriptor child_barrier;
+    Descriptor child_turn;
+    Descriptor child_lease;
+    Descriptor child_stdout;
+    Descriptor child_stderr;
+};
+
+[[nodiscard]] auto prepare_held_pair_descriptors(const JobRecord &record, const Descriptor &lease)
+    -> std::optional<HeldPairDescriptors> {
     std::array<int, 2> barrier{};
     std::array<int, 2> status{};
     if (::pipe2(barrier.data(), O_CLOEXEC) != 0) {
         report_launcher_start_stage("barrier_pipe", errno);
-        return false;
+        return std::nullopt;
     }
     Descriptor barrier_read{barrier[0]};
     Descriptor barrier_write{barrier[1]};
     if (::pipe2(status.data(), O_CLOEXEC) != 0) {
         report_launcher_start_stage("status_pipe", errno);
-        return false;
+        return std::nullopt;
     }
     Descriptor status_read{status[0]};
     Descriptor status_write{status[1]};
     Descriptor child_status{::fcntl(status_write.get(), F_DUPFD_CLOEXEC, 10)};
     if (!child_status.valid()) {
         report_launcher_start_stage("status_duplicate", errno);
-        return false;
+        return std::nullopt;
     }
     Descriptor child_barrier{::fcntl(barrier_read.get(), F_DUPFD_CLOEXEC, 10)};
     if (!child_barrier.valid()) {
         report_launcher_start_stage("barrier_duplicate", errno);
-        return false;
+        return std::nullopt;
     }
     Descriptor child_turn{::fcntl(record.authentication_turn.get(), F_DUPFD_CLOEXEC, 10)};
     if (!child_turn.valid()) {
         report_launcher_start_stage("turn_duplicate", errno);
-        return false;
+        return std::nullopt;
     }
     Descriptor child_lease{::fcntl(lease.get(), F_DUPFD_CLOEXEC, 10)};
     if (!child_lease.valid()) {
         report_launcher_start_stage("lease_duplicate", errno);
-        return false;
+        return std::nullopt;
     }
-    Descriptor child_stdout{::fcntl(record.stdout_writer.get(), F_DUPFD_CLOEXEC, 11)};
+    const int stdout_source =
+        record.direct_output_writers_bound ? record.stdout_writer.get() : STDOUT_FILENO;
+    const int stderr_source =
+        record.direct_output_writers_bound ? record.stderr_writer.get() : STDERR_FILENO;
+    Descriptor child_stdout{::fcntl(stdout_source, F_DUPFD_CLOEXEC, 11)};
     if (!child_stdout.valid()) {
         report_launcher_start_stage("stdout_duplicate", errno);
-        return false;
+        return std::nullopt;
     }
-    Descriptor child_stderr{::fcntl(record.stderr_writer.get(), F_DUPFD_CLOEXEC, 11)};
+    Descriptor child_stderr{::fcntl(stderr_source, F_DUPFD_CLOEXEC, 11)};
     if (!child_stderr.valid()) {
         report_launcher_start_stage("stderr_duplicate", errno);
-        return false;
+        return std::nullopt;
     }
-    if (!one_thread_only()) {
-        report_launcher_start_stage("thread_count", 0);
-        return false;
-    }
-    const auto parent = ::fork();
-    if (parent == 0) {
-        run_owned_parent(child_status.get(), child_barrier.get(), child_turn.get(),
-                         child_lease.get(), child_stdout.get(), child_stderr.get(),
-                         arguments.data());
-    }
-    child_status.reset();
-    child_barrier.reset();
-    child_turn.reset();
-    child_lease.reset();
-    child_stdout.reset();
-    child_stderr.reset();
-    barrier_read.reset();
-    status_write.reset();
-    lease.reset();
-    record.authentication_turn.reset();
-    if (parent <= 0 || parent > INT32_MAX) {
-        report_launcher_start_stage("parent_fork", parent < 0 ? errno : 0);
-        return false;
-    }
+    return HeldPairDescriptors{
+        .barrier_read = std::move(barrier_read),
+        .barrier_write = std::move(barrier_write),
+        .status_read = std::move(status_read),
+        .status_write = std::move(status_write),
+        .child_status = std::move(child_status),
+        .child_barrier = std::move(child_barrier),
+        .child_turn = std::move(child_turn),
+        .child_lease = std::move(child_lease),
+        .child_stdout = std::move(child_stdout),
+        .child_stderr = std::move(child_stderr),
+    };
+}
+
+auto capture_held_pair_processes(JobRecord &record, const ProcessId parent,
+                                 const Descriptor &status_read) -> bool {
     record.parent = {
         .uid = managed_requester_uid,
-        .pid = static_cast<ProcessId>(parent),
-        .start_identity = process_start(static_cast<ProcessId>(parent)),
+        .pid = parent,
+        .start_identity = process_start(parent),
     };
     record.parent_pidfd = open_pidfd(record.parent.pid);
     if (!record.parent_pidfd.valid()) {
@@ -770,15 +766,66 @@ auto start_held_pair(JobRecord &record) -> bool {
         kill_pidfd(record.child_pidfd.get());
         return false;
     }
+    return true;
+}
+
+auto start_held_pair(JobRecord &record) -> bool {
+    std::vector<std::string> words;
+    std::vector<char *> arguments;
+    if (!build_pkexec_arguments(record.invocation, words, arguments)) {
+        report_launcher_start_stage("arguments", 0);
+        return false;
+    }
+    Descriptor lease = open_maintenance_lease();
+    if (!lease.valid()) {
+        return false;
+    }
+    if (!held_pair_requirements_ready(record)) {
+        report_launcher_start_stage("authentication_turn", 0);
+        return false;
+    }
+    auto descriptors = prepare_held_pair_descriptors(record, lease);
+    if (!descriptors.has_value()) {
+        return false;
+    }
+    if (!one_thread_only()) {
+        report_launcher_start_stage("thread_count", 0);
+        return false;
+    }
+    const auto parent = ::fork();
+    if (parent == 0) {
+        run_owned_parent(descriptors->child_status.get(), descriptors->child_barrier.get(),
+                         descriptors->child_turn.get(), descriptors->child_lease.get(),
+                         descriptors->child_stdout.get(), descriptors->child_stderr.get(),
+                         arguments.data());
+    }
+    descriptors->child_status.reset();
+    descriptors->child_barrier.reset();
+    descriptors->child_turn.reset();
+    descriptors->child_lease.reset();
+    descriptors->child_stdout.reset();
+    descriptors->child_stderr.reset();
+    descriptors->barrier_read.reset();
+    descriptors->status_write.reset();
+    lease.reset();
+    record.authentication_turn.reset();
+    if (parent <= 0 || parent > INT32_MAX) {
+        report_launcher_start_stage("parent_fork", parent < 0 ? errno : 0);
+        return false;
+    }
+    if (!capture_held_pair_processes(record, static_cast<ProcessId>(parent),
+                                     descriptors->status_read)) {
+        return false;
+    }
     errno = 0;
-    if (!make_nonblocking(status_read.get())) {
+    if (!make_nonblocking(descriptors->status_read.get())) {
         report_launcher_start_stage("status_nonblocking", errno);
         kill_pidfd(record.parent_pidfd.get());
         kill_pidfd(record.child_pidfd.get());
         return false;
     }
-    record.start_barrier = std::move(barrier_write);
-    record.status_channel = std::move(status_read);
+    record.start_barrier = std::move(descriptors->barrier_write);
+    record.status_channel = std::move(descriptors->status_read);
     return true;
 }
 
@@ -1038,15 +1085,9 @@ enum class StatusChannelState { pending, complete, lost };
     return {};
 }
 
-[[nodiscard]] auto held_approval_frame(const JobRecord &record) -> Result<Bytes> {
-    if (record.challenge_v2.has_value()) {
-        const auto value = approval_record_v2_for_challenge(*record.challenge_v2);
-        return value.has_value() ? encode_approval_record_v2(*value)
-                                 : Result<Bytes>{std::unexpected{value.error()}};
-    }
-    const auto value = approval_record_for_challenge(record.challenge);
-    return value.has_value() ? encode_approval_record(*value)
-                             : Result<Bytes>{std::unexpected{value.error()}};
+[[nodiscard]] auto held_approval_frame(const JobRecord &record,
+                                       const HardwareKeyFingerprint &receipt_key) -> Result<Bytes> {
+    return approval_frame_for_job(record.challenge, record.challenge_v2, receipt_key);
 }
 
 enum class AuthenticationPollObservation {
@@ -1469,8 +1510,48 @@ auto job_challenge_key(const Challenge &challenge,
 
 auto receipt_key_matches_job(const HardwareKeyFingerprint &receipt_key, const Challenge &challenge,
                              const std::optional<ChallengeV2> &challenge_v2) noexcept -> bool {
+    if (challenge_v2.has_value() && is_challenge_v4(*challenge_v2)) {
+        return job_key_is_usable(receipt_key) &&
+               std::ranges::any_of(challenge_v2->allowed_keys,
+                                   [&receipt_key](const HardwareKeyFingerprint &listed) {
+                                       return listed.value == receipt_key.value;
+                                   });
+    }
     const HardwareKeyFingerprint &expected = job_challenge_key(challenge, challenge_v2);
     return job_key_is_usable(expected) && receipt_key.value == expected.value;
+}
+
+auto approval_frame_for_job(const Challenge &challenge,
+                            const std::optional<ChallengeV2> &challenge_v2,
+                            const HardwareKeyFingerprint &receipt_key) -> Result<Bytes> {
+    if (challenge_v2.has_value()) {
+        const auto value = is_challenge_v4(*challenge_v2)
+                               ? approval_record_for_onward_challenge(*challenge_v2, receipt_key)
+                               : approval_record_v2_for_challenge(*challenge_v2);
+        return value.has_value() ? encode_approval_record_v2(*value)
+                                 : Result<Bytes>{std::unexpected{value.error()}};
+    }
+    const auto value = approval_record_for_challenge(challenge);
+    return value.has_value() ? encode_approval_record(*value)
+                             : Result<Bytes>{std::unexpected{value.error()}};
+}
+
+auto set_onward_challenge_keys(ChallengeV2 &challenge, const OnwardKeyChoice &keys)
+    -> Result<void> {
+    const bool v4 = !keys.allowed.empty();
+    if (!job_key_is_usable(keys.hint) ||
+        (v4 && (!valid_allowed_keys(keys.allowed) ||
+                std::ranges::none_of(keys.allowed, [&keys](const HardwareKeyFingerprint &key) {
+                    return key.value == keys.hint.value;
+                })))) {
+        return std::unexpected{Error::denied};
+    }
+    challenge.protocol_version = v4 ? 4U : 2U;
+    challenge.purpose = v4 ? SignedPurpose::challenge_v4 : SignedPurpose::challenge_v2;
+    challenge.selected_key = v4 ? HardwareKeyFingerprint{} : keys.hint;
+    challenge.allowed_keys = keys.allowed;
+    challenge.hint_key = v4 ? keys.hint : HardwareKeyFingerprint{};
+    return {};
 }
 
 Launcher::Launcher(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
@@ -1659,7 +1740,7 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
 auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &scope,
                                   const VerifiedOriginPreflight &preflight,
                                   const VerifiedRuntimeEligibility *const eligibility,
-                                  const HardwareKeyFingerprint &selected_key) -> Result<OwnedJob> {
+                                  const OnwardKeyChoice &keys) -> Result<OwnedJob> {
     std::scoped_lock const guard{impl_->mutex};
     const auto now = std::chrono::steady_clock::now();
     const auto deadline =
@@ -1669,7 +1750,7 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
     const auto &attestation = preflight.attestation();
     const auto recomputed_origin_binding =
         origin_proof_binding_digest(preflight.origin_record(), attestation.signature);
-    if (eligibility == nullptr || !job_key_is_usable(selected_key) ||
+    if (eligibility == nullptr || !job_key_is_usable(keys.hint) ||
         !eligibility->matches(impl_->instance) || !eligibility->allows(invocation) ||
         ::geteuid() != 0 || !one_thread_only() || !deadline.has_value() ||
         !invocation_hash.has_value() || scope.route_id.value != impl_->route.id.value ||
@@ -1757,12 +1838,16 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
         .seat = impl_->route.seat,
         .attested_original_caller = preflight.original_caller(),
         .execution_uid = 0U,
-        .selected_key = selected_key,
+        .selected_key = keys.hint,
+        .allowed_keys = {},
+        .hint_key = {.value = {}},
         .administrator_policy = {.digest = std::move(administrator_policy)},
         .origin_proof_binding = *recomputed_origin_binding,
         .invocation = invocation,
     };
-    if (!encode_challenge_v2(challenge_v2).has_value()) {
+    // An empty list keeps the v2 challenge above exactly; a list makes it v4.
+    if (!set_onward_challenge_keys(challenge_v2, keys).has_value() ||
+        !encode_challenge_v2(challenge_v2).has_value()) {
         return std::unexpected{Error::denied};
     }
     auto record = std::make_shared<JobRecord>();
@@ -1944,7 +2029,7 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
             impl_->jobs.erase(found);
             return std::unexpected{reason};
         };
-        const auto approval_frame = held_approval_frame(*record);
+        const auto approval_frame = held_approval_frame(*record, receipt.key_);
         const Nonce &expected_nonce = record->challenge_v2.has_value()
                                           ? record->challenge_v2->target_nonce
                                           : record->challenge.nonce;

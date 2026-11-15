@@ -35,6 +35,7 @@ class _ParsedRequest(Protocol):
     request_id: str | None
     attach_existing: bool
     replace_route: bool
+    only_selected_key: bool
 
 
 @dataclass
@@ -409,3 +410,21 @@ def test_enter_default_dispatch_still_refuses_without_released_backend(
     )
     assert _module().main(("enter", "--seat", "main", "--key", "0407")) == 69
     assert "refused before approval" in capsys.readouterr().err
+
+
+def test_only_key_narrows_the_open_and_defaults_off() -> None:
+    plain = _parse(("open", "--on", "laptop", "--key", "0406"))
+    narrowed = _parse(("open", "--on", "laptop", "--key", "0406", "--only-key"))
+
+    assert plain.only_selected_key is False
+    assert narrowed.only_selected_key is True
+
+
+def test_only_key_cannot_be_repeated_or_used_by_other_operations() -> None:
+    cli = _module()
+    for tokens in (
+        ("open", "--on", "laptop", "--key", "0406", "--only-key", "--only-key"),
+        ("close", "--on", "laptop", "--only-key"),
+    ):
+        with pytest.raises(cli.CLIError):
+            cli.parse_request(tokens)

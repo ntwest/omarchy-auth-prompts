@@ -1,5 +1,6 @@
 // Disposable-guest native authority proof. Never stage this fixture in
 // production.
+#include "authentication_settlement.hpp"
 #include "authority_instance.hpp"
 #include "broker.hpp"
 #include "broker_server.hpp"
@@ -15,7 +16,10 @@
 #include "requester_status_proof_wire.hpp"
 #include "requester_submissions.hpp"
 #include "scope.hpp"
+#include "seat_boot_proof.hpp"
 #include "seat_challenge_verifier.hpp"
+#include "seat_observation.hpp"
+#include "seat_observation_wire.hpp"
 #include "status_helper_crypto.hpp"
 #include "status_protocol.hpp"
 #include "status_session.hpp"
@@ -162,6 +166,63 @@ class Descriptor final {
 
   private:
     int value_;
+};
+
+class StandardErrorCapture final {
+  public:
+    StandardErrorCapture(Descriptor original, Descriptor read_end) noexcept
+        : original_{std::move(original)}, read_end_{std::move(read_end)} {}
+    StandardErrorCapture(const StandardErrorCapture &) = delete;
+    auto operator=(const StandardErrorCapture &) -> StandardErrorCapture & = delete;
+    StandardErrorCapture(StandardErrorCapture &&) noexcept = default;
+    auto operator=(StandardErrorCapture &&) noexcept -> StandardErrorCapture & = default;
+    ~StandardErrorCapture() {
+        if (original_.valid()) {
+            (void)::dup2(original_.get(), STDERR_FILENO);
+        }
+    }
+
+    [[nodiscard]] static auto start() -> std::optional<StandardErrorCapture> {
+        std::array<int, 2> pipe{-1, -1};
+        if (::pipe2(pipe.data(), O_CLOEXEC) != 0) {
+            return std::nullopt;
+        }
+        Descriptor read_end{pipe[0]};
+        Descriptor write_end{pipe[1]};
+        Descriptor original{::dup(STDERR_FILENO)};
+        if (!original.valid() || ::dup2(write_end.get(), STDERR_FILENO) < 0) {
+            return std::nullopt;
+        }
+        write_end.reset();
+        return StandardErrorCapture{std::move(original), std::move(read_end)};
+    }
+
+    [[nodiscard]] auto finish() -> std::optional<std::string> {
+        std::cerr.flush();
+        if (!original_.valid() || ::dup2(original_.get(), STDERR_FILENO) < 0) {
+            return std::nullopt;
+        }
+        original_.reset();
+        std::string output;
+        std::array<char, 256U> buffer{};
+        while (true) {
+            const ssize_t count = ::read(read_end_.get(), buffer.data(), buffer.size());
+            if (count == 0) {
+                return output;
+            }
+            if (count < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return std::nullopt;
+            }
+            output.append(buffer.data(), static_cast<std::size_t>(count));
+        }
+    }
+
+  private:
+    Descriptor original_;
+    Descriptor read_end_;
 };
 
 auto close_descriptors(const std::span<const int> descriptors) noexcept -> void {
@@ -367,7 +428,8 @@ auto pidfd_names_process(const int pidfd, const privilege::ProcessIdentity &iden
     return false;
 }
 
-auto proof_signature(const privilege::ByteView frame) -> privilege::Result<privilege::Bytes> {
+auto signing_helper_signature(const privilege::ByteView frame, const char *const executable_path,
+                              char *const *const arguments) -> privilege::Result<privilege::Bytes> {
     std::array<int, 2> input{};
     std::array<int, 2> output{};
     if (::pipe2(input.data(), O_CLOEXEC) != 0) {
@@ -391,10 +453,8 @@ auto proof_signature(const privilege::ByteView frame) -> privilege::Result<privi
             0 &&
         ::posix_spawn_file_actions_addclosefrom_np(&actions, 3) == 0;
     int child{};
-    char executable[] = "/usr/local/libexec/omarchy-privilege-lab-sign";
-    char *const arguments[] = {executable, nullptr};
     char *const environment[] = {nullptr};
-    const int spawn_result = actions_ready ? ::posix_spawn(&child, proof_signer_path, &actions,
+    const int spawn_result = actions_ready ? ::posix_spawn(&child, executable_path, &actions,
                                                            nullptr, arguments, environment)
                                            : -1;
     const bool started = spawn_result == 0;
@@ -448,6 +508,25 @@ auto proof_signature(const privilege::ByteView frame) -> privilege::Result<privi
         return std::unexpected{privilege::Error::denied};
     }
     return signature;
+}
+
+auto proof_signature(const privilege::ByteView frame) -> privilege::Result<privilege::Bytes> {
+    char executable[] = "/usr/local/libexec/omarchy-privilege-lab-sign";
+    char *const arguments[] = {executable, nullptr};
+    return signing_helper_signature(frame, proof_signer_path, arguments);
+}
+
+auto broker_signature(const privilege::ByteView frame, const std::string_view purpose)
+    -> privilege::Result<privilege::Bytes> {
+    char executable[] = "/usr/libexec/omarchy-privilege/privilege-broker-sign";
+    char purpose_option[] = "--purpose";
+    char key_option[] = "--key";
+    char key_path[] = "/var/lib/omarchy-privilege-lab/crypto/broker-key";
+    std::string purpose_text{purpose};
+    char *const arguments[]{
+        executable, purpose_option, purpose_text.data(), key_option, key_path, nullptr,
+    };
+    return signing_helper_signature(frame, executable, arguments);
 }
 
 auto approval_for(const privilege::Challenge &challenge, privilege::Bytes signature)
@@ -518,6 +597,35 @@ auto signed_approval_v2(const privilege::ChallengeV2 &challenge)
     return privilege::Approval{
         .protocol_version = 2U,
         .purpose = privilege::SignedPurpose::approval_v2,
+        .request_id = record->request_id,
+        .route_id = record->route_id,
+        .nonce = record->target_nonce,
+        .challenge_digest = record->challenge_digest,
+        .selected_key = record->selected_key,
+        .signature = std::move(*signature),
+        .user_present = true,
+        .user_verified = true,
+    };
+}
+
+auto signed_onward_approval(const privilege::ChallengeV2 &challenge,
+                            const privilege::HardwareKeyFingerprint &selected_key)
+    -> privilege::Result<privilege::Approval> {
+    const auto record = privilege::approval_record_for_onward_challenge(challenge, selected_key);
+    const auto frame = record.has_value()
+                           ? privilege::encode_approval_record_v2(*record)
+                           : privilege::Result<privilege::Bytes>{std::unexpected{record.error()}};
+    if (!frame.has_value()) {
+        return std::unexpected{frame.error()};
+    }
+    auto signature = proof_signature(*frame);
+    if (!signature.has_value()) {
+        return std::unexpected{signature.error()};
+    }
+    return privilege::Approval{
+        .protocol_version = record->protocol_version,
+        .purpose = record->protocol_version == 4U ? privilege::SignedPurpose::approval_v4
+                                                  : privilege::SignedPurpose::approval_v2,
         .request_id = record->request_id,
         .route_id = record->route_id,
         .nonce = record->target_nonce,
@@ -940,8 +1048,8 @@ auto read_exact(const int descriptor, void *target, std::size_t remaining) -> bo
     return frame;
 }
 
-// The root-scoped relay is an SSH stream endpoint. Its framing is explicitly network byte order,
-// unlike the native-only fixture frames above.
+// The root-scoped relay is an SSH stream endpoint. Its framing is explicitly
+// network byte order, unlike the native-only fixture frames above.
 [[nodiscard]] auto write_relay_frame(const int descriptor, const privilege::ByteView frame)
     -> bool {
     if (frame.empty() || frame.size() > privilege::Limits::maximum_frame_bytes ||
@@ -1460,9 +1568,11 @@ auto base64_text(const std::string_view value) -> std::optional<std::string> {
         return std::nullopt;
     }
     std::string encoded(4U * ((value.size() + 2U) / 3U), '\0');
-    // INVARIANT: contiguous string storage has room for encoded.size() output bytes.
+    // INVARIANT: contiguous string storage has room for encoded.size() output
+    // bytes.
     auto *const destination = reinterpret_cast<unsigned char *>(encoded.data());
-    // INVARIANT: string_view data refers to value.size() contiguous bytes for this call.
+    // INVARIANT: string_view data refers to value.size() contiguous bytes for
+    // this call.
     const auto *const source = reinterpret_cast<const unsigned char *>(value.data());
     const int length = EVP_EncodeBlock(destination, source, static_cast<int>(value.size()));
     return std::cmp_equal(length, encoded.size()) ? std::optional{std::move(encoded)}
@@ -1872,12 +1982,13 @@ auto guest_requester_broker() -> privilege::MachineIdentity {
                : std::nullopt;
 }
 
-[[nodiscard]] auto alternate_guest_public_blob(const privilege::ByteView primary)
+[[nodiscard]] auto alternate_guest_public_blob(const privilege::ByteView primary,
+                                               const std::byte perturbation = std::byte{0x40})
     -> privilege::Bytes {
     privilege::Bytes alternate{primary.begin(), primary.end()};
     constexpr std::size_t first_key_byte = 4U + 26U + 4U;
     if (alternate.size() > first_key_byte) {
-        alternate[first_key_byte] ^= std::byte{0x40};
+        alternate[first_key_byte] ^= perturbation;
     }
     return alternate;
 }
@@ -1903,7 +2014,7 @@ auto guest_requester_broker() -> privilege::MachineIdentity {
 
 auto broker_policy(const privilege::AuthorityInstance &instance,
                    std::span<const privilege::Route> routes, std::size_t pending_limit,
-                   const privilege::MachineIdentity &broker_identity)
+                   const privilege::MachineIdentity &broker_identity, bool seat_key_choice = false)
     -> privilege::Result<privilege::RootPolicy>;
 
 auto broker_policy(const privilege::AuthorityInstance &instance,
@@ -1914,7 +2025,7 @@ auto broker_policy(const privilege::AuthorityInstance &instance,
 
 auto broker_policy(const privilege::AuthorityInstance &instance,
                    const std::span<const privilege::Route> routes, const std::size_t pending_limit,
-                   const privilege::MachineIdentity &broker_identity)
+                   const privilege::MachineIdentity &broker_identity, const bool seat_key_choice)
     -> privilege::Result<privilege::RootPolicy> {
     if (routes.empty()) {
         return std::unexpected{privilege::Error::invalid_input};
@@ -1943,6 +2054,7 @@ auto broker_policy(const privilege::AuthorityInstance &instance,
             .allowed_keys = {route.selected_key, *alternate},
             .caller_uids = {1000U},
             .administrator_uids = {0U, 1000U},
+            .seat_key_choice = seat_key_choice,
         });
     }
     return privilege::RootPolicy::create({
@@ -1969,9 +2081,10 @@ auto broker_policy(const privilege::AuthorityInstance &instance,
 
 auto broker_policy(const privilege::AuthorityInstance &instance, const privilege::Route &route,
                    const std::size_t pending_limit,
-                   const privilege::MachineIdentity &broker_identity)
-    -> privilege::Result<privilege::RootPolicy> {
-    return broker_policy(instance, std::span{&route, 1U}, pending_limit, broker_identity);
+                   const privilege::MachineIdentity &broker_identity,
+                   const bool seat_key_choice = false) -> privilege::Result<privilege::RootPolicy> {
+    return broker_policy(instance, std::span{&route, 1U}, pending_limit, broker_identity,
+                         seat_key_choice);
 }
 
 [[nodiscard]] auto admission_broker_identity() -> std::optional<privilege::MachineIdentity> {
@@ -2450,8 +2563,8 @@ auto v2_pap1_receipt_refused(privilege::Launcher &launcher, const privilege::Sco
                              const privilege::VerifiedOriginPreflight &preflight,
                              const privilege::Route &route, const privilege::ByteView public_key,
                              const privilege::VerifiedRuntimeEligibility &eligibility) -> bool {
-    auto job =
-        launcher.prepare_onward_job(invocation, scope, preflight, &eligibility, route.selected_key);
+    auto job = launcher.prepare_onward_job(invocation, scope, preflight, &eligibility,
+                                           {.hint = route.selected_key, .allowed = {}});
     if (!job.has_value()) {
         std::cerr << "admission pap1 stage=prepare error=" << static_cast<int>(job.error()) << '\n';
         return false;
@@ -2510,8 +2623,8 @@ auto v2_pap2_receipt_commits(privilege::Launcher &launcher, const privilege::Sco
                              const privilege::Route &route, const privilege::KernelPeer &peer,
                              const privilege::ByteView public_key,
                              const privilege::VerifiedRuntimeEligibility &eligibility) -> bool {
-    auto job =
-        launcher.prepare_onward_job(invocation, scope, preflight, &eligibility, route.selected_key);
+    auto job = launcher.prepare_onward_job(invocation, scope, preflight, &eligibility,
+                                           {.hint = route.selected_key, .allowed = {}});
     if (!job.has_value()) {
         std::cerr << "admission pap2 stage=prepare error=" << static_cast<int>(job.error()) << '\n';
         return false;
@@ -2653,9 +2766,10 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
     if (!unbound_claim.has_value()) {
         return failed("unbound_claim");
     }
-    const auto unbound_job = (*strict_launcher)
-                                 ->prepare_onward_job(*invocation, scope, *unbound_claim,
-                                                      &eligibility, route.selected_key);
+    const auto unbound_job =
+        (*strict_launcher)
+            ->prepare_onward_job(*invocation, scope, *unbound_claim, &eligibility,
+                                 {.hint = route.selected_key, .allowed = {}});
     if (!unbound_job.has_value()) {
         return failed("unbound_job");
     }
@@ -2710,7 +2824,8 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
                                     const privilege::AuthorityInstance &instance,
                                     const std::span<const privilege::Route> routes,
                                     const unsigned int pending_limit,
-                                    const privilege::MachineIdentity &broker_identity) -> bool {
+                                    const privilege::MachineIdentity &broker_identity,
+                                    const bool seat_key_choice = false) -> bool {
     constexpr std::string_view base64{
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"};
     if (broker_identity.pinned_key.size() != 51U || routes.empty()) {
@@ -2771,8 +2886,10 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
             << R"json(","seat_broker":")json" << broker_key << R"json(","selected_key":")json"
             << wire_text(route.selected_key.value) << R"json(","allowed_keys":[")json"
             << wire_text(route.selected_key.value) << R"json(",")json"
-            << wire_text(alternate->value)
-            << R"json("],"caller_uids":[1000],"administrator_uids":[0,1000],"route_seconds":600})json";
+            << wire_text(alternate->value) << "\"]"
+            << (seat_key_choice ? ",\"seat_key_choice\":true" : "")
+            << ",\"caller_uids\":[1000],\"administrator_uids\":[0,1000],\"route_"
+               "seconds\":600}";
     }
     output << R"json(]})json" << '\n';
     output.close();
@@ -3686,7 +3803,8 @@ struct ScopedRelayRun final {
         while (std::chrono::steady_clock::now() < peer_deadline) {
             const auto discarded = server.discard_clean_disconnect();
             if (!discarded.has_value()) {
-                std::cerr << "authority target admission dispatch=clean_disconnect_error accepted="
+                std::cerr << "authority target admission "
+                             "dispatch=clean_disconnect_error accepted="
                           << accepted_count << " error=" << std::to_underlying(discarded.error())
                           << '\n';
                 return std::nullopt;
@@ -3706,7 +3824,8 @@ struct ScopedRelayRun final {
         if (handled.has_value()) {
             return true;
         }
-        std::cerr << "authority target admission dispatch=non_clean_client_error accepted="
+        std::cerr << "authority target admission dispatch=non_clean_client_error "
+                     "accepted="
                   << accepted_count << " clean_disconnects=" << clean_disconnect_count
                   << " error=" << std::to_underlying(handled.error())
                   << " still_open=" << server.has_client() << '\n';
@@ -4075,8 +4194,13 @@ auto TargetAdmissionProbePump::start(privilege::BrokerStatusServer &server, cons
 auto TargetAdmissionProbePump::exchange(privilege::BrokerStatusServer &server,
                                         const privilege::ByteView request)
     -> std::optional<privilege::Bytes> {
+    const privilege::TargetExchangePacketMetadata metadata{};
+    const auto decoded = privilege::decode_target_exchange_wire_request(request, metadata);
+    const bool prepare = decoded.has_value() &&
+                         std::holds_alternative<privilege::TargetPrepareWireRequest>(*decoded);
     if (!write_relay_frame(command_write_.get(), request) ||
-        !serve_target_admission_relay_dispatch(server, dispatch_read_.get())) {
+        !serve_target_admission_relay_dispatch(server, dispatch_read_.get()) ||
+        (prepare && !serve_target_admission_relay_request(server))) {
         return std::nullopt;
     }
     return read_relay_frame(response_read_.get());
@@ -4180,14 +4304,113 @@ void log_target_admission_probe_finish(const bool verified, const bool finished)
     return preflight;
 }
 
+struct LiveTargetPreparation final {
+    TargetAdmissionProbePump pump;
+    LiveScopedRelay relay;
+    privilege::OriginRelayPreflightSuccess preflight;
+    privilege::SignedChallengeV2 signed_challenge;
+    const privilege::RouteEnrollment *enrollment{};
+};
+
+[[nodiscard]] auto
+prepare_live_target_admission(privilege::BrokerStatusServer &server, const char *const socket_path,
+                              const privilege::RootPolicy &policy, const privilege::Route &route)
+    -> std::optional<LiveTargetPreparation> {
+    auto pump = TargetAdmissionProbePump::start(server, socket_path, route);
+    if (!pump.has_value()) {
+        std::cerr << "authority target admission stage=pump_start\n";
+        return std::nullopt;
+    }
+    const auto fail =
+        [&pump, &server](const std::string_view stage) -> std::optional<LiveTargetPreparation> {
+        (void)finish_target_admission_probe_failure(*pump, server, stage);
+        return std::nullopt;
+    };
+    auto relay = live_scoped_relay(pump->scope_id());
+    const auto requester_identity = admission_broker_identity();
+    const auto invocation = invocation_for(random_id());
+    if (!relay.has_value() || !requester_identity.has_value() || !invocation.has_value()) {
+        return fail("preflight_inputs");
+    }
+    const auto preflight =
+        target_admission_preflight_ready(*pump, server, route, *invocation, relay->pidfd);
+    if (!preflight.has_value()) {
+        return fail("preflight_sequence");
+    }
+    const auto attestation = privilege::sign_origin_attestation(
+        policy, {
+                    .attestation =
+                        {
+                            .route_id = preflight->route_id,
+                            .request_id = preflight->request_id,
+                            .target_nonce = preflight->target_nonce,
+                            .requester_caller = relay->process,
+                            .invocation_digest = preflight->invocation_digest,
+                            .requester_broker = *requester_identity,
+                            .signature = {},
+                        },
+                    .private_key = broker_private_key_path,
+                });
+    if (!attestation.has_value()) {
+        return fail("origin_attestation");
+    }
+    const auto origin_record = privilege::encode_origin_attestation_record(*attestation);
+    if (!origin_record.has_value()) {
+        return fail("origin_record");
+    }
+    const auto prepare_request = privilege::encode_target_exchange_wire_request(
+        privilege::TargetExchangeWireRequest{privilege::TargetPrepareWireRequest{
+            .invocation = *invocation,
+            .attestation = *attestation,
+            .origin_record = *origin_record,
+            .origin_signature = attestation->signature,
+        }});
+    if (!prepare_request.has_value()) {
+        return fail("prepare_encode");
+    }
+    const auto prepare_response = pump->exchange(server, *prepare_request);
+    if (!prepare_response.has_value()) {
+        return fail("prepare_exchange");
+    }
+    const privilege::TargetExchangePacketMetadata metadata{};
+    const auto prepared = privilege::decode_target_exchange_wire_response(
+        *prepare_response, metadata, privilege::TargetExchangeOperation::prepare);
+    const auto *const challenge = prepared.has_value()
+                                      ? std::get_if<privilege::TargetPrepareWireSuccess>(&*prepared)
+                                      : nullptr;
+    if (challenge == nullptr ||
+        challenge->challenge.challenge.request_id.value != preflight->request_id.value ||
+        challenge->challenge.challenge.route_id.value != route.id.value) {
+        return fail("prepare_decode");
+    }
+    const privilege::RouteEnrollment *const enrollment = policy.find_route(route.id);
+    const auto verified_challenge =
+        enrollment != nullptr &&
+                challenge->challenge.signer.pinned_key == enrollment->target_broker.pinned_key
+            ? privilege::verify_target_challenge_record_root_owned(enrollment->target_broker,
+                                                                   challenge->challenge.frame,
+                                                                   challenge->challenge.signature)
+            : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    if (!verified_challenge.has_value()) {
+        return fail("prepare_signature");
+    }
+    return LiveTargetPreparation{
+        .pump = std::move(*pump),
+        .relay = std::move(*relay),
+        .preflight = *preflight,
+        .signed_challenge = challenge->challenge,
+        .enrollment = enrollment,
+    };
+}
+
 [[nodiscard]] auto
 retire_target_admission_probe(TargetAdmissionProbePump &pump, privilege::BrokerStatusServer &server,
                               const privilege::TargetExchangePacketMetadata &metadata,
                               const privilege::RouteEnrollment &enrollment,
                               const privilege::SignedChallengeV2 &prepared,
                               const privilege::StatusHelperCrypto &crypto) -> bool {
-    const auto approval = privilege::approval_record_v2_for_challenge(prepared.challenge);
-    if (!approval.has_value()) {
+    const auto digest = privilege::onward_challenge_digest(prepared.challenge);
+    if (!digest.has_value()) {
         return false;
     }
     const auto cancel_request = privilege::encode_target_exchange_wire_request(
@@ -4212,8 +4435,7 @@ retire_target_admission_probe(TargetAdmissionProbePump &pump, privilege::BrokerS
            cancelled->result.state.outcome.route_id.value == prepared.challenge.route_id.value &&
            cancelled->result.state.outcome.target_nonce.value ==
                prepared.challenge.target_nonce.value &&
-           cancelled->result.state.outcome.challenge_digest.value ==
-               approval->challenge_digest.value &&
+           cancelled->result.state.outcome.challenge_digest.value == digest->value &&
            std::holds_alternative<privilege::NotStarted>(cancelled->result.state.outcome.outcome) &&
            crypto.verify_target_result(cancelled->result, enrollment.target_broker).has_value();
 }
@@ -4283,8 +4505,9 @@ retire_target_admission_probe(TargetAdmissionProbePump &pump, privilege::BrokerS
     if (!preflight.has_value()) {
         return finish_target_admission_probe_failure(*pump, server, "preflight_sequence");
     }
-    // This root-lab signer represents the remote requester broker response. The target still
-    // checks the enrolled requester signature and the live scoped relay's kernel identity.
+    // This root-lab signer represents the remote requester broker response. The
+    // target still checks the enrolled requester signature and the live scoped
+    // relay's kernel identity.
     const auto attestation = privilege::sign_origin_attestation(
         policy, {
                     .attestation =
@@ -4396,6 +4619,666 @@ retire_target_admission_probe(TargetAdmissionProbePump &pump, privilege::BrokerS
     }
     log_target_admission_probe_finish(verified, retired);
     return relay_alive_before_cancel && retired && verified;
+}
+
+[[nodiscard]] auto replace_policy_text(std::string &value, std::string_view old_text,
+                                       std::string_view new_text) -> std::size_t;
+
+[[nodiscard]] auto write_policy_text(const std::filesystem::path &path,
+                                     const std::string_view contents) -> bool {
+    std::ofstream output{path, std::ios::trunc};
+    output << contents;
+    output.close();
+    return output.good();
+}
+
+[[nodiscard]] auto
+target_approve_refuses_at_authority_before_verify(LiveTargetPreparation &prepared,
+                                                  privilege::BrokerStatusServer &server) -> bool {
+    const auto approval = signed_onward_approval(prepared.signed_challenge.challenge,
+                                                 prepared.signed_challenge.challenge.hint_key);
+    const auto encoded =
+        approval.has_value()
+            ? privilege::encode_target_exchange_wire_request(privilege::TargetExchangeWireRequest{
+                  privilege::TargetApproveWireRequest{.approval = *approval}})
+            : privilege::Result<privilege::Bytes>{std::unexpected{approval.error()}};
+    auto capture = StandardErrorCapture::start();
+    const auto response = capture.has_value() && encoded.has_value()
+                              ? prepared.pump.exchange(server, *encoded)
+                              : std::optional<privilege::Bytes>{};
+    const auto output = capture.has_value() ? capture->finish() : std::optional<std::string>{};
+    const privilege::TargetExchangePacketMetadata metadata{};
+    const auto decoded = response.has_value()
+                             ? privilege::decode_target_exchange_wire_response(
+                                   *response, metadata, privilege::TargetExchangeOperation::approve)
+                             : privilege::Result<privilege::TargetExchangeWireResponse>{
+                                   std::unexpected{privilege::Error::denied}};
+    const auto *const refusal = decoded.has_value()
+                                    ? std::get_if<privilege::TargetExchangeWireRefusal>(&*decoded)
+                                    : nullptr;
+    return refusal != nullptr && refusal->error == privilege::Error::denied && output.has_value() &&
+           output->contains("broker target-approve stage=authority_before_verify");
+}
+
+struct V4KeyRotationMaterial final {
+    privilege::HardwareKeyFingerprint alternate;
+    privilege::HardwareKeyFingerprint third;
+    std::string primary_line;
+    std::string alternate_line;
+    std::string third_line;
+};
+
+[[nodiscard]] auto v4_key_rotation_material(const privilege::RootPolicy &policy,
+                                            const privilege::RouteEnrollment &enrollment,
+                                            const privilege::Route &route)
+    -> std::optional<V4KeyRotationMaterial> {
+    if (policy.routes().size() != 1U || policy.displayed_keys().size() != 2U ||
+        enrollment.allowed_keys.size() != 2U) {
+        return std::nullopt;
+    }
+    const auto alternate = std::ranges::find_if(
+        enrollment.allowed_keys, [&route](const privilege::HardwareKeyFingerprint &key) {
+            return key.value != route.selected_key.value;
+        });
+    if (alternate == enrollment.allowed_keys.end()) {
+        return std::nullopt;
+    }
+    const auto primary = admission_public_blob();
+    if (!primary.has_value()) {
+        return std::nullopt;
+    }
+    const privilege::Bytes alternate_public = alternate_guest_public_blob(*primary);
+    const privilege::Bytes third_public = alternate_guest_public_blob(*primary, std::byte{0x20});
+    const auto third = privilege::fingerprint_public_key_blob(third_public);
+    const auto primary_line = printable_hardware_public_key(*primary);
+    const auto alternate_line = printable_hardware_public_key(alternate_public);
+    const auto third_line = printable_hardware_public_key(third_public);
+    if (!third.has_value() || !primary_line.has_value() || !alternate_line.has_value() ||
+        !third_line.has_value()) {
+        return std::nullopt;
+    }
+    if (third->value == route.selected_key.value || third->value == alternate->value) {
+        return std::nullopt;
+    }
+    return V4KeyRotationMaterial{
+        .alternate = *alternate,
+        .third = *third,
+        .primary_line = *primary_line,
+        .alternate_line = *alternate_line,
+        .third_line = *third_line,
+    };
+}
+
+struct V4NarrowedPolicy final {
+    std::string original;
+    bool fixture_shape{};
+    bool one_route{};
+    bool one_display{};
+    bool rewritten{};
+    std::optional<privilege::RootPolicy> reread;
+};
+
+[[nodiscard]] auto rewrite_v4_narrowed_policy(const std::filesystem::path &policy_path,
+                                              const privilege::Route &route,
+                                              const V4KeyRotationMaterial &material)
+    -> V4NarrowedPolicy {
+    std::ifstream input{policy_path, std::ios::binary};
+    V4NarrowedPolicy result{
+        .original = {std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}},
+        .fixture_shape = input.is_open(),
+        .reread = std::nullopt,
+    };
+    if (!result.fixture_shape) {
+        return result;
+    }
+    std::string changed = result.original;
+    const privilege::RequestId route_as_request{.value = route.id.value};
+    const std::string route_prefix = R"({"id":")" + hex(route_as_request) + R"(",)";
+    const std::string route_before = R"("selected_key":")" + wire_text(route.selected_key.value) +
+                                     R"(","allowed_keys":[")" +
+                                     wire_text(route.selected_key.value) + R"(",")" +
+                                     wire_text(material.alternate.value) + R"("])";
+    const std::string route_after = R"("selected_key":")" + wire_text(material.alternate.value) +
+                                    R"(","allowed_keys":[")" + wire_text(material.third.value) +
+                                    R"(",")" + wire_text(material.alternate.value) + R"("])";
+    const std::size_t route_start = changed.find(route_prefix);
+    if (route_start == std::string::npos ||
+        changed.find(route_prefix, route_start + route_prefix.size()) != std::string::npos) {
+        return result;
+    }
+    const std::size_t route_end = changed.find('}', route_start);
+    const std::size_t route_fields = changed.find(route_before, route_start);
+    if (route_end == std::string::npos || route_fields == std::string::npos ||
+        route_fields >= route_end ||
+        changed.find(route_before, route_fields + route_before.size()) != std::string::npos) {
+        return result;
+    }
+    changed.replace(route_fields, route_before.size(), route_after);
+    result.one_route = true;
+    const std::string displayed_before =
+        R"("displayed_keys":[{"label":"0406","fingerprint":")" +
+        wire_text(route.selected_key.value) + R"(","public_key":")" + material.primary_line +
+        R"("},{"label":"0407","fingerprint":")" + wire_text(material.alternate.value) +
+        R"(","public_key":")" + material.alternate_line + R"("}])";
+    const std::string displayed_after =
+        R"("displayed_keys":[{"label":"0406","fingerprint":")" + wire_text(material.third.value) +
+        R"(","public_key":")" + material.third_line + R"("},{"label":"0407","fingerprint":")" +
+        wire_text(material.alternate.value) + R"(","public_key":")" + material.alternate_line +
+        R"("}])";
+    const std::size_t display_fields = changed.find(displayed_before);
+    if (display_fields == std::string::npos ||
+        changed.find(displayed_before, display_fields + displayed_before.size()) !=
+            std::string::npos) {
+        return result;
+    }
+    changed.replace(display_fields, displayed_before.size(), displayed_after);
+    result.one_display = true;
+    result.rewritten = write_policy_text(policy_path, changed);
+    if (!result.rewritten) {
+        return result;
+    }
+    auto reread = privilege::RootPolicy::load_root_owned(policy_path);
+    if (reread.has_value()) {
+        result.reread = std::move(*reread);
+    }
+    return result;
+}
+
+[[nodiscard]] auto v4_narrowed_policy_is_valid(const V4NarrowedPolicy &policy,
+                                               const privilege::Route &route,
+                                               const V4KeyRotationMaterial &material) -> bool {
+    if (!policy.reread.has_value() || policy.reread->routes().size() != 1U ||
+        policy.reread->displayed_keys().size() != 2U) {
+        return false;
+    }
+    const privilege::RouteEnrollment *const narrowed = policy.reread->find_route(route.id);
+    if (narrowed == nullptr || narrowed->route.selected_key.value != material.alternate.value ||
+        narrowed->allowed_keys.size() != 2U) {
+        return false;
+    }
+    const bool third_allowed = std::ranges::any_of(
+        narrowed->allowed_keys, [&material](const privilege::HardwareKeyFingerprint &key) {
+            return key.value == material.third.value;
+        });
+    const bool alternate_allowed = std::ranges::any_of(
+        narrowed->allowed_keys, [&material](const privilege::HardwareKeyFingerprint &key) {
+            return key.value == material.alternate.value;
+        });
+    const bool primary_absent = std::ranges::none_of(
+        narrowed->allowed_keys, [&route](const privilege::HardwareKeyFingerprint &key) {
+            return key.value == route.selected_key.value;
+        });
+    const bool third_displayed =
+        std::ranges::any_of(policy.reread->displayed_keys(),
+                            [&material](const privilege::DisplayedHardwareKeyEnrollment &key) {
+                                return key.fingerprint.value == material.third.value;
+                            });
+    const bool alternate_displayed =
+        std::ranges::any_of(policy.reread->displayed_keys(),
+                            [&material](const privilege::DisplayedHardwareKeyEnrollment &key) {
+                                return key.fingerprint.value == material.alternate.value;
+                            });
+    return third_allowed && alternate_allowed && primary_absent && third_displayed &&
+           alternate_displayed;
+}
+
+[[nodiscard]] auto v4_removed_key_refuses_at_authority_before_verify(
+    privilege::BrokerStatusServer &server, const char *const socket_path,
+    const privilege::RootPolicy &policy, const privilege::Route &route,
+    const std::filesystem::path &policy_path) -> bool {
+    auto prepared = prepare_live_target_admission(server, socket_path, policy, route);
+    if (!prepared.has_value() || prepared->enrollment == nullptr ||
+        prepared->signed_challenge.challenge.protocol_version != 4U ||
+        prepared->signed_challenge.challenge.purpose != privilege::SignedPurpose::challenge_v4) {
+        std::cerr << "authority v4 removed_key stage=prepare\n";
+        if (prepared.has_value()) {
+            (void)prepared->pump.finish(server);
+        }
+        return false;
+    }
+    const auto approval =
+        signed_onward_approval(prepared->signed_challenge.challenge, route.selected_key);
+    const auto public_key = policy.public_key_for_selected(route.selected_key);
+    const bool valid_pap4 = approval.has_value() && public_key.has_value() &&
+                            privilege::OfflineApprovalVerifier::verify(
+                                prepared->signed_challenge.challenge, *approval, *public_key, route,
+                                std::chrono::steady_clock::now() +
+                                    prepared->signed_challenge.challenge.approval_deadline)
+                                .has_value();
+    const auto material = v4_key_rotation_material(policy, *prepared->enrollment, route);
+    std::ifstream original_input{policy_path, std::ios::binary};
+    V4NarrowedPolicy narrowed{
+        .original =
+            {
+                std::istreambuf_iterator<char>{original_input},
+                std::istreambuf_iterator<char>{},
+            },
+        .reread = std::nullopt,
+    };
+    if (material.has_value()) {
+        narrowed = rewrite_v4_narrowed_policy(policy_path, route, *material);
+    }
+    const bool valid_narrowed =
+        material.has_value() && v4_narrowed_policy_is_valid(narrowed, route, *material);
+    const bool policy_changed = valid_narrowed && narrowed.reread.has_value() &&
+                                !privilege::root_policies_equal(policy, *narrowed.reread);
+    const bool refused = valid_pap4 && policy_changed &&
+                         target_approve_refuses_at_authority_before_verify(*prepared, server);
+    const bool restored = write_policy_text(policy_path, narrowed.original);
+    const auto crypto =
+        privilege::StatusHelperCrypto::create({.signing_key = broker_private_key_path});
+    const privilege::TargetExchangePacketMetadata metadata{};
+    const bool retired = restored && crypto.has_value() &&
+                         cancel_and_retire_target_admission_probe(
+                             prepared->pump, server, metadata, *prepared->enrollment,
+                             prepared->signed_challenge, **crypto);
+    if (!valid_pap4) {
+        std::cerr << "authority v4 removed_key stage=valid_pap4\n";
+    }
+    if (!narrowed.rewritten || !valid_narrowed) {
+        std::cerr << "authority v4 removed_key stage=policy_rewrite rewritten="
+                  << narrowed.rewritten << " reread=" << narrowed.reread.has_value()
+                  << " fixture_shape=" << narrowed.fixture_shape
+                  << " one_route=" << narrowed.one_route << " one_display=" << narrowed.one_display
+                  << " valid_narrowed=" << valid_narrowed << '\n';
+    }
+    if (!refused) {
+        std::cerr << "authority v4 removed_key stage=authority_refusal\n";
+    }
+    if (!restored) {
+        std::cerr << "authority v4 removed_key stage=policy_restore\n";
+    }
+    if (!retired) {
+        std::cerr << "authority v4 removed_key stage=precommit_cleanup\n";
+    }
+    return refused && restored && retired;
+}
+
+[[nodiscard]] auto v4_seat_boot_challenge(LiveTargetPreparation &prepared,
+                                          privilege::BrokerStatusServer &server,
+                                          const privilege::TargetExchangePacketMetadata &metadata)
+    -> std::optional<privilege::SeatFreshnessChallenge> {
+    const auto seat_boot_identity = privilege::current_boot_identity();
+    if (!seat_boot_identity.has_value()) {
+        return std::nullopt;
+    }
+    const privilege::SeatBootProof boot_proof{
+        .request_id = prepared.signed_challenge.challenge.request_id,
+        .route_id = prepared.signed_challenge.challenge.route_id,
+        .target_preflight_nonce = prepared.signed_challenge.challenge.target_nonce,
+        .target_broker = prepared.enrollment->target_broker,
+        .target_route = prepared.enrollment->route.target,
+        .seat_broker = prepared.enrollment->seat_broker,
+        .seat_route = prepared.enrollment->route.seat,
+        .target_boot_identity = prepared.signed_challenge.challenge.broker_boot_identity,
+        .seat_boot_identity = *seat_boot_identity,
+    };
+    const auto record = privilege::encode_seat_boot_proof_record(boot_proof);
+    const auto signature =
+        record.has_value() ? broker_signature(*record, "seat-boot-proof-v1")
+                           : privilege::Result<privilege::Bytes>{std::unexpected{record.error()}};
+    const auto request =
+        signature.has_value()
+            ? privilege::encode_target_exchange_wire_request(privilege::TargetExchangeWireRequest{
+                  privilege::TargetSeatBootProofWireRequest{
+                      .proof =
+                          {
+                              .proof = boot_proof,
+                              .signature = *signature,
+                          },
+                  },
+              })
+            : privilege::Result<privilege::Bytes>{std::unexpected{signature.error()}};
+    const auto response = request.has_value() ? prepared.pump.exchange(server, *request)
+                                              : std::optional<privilege::Bytes>{};
+    const auto decoded =
+        response.has_value()
+            ? privilege::decode_target_exchange_wire_response(
+                  *response, metadata, privilege::TargetExchangeOperation::seat_boot_proof)
+            : privilege::Result<privilege::TargetExchangeWireResponse>{
+                  std::unexpected{privilege::Error::denied}};
+    const auto *const boot = decoded.has_value()
+                                 ? std::get_if<privilege::TargetSeatBootProofWireSuccess>(&*decoded)
+                                 : nullptr;
+    return boot == nullptr ? std::nullopt
+                           : std::optional<privilege::SeatFreshnessChallenge>{boot->challenge};
+}
+
+[[nodiscard]] auto
+v4_submit_seat_observation(LiveTargetPreparation &prepared, privilege::BrokerStatusServer &server,
+                           const privilege::TargetExchangePacketMetadata &metadata,
+                           const privilege::SeatFreshnessChallenge &challenge) -> bool {
+    const privilege::SeatObservation observation{
+        .context = challenge.context,
+        .freshness_nonce = challenge.freshness_nonce,
+        .sequence = challenge.sequence,
+        .state = privilege::SeatObservationState::unlocked,
+    };
+    const auto record = privilege::encode_seat_observation_record(observation);
+    const auto signature =
+        record.has_value() ? broker_signature(*record, "seat-observation-v1")
+                           : privilege::Result<privilege::Bytes>{std::unexpected{record.error()}};
+    const auto request =
+        signature.has_value()
+            ? privilege::encode_target_exchange_wire_request(privilege::TargetExchangeWireRequest{
+                  privilege::TargetSeatObservationWireRequest{
+                      .observation =
+                          {
+                              .observation = observation,
+                              .signature = *signature,
+                          },
+                  },
+              })
+            : privilege::Result<privilege::Bytes>{std::unexpected{signature.error()}};
+    const auto response = request.has_value() ? prepared.pump.exchange(server, *request)
+                                              : std::optional<privilege::Bytes>{};
+    const auto decoded =
+        response.has_value()
+            ? privilege::decode_target_exchange_wire_response(
+                  *response, metadata, privilege::TargetExchangeOperation::seat_observation)
+            : privilege::Result<privilege::TargetExchangeWireResponse>{
+                  std::unexpected{privilege::Error::denied}};
+    return decoded.has_value() &&
+           std::holds_alternative<privilege::TargetSeatObservationWireSuccess>(*decoded);
+}
+
+[[nodiscard]] auto v4_target_result_is_bound(const privilege::SignedTargetExecutionResult &result,
+                                             const privilege::TargetExchangeOperation operation,
+                                             const privilege::ChallengeV2 &challenge,
+                                             const privilege::ApprovalRecordV2 &expected,
+                                             const privilege::RouteEnrollment &enrollment,
+                                             const privilege::StatusHelperCrypto &crypto) -> bool {
+    return result.state.operation == operation &&
+           result.state.outcome.request_id.value == challenge.request_id.value &&
+           result.state.outcome.route_id.value == challenge.route_id.value &&
+           result.state.outcome.target_nonce.value == challenge.target_nonce.value &&
+           result.state.outcome.challenge_digest.value == expected.challenge_digest.value &&
+           crypto.verify_target_result(result, enrollment.target_broker).has_value();
+}
+
+[[nodiscard]] auto v4_terminal_status(const privilege::StatusOutcome &outcome)
+    -> std::optional<int> {
+    const auto *const finished = std::get_if<privilege::Finished>(&outcome.outcome);
+    if (finished == nullptr) {
+        return std::nullopt;
+    }
+    const auto *const exited = std::get_if<privilege::Exited>(&finished->termination());
+    return exited == nullptr ? std::nullopt : std::optional<int>{exited->status};
+}
+
+enum class V4ActiveState {
+    pending,
+    succeeded,
+    failed,
+};
+
+[[nodiscard]] auto v4_active_state(LiveTargetPreparation &prepared,
+                                   privilege::BrokerStatusServer &server,
+                                   const privilege::TargetExchangePacketMetadata &metadata,
+                                   const privilege::ApprovalRecordV2 &expected,
+                                   const privilege::StatusHelperCrypto &crypto) -> V4ActiveState {
+    const auto request =
+        privilege::encode_target_exchange_wire_request(privilege::TargetExchangeWireRequest{
+            privilege::TargetActiveResultWireRequest{
+                .request_id = prepared.signed_challenge.challenge.request_id,
+            },
+        });
+    const auto response = request.has_value() ? prepared.pump.exchange(server, *request)
+                                              : std::optional<privilege::Bytes>{};
+    const auto decoded =
+        response.has_value()
+            ? privilege::decode_target_exchange_wire_response(
+                  *response, metadata, privilege::TargetExchangeOperation::active_result)
+            : privilege::Result<privilege::TargetExchangeWireResponse>{
+                  std::unexpected{privilege::Error::denied}};
+    const auto *const active =
+        decoded.has_value() ? std::get_if<privilege::TargetActiveResultWireSuccess>(&*decoded)
+                            : nullptr;
+    const auto *const refusal = decoded.has_value()
+                                    ? std::get_if<privilege::TargetExchangeWireRefusal>(&*decoded)
+                                    : nullptr;
+    if (active == nullptr) {
+        if (refusal != nullptr && refusal->error == privilege::Error::unavailable) {
+            return V4ActiveState::pending;
+        }
+        std::cerr << "authority v4 success stage=active_response\n";
+        return V4ActiveState::failed;
+    }
+    if (!v4_target_result_is_bound(
+            active->result, privilege::TargetExchangeOperation::active_result,
+            prepared.signed_challenge.challenge, expected, *prepared.enrollment, crypto)) {
+        std::cerr << "authority v4 success stage=active_binding\n";
+        return V4ActiveState::failed;
+    }
+    const auto status = v4_terminal_status(active->result.state.outcome);
+    if (status.has_value()) {
+        if (*status == 0) {
+            return V4ActiveState::succeeded;
+        }
+        std::cerr << "authority v4 success stage=active_exit status=" << *status << '\n';
+        return V4ActiveState::failed;
+    }
+    if (!std::holds_alternative<privilege::Committed>(active->result.state.outcome.outcome)) {
+        std::cerr << "authority v4 success stage=active_outcome\n";
+        return V4ActiveState::failed;
+    }
+    return V4ActiveState::pending;
+}
+
+[[nodiscard]] auto
+v4_wait_for_finished_zero(LiveTargetPreparation &prepared, privilege::BrokerStatusServer &server,
+                          const privilege::TargetExchangePacketMetadata &metadata,
+                          const privilege::ApprovalRecordV2 &expected,
+                          const privilege::SignedTargetExecutionResult &approved,
+                          const privilege::StatusHelperCrypto &crypto) -> bool {
+    const auto initial_status = v4_terminal_status(approved.state.outcome);
+    if (initial_status.has_value()) {
+        if (*initial_status != 0) {
+            std::cerr << "authority v4 success stage=approval_exit status=" << *initial_status
+                      << '\n';
+        }
+        return *initial_status == 0;
+    }
+    if (!std::holds_alternative<privilege::Committed>(approved.state.outcome.outcome)) {
+        std::cerr << "authority v4 success stage=approval_outcome\n";
+        return false;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (std::chrono::steady_clock::now() < deadline) {
+        const V4ActiveState state = v4_active_state(prepared, server, metadata, expected, crypto);
+        if (state == V4ActiveState::succeeded) {
+            return true;
+        }
+        if (state == V4ActiveState::failed || !server.tick().has_value()) {
+            if (state != V4ActiveState::failed) {
+                std::cerr << "authority v4 success stage=tick\n";
+            }
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{25});
+    }
+    std::cerr << "authority v4 success stage=active_timeout\n";
+    return false;
+}
+
+[[nodiscard]] auto v4_approve_and_finish(LiveTargetPreparation &prepared,
+                                         privilege::BrokerStatusServer &server,
+                                         const privilege::TargetExchangePacketMetadata &metadata,
+                                         const privilege::Route &route,
+                                         const privilege::StatusHelperCrypto &crypto) -> bool {
+    const auto approval =
+        signed_onward_approval(prepared.signed_challenge.challenge, route.selected_key);
+    const auto expected = privilege::approval_record_for_onward_challenge(
+        prepared.signed_challenge.challenge, route.selected_key);
+    const auto request =
+        approval.has_value()
+            ? privilege::encode_target_exchange_wire_request(privilege::TargetExchangeWireRequest{
+                  privilege::TargetApproveWireRequest{
+                      .approval = *approval,
+                  },
+              })
+            : privilege::Result<privilege::Bytes>{std::unexpected{approval.error()}};
+    const auto response = request.has_value() ? prepared.pump.exchange(server, *request)
+                                              : std::optional<privilege::Bytes>{};
+    const auto decoded = response.has_value()
+                             ? privilege::decode_target_exchange_wire_response(
+                                   *response, metadata, privilege::TargetExchangeOperation::approve)
+                             : privilege::Result<privilege::TargetExchangeWireResponse>{
+                                   std::unexpected{privilege::Error::denied}};
+    const auto *const approved =
+        decoded.has_value() ? std::get_if<privilege::TargetApproveWireSuccess>(&*decoded) : nullptr;
+    const bool valid =
+        expected.has_value() && approved != nullptr &&
+        v4_target_result_is_bound(approved->result, privilege::TargetExchangeOperation::approve,
+                                  prepared.signed_challenge.challenge, *expected,
+                                  *prepared.enrollment, crypto);
+    if (!valid) {
+        std::cerr << "authority v4 success stage=approval\n";
+        (void)prepared.pump.finish(server);
+        return false;
+    }
+    const bool finished =
+        v4_wait_for_finished_zero(prepared, server, metadata, *expected, approved->result, crypto);
+    const bool closed = prepared.pump.finish(server);
+    if (!closed) {
+        std::cerr << "authority v4 success stage=finish\n";
+    }
+    return finished && closed;
+}
+
+[[nodiscard]] auto finish_v4_precommit_failure(
+    LiveTargetPreparation &prepared, privilege::BrokerStatusServer &server,
+    const privilege::TargetExchangePacketMetadata &metadata,
+    const privilege::Result<std::unique_ptr<privilege::StatusHelperCrypto>> &crypto,
+    const std::string_view stage) -> bool {
+    std::cerr << "authority v4 success stage=" << stage << '\n';
+    const bool retired =
+        crypto.has_value() && cancel_and_retire_target_admission_probe(
+                                  prepared.pump, server, metadata, *prepared.enrollment,
+                                  prepared.signed_challenge, **crypto);
+    if (!retired) {
+        std::cerr << "authority v4 success stage=precommit_cleanup retired=" << retired << '\n';
+    }
+    return false;
+}
+
+[[nodiscard]] auto v4_signed_seat_proof_commits_and_finishes_zero(
+    privilege::BrokerStatusServer &server, const char *const socket_path,
+    const privilege::RootPolicy &policy, const privilege::Route &route) -> bool {
+    auto prepared = prepare_live_target_admission(server, socket_path, policy, route);
+    if (!prepared.has_value() || prepared->enrollment == nullptr ||
+        prepared->signed_challenge.challenge.protocol_version != 4U ||
+        prepared->signed_challenge.challenge.purpose != privilege::SignedPurpose::challenge_v4) {
+        std::cerr << "authority v4 success stage=prepare\n";
+        if (prepared.has_value()) {
+            (void)prepared->pump.finish(server);
+        }
+        return false;
+    }
+    const privilege::TargetExchangePacketMetadata metadata{};
+    const auto crypto =
+        privilege::StatusHelperCrypto::create({.signing_key = broker_private_key_path});
+    if (!crypto.has_value()) {
+        return finish_v4_precommit_failure(*prepared, server, metadata, crypto, "crypto");
+    }
+    const auto boot = v4_seat_boot_challenge(*prepared, server, metadata);
+    if (!boot.has_value()) {
+        return finish_v4_precommit_failure(*prepared, server, metadata, crypto, "seat_boot_proof");
+    }
+    if (!v4_submit_seat_observation(*prepared, server, metadata, *boot)) {
+        return finish_v4_precommit_failure(*prepared, server, metadata, crypto, "seat_observation");
+    }
+    return v4_approve_and_finish(*prepared, server, metadata, route, **crypto);
+}
+
+[[nodiscard]] auto v4_lowered_flag_settles_pending_job_not_started(
+    std::unique_ptr<privilege::BrokerStatusServer> &server,
+    const privilege::BrokerSocketEndpoint &endpoint, const char *const socket_path,
+    const privilege::RootPolicy &policy, const privilege::AuthorityInstance &instance,
+    const privilege::Route &route, const privilege::BrokerRuntimePaths &paths) -> bool {
+    if (!server) {
+        std::cerr << "authority v4 lowered_flag stage=server\n";
+        return false;
+    }
+    auto prepared = prepare_live_target_admission(*server, socket_path, policy, route);
+    if (!prepared.has_value() || prepared->signed_challenge.challenge.protocol_version != 4U ||
+        prepared->signed_challenge.challenge.purpose != privilege::SignedPurpose::challenge_v4) {
+        std::cerr << "authority v4 lowered_flag stage=prepare\n";
+        if (prepared.has_value()) {
+            (void)prepared->pump.finish(*server);
+        }
+        return false;
+    }
+    std::ifstream input{paths.policy, std::ios::binary};
+    const std::string original{std::istreambuf_iterator<char>{input},
+                               std::istreambuf_iterator<char>{}};
+    std::string lowered = original;
+    const bool rewritten = input.is_open() &&
+                           replace_policy_text(lowered, "\"seat_key_choice\":true",
+                                               "\"seat_key_choice\":false") == 1U &&
+                           write_policy_text(paths.policy, lowered);
+    const auto lowered_policy =
+        rewritten
+            ? privilege::RootPolicy::load_root_owned(paths.policy)
+            : privilege::Result<privilege::RootPolicy>{std::unexpected{privilege::Error::denied}};
+    const bool ticked = lowered_policy.has_value() &&
+                        !privilege::root_policies_equal(policy, *lowered_policy) &&
+                        (*server).tick().has_value();
+    const privilege::RequestId request_id = prepared->signed_challenge.challenge.request_id;
+    const bool closed = prepared->pump.finish(*server);
+    server.reset();
+    bool settled_not_started{};
+    {
+        const auto outcomes = privilege::OutcomeStore::open(paths.outcomes);
+        const auto settled =
+            outcomes.has_value()
+                ? (*outcomes)->query(request_id)
+                : privilege::Result<privilege::ExecutionResult>{std::unexpected{outcomes.error()}};
+        settled_not_started =
+            settled.has_value() && std::holds_alternative<privilege::NotStarted>(settled->outcome);
+    }
+    auto fresh = lowered_policy.has_value()
+                     ? privilege::BrokerStatusServer::create_with_routes(endpoint, *lowered_policy,
+                                                                         instance, paths)
+                     : privilege::Result<std::unique_ptr<privilege::BrokerStatusServer>>{
+                           std::unexpected{privilege::Error::denied}};
+    auto fresh_prepared = fresh.has_value() ? prepare_live_target_admission(**fresh, socket_path,
+                                                                            *lowered_policy, route)
+                                            : std::optional<LiveTargetPreparation>{};
+    const auto crypto =
+        privilege::StatusHelperCrypto::create({.signing_key = broker_private_key_path});
+    const privilege::TargetExchangePacketMetadata metadata{};
+    const bool fresh_v2 = fresh_prepared.has_value() && crypto.has_value() &&
+                          fresh_prepared->signed_challenge.challenge.protocol_version == 2U &&
+                          fresh_prepared->signed_challenge.challenge.purpose ==
+                              privilege::SignedPurpose::challenge_v2 &&
+                          fresh_prepared->enrollment != nullptr &&
+                          cancel_and_retire_target_admission_probe(
+                              fresh_prepared->pump, **fresh, metadata, *fresh_prepared->enrollment,
+                              fresh_prepared->signed_challenge, **crypto);
+    if (fresh.has_value()) {
+        fresh->reset();
+    }
+    const bool restored = write_policy_text(paths.policy, original);
+    if (!rewritten || !lowered_policy.has_value()) {
+        std::cerr << "authority v4 lowered_flag stage=policy_rewrite\n";
+    }
+    if (!ticked) {
+        std::cerr << "authority v4 lowered_flag stage=tick\n";
+    }
+    if (!closed) {
+        std::cerr << "authority v4 lowered_flag stage=finish\n";
+    }
+    if (!settled_not_started) {
+        std::cerr << "authority v4 lowered_flag stage=not_started\n";
+    }
+    if (!fresh_v2) {
+        std::cerr << "authority v4 lowered_flag stage=lowered_v2\n";
+    }
+    if (!restored) {
+        std::cerr << "authority v4 lowered_flag stage=policy_restore\n";
+    }
+    return ticked && closed && settled_not_started && fresh_v2 && restored;
 }
 
 [[nodiscard]] auto serve_route_rpc_step(privilege::BrokerStatusServer &server,
@@ -5158,6 +6041,124 @@ public_key_drift_refused_at_admission(const privilege::BrokerSocketEndpoint &end
     return proved && restored;
 }
 
+struct V4PolicyDriftProof final {
+    bool signed_success{};
+    bool removed_key{};
+    bool lowered_flag{};
+    bool relay_restored{};
+};
+
+[[nodiscard]] auto root_relay_artifact_v4_policy_drift_probes(
+    const privilege::BrokerSocketEndpoint &endpoint, const char *const socket_path,
+    const privilege::RootPolicy &policy, const privilege::AuthorityInstance &instance,
+    const privilege::Route &route, const privilege::BrokerRuntimePaths &paths)
+    -> V4PolicyDriftProof {
+    constexpr char launcher_path[]{"/usr/libexec/omarchy-privilege/privilege-scoped-relay"};
+    constexpr char candidate_path[] =
+        "/usr/libexec/omarchy-privilege/privilege-scoped-relay-candidate";
+    constexpr char backup_path[] =
+        "/usr/libexec/omarchy-privilege/privilege-scoped-relay-fixture-backup";
+    struct stat backup{};
+    const int backup_lookup = ::lstat(backup_path, &backup);
+    const int backup_errno = errno;
+    if (backup_lookup == 0 || backup_errno != ENOENT ||
+        std::rename(launcher_path, backup_path) != 0) {
+        return {};
+    }
+    std::error_code copy_error;
+    const bool copied = std::filesystem::copy_file(candidate_path, launcher_path,
+                                                   std::filesystem::copy_options::none, copy_error);
+    auto success_server =
+        copied && !copy_error
+            ? privilege::BrokerStatusServer::create_with_routes(endpoint, policy, instance, paths)
+            : privilege::Result<std::unique_ptr<privilege::BrokerStatusServer>>{
+                  std::unexpected{privilege::Error::denied}};
+    const bool signed_success =
+        success_server.has_value() && v4_signed_seat_proof_commits_and_finishes_zero(
+                                          **success_server, socket_path, policy, route);
+    if (success_server.has_value()) {
+        success_server->reset();
+    }
+    auto removed_key_server =
+        copied && !copy_error
+            ? privilege::BrokerStatusServer::create_with_routes(endpoint, policy, instance, paths)
+            : privilege::Result<std::unique_ptr<privilege::BrokerStatusServer>>{
+                  std::unexpected{privilege::Error::denied}};
+    const bool removed_key = removed_key_server.has_value() &&
+                             v4_removed_key_refuses_at_authority_before_verify(
+                                 **removed_key_server, socket_path, policy, route, paths.policy);
+    if (removed_key_server.has_value()) {
+        removed_key_server->reset();
+    }
+    auto lowered_flag_server =
+        copied && !copy_error
+            ? privilege::BrokerStatusServer::create_with_routes(endpoint, policy, instance, paths)
+            : privilege::Result<std::unique_ptr<privilege::BrokerStatusServer>>{
+                  std::unexpected{privilege::Error::denied}};
+    const bool lowered_flag =
+        lowered_flag_server.has_value() &&
+        v4_lowered_flag_settles_pending_job_not_started(*lowered_flag_server, endpoint, socket_path,
+                                                        policy, instance, route, paths);
+    const bool restored = std::rename(backup_path, launcher_path) == 0;
+    if (!signed_success || !removed_key || !lowered_flag || !restored) {
+        std::cerr << "authority root relay v4 copied=" << copied
+                  << " copy_error=" << copy_error.value() << " signed_success=" << signed_success
+                  << " removed_key=" << removed_key << " lowered_flag=" << lowered_flag
+                  << " restored=" << restored << '\n';
+    }
+    return {
+        .signed_success = copied && !copy_error && signed_success,
+        .removed_key = copied && !copy_error && removed_key,
+        .lowered_flag = copied && !copy_error && lowered_flag,
+        .relay_restored = restored,
+    };
+}
+
+struct AdmissionChildExit final {
+    int pid{};
+    ChildExit exit;
+};
+
+[[nodiscard]] auto run_target_admission_child(
+    const privilege::BrokerSocketEndpoint &endpoint, const char *const socket_path,
+    const char *const policy_path, const privilege::RootPolicy &policy,
+    const privilege::AuthorityInstance &instance, const privilege::Route &route,
+    const privilege::MachineIdentity &broker_identity, const privilege::BrokerRuntimePaths &paths)
+    -> AdmissionChildExit {
+    const int child = ::fork();
+    if (child == 0) {
+        auto server =
+            privilege::BrokerStatusServer::create_with_routes(endpoint, policy, instance, paths);
+        bool proved{};
+        if (server.has_value()) {
+            proved =
+                root_relay_artifact_target_admission_probe(**server, socket_path, policy, route);
+            (*server).reset();
+        }
+        const std::array routes{route};
+        const auto v4_policy = broker_policy(instance, routes, 2U, broker_identity, true);
+        const bool written =
+            v4_policy.has_value() &&
+            write_rpc_policy(policy_path, instance, routes, 2U, broker_identity, true);
+        const V4PolicyDriftProof v4 =
+            written ? root_relay_artifact_v4_policy_drift_probes(endpoint, socket_path, *v4_policy,
+                                                                 instance, route, paths)
+                    : V4PolicyDriftProof{};
+        (void)::unlink(socket_path);
+        const bool v4_ok = check(v4.signed_success && v4.relay_restored,
+                                 "v4_signed_seat_proof_commits_and_finishes_zero") &&
+                           check(v4.removed_key && v4.relay_restored,
+                                 "v4_removed_key_refuses_at_authority_before_verify") &&
+                           check(v4.lowered_flag && v4.relay_restored,
+                                 "v4_lowered_flag_settles_pending_job_not_started");
+        _exit(proved && v4_ok ? 0 : 1);
+    }
+    return {
+        .pid = child,
+        .exit = wait_for_child_exit(child, std::chrono::seconds{20}),
+    };
+}
+
 [[nodiscard]] auto
 broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
                                const privilege::Route &route,
@@ -5222,28 +6223,16 @@ broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
     (*server).reset();
     (void)::unlink(socket_path);
     (void)::alarm(0U);
-    const int admission_child = ::fork();
-    if (admission_child == 0) {
-        auto admission_server = privilege::BrokerStatusServer::create_with_routes(
-            endpoint, *policy, instance,
-            {
-                .policy = policy_path,
-                .outcomes = outcomes_path,
-                .administrator_enrollment = administrator_enrollment,
-                .target_challenge_signing_key = broker_private_key_path,
-            });
-        const bool proved = admission_server.has_value() &&
-                            root_relay_artifact_target_admission_probe(**admission_server,
-                                                                       socket_path, *policy, route);
-        if (admission_server.has_value()) {
-            (*admission_server).reset();
-        }
-        (void)::unlink(socket_path);
-        _exit(proved ? 0 : 1);
-    }
-    const ChildExit admission_exit = wait_for_child_exit(admission_child, std::chrono::seconds{20});
-    if (admission_child > 0 && !admission_exit.reaped) {
-        terminate_unreaped_child(admission_child, "authority target admission probe");
+    const privilege::BrokerRuntimePaths paths{
+        .policy = policy_path,
+        .outcomes = outcomes_path,
+        .administrator_enrollment = administrator_enrollment,
+        .target_challenge_signing_key = broker_private_key_path,
+    };
+    const AdmissionChildExit admission = run_target_admission_child(
+        endpoint, socket_path, policy_path, *policy, instance, route, *broker_identity, paths);
+    if (admission.pid > 0 && !admission.exit.reaped) {
+        terminate_unreaped_child(admission.pid, "authority target admission probe");
     }
     constexpr char launcher_path[]{"/usr/libexec/omarchy-privilege/privilege-scoped-relay"};
     constexpr char backup_path[]{
@@ -5256,7 +6245,7 @@ broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
                                        ? S_ISREG(backup.st_mode) && backup.st_uid == 0U &&
                                              ::rename(backup_path, launcher_path) == 0
                                        : backup_errno == ENOENT;
-    const bool target_admission_probe = admission_exit.succeeded && original_restored;
+    const bool target_admission_probe = admission.exit.succeeded && original_restored;
     (void)::unlink(socket_path);
     (void)::unlink(policy_path);
     (void)::rmdir(socket_directory);
@@ -7277,6 +8266,15 @@ auto activate_runtime_eligibility(const privilege::ProfileManifest &profile)
     if (!instance.has_value()) {
         std::cerr << "activation error=" << static_cast<int>(instance.error()) << '\n';
         return std::unexpected{instance.error()};
+    }
+    if (::chmod("/var/lib/omarchy-privilege", 0755U) != 0) {
+        std::cerr << "settlement state directory errno=" << errno << '\n';
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    const auto ledger = privilege::AuthenticationSettlementLedger::initialize_root_owned();
+    if (!ledger.has_value()) {
+        std::cerr << "settlement ledger error=" << static_cast<int>(ledger.error()) << '\n';
+        return std::unexpected{ledger.error()};
     }
     auto eligibility = privilege::VerifiedRuntimeEligibility::capture_active(*instance);
     if (!eligibility.has_value()) {

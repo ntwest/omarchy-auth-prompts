@@ -145,27 +145,6 @@ class Descriptor final {
            left.authority_record_digest == right.authority_record_digest;
 }
 
-[[nodiscard]] auto same_route(const RouteEnrollment &left, const RouteEnrollment &right) -> bool {
-    const Route &a = left.route;
-    const Route &b = right.route;
-    return a.id.value == b.id.value && a.profile.value == b.profile.value &&
-           a.requester.pinned_key == b.requester.pinned_key &&
-           a.target.pinned_key == b.target.pinned_key && a.seat.pinned_key == b.seat.pinned_key &&
-           a.selected_key.value == b.selected_key.value &&
-           a.policy_generation == b.policy_generation &&
-           a.remaining_lifetime == b.remaining_lifetime &&
-           left.requester_broker.pinned_key == right.requester_broker.pinned_key &&
-           left.target_broker.pinned_key == right.target_broker.pinned_key &&
-           left.seat_broker.pinned_key == right.seat_broker.pinned_key &&
-           left.caller_uids == right.caller_uids &&
-           left.administrator_uids == right.administrator_uids &&
-           left.allowed_keys.size() == right.allowed_keys.size() &&
-           std::ranges::equal(left.allowed_keys, right.allowed_keys,
-                              [](const HardwareKeyFingerprint &x, const HardwareKeyFingerprint &y) {
-                                  return x.value == y.value;
-                              });
-}
-
 [[nodiscard]] auto same_root_policy(const RootPolicy &left, const RootPolicy &right) -> bool {
     const BrokerLimits &a = left.limits();
     const BrokerLimits &b = right.limits();
@@ -177,7 +156,7 @@ class Descriptor final {
            a.maximum_pending_jobs_per_uid == b.maximum_pending_jobs_per_uid &&
            a.maximum_active_routes_per_uid == b.maximum_active_routes_per_uid &&
            left.routes().size() == right.routes().size() &&
-           std::ranges::equal(left.routes(), right.routes(), same_route) &&
+           std::ranges::equal(left.routes(), right.routes(), route_enrollments_equal) &&
            left.displayed_keys().size() == right.displayed_keys().size() &&
            std::ranges::equal(left.displayed_keys(), right.displayed_keys(),
                               [](const DisplayedHardwareKeyEnrollment &a,
@@ -523,6 +502,12 @@ namespace {
 }
 
 } // namespace
+
+namespace detail {
+auto same_root_policy_for_testing(const RootPolicy &left, const RootPolicy &right) -> bool {
+    return same_root_policy(left, right);
+}
+} // namespace detail
 
 auto capture_current_policy_witness() -> Result<CurrentPolicyWitness> {
     const auto lock = acquire_lifecycle_read_lock();

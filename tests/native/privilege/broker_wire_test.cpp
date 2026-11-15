@@ -8,7 +8,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <iostream>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -153,7 +155,8 @@ namespace {
         return left != nullptr && right != nullptr &&
                left->route_id.value == right->route_id.value &&
                left->requested_lifetime == right->requested_lifetime &&
-               left->selected_key.value == right->selected_key.value;
+               left->selected_key.value == right->selected_key.value &&
+               left->key_scope == right->key_scope;
     }
     case privilege::BrokerOperation::launch: {
         const auto *const left = std::get_if<privilege::LaunchRequest>(&expected.payload);
@@ -221,6 +224,75 @@ namespace {
                      "decoded operation matches payload") &&
                check(payload_matches(request, *decoded), "payload round-trips exactly");
     });
+}
+
+[[nodiscard]] auto open_request_with_scope(const privilege::LeaseKeyScope scope)
+    -> privilege::Request {
+    return privilege::Request{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route_id(std::byte{0x10}),
+                .requested_lifetime = std::chrono::seconds{30},
+                .selected_key = key(),
+                .key_scope = scope,
+            },
+    };
+}
+
+[[nodiscard]] auto decoded_open_scope(const privilege::Bytes &frame)
+    -> std::optional<privilege::LeaseKeyScope> {
+    const auto decoded = privilege::decode_broker_request(frame, {});
+    const auto *const open =
+        decoded.has_value() ? std::get_if<privilege::OpenRequest>(&decoded->payload) : nullptr;
+    if (open == nullptr) {
+        return std::nullopt;
+    }
+    return open->key_scope;
+}
+
+[[nodiscard]] auto open_frame_without_scope_byte_is_route_set() -> bool {
+    const auto plain = privilege::encode_broker_request(requests().front());
+    const auto narrowed = privilege::encode_broker_request(
+        open_request_with_scope(privilege::LeaseKeyScope::selected_only));
+    if (!plain.has_value() || !narrowed.has_value()) {
+        return check(false, "open frames encode");
+    }
+    return check(narrowed->size() == plain->size() + 1U, "only selected_only adds a byte") &&
+           check(decoded_open_scope(*plain) == privilege::LeaseKeyScope::route_set,
+                 "open frame without a scope byte is route_set");
+}
+
+[[nodiscard]] auto open_frame_with_scope_0x01_is_selected_only() -> bool {
+    auto frame = privilege::encode_broker_request(requests().front());
+    if (!frame.has_value()) {
+        return check(false, "open frame encodes");
+    }
+    frame->push_back(std::byte{0x01});
+    const auto narrowed = privilege::encode_broker_request(
+        open_request_with_scope(privilege::LeaseKeyScope::selected_only));
+    return check(narrowed.has_value() && *narrowed == *frame,
+                 "selected_only encodes as one trailing 0x01") &&
+           check(decoded_open_scope(*frame) == privilege::LeaseKeyScope::selected_only,
+                 "open frame with 0x01 is selected_only");
+}
+
+[[nodiscard]] auto open_frame_with_scope_0x02_or_two_bytes_refuses() -> bool {
+    const auto base = privilege::encode_broker_request(requests().front());
+    if (!base.has_value()) {
+        return check(false, "open frame encodes");
+    }
+    const auto with_tail = [&base](const std::initializer_list<unsigned int> tail) {
+        privilege::Bytes frame = *base;
+        for (const auto value : tail) {
+            frame.push_back(static_cast<std::byte>(value));
+        }
+        return privilege::decode_broker_request(frame, {});
+    };
+    return check(!with_tail({0x02U}).has_value(), "scope byte 0x02 refuses") &&
+           check(!with_tail({0x00U}).has_value(), "scope byte 0x00 refuses") &&
+           check(!with_tail({0x01U, 0x01U}).has_value(), "two scope bytes refuse") &&
+           check(!with_tail({0x01U, 0x00U}).has_value(), "scope byte plus padding refuses");
 }
 
 [[nodiscard]] auto status_mapping_matches_existing_client() -> bool {
@@ -826,7 +898,10 @@ namespace {
 } // namespace
 
 auto main() -> int {
-    return all_operations_round_trip() && status_mapping_matches_existing_client() &&
+    return all_operations_round_trip() && open_frame_without_scope_byte_is_route_set() &&
+                   open_frame_with_scope_0x01_is_selected_only() &&
+                   open_frame_with_scope_0x02_or_two_bytes_refuses() &&
+                   status_mapping_matches_existing_client() &&
                    malformed_or_unsafe_packets_refused() && noncanonical_fields_refused() &&
                    mismatched_request_refused_before_encoding() &&
                    scoped_relay_launch_has_a_separate_exact_wire() &&

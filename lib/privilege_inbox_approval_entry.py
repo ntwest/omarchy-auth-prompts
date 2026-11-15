@@ -15,7 +15,7 @@ from privilege_inbox_helper_entry import (
     read_inbox_helper_context,
     run_sealed_inbox_helper_with_context,
 )
-from privilege_protocol_v2 import decode_challenge_v2
+from privilege_protocol_v2 import decode_challenge_v2, is_challenge_v4
 from privilege_root_seat_session import RootSeatApprovalSession
 from privilege_target_verifier import NativeTargetExchangeSignatureVerifier
 
@@ -55,12 +55,13 @@ def enrolled_inbox_route(
 ) -> SelectedRoute:
     """Require all controller bindings to agree with the root-owned v3 enrollment."""
     challenge = decode_challenge_v2(context.challenge_record)
+    selecting_key = challenge.hint_key if is_challenge_v4(challenge) else challenge.selected_key
     try:
         selected = enrollment.select(
             requester=challenge.requester.decode("ascii"),
             target=challenge.target.decode("ascii"),
             seat=challenge.seat.decode("ascii"),
-            key_fingerprint=challenge.selected_key.decode("ascii"),
+            key_fingerprint=selecting_key.decode("ascii"),
         )
     except UnicodeDecodeError as error:
         raise SealedInboxHelperError("inbox route identity is invalid") from error

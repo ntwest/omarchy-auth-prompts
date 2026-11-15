@@ -24,6 +24,9 @@ from privilege_protocol_v2 import (
     encode_challenge_v2,
 )
 
+_KEY_0406 = b"SHA256:fixture-0406"
+_KEY_0407 = b"SHA256:fixture-0407"
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -104,6 +107,25 @@ class _NativeVerifier:
             key=self.key,
             purpose=self.purpose,
         )
+
+
+def _challenge_v4(**changes: object) -> ChallengeV2:
+    base = replace(
+        _challenge(),
+        protocol_version=4,
+        purpose=SignaturePurposeV2.CHALLENGE_V4,
+        selected_key=b"",
+        allowed_keys=(_KEY_0406, _KEY_0407),
+        hint_key=_KEY_0407,
+    )
+    return replace(base, **changes)
+
+
+def _verifier_v4(native: _NativeVerifier) -> NativeChallengeV2Verifier:
+    return NativeChallengeV2Verifier(
+        enrollment=replace(_enrollment(), allowed_keys=(_KEY_0406, _KEY_0407)),
+        native_verify=native,
+    )
 
 
 def _verifier(native: _NativeVerifier) -> NativeChallengeV2Verifier:
@@ -242,3 +264,59 @@ def test_native_adapter_invokes_the_dedicated_challenge_v2_label(
     assert result.key == _TARGET_BROKER
     assert result.purpose is BrokerPurpose.CHALLENGE_V2
     assert argument_file.read_text(encoding="utf-8") == "challenge-v2"
+
+
+def test_v4_challenge_verifies_against_enrolled_set() -> None:
+    challenge = _challenge_v4()
+    envelope = _envelope(challenge)
+    native = _NativeVerifier(purpose=BrokerPurpose.CHALLENGE_V4)
+
+    assert _verifier_v4(native).verify(envelope, broker_pin=_TARGET_BROKER) == challenge
+    assert native.calls == [
+        (envelope.frame, b"signature", _TARGET_BROKER, BrokerPurpose.CHALLENGE_V4)
+    ]
+    one_key = _challenge_v4(allowed_keys=(_KEY_0406,), hint_key=_KEY_0406)
+    assert (
+        _verifier_v4(native).verify(_envelope(one_key), broker_pin=_TARGET_BROKER)
+        == one_key
+    )
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        _challenge_v4(allowed_keys=(_KEY_0406, b"SHA256:foreign"), hint_key=_KEY_0406),
+        _challenge_v4(allowed_keys=(b"SHA256:foreign",), hint_key=b"SHA256:foreign"),
+        _challenge_v4(
+            allowed_keys=(_KEY_0406, _KEY_0407, b"SHA256:zzz-extra"), hint_key=_KEY_0406
+        ),
+        _challenge_v4(route_id=b"x" * 16),
+    ],
+)
+def test_v4_challenge_with_foreign_key_refuses(changed: ChallengeV2) -> None:
+    native = _NativeVerifier(purpose=BrokerPurpose.CHALLENGE_V4)
+
+    assert (
+        _verifier_v4(native).verify(_envelope(changed), broker_pin=_TARGET_BROKER)
+        is None
+    )
+
+
+def test_v4_challenge_refuses_without_enrolled_key_set_or_under_v2_purpose() -> None:
+    v4_native = _NativeVerifier(purpose=BrokerPurpose.CHALLENGE_V4)
+    assert (
+        _verifier(v4_native).verify(_envelope(_challenge_v4()), broker_pin=_TARGET_BROKER)
+        is None
+    )
+    v2_native = _NativeVerifier(purpose=BrokerPurpose.CHALLENGE_V2)
+    assert (
+        _verifier_v4(v2_native).verify(
+            _envelope(_challenge_v4()), broker_pin=_TARGET_BROKER
+        )
+        is None
+    )
+
+
+def test_enrollment_refuses_an_invalid_allowed_key_set() -> None:
+    with pytest.raises(ValueError, match="allowed"):
+        replace(_enrollment(), allowed_keys=(_KEY_0406, _KEY_0406))

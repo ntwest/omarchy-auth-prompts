@@ -92,6 +92,8 @@ template <std::size_t Size>
         .attested_original_caller = {.uid = 1000U, .pid = 1, .start_identity = 1U},
         .execution_uid = 0U,
         .selected_key = {.value = privilege::Bytes{std::byte{9}}},
+        .allowed_keys = {},
+        .hint_key = {.value = {}},
         .administrator_policy = {.digest = privilege::Bytes{std::byte{10}}},
         .origin_proof_binding = {.value = privilege::Bytes(32U, std::byte{11})},
         .invocation =

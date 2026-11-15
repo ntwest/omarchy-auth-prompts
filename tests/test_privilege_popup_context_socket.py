@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import socket
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import privilege_popup_admission_wire as admission_wire
@@ -13,6 +13,7 @@ import privilege_popup_card_wire as card_wire
 import privilege_popup_context_socket as context_socket
 import privilege_popup_verifier as verifier
 import pytest
+from privilege_v4_vectors import record_vectors
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -60,14 +61,19 @@ def _admission(
     )
 
 
-def _envelope(*, reply_pid: int, reply_start: int) -> verifier.PopupAdmissionEnvelope:
-    card = _card()
+def _envelope(
+    *,
+    reply_pid: int,
+    reply_start: int,
+    card: card_wire.PopupAdmissionCardRecord | None = None,
+) -> verifier.PopupAdmissionEnvelope:
+    selected_card = _card() if card is None else card
     return verifier.PopupAdmissionEnvelope(
         admission_record=admission_wire.encode_popup_admission(
-            _admission(reply_pid=reply_pid, reply_start=reply_start, card=card)
+            _admission(reply_pid=reply_pid, reply_start=reply_start, card=selected_card)
         ),
         signature=b"signature",
-        card_record=card_wire.encode_popup_admission_card(card),
+        card_record=card_wire.encode_popup_admission_card(selected_card),
     )
 
 
@@ -216,6 +222,20 @@ def test_response_produces_an_expectation_bound_to_signed_pua_and_puc() -> None:
     )
 
 
+def test_legacy_context_accepts_0408_bound_to_the_signed_card() -> None:
+    pid = os.getpid()
+    start = context_socket.process_start_identity(pid)
+    assert start is not None
+    card = replace(_card(), selected_key_label=b"0408")
+    envelope = _envelope(reply_pid=pid, reply_start=start, card=card)
+
+    context = _bound_context(
+        envelope, _response(envelope, label=b"0408"), _peer(pid, start)
+    )
+
+    assert context.expectation.selected_key_label == b"0408"
+
+
 @pytest.mark.parametrize(
     ("mutate", "message"),
     [
@@ -341,3 +361,73 @@ def test_client_refuses_a_response_timeout_and_closes_its_socket() -> None:
 
     assert fixture.closed
     assert reader.calls == 1
+
+
+def test_pvcr2_matches_native_vector() -> None:
+    vectors = record_vectors("verifier_context_v2")
+
+    response = context_socket.decode_response(vectors.golden)
+
+    assert response.allowed_key_labels == (b"0406", b"0407")
+    assert response.selected_key_label == b""
+    assert response.selected_key_fingerprint == (
+        b"SHA256:8IgzCJDZBBDrOI47fxzdSRuueyfmy8iLZxGg+FSuGos"
+    )
+    assert response.request_key == b"request-key"
+    assert response.receiver.pid == 42
+    assert response.receiver.start_identity == 99
+
+
+def test_pvcr2_negative_vectors_refuse() -> None:
+    negatives = record_vectors("verifier_context_v2").negatives
+
+    assert len(negatives) == 8
+    for _name, frame in negatives:
+        with pytest.raises(context_socket.PopupContextSocketError):
+            context_socket.decode_response(frame)
+
+
+def test_v4_context_binds_the_label_list_to_the_card() -> None:
+    labels = (b"0406", b"0407")
+    card = replace(
+        _card(),
+        selected_key_label=b"",
+        allowed_key_labels=labels,
+    )
+    envelope = verifier.PopupAdmissionEnvelope(
+        admission_record=admission_wire.encode_popup_admission(
+            _admission(reply_pid=123, reply_start=456, card=card)
+        ),
+        signature=b"signature",
+        card_record=card_wire.encode_popup_admission_card(card),
+    )
+    admission = admission_wire.decode_popup_admission(envelope.admission_record)
+
+    def response(listed: tuple[bytes, ...]) -> bytes:
+        return b"".join(
+            (
+                b"PVCR\x02",
+                admission.request_id,
+                _field(admission.request_key),
+                admission.target_challenge_digest,
+                _field(admission.issuer_broker),
+                admission.issuer_boot_identity,
+                _field(admission.approval_seat),
+                (0).to_bytes(4, "big"),
+                bytes([len(listed)]),
+                *(_field(label) for label in listed),
+                admission.selected_key_fingerprint,
+                _field(admission.reply_socket_address),
+                admission.reply_server_uid.to_bytes(4, "big"),
+                admission.reply_server_pid.to_bytes(8, "big"),
+                admission.reply_server_start.to_bytes(8, "big"),
+            )
+        )
+
+    context = _bound_context(envelope, response(labels), _peer(123, 456))
+    assert context.expectation.allowed_key_labels == labels
+    assert context.expectation.selected_key_label == b""
+    with pytest.raises(context_socket.PopupContextSocketError):
+        _bound_context(envelope, response((b"0407", b"0406")), _peer(123, 456))
+    with pytest.raises(context_socket.PopupContextSocketError):
+        _bound_context(envelope, response((b"0406",)), _peer(123, 456))

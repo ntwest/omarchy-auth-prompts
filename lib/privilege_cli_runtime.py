@@ -278,7 +278,10 @@ class ProductionPrivilegeRuntime:
             remote_opened = True
             counterpart = remote.open(
                 OpenRoute(
-                    lease.route_id, lease.remaining_lifetime_ns, lease.selected_key
+                    lease.route_id,
+                    lease.remaining_lifetime_ns,
+                    lease.selected_key,
+                    only_selected_key=request.only_selected_key,
                 )
             )
             if (

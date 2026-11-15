@@ -6,11 +6,13 @@ broker signature nor opens a PIN, transport, or execution path.
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import re
 import struct
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from privilege_protocol import (
     MAX_AGGREGATE_ARGUMENT_BYTES,
@@ -25,10 +27,18 @@ if TYPE_CHECKING:
     from typing import TypeGuard
 
 _VERSION = 2
+_VERSION_V4 = 4
 _CHALLENGE_PURPOSE = 6
 _APPROVAL_PURPOSE = 7
+_CHALLENGE_V4_PURPOSE = 8
+_APPROVAL_V4_PURPOSE = 9
+_MAX_ALLOWED_KEYS = 8
+_MAX_KEY_BYTES = 512
+_KEY_SET_DOMAIN = b"omarchy-privilege-key-set-v1"
+_KEY_LABEL = re.compile(rb"[0-9A-Za-z_-]{1,16}")
 _ORIGIN_PROOF_BINDING_MAGIC = b"POB\x02"
 _APPROVAL_MAGIC = b"PAP\x02"
+_APPROVAL_MAGIC_V4 = b"PAP\x04"
 _DIGEST_BYTES = 32
 
 
@@ -37,10 +47,12 @@ class ProtocolV2Error(ValueError):
 
 
 class SignaturePurposeV2(IntEnum):
-    """The two v2 signing purposes; purpose five remains reserved for status."""
+    """The v2 and v4 signing purposes; purpose five remains reserved for status."""
 
     CHALLENGE_V2 = _CHALLENGE_PURPOSE
     APPROVAL_V2 = _APPROVAL_PURPOSE
+    CHALLENGE_V4 = _CHALLENGE_V4_PURPOSE
+    APPROVAL_V4 = _APPROVAL_V4_PURPOSE
 
     @property
     def namespace(self) -> bytes:
@@ -48,12 +60,18 @@ class SignaturePurposeV2(IntEnum):
         return {
             SignaturePurposeV2.CHALLENGE_V2: b"omarchy-privilege-challenge-v2",
             SignaturePurposeV2.APPROVAL_V2: b"omarchy-privilege-approval-v2",
+            SignaturePurposeV2.CHALLENGE_V4: b"omarchy-privilege-challenge-v4",
+            SignaturePurposeV2.APPROVAL_V4: b"omarchy-privilege-approval-v4",
         }[self]
 
 
 @dataclass(frozen=True, slots=True)
 class ChallengeV2:
-    """The signed v2 challenge for an onward request after origin verification."""
+    """The signed v2 or v4 challenge for an onward request after origin verification.
+
+    A v2 value sets ``selected_key`` and leaves the v4 fields empty.  A v4 value
+    leaves ``selected_key`` empty and lists the keys that may approve.
+    """
 
     protocol_version: int
     purpose: SignaturePurposeV2
@@ -74,11 +92,16 @@ class ChallengeV2:
     administrator_policy: bytes
     origin_proof_binding: bytes
     invocation: Invocation
+    allowed_keys: tuple[bytes, ...] = ()
+    hint_key: bytes = b""
 
 
 @dataclass(frozen=True, slots=True)
 class ApprovalRecordV2:
-    """The hardware-signed v2 approval record bound to one exact challenge."""
+    """The hardware-signed v2 or v4 approval record bound to one exact challenge.
+
+    ``selected_key`` holds the key that signed; in v4 that is the used key.
+    """
 
     protocol_version: int
     request_id: bytes
@@ -208,10 +231,56 @@ def _validate_invocation(invocation: object) -> Invocation:
     return invocation
 
 
+def validate_allowed_keys(keys: object) -> None:
+    """Refuse an allowed-key list that is not 1 to 8 sorted distinct bounded keys."""
+    if type(keys) is not tuple:
+        raise ProtocolV2Error("allowed keys must be a tuple")
+    entries = cast("tuple[object, ...]", keys)
+    if not 1 <= len(entries) <= _MAX_ALLOWED_KEYS:
+        raise ProtocolV2Error("allowed keys must be 1 to 8 keys")
+    previous: bytes | None = None
+    for key in entries:
+        value = _bytes(key, label="allowed key")
+        if not 1 <= len(value) <= _MAX_KEY_BYTES or b"\0" in value:
+            raise ProtocolV2Error("allowed key is not a bounded non-NUL key")
+        if previous is not None and value <= previous:
+            raise ProtocolV2Error("allowed keys are not strictly ascending")
+        previous = value
+
+
+def valid_key_label(label: object) -> bool:
+    """Return whether a card label is 1 to 16 bytes of [0-9A-Za-z_-]."""
+    return isinstance(label, bytes) and _KEY_LABEL.fullmatch(label) is not None
+
+
+def key_set_fingerprint(keys: tuple[bytes, ...]) -> bytes:
+    """Return the 50-byte SHA256 fingerprint of one validated, sorted key set."""
+    validate_allowed_keys(keys)
+    preimage = _KEY_SET_DOMAIN + b"\x00" + _u32(len(keys), label="key count")
+    preimage += b"".join(_u32(len(key), label="key length") + key for key in keys)
+    digest = base64.b64encode(hashlib.sha256(preimage).digest()).rstrip(b"=")
+    return b"SHA256:" + digest
+
+
+def is_challenge_v4(challenge: ChallengeV2) -> bool:
+    """Return whether the challenge is a v4 challenge."""
+    return challenge.protocol_version == _VERSION_V4
+
+
 def _validate_challenge(challenge: object) -> ChallengeV2:
     if not isinstance(challenge, ChallengeV2):
         raise ProtocolV2Error("challenge has an invalid type")
-    if challenge.protocol_version != _VERSION or challenge.purpose is not SignaturePurposeV2.CHALLENGE_V2:
+    if challenge.protocol_version == _VERSION and challenge.purpose is SignaturePurposeV2.CHALLENGE_V2:
+        if challenge.allowed_keys != () or challenge.hint_key != b"":
+            raise ProtocolV2Error("a v2 challenge carries no allowed keys")
+        _field(challenge.selected_key, label="selected key")
+    elif challenge.protocol_version == _VERSION_V4 and challenge.purpose is SignaturePurposeV2.CHALLENGE_V4:
+        if challenge.selected_key != b"":
+            raise ProtocolV2Error("a v4 challenge carries no selected key")
+        validate_allowed_keys(challenge.allowed_keys)
+        if _bytes(challenge.hint_key, label="hint key") not in challenge.allowed_keys:
+            raise ProtocolV2Error("hint key is not an allowed key")
+    else:
         raise ProtocolV2Error("challenge has an unsupported version or purpose")
     _identifier(challenge.request_id, size=16, label="request ID")
     _identifier(challenge.target_preflight_nonce, size=32, label="target preflight nonce")
@@ -233,7 +302,6 @@ def _validate_challenge(challenge: object) -> ChallengeV2:
     _i32(challenge.attested_original_caller_pid, label="attested caller PID")
     _u64(challenge.attested_original_caller_start_identity, label="attested caller start identity")
     _u32(challenge.execution_uid, label="execution UID")
-    _field(challenge.selected_key, label="selected key")
     _field(challenge.administrator_policy, label="administrator policy")
     if len(_bytes(challenge.origin_proof_binding, label="origin proof binding")) != _DIGEST_BYTES:
         raise ProtocolV2Error("origin proof binding must be a 32-byte digest")
@@ -242,12 +310,14 @@ def _validate_challenge(challenge: object) -> ChallengeV2:
 
 
 def _validate_approval(record: object) -> ApprovalRecordV2:
-    if not isinstance(record, ApprovalRecordV2) or record.protocol_version != _VERSION:
+    if not isinstance(record, ApprovalRecordV2) or record.protocol_version not in {_VERSION, _VERSION_V4}:
         raise ProtocolV2Error("approval record has an unsupported version")
     _identifier(record.request_id, size=16, label="approval request ID")
     _identifier(record.route_id, size=16, label="approval route ID")
     _identifier(record.target_preflight_nonce, size=32, label="approval target preflight nonce")
-    _field(record.selected_key, label="approval selected key")
+    key = _field(record.selected_key, label="approval selected key")
+    if record.protocol_version == _VERSION_V4 and len(key) > _MAX_KEY_BYTES:
+        raise ProtocolV2Error("approval used key exceeds the key limit")
     if len(_bytes(record.challenge_digest, label="approval challenge digest")) != _DIGEST_BYTES:
         raise ProtocolV2Error("approval challenge digest must be a 32-byte digest")
     return record
@@ -269,8 +339,18 @@ def origin_proof_binding_digest(origin_record: object, origin_signature: object)
     return hashlib.sha256(preimage).digest()
 
 
+def _key_selection_fields(challenge: ChallengeV2) -> tuple[bytes, ...]:
+    if not is_challenge_v4(challenge):
+        return (_length_field(challenge.selected_key, label="selected key"),)
+    return (
+        _u32(len(challenge.allowed_keys), label="allowed key count"),
+        *(_length_field(key, label="allowed key") for key in challenge.allowed_keys),
+        _length_field(challenge.hint_key, label="hint key"),
+    )
+
+
 def encode_challenge_v2(challenge: object) -> bytes:
-    """Encode one canonical v2 challenge without requesting a hardware signature."""
+    """Encode one canonical v2 or v4 challenge without requesting a hardware signature."""
     value = _validate_challenge(challenge)
     invocation = value.invocation
     payload = b"".join(
@@ -290,7 +370,7 @@ def encode_challenge_v2(challenge: object) -> bytes:
             _i32(value.attested_original_caller_pid, label="attested caller PID"),
             _u64(value.attested_original_caller_start_identity, label="attested caller start identity"),
             _u32(value.execution_uid, label="execution UID"),
-            _length_field(value.selected_key, label="selected key"),
+            *_key_selection_fields(value),
             _length_field(value.administrator_policy, label="administrator policy"),
             value.origin_proof_binding,
             _u32(len(invocation.argv), label="argument count"),
@@ -310,7 +390,7 @@ def encode_challenge_v2(challenge: object) -> bytes:
 
 
 def decode_challenge_v2(frame: object) -> ChallengeV2:
-    """Decode one complete canonical v2 challenge and reject every other version."""
+    """Decode one complete canonical v2 or v4 challenge and reject every other version."""
     encoded = _bytes(frame, label="challenge frame")
     reader = _Reader(encoded)
     payload_size, reader = reader.u32()
@@ -322,7 +402,11 @@ def decode_challenge_v2(frame: object) -> ChallengeV2:
     reader = _Reader(payload)
     version, reader = reader.u32()
     purpose_raw, reader = reader.take(1)
-    if version != _VERSION or purpose_raw != bytes((SignaturePurposeV2.CHALLENGE_V2,)):
+    if (version, purpose_raw) == (_VERSION, bytes((SignaturePurposeV2.CHALLENGE_V2,))):
+        purpose = SignaturePurposeV2.CHALLENGE_V2
+    elif (version, purpose_raw) == (_VERSION_V4, bytes((SignaturePurposeV2.CHALLENGE_V4,))):
+        purpose = SignaturePurposeV2.CHALLENGE_V4
+    else:
         raise ProtocolV2Error("challenge has an unsupported version or purpose")
     request_id, reader = reader.take(16)
     nonce, reader = reader.take(32)
@@ -337,7 +421,21 @@ def decode_challenge_v2(frame: object) -> ChallengeV2:
     caller_pid, reader = reader.i32()
     caller_start, reader = reader.u64()
     execution_uid, reader = reader.u32()
-    selected_key, reader = reader.field(label="selected key")
+    selected_key = b""
+    allowed_keys: tuple[bytes, ...] = ()
+    hint_key = b""
+    if purpose is SignaturePurposeV2.CHALLENGE_V4:
+        key_count, reader = reader.u32()
+        if not 1 <= key_count <= _MAX_ALLOWED_KEYS:
+            raise ProtocolV2Error("challenge has an invalid allowed key count")
+        keys: list[bytes] = []
+        for _ in range(key_count):
+            key, reader = reader.field(label="allowed key")
+            keys.append(key)
+        allowed_keys = tuple(keys)
+        hint_key, reader = reader.field(label="hint key")
+    else:
+        selected_key, reader = reader.field(label="selected key")
     administrator_policy, reader = reader.field(label="administrator policy")
     origin_binding, reader = reader.take(_DIGEST_BYTES)
     argument_count, reader = reader.u32()
@@ -358,7 +456,7 @@ def decode_challenge_v2(frame: object) -> ChallengeV2:
         raise ProtocolV2Error("challenge is noncanonical")
     challenge = ChallengeV2(
         protocol_version=version,
-        purpose=SignaturePurposeV2.CHALLENGE_V2,
+        purpose=purpose,
         request_id=request_id,
         target_preflight_nonce=nonce,
         broker_boot_identity=boot,
@@ -384,17 +482,19 @@ def decode_challenge_v2(frame: object) -> ChallengeV2:
             output_machine=output_machine,
             output_uid=output_uid,
         ),
+        allowed_keys=allowed_keys,
+        hint_key=hint_key,
     )
     _validate_challenge(challenge)
     return challenge
 
 
 def encode_approval_record_v2(record: object) -> bytes:
-    """Encode one canonical PAP v2 approval record."""
+    """Encode one canonical PAP v2 or v4 approval record."""
     value = _validate_approval(record)
     encoded = b"".join(
         (
-            _APPROVAL_MAGIC,
+            _APPROVAL_MAGIC_V4 if value.protocol_version == _VERSION_V4 else _APPROVAL_MAGIC,
             _u32(value.protocol_version, label="approval version"),
             value.request_id,
             value.route_id,
@@ -409,7 +509,7 @@ def encode_approval_record_v2(record: object) -> bytes:
 
 
 def decode_approval_record_v2(record: object) -> ApprovalRecordV2:
-    """Decode one canonical PAP v2 approval record and reject PAP v1."""
+    """Decode one canonical PAP v2 or v4 approval record and reject PAP v1."""
     encoded = _bytes(record, label="approval record")
     if len(encoded) > MAX_FRAME_BYTES:
         raise ProtocolV2Error("approval record exceeds the frame limit")
@@ -421,7 +521,7 @@ def decode_approval_record_v2(record: object) -> ApprovalRecordV2:
     nonce, reader = reader.take(32)
     selected_key, reader = reader.field(label="approval selected key")
     challenge_digest, reader = reader.take(_DIGEST_BYTES)
-    if magic != _APPROVAL_MAGIC or version != _VERSION or not reader.done():
+    if (magic, version) not in {(_APPROVAL_MAGIC, _VERSION), (_APPROVAL_MAGIC_V4, _VERSION_V4)} or not reader.done():
         raise ProtocolV2Error("approval record is noncanonical or has the wrong version")
     result = ApprovalRecordV2(
         protocol_version=version,
@@ -438,6 +538,8 @@ def decode_approval_record_v2(record: object) -> ApprovalRecordV2:
 def approval_record_v2_for_challenge(challenge: object) -> ApprovalRecordV2:
     """Bind one PAP v2 record to the exact canonical framed v2 challenge."""
     value = _validate_challenge(challenge)
+    if is_challenge_v4(value):
+        raise ProtocolV2Error("a v4 challenge needs the key that signs it")
     frame = encode_challenge_v2(value)
     return ApprovalRecordV2(
         protocol_version=_VERSION,
@@ -447,3 +549,45 @@ def approval_record_v2_for_challenge(challenge: object) -> ApprovalRecordV2:
         selected_key=value.selected_key,
         challenge_digest=hashlib.sha256(frame).digest(),
     )
+
+
+def onward_challenge_digest(challenge: ChallengeV2) -> bytes:
+    """Return the SHA-256 of the exact framed v2 or v4 challenge."""
+    return hashlib.sha256(encode_challenge_v2(_validate_challenge(challenge))).digest()
+
+
+def approval_record_for_onward_challenge(challenge: ChallengeV2, key: bytes) -> ApprovalRecordV2:
+    """Bind one approval record to a framed challenge and the key that signs it.
+
+    A v2 challenge fixes the key; a v4 challenge allows any listed key.
+    """
+    value = _validate_challenge(challenge)
+    if is_challenge_v4(value):
+        if key not in value.allowed_keys:
+            raise ProtocolV2Error("approving key is not an allowed key")
+        version = _VERSION_V4
+    else:
+        if key != value.selected_key:
+            raise ProtocolV2Error("approving key is not the selected key")
+        version = _VERSION
+    return ApprovalRecordV2(
+        protocol_version=version,
+        request_id=value.request_id,
+        route_id=value.route_id,
+        target_preflight_nonce=value.target_preflight_nonce,
+        selected_key=key,
+        challenge_digest=onward_challenge_digest(value),
+    )
+
+
+def approval_record_matches_challenge(challenge: ChallengeV2, record: ApprovalRecordV2) -> bool:
+    """Return whether a returned record is the exact approval for this challenge.
+
+    The signing key is the record's own ``selected_key``.  A v2 challenge fixes
+    that key; a v4 challenge needs it to be listed.  Every site that compares a
+    returned record with its challenge calls this and nothing else.
+    """
+    try:
+        return record == approval_record_for_onward_challenge(challenge, record.selected_key)
+    except ProtocolV2Error:
+        return False

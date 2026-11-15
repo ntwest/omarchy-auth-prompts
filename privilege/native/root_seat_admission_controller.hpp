@@ -6,6 +6,9 @@
 #include "seat_popup_request_verifier.hpp"
 #include "seat_popup_service.hpp"
 
+#include <chrono>
+#include <cstddef>
+#include <expected>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -18,6 +21,16 @@ class SeatHardwareApprovalGuard : public SeatPopupReplyGuard {
     [[nodiscard]] auto check() const -> Result<void> override = 0;
 };
 
+// One v4 approval signed by one of the challenge's listed keys. The record names that key.
+// key_label is the root enrollment label of that key and tries counts the helper runs, the last
+// of which signed; both exist only for the seat's log line.
+struct SignedSeatKeyApproval final {
+    ApprovalRecordV2 record;
+    Bytes signature;
+    Bytes key_label;
+    std::size_t tries{};
+};
+
 // Root supplies this dependency. Neither its key selection nor its PIN comes from the
 // user-side control wire. The implementation must check the guard while hardware is pending.
 class SeatHardwareApprovalSigner {
@@ -25,6 +38,18 @@ class SeatHardwareApprovalSigner {
     virtual ~SeatHardwareApprovalSigner() = default;
     [[nodiscard]] virtual auto sign(const ApprovalRecordV2 &record, ByteView pin,
                                     const SeatHardwareApprovalGuard &guard) -> Result<Bytes> = 0;
+    // Signs a v4 challenge with one of its listed keys, trying them in turn on the one plugged
+    // key within time_left. The caller owns the PIN buffer and wipes it once afterwards.
+    [[nodiscard]] virtual auto sign_listed(const ChallengeV2 &challenge, ByteView pin,
+                                           const SeatHardwareApprovalGuard &guard,
+                                           std::chrono::nanoseconds time_left)
+        -> Result<SignedSeatKeyApproval> {
+        static_cast<void>(challenge);
+        static_cast<void>(pin);
+        static_cast<void>(guard);
+        static_cast<void>(time_left);
+        return std::unexpected{Error::unsupported_operation};
+    }
 };
 
 struct SignedSeatHardwareApproval final {
@@ -101,8 +126,9 @@ class RootSeatAdmissionController final {
     // only from a PUA/PUC issued by handle(), never from the control-wire caller.
     [[nodiscard]] auto popup_service() noexcept -> SeatPopupAdmissionService &;
 
-    // Produces PAP2 from the retained verified challenge, consumes one PIN and returns no PIN
-    // to the client. Cancellation, lock, expiry or helper failure consumes the attempt too.
+    // Produces PAP2 from the retained verified challenge, or PAP4 naming the listed key that
+    // signed, consumes one PIN and returns no PIN to the client. Cancellation, lock, expiry or
+    // helper failure consumes the attempt too.
     [[nodiscard]] auto sign_approval(const RequestId &request_id,
                                      SeatHardwareApprovalSigner &signer)
         -> Result<SignedSeatHardwareApproval>;

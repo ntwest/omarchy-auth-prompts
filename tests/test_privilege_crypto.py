@@ -1347,6 +1347,283 @@ def _malformed_approval_records() -> tuple[bytes, ...]:
     )
 
 
+def _v4_schema() -> dict[str, object]:
+    path = Path(__file__).parents[1] / "privilege/protocol-v4.json"
+    decoded = json.loads(path.read_text(encoding="utf-8"))
+    assert isinstance(decoded, dict)
+    return cast("dict[str, object]", decoded)
+
+
+def _v4_golden_challenge() -> bytes:
+    return bytes.fromhex(str(_v4_schema()["golden_vector_hex"]))
+
+
+def _v4_golden_approval() -> bytes:
+    section = _v4_schema()["approval_record"]
+    assert isinstance(section, dict)
+    return bytes.fromhex(str(cast("dict[str, object]", section)["golden_vector_hex"]))
+
+
+def _v4_negative_frames() -> list[tuple[str, bytes]]:
+    golden = _v4_golden_challenge()
+    vectors = _v4_schema()["negative_vectors"]
+    assert isinstance(vectors, list)
+    frames: list[tuple[str, bytes]] = []
+    for item in cast("list[dict[str, object]]", vectors):
+        offset = item["offset"]
+        assert isinstance(offset, int)
+        match item["operation"]:
+            case "replace":
+                value = bytes.fromhex(str(item["value_hex"]))
+                frame = golden[:offset] + value + golden[offset + len(value) :]
+            case "append":
+                frame = golden + bytes.fromhex(str(item["value_hex"]))
+            case "truncate":
+                frame = golden[: len(golden) - offset]
+            case other:
+                raise AssertionError(other)
+        frames.append((str(item["name"]), frame))
+    return frames
+
+
+def _generate_broker_key(tmp_path: Path) -> Path:
+    key = tmp_path / "broker"
+    generated = subprocess.run(
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        capture_output=True, check=False,
+    )
+    assert generated.returncode == 0, generated.stderr.decode(errors="replace")
+    return key
+
+
+def test_v4_broker_challenge_signs_and_verifies_under_challenge_v4(tmp_path: Path) -> None:
+    proof = _require_crypto_proof()
+    key = _generate_broker_key(tmp_path)
+    frame = _v4_golden_challenge()
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1])
+    signer = [str(proof / "privilege-broker-sign"), "--purpose", "challenge-v4", "--key", str(key)]
+    signed = subprocess.run(signer, input=frame, capture_output=True, check=False)
+    assert signed.returncode == 0, signed.stderr.decode(errors="replace")
+    request = b"PVRQ\x01\x08" + b"".join(
+        len(value).to_bytes(4, "big") + value for value in (public_key, frame, signed.stdout)
+    )
+    verifier = [str(proof / "privilege-verify"), "--role", "broker", "--purpose", "challenge-v4"]
+    verified = subprocess.run(verifier, input=request, capture_output=True, check=False)
+    assert verified.returncode == 0, verified.stderr.decode(errors="replace")
+    # The signature is bound to the v4 namespace and purpose, so no other label accepts it.
+    for other_purpose, other_byte in (("challenge-v2", b"\x06"), ("challenge", b"\x01")):
+        relabeled = request[:5] + other_byte + request[6:]
+        assert subprocess.run(
+            [str(proof / "privilege-verify"), "--role", "broker", "--purpose", other_purpose],
+            input=relabeled, capture_output=True, check=False,
+        ).returncode != 0
+    assert subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "approval", "--purpose", "challenge-v4"],
+        input=request, capture_output=True, check=False,
+    ).returncode != 0
+    # A v2 signing purpose refuses the v4 frame and the v4 purpose refuses the v2 frame.
+    assert subprocess.run(
+        [str(proof / "privilege-broker-sign"), "--purpose", "challenge-v2", "--key", str(key)],
+        input=frame, capture_output=True, check=False,
+    ).returncode != 0
+    assert subprocess.run(
+        signer, input=_challenge_v2_frame(), capture_output=True, check=False,
+    ).returncode != 0
+    # The v4 approval purpose is never a broker signing purpose.
+    assert subprocess.run(
+        [str(proof / "privilege-broker-sign"), "--purpose", "approval-v4", "--key", str(key)],
+        input=_v4_golden_approval(), capture_output=True, check=False,
+    ).returncode != 0
+
+
+def test_v4_challenge_parser_refuses_negative_vectors(tmp_path: Path) -> None:
+    proof = _require_crypto_proof()
+    key = _generate_broker_key(tmp_path)
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1])
+    frames = _v4_negative_frames()
+    assert len(frames) >= 12
+    for name, frame in frames:
+        assert subprocess.run(
+            [str(proof / "privilege-broker-sign"), "--purpose", "challenge-v4", "--key", str(key)],
+            input=frame, capture_output=True, check=False,
+        ).returncode != 0, name
+        # The signature itself is valid, so only the verifier's parser can refuse the record.
+        malformed_file = tmp_path / f"externally-signed-v4-{name}"
+        malformed_file.write_bytes(frame)
+        external = subprocess.run(
+            [str(proof / "source/ssh-keygen"), "-Y", "sign", "-f", str(key),
+             "-n", "omarchy-privilege-challenge-v4", str(malformed_file)],
+            capture_output=True, check=False,
+        )
+        assert external.returncode == 0, external.stderr.decode(errors="replace")
+        request = b"PVRQ\x01\x08" + b"".join(
+            len(value).to_bytes(4, "big") + value
+            for value in (public_key, frame, _sshsig_raw(malformed_file.with_suffix(".sig")))
+        )
+        assert subprocess.run(
+            [str(proof / "privilege-verify"), "--role", "broker", "--purpose", "challenge-v4"],
+            input=request, capture_output=True, check=False,
+        ).returncode != 0, name
+
+
+def test_v4_approval_signer_and_verifier_require_pap4_up_uv(tmp_path: Path) -> None:
+    proof = _require_crypto_proof()
+    source = proof / "source"
+    askpass = tmp_path / "askpass"
+    askpass.write_text("#!/usr/bin/python3\nprint('1234')\n", encoding="utf-8")
+    askpass.chmod(0o700)
+    dummy = source / "regress/misc/sk-dummy/sk-dummy.so"
+    env = {
+        **os.environ, "DISPLAY": ":proof", "SSH_ASKPASS": str(askpass),
+        "SSH_ASKPASS_REQUIRE": "force", "SSH_SK_HELPER": str(source / "ssh-sk-helper"),
+        "SSH_SK_PROVIDER": str(dummy),
+    }
+
+    def make_key(name: str, *options: str) -> Path:
+        path = tmp_path / name
+        generated = subprocess.run(
+            [str(source / "ssh-keygen"), "-q", "-t", "ed25519-sk", "-w", str(dummy),
+             "-O", "application=ssh:ntw", *options, "-N", "", "-f", str(path)],
+            capture_output=True, check=False, env=env,
+        )
+        assert generated.returncode == 0, generated.stderr.decode(errors="replace")
+        return path
+
+    def sign(purpose: str, key: Path, record: bytes) -> subprocess.CompletedProcess[bytes]:
+        admission_fd, _ = _pipe(b"A")
+        pin_fd, _ = _pipe(b"1234")
+        try:
+            return subprocess.run(
+                [str(proof / "privilege-sign"), "--purpose", purpose, "--handle", str(key),
+                 "--provider", str(dummy), "--admission-fd", str(admission_fd),
+                 "--pin-fd", str(pin_fd)],
+                input=record, capture_output=True, check=False, env=env,
+                pass_fds=(admission_fd, pin_fd),
+            )
+        finally:
+            os.close(admission_fd)
+            os.close(pin_fd)
+
+    def verify(purpose: str, role: str, wire: bytes, key: bytes, record: bytes,
+               signature: bytes) -> int:
+        request = b"PVRQ\x01" + wire + b"".join(
+            len(value).to_bytes(4, "big") + value for value in (key, record, signature)
+        )
+        return subprocess.run(
+            [str(proof / "privilege-verify"), "--role", role, "--purpose", purpose],
+            input=request, capture_output=True, check=False,
+        ).returncode
+
+    key = make_key("approval", "-O", "verify-required")
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1])
+    record = _v4_golden_approval()
+    signed = sign("approval-v4", key, record)
+    assert signed.returncode == 0, signed.stderr.decode(errors="replace")
+    assert verify("approval-v4", "approval", b"\x09", public_key, record, signed.stdout) == 0
+    # The record and the signature are bound to purpose nine under both roles and labels.
+    assert verify("approval-v2", "approval", b"\x07", public_key, record, signed.stdout) != 0
+    assert verify("approval-v4", "broker", b"\x09", public_key, record, signed.stdout) != 0
+    assert verify("approval-v4", "approval", b"\x07", public_key, record, signed.stdout) != 0
+
+    # A PAP v2 record and a PAP v4 record each refuse the other purpose, before any PIN is read.
+    v2_record = _approval_v2_record(_challenge_v2_frame())
+    for purpose, wrong in (("approval-v2", record), ("approval-v4", v2_record)):
+        admission_fd, _ = _pipe(b"A")
+        pin_fd, _ = _pipe(b"1234")
+        refused = subprocess.run(
+            [str(proof / "privilege-sign"), "--purpose", purpose, "--handle", str(key),
+             "--provider", str(dummy), "--admission-fd", str(admission_fd),
+             "--pin-fd", str(pin_fd)],
+            input=wrong, capture_output=True, check=False, env=env,
+            pass_fds=(admission_fd, pin_fd),
+        )
+        assert refused.returncode != 0, purpose
+        assert os.read(admission_fd, 1) == b"A"
+        assert os.read(pin_fd, 4) == b"1234"
+        os.close(admission_fd)
+        os.close(pin_fd)
+
+    # Malformed PAP v4 records never reach the PIN.
+    used_key_length = record.index(b"SHA256:fixture-0406") - 4
+    zero_request_id = _replace_bytes(record, 8, 16, bytes(16))
+    zero_route_id = _replace_bytes(record, 24, 16, bytes(16))
+    zero_nonce = _replace_bytes(record, 40, 32, bytes(32))
+    empty_key = record[:used_key_length] + bytes(4) + record[used_key_length + 4 + 19 :]
+    for malformed in (
+        record[:-1], record + b"x", zero_request_id, zero_route_id, zero_nonce, empty_key,
+        record[:3] + b"\x02" + record[4:], record[:4] + (2).to_bytes(4, "big") + record[8:],
+    ):
+        admission_fd, _ = _pipe(b"A")
+        pin_fd, _ = _pipe(b"1234")
+        refused = subprocess.run(
+            [str(proof / "privilege-sign"), "--purpose", "approval-v4", "--handle", str(key),
+             "--provider", str(dummy), "--admission-fd", str(admission_fd),
+             "--pin-fd", str(pin_fd)],
+            input=malformed, capture_output=True, check=False, env=env,
+            pass_fds=(admission_fd, pin_fd),
+        )
+        assert refused.returncode != 0
+        assert os.read(admission_fd, 1) == b"A"
+        assert os.read(pin_fd, 4) == b"1234"
+        os.close(admission_fd)
+        os.close(pin_fd)
+
+    # A signature made without user verification fails verification, as does another application.
+    weak_key = make_key("approval-no-uv")
+    weak_public = base64.b64decode(weak_key.with_suffix(".pub").read_text().split()[1])
+    weak_file = tmp_path / "pap4-no-uv"
+    weak_file.write_bytes(record)
+    weak = subprocess.run(
+        [str(source / "ssh-keygen"), "-Y", "sign", "-f", str(weak_key),
+         "-n", "omarchy-privilege-approval-v4", str(weak_file)],
+        capture_output=True, check=False, env=env,
+    )
+    assert weak.returncode == 0, weak.stderr.decode(errors="replace")
+    weak_signature = _sshsig_raw(weak_file.with_suffix(".sig"))
+    assert verify("approval-v4", "approval", b"\x09", weak_public, record, weak_signature) != 0
+
+    wrong_app = tmp_path / "wrong-application"
+    generated = subprocess.run(
+        [str(source / "ssh-keygen"), "-q", "-t", "ed25519-sk", "-w", str(dummy),
+         "-O", "verify-required", "-O", "application=ssh:other", "-N", "", "-f", str(wrong_app)],
+        capture_output=True, check=False, env=env,
+    )
+    assert generated.returncode == 0, generated.stderr.decode(errors="replace")
+    refused_app = sign("approval-v4", wrong_app, record)
+    assert refused_app.returncode != 0
+
+    def raw_signature(key_path: Path, name: str) -> bytes:
+        message = tmp_path / name
+        message.write_bytes(record)
+        signed_raw = subprocess.run(
+            [str(source / "ssh-keygen"), "-Y", "sign", "-f", str(key_path),
+             "-n", "omarchy-privilege-approval-v4", str(message)],
+            capture_output=True, check=False, env=env,
+        )
+        assert signed_raw.returncode == 0, signed_raw.stderr.decode(errors="replace")
+        return _sshsig_raw(message.with_suffix(".sig"))
+
+    # Positive control: the good verify-required ssh:ntw key, signed the same way over the same
+    # record, verifies. So the two refusals below come from the missing flag and the application.
+    good_signature = raw_signature(key, "pap4-good")
+    assert verify("approval-v4", "approval", b"\x09", public_key, record, good_signature) == 0
+
+    # The verifier itself refuses what privilege-sign would never produce: a PAP v4 signature
+    # made without user presence, and one from a key enrolled for an application other than
+    # ssh:ntw, each validly signed over the exact record under the approval-v4 namespace.
+    no_touch = make_key("approval-no-up", "-O", "no-touch-required", "-O", "verify-required")
+    no_touch_public = base64.b64decode(no_touch.with_suffix(".pub").read_text().split()[1])
+    no_touch_signature = raw_signature(no_touch, "pap4-no-up")
+    assert verify(
+        "approval-v4", "approval", b"\x09", no_touch_public, record, no_touch_signature
+    ) != 0
+    wrong_app_public = base64.b64decode(wrong_app.with_suffix(".pub").read_text().split()[1])
+    wrong_app_signature = raw_signature(wrong_app, "pap4-wrong-application")
+    assert verify(
+        "approval-v4", "approval", b"\x09", wrong_app_public, record, wrong_app_signature
+    ) != 0
+
+
 def _pipe(value: bytes) -> tuple[int, int]:
     read_fd, write_fd = os.pipe()
     os.write(write_fd, value)

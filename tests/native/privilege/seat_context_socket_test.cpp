@@ -1,3 +1,4 @@
+#include "protocol_v4_vectors.hpp"
 #include "seat_context_socket.hpp"
 #include "seat_popup_service.hpp"
 #include "types.hpp"
@@ -6,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <expected>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -21,6 +23,7 @@
 #include <thread>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace privilege = omarchy::privilege;
 
@@ -56,7 +59,8 @@ namespace {
         .issuer_broker = {.pinned_key = bytes("broker-key")},
         .issuer_boot_identity = {.value = privilege::Bytes(32U, std::byte{3})},
         .approval_seat = {.pinned_key = bytes("seat-key")},
-        .selected_key_label = bytes("0408"),
+        .selected_key_label = bytes("0406"),
+        .allowed_key_labels = {},
         .selected_key_fingerprint =
             {
                 .value = bytes("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
@@ -77,6 +81,17 @@ namespace {
                 .start_identity = 99U,
             },
     };
+}
+
+// The v4 context for the same request: no selected label, the listed labels in challenge order,
+// and the protocol-v4.json key-set fingerprint as its key.
+[[nodiscard]] auto v4_expectation() -> privilege::PopupVerifierContext {
+    auto result = expectation();
+    result.selected_key_label = {};
+    result.allowed_key_labels = {bytes("0406"), bytes("0407")};
+    result.selected_key_fingerprint.value =
+        bytes("SHA256:8IgzCJDZBBDrOI47fxzdSRuueyfmy8iLZxGg+FSuGos");
+    return result;
 }
 
 class Lookup final : public privilege::detail::VerifierContextLookup {
@@ -158,6 +173,94 @@ class Lookup final : public privilege::detail::VerifierContextLookup {
                  "response reply identity") &&
            check(!privilege::encode_verifier_context_response(unrecognized).has_value(),
                  "unrecognized response key label is refused");
+}
+
+[[nodiscard]] auto pvcr1_unchanged() -> bool {
+    constexpr std::string_view v1_golden{
+        "5056435201010101010101010101010101010101010000000b726571756573742d6b65790202020202020202"
+        "0202020202020202020202020202020202020202020202020000000a62726f6b65722d6b6579030303030303"
+        "030303030303030303030303030303030303030303030303030300000008736561742d6b6579000000043034"
+        "30365348413235363a4141414141414141414141414141414141414141414141414141414141414141414141"
+        "414141414141414100000006007265706c7900000000000000000000002a0000000000000063"};
+    const auto encoded = privilege::encode_verifier_context_response(expectation());
+    const auto decoded = encoded.has_value()
+                             ? privilege::decode_verifier_context_response(*encoded)
+                             : privilege::Result<privilege::PopupVerifierContext>{
+                                   std::unexpected{privilege::Error::invalid_input}};
+    return check(encoded.has_value() && privilege::test_vectors::hex(*encoded) == v1_golden,
+                 "PVCR 0x01 bytes are unchanged") &&
+           check(decoded.has_value() && decoded->allowed_key_labels.empty() &&
+                     decoded->selected_key_label == bytes("0406"),
+                 "PVCR 0x01 decodes with no label list");
+}
+
+[[nodiscard]] auto pvcr1_0408_round_trip() -> bool {
+    auto expected = expectation();
+    expected.selected_key_label = bytes("0408");
+    const auto encoded = privilege::encode_verifier_context_response(expected);
+    const auto decoded = encoded.has_value()
+                             ? privilege::decode_verifier_context_response(*encoded)
+                             : privilege::Result<privilege::PopupVerifierContext>{
+                                   std::unexpected{privilege::Error::invalid_input}};
+    return check(encoded.has_value(), "PVCR 0x01 accepts enrolled label 0408") &&
+           check(decoded.has_value() && decoded->allowed_key_labels.empty() &&
+                     decoded->selected_key_label == bytes("0408") &&
+                     decoded->selected_key_fingerprint.value ==
+                         expected.selected_key_fingerprint.value,
+                 "PVCR 0x01 round-trips enrolled label 0408");
+}
+
+[[nodiscard]] auto pvcr2_round_trip_empty_label_and_list() -> bool {
+    const auto vectors = privilege::test_vectors::load_record_vectors("verifier_context_v2");
+    const auto expected = v4_expectation();
+    const auto encoded = privilege::encode_verifier_context_response(expected);
+    if (!vectors.has_value() || !encoded.has_value()) {
+        return check(false, "verifier_context_v2 vectors load and the v4 context encodes");
+    }
+    const auto decoded = privilege::decode_verifier_context_response(*encoded);
+    auto label_beside_list = v4_expectation();
+    label_beside_list.selected_key_label = bytes("0406");
+    auto duplicate = v4_expectation();
+    duplicate.allowed_key_labels.back() = bytes("0406");
+    // A selected-label length of 1 with no label byte would otherwise read the count as the
+    // label and then parse the rest as a valid list.
+    constexpr std::size_t selected_length_offset{
+        5U + 16U + 4U + 11U + 32U + 4U + 10U + 32U + 4U + 8U + 3U,
+    };
+    auto selected_length_one = *encoded;
+    selected_length_one.at(selected_length_offset) = std::byte{1};
+    return check(*encoded == vectors->golden, "PVCR 0x02 matches verifier_context_v2 golden") &&
+           check(!privilege::decode_verifier_context_response(selected_length_one).has_value(),
+                 "a nonzero selected-label length refuses") &&
+           check(decoded.has_value() && decoded->selected_key_label.empty() &&
+                     decoded->allowed_key_labels == expected.allowed_key_labels &&
+                     decoded->selected_key_fingerprint.value ==
+                         expected.selected_key_fingerprint.value &&
+                     decoded->request_key == expected.request_key &&
+                     decoded->reply_receiver.pid == expected.reply_receiver.pid,
+                 "PVCR 0x02 round-trips an empty label and the list") &&
+           check(!privilege::encode_verifier_context_response(label_beside_list).has_value(),
+                 "a selected label beside a list refuses") &&
+           check(!privilege::encode_verifier_context_response(duplicate).has_value(),
+                 "a duplicate label refuses");
+}
+
+[[nodiscard]] auto pvcr2_negative_vectors_refuse() -> bool {
+    const auto vectors = privilege::test_vectors::load_record_vectors("verifier_context_v2");
+    if (!vectors.has_value() || vectors->negatives.size() != 8U) {
+        return check(false, "verifier_context_v2 has eight negative vectors");
+    }
+    if (!check(privilege::decode_verifier_context_response(vectors->golden).has_value(),
+               "golden PVCR 0x02 decodes")) {
+        return false;
+    }
+    bool refused{true};
+    for (const auto &negative : vectors->negatives) {
+        refused = check(!privilege::decode_verifier_context_response(negative.frame).has_value(),
+                        "PVCR 0x02 negative vector refuses: " + negative.name) &&
+                  refused;
+    }
+    return refused;
 }
 
 [[nodiscard]] auto malformed_and_oversized_packets_are_refused() -> bool {
@@ -405,7 +508,9 @@ auto main() -> int {
                    live_kernel_peer_and_one_lookup_are_required() &&
                    wrong_kernel_peer_is_refused_before_lookup() &&
                    saturated_flood_preserves_ready_verifier() &&
-                   forked_process_cannot_progress_listener()
+                   forked_process_cannot_progress_listener() && pvcr1_unchanged() &&
+                   pvcr1_0408_round_trip() && pvcr2_round_trip_empty_label_and_list() &&
+                   pvcr2_negative_vectors_refuse()
                ? 0
                : 1;
 }

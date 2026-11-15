@@ -48,6 +48,32 @@ The approval signature covers the full invocation. The fixed crypto helper accep
 
 The OutcomeStore keeps terminal command records for at most 30 days.
 
+## Protocol v4 lets the seat choose among the route's keys
+
+Protocol v4 lets the approval seat pick which enrolled key signs, so the requester no longer has to guess which key is plugged in. It is built and tested, but nothing is installed and `seat_key_choice` is off on every host. v2 behavior is unchanged: a route without the flag issues, approves and signs only v2 records, with one `selected_key` that must match exactly.
+
+**The v4 challenge carries a list.** From v4 onward the challenge holds `allowed_keys`, a sorted list of one to eight keys of one to 512 bytes each, and `hint_key`, which must be a member. The seat's card shows the whole list. `key_set_fingerprint` hashes the list into one `SHA256:` fingerprint of 50 bytes that the card and context records use in place of a single key ([Python](../../lib/privilege_protocol_v2.py), [native](../../privilege/native/protocol.hpp)). The helper purposes are `challenge-v4` (8) and `approval-v4` (9), so a v4 signature cannot be replayed as v2.
+
+**The approval record names the key that signed.** The hardware-signed approval record is `PAP` version 0x04 and carries `used_key`. The target's signed result, `StatusOutcome`, has no key field, so status replies do not name the key. Tests check the signed record instead (the [spec](../specs/2026-11-14-vendor-neutral-key-identification-design.md) records this deviation). The root seat log reports `used=<label> tries=<n>` at stage 21 ([controller](../../privilege/native/root_seat_admission_controller.cpp)).
+
+**Each route turns v4 on with a root policy flag.** The route policy field `seat_key_choice` defaults to false and is read by a strict parser. Targets issue v4 only on flagged routes. Before signing, the target checks that the challenge it holds matches the lease's key choice ([`onward_challenge_matches_key_choice`](../../privilege/native/broker.cpp)). It accepts a receipt when the signing key is any listed key and the current policy still allows it, rather than by equality with one key. The seat checks the list against its own route policy: the sorted route set, or one member of it, with the hint listed.
+
+**An explicit key can only narrow the lease.** `OMARCHY_PRIVILEGE_SSH_KEY` sets the lease key scope, `route_set` or `selected_only` ([`LeaseKeyScope`](../../privilege/native/broker.hpp)). `selected_only` makes `allowed_keys` just the chosen key. The override narrows and never widens. An unknown label refuses, and the launcher exits 2 ([ssh client](../../lib/privilege_ssh_client.py)).
+
+**The seat tries each listed handle on the one plugged key.** The seat tries the hint first, then the other handles in list order, through the existing OpenSSH signing path. A sysfs-only FIDO census counts the plugged FIDO devices and is repeated between tries ([census](../../privilege/native/seat_fido_census.hpp)). The seat tries the other handles only when the census finds exactly one device. One PIN serves every try and is wiped once when signing ends, on every exit path. The [spec](../specs/2026-11-14-vendor-neutral-key-identification-design.md) says to wipe after each try. Phase 1 holds the PIN in root memory up to the approval deadline instead, so a wrong guess costs a touch but no second PIN entry. A census that cannot be taken, or that changes between tries, ends signing at stage 22.
+
+**The card has no key label.** The card record `PUC` 0x02 and the context record `PVCR` 0x02 carry no single label. They carry a count and the list. The [UI architecture](authentication-ui.md#v4-cards-show-no-single-key-label) describes the card texts.
+
+### Known limits of v4
+
+- A FIDO key with no USB ancestor in sysfs, such as one over Bluetooth or uhid, blocks v4 approvals. v2 still works with it.
+- A key that exposes two FIDO nodes counts as two devices. Only the hint is tried.
+- OpenSSH's catch-all signing error (stage 7, -4) also covers a missed touch. A wrong first guess or a missed touch therefore costs one extra touch prompt.
+- The card cannot change its text during a request. "Touch again to try key N" is deferred to phase 2.
+- Turning the flag off refuses pending v4 requests instead of finishing them.
+- Unprivileged tests do not cover the end-to-end v4 commit and refusal paths. They need root lab cases or physical cases before any route is flagged.
+- Nothing is installed, and `seat_key_choice` is off on every host.
+
 ## Manual operation on main and the laptop
 
 Normal operation reuses enrollment and the reviewed policy. It needs no upgrade or reinstall tool. The example below uses main as the approval seat and the laptop as requester and target. Each root command requires its own physical-key approval at its selected seat.
@@ -226,5 +252,6 @@ The [ordinary-SSH architecture](ordinary-ssh.md) records selection, refusal, out
 - Component boundaries: [interactive scope](../../privilege/native/scope.cpp), [launch codecs](../../lib/privilege_scope_launch.py), [status runtime](../../lib/privilege_status_runtime.py), [status adapters](../../lib/privilege_status_transport.py), and [native status verification](../../lib/privilege_status_native.py).
 - Root upgrade source: [coordinator](../../privilege/packaging/upgrade.py), [native guard](../../privilege/native/upgrade_guard.cpp), [cold runtime and masks](../../privilege/native/lifecycle_cold_runtime.cpp), and [preview image builder](../../privilege/packaging/build-policy-image.py).
 - Tests: [wire vectors](../../tests/test_privilege_direct_queued_wire.py), [output ordering](../../tests/test_privilege_prepared_output.py), [entry runtime](../../tests/test_privilege_entry_runtime.py) including `test_signed_signal_maps_only_at_process_boundary`, `test_signed_not_started_is_confirmed_nonexecution` and `test_lost_result_after_commitment_never_retries_or_falls_back`, [status runtime](../../tests/test_privilege_status_runtime.py), [lifecycle executor](../../tests/test_privilege_lifecycle_executor.py), [recovery admission](../../tests/native/privilege/recovery_admission_test.cpp), [interactive scope](../../tests/native/privilege/scope_test.cpp) including `interactive_stdio_rejects_wrong_shape_and_unsafe_descriptors`, [server regressions](../../tests/native/privilege/broker_server_test.cpp), and [Launcher regressions](../../tests/native/privilege/launcher_test.cpp).
+- v4 key choice: [protocol vectors](../../privilege/protocol-v4.json), [native seat signer](../../privilege/native/seat_hardware_signer.cpp) and [lease key scope](../../privilege/native/broker.hpp). Source and unit tests only; no installation or physical test.
 - Verified 2026-11-14 by source inspection. No test, installation or authentication ran for this update.
 

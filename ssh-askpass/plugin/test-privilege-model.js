@@ -165,4 +165,51 @@ for (const bad of [
   assert.equal(model.rows(bad), null)
 }
 
+// v4: empty keyLabel plus the allowed key labels, with generic key text.
+function v4(phase = "approval", labels = ["0406", "0407"]) {
+  return {...payload(phase), keyLabel: "", keyLabels: labels}
+}
+const v4Pin = v4("pin")
+assert.equal(model.validate(v4Pin), true)
+assert.equal(model.presentation(v4Pin).promptLabel, "Security key PIN")
+assert.equal(model.presentation(v4("touch")).status, "Touch your security key")
+assert.equal(model.rows(v4("touch")).action, "Touch your security key to approve this root command")
+assert.equal(model.rows(v4Pin).seat, "Approve on Laptop")
+assert.equal(model.rows(v4Pin).summary.includes("Key"), false)
+assert.equal(model.presentation(v4Pin).details.some(row => row.text === "Allowed keys: 0406, 0407"), true)
+assert.deepEqual(model.rows(v4Pin).diagnostics[1], {text: "Key set: " + good.keyFingerprint, level: "metadata"})
+assert.equal(model.presentation(v4Pin).details.some(row => row.text.startsWith("Key fingerprint")), false)
+assert.equal(model.presentation(v4("touch", ["a_b-C"])).status, "Touch your security key")
+assert.equal(model.validate(v4("approval", Array.from({length: 8}, (_, i) => "k" + i))), true)
+assert.equal(model.validate(v4("approval", ["A".repeat(16)])), true)
+// v2 still shows its key.
+assert.equal(model.presentation(payload("pin")).promptLabel, "PIN for key 0406")
+assert.equal(model.presentation(payload("touch")).status, "Touch key 0406")
+assert.equal(model.presentation(payload("pin")).details.some(row => row.text.startsWith("Allowed keys")), false)
+
+for (const bad of [
+  {...good, keyLabels: ["0406"]},                       // keyLabels with a v2 keyLabel
+  {...v4Pin, keyLabel: "0406"},                         // v4 needs an empty keyLabel
+  {...v4Pin, keyLabels: []},
+  {...v4Pin, keyLabels: Array.from({length: 9}, (_, i) => "k" + i)},
+  {...v4Pin, keyLabels: ["0406", "0406"]},
+  {...v4Pin, keyLabels: ["A".repeat(17)]},
+  {...v4Pin, keyLabels: [""]},
+  {...v4Pin, keyLabels: ["04.06"]},
+  {...v4Pin, keyLabels: ["04 06"]},
+  {...v4Pin, keyLabels: ["04/06"]},
+  {...v4Pin, keyLabels: ["é"]},
+  {...v4Pin, keyLabels: ["04\n"]},
+  {...v4Pin, keyLabels: [406]},
+  {...v4Pin, keyLabels: "0406"},
+  {...v4Pin, keyLabels: null},
+  {...v4Pin, extra: true},
+  {...good, keyLabel: ""},                              // empty keyLabel without keyLabels
+  (() => { const p = {...v4Pin}; delete p.keyLabel; return p })()
+]) {
+  assert.equal(model.validate(bad), false, JSON.stringify(bad).slice(0, 120))
+  assert.equal(model.rows(bad), null)
+  assert.equal(model.presentation(bad), null)
+}
+
 console.log("privilege model tests pass")

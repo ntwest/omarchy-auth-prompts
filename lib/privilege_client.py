@@ -430,6 +430,7 @@ class ProductionPrivilegeClient:
                         route_id=route.route_id,
                         requested_lifetime_ns=requested_lifetime_ns,
                         selected_key=route.key.fingerprint.encode("ascii"),
+                        only_selected_key=request.only_selected_key,
                     )
                 )
             except BrokerRouteRefusal as error:

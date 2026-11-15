@@ -52,9 +52,13 @@ they overlapped. It broke the thing being measured, to read a serial number that
 If a FIDO tool genuinely must run, do it in its own command, well away from any privileged call,
 and tell the user why.
 
-**Do not try to read which key is plugged in.** The USB descriptor carries no serial
-(`SerialNumber=0`), so `lsusb` and sysfs cannot tell the two keys apart, and `ykman` costs a device
-open. It also does not matter: both keys are registered in the authfile, so either works.
+**Read which key is plugged in only where the code already does.** The USB descriptor carries no
+serial (`SerialNumber=0`), so `lsusb` and sysfs cannot tell the two keys apart, and `ykman` costs a
+device open. The launcher and the login helper do read it, but each does so once, inside its own
+authentication turn, so the read cannot overlap another FIDO caller. Never add a read of your own. Protocol v4 removes the need for
+the guess on root approval: the seat tries each allowed key handle on the one plugged key instead.
+Its sysfs-only census counts FIDO devices without opening one. Either key works, because both are
+registered in the authfile.
 
 ## One pkexec at a time: `pkexec-queued`
 

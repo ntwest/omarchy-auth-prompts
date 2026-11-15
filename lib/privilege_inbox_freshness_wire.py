@@ -6,7 +6,7 @@ import struct
 from dataclasses import dataclass
 from typing import Final
 
-from privilege_protocol_v2 import approval_record_v2_for_challenge
+from privilege_protocol_v2 import onward_challenge_digest
 from privilege_target_exchange import (
     TargetAdmissionProbeRequest,
     TargetExchangeOperation,
@@ -213,7 +213,7 @@ def _validate_envelope(value: InboxApprovalEnvelope) -> None:
         or challenge.challenge.route_id != value.binding.route_id
         or challenge.challenge.target_preflight_nonce
         != value.binding.target_preflight_nonce
-        or approval_record_v2_for_challenge(challenge.challenge).challenge_digest
+        or onward_challenge_digest(challenge.challenge)
         != value.binding.challenge_digest
         or challenge.origin_record != value.origin_record
         or challenge.origin_signature != value.origin_signature

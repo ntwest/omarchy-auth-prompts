@@ -84,15 +84,15 @@ template <std::size_t Size>
     const auto canonical_tuple = challenge.has_value()
                                      ? encode_target_prepare_success_tuple(*challenge)
                                      : Result<Bytes>{std::unexpected{challenge.error()}};
-    const auto approval_record = challenge.has_value()
-                                     ? approval_record_v2_for_challenge(challenge->challenge)
-                                     : Result<ApprovalRecordV2>{std::unexpected{challenge.error()}};
-    if (!challenge.has_value() || !canonical_tuple.has_value() || !approval_record.has_value() ||
+    const auto digest = challenge.has_value()
+                            ? onward_challenge_digest(challenge->challenge)
+                            : Result<ChallengeDigest>{std::unexpected{challenge.error()}};
+    if (!challenge.has_value() || !canonical_tuple.has_value() || !digest.has_value() ||
         *canonical_tuple != envelope.canonical_signed_target_challenge ||
         envelope.binding.request_id.value != challenge->challenge.request_id.value ||
         envelope.binding.route_id.value != challenge->challenge.route_id.value ||
         envelope.binding.target_preflight_nonce.value != challenge->challenge.target_nonce.value ||
-        envelope.binding.challenge_digest.value != approval_record->challenge_digest.value ||
+        envelope.binding.challenge_digest.value != digest->value ||
         envelope.origin_sidecar_record != challenge->origin_record ||
         envelope.origin_sidecar_signature != challenge->origin_signature ||
         envelope.requester_broker_pin != challenge->origin_signer.pinned_key) {

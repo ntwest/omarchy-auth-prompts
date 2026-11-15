@@ -1,4 +1,6 @@
 #include "popup_admission.hpp"
+#include "protocol.hpp"
+#include "protocol_v4_vectors.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -9,6 +11,7 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace privilege = omarchy::privilege;
 
@@ -90,6 +93,17 @@ template <std::size_t Size>
     result.selected_key_label = bytes("0406");
     result.key_fingerprint.value = fingerprint();
     result.argv = {bytes("/usr/bin/id"), bytes("--user"), privilege::Bytes{}};
+    return result;
+}
+
+// The key-set fingerprint in protocol-v4.json for the fixture keys SHA256:fixture-0406 and -0407.
+constexpr std::string_view key_set_vector{"SHA256:8IgzCJDZBBDrOI47fxzdSRuueyfmy8iLZxGg+FSuGos"};
+
+[[nodiscard]] auto v4_card() -> privilege::PopupAdmissionCard {
+    auto result = card();
+    result.selected_key_label = {};
+    result.allowed_key_labels = {bytes("0406"), bytes("0407")};
+    result.key_fingerprint.value = bytes(key_set_vector);
     return result;
 }
 
@@ -177,6 +191,22 @@ class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
         return std::unexpected{privilege::Error::denied};
     }
 };
+
+// The v4 card's key field for the fixture enrollment: key_set_fingerprint of 0406's and 0407's
+// fingerprints, which sort in that order.
+[[nodiscard]] auto enrolled_v4_card() -> privilege::Result<privilege::PopupAdmissionCard> {
+    const std::vector<privilege::HardwareKeyFingerprint> keys{
+        {.value = fingerprint()},
+        {.value = alternate_fingerprint()},
+    };
+    const auto set = privilege::key_set_fingerprint(keys);
+    if (!set.has_value()) {
+        return std::unexpected{set.error()};
+    }
+    auto result = v4_card();
+    result.key_fingerprint = *set;
+    return result;
+}
 
 [[nodiscard]] auto canonical_record_refuses_changed_bindings() -> bool {
     auto value = admission();
@@ -573,6 +603,129 @@ class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
            check(verifier.calls() == 1U, "verification happened before post-check expiry");
 }
 
+[[nodiscard]] auto puc2_round_trip_and_vector() -> bool {
+    const auto vectors = privilege::test_vectors::load_record_vectors("card_record_v2");
+    const auto value = v4_card();
+    const auto encoded = privilege::encode_popup_admission_card(value);
+    if (!vectors.has_value() || !encoded.has_value()) {
+        return check(false, "card_record_v2 vectors load and the v4 card encodes");
+    }
+    const auto decoded = privilege::decode_popup_admission_card(*encoded);
+    const auto v1_digest = privilege::popup_admission_card_digest(card());
+    const auto v4_digest = privilege::popup_admission_card_digest(value);
+    return check(hex(*encoded) == privilege::test_vectors::hex(vectors->golden),
+                 "PUC 0x02 card matches card_record_v2 golden vector") &&
+           check(encoded->size() > 4U && (*encoded)[3] == std::byte{2}, "v4 card magic is PUC 2") &&
+           check(decoded.has_value() && decoded->selected_key_label.empty() &&
+                     decoded->allowed_key_labels == value.allowed_key_labels &&
+                     decoded->key_fingerprint.value == value.key_fingerprint.value &&
+                     decoded->argv == value.argv,
+                 "PUC 0x02 card round-trips with labels in list order") &&
+           check(privilege::decode_popup_admission_card(vectors->golden).has_value(),
+                 "golden PUC 0x02 vector decodes") &&
+           check(v1_digest.has_value() && v4_digest.has_value() &&
+                     v1_digest->value != v4_digest->value,
+                 "v4 card digest differs from the v2 card digest");
+}
+
+[[nodiscard]] auto puc1_bytes_unchanged() -> bool {
+    constexpr std::string_view v1_golden{
+        "505543010101010101010101010101010101010100000020050505050505050505050505050505050505050505"
+        "05050505050505050505050000001bf08eb0000000000c6f6d61726368792d6d61696e000000106f6d61726368"
+        "792d626173656d656e74000000156f6d61726368792d6c6567696f6e2d6c6170746f70000000036e7477000000"
+        "04726f6f740000000430343036000000325348413235363a414141414141414141414141414141414141414141"
+        "41414141414141414141414141414141414141414141000000030000000b2f7573722f62696e2f696400000006"
+        "2d2d7573657200000000"};
+    const auto encoded = privilege::encode_popup_admission_card(card());
+    const auto decoded = encoded.has_value()
+                             ? privilege::decode_popup_admission_card(*encoded)
+                             : privilege::Result<privilege::PopupAdmissionCard>{
+                                   std::unexpected{privilege::Error::invalid_input}};
+    auto v2_label_with_list = card();
+    v2_label_with_list.allowed_key_labels = {bytes("0406")};
+    auto list_without_label = v4_card();
+    list_without_label.allowed_key_labels.clear();
+    return check(encoded.has_value() && hex(*encoded) == v1_golden,
+                 "PUC 0x01 bytes are unchanged") &&
+           check(decoded.has_value() && decoded->allowed_key_labels.empty() &&
+                     decoded->selected_key_label == bytes("0406"),
+                 "PUC 0x01 decodes with no label list") &&
+           check(!privilege::encode_popup_admission_card(v2_label_with_list).has_value(),
+                 "a selected label beside a list refuses") &&
+           check(!privilege::encode_popup_admission_card(list_without_label).has_value(),
+                 "an empty selected label without a list refuses");
+}
+
+[[nodiscard]] auto puc2_negative_vectors_refuse() -> bool {
+    const auto vectors = privilege::test_vectors::load_record_vectors("card_record_v2");
+    if (!vectors.has_value() || vectors->negatives.size() != 8U) {
+        return check(false, "card_record_v2 has eight negative vectors");
+    }
+    bool refused{true};
+    for (const auto &negative : vectors->negatives) {
+        refused = check(!privilege::decode_popup_admission_card(negative.frame).has_value(),
+                        "PUC 0x02 negative vector refuses: " + negative.name) &&
+                  refused;
+    }
+    auto bad_charset = v4_card();
+    bad_charset.allowed_key_labels.front() = bytes("04.06");
+    auto nine = v4_card();
+    nine.allowed_key_labels = {
+        bytes("a"), bytes("b"), bytes("c"), bytes("d"), bytes("e"),
+        bytes("f"), bytes("g"), bytes("h"), bytes("i"),
+    };
+    auto eight = nine;
+    eight.allowed_key_labels.pop_back();
+    return refused &&
+           check(!privilege::encode_popup_admission_card(bad_charset).has_value(),
+                 "the encoder refuses a 04.06 label") &&
+           check(!privilege::encode_popup_admission_card(nine).has_value(),
+                 "the encoder refuses nine labels") &&
+           check(privilege::encode_popup_admission_card(eight).has_value(),
+                 "the encoder accepts eight labels");
+}
+
+[[nodiscard]] auto v4_card_consumes_only_with_enrolled_key_set() -> bool {
+    const FixtureClock clock;
+    FixtureVerifier verifier;
+    FixtureKeyResolver key_resolver;
+    const auto registry =
+        privilege::PopupAdmissionUseRegistry::create(4U, verifier, key_resolver, clock);
+    const auto displayed_card = enrolled_v4_card();
+    if (!registry.has_value() || !displayed_card.has_value()) {
+        return false;
+    }
+    const auto submit = [&](const privilege::PopupAdmissionCard &shown) {
+        auto value = admission();
+        const auto card_digest = privilege::popup_admission_card_digest(shown);
+        if (!card_digest.has_value()) {
+            return privilege::Result<void>{std::unexpected{card_digest.error()}};
+        }
+        value.displayed_card_digest = *card_digest;
+        value.selected_key = shown.key_fingerprint;
+        value.one_use_nonce.value.front() = std::byte{static_cast<unsigned char>(verifier.calls())};
+        return (*registry)->consume({.admission = value, .signature = bytes("signature")},
+                                    binding(value, shown), value.issuer_broker,
+                                    value.issuer_boot_identity);
+    };
+    auto reordered = *displayed_card;
+    std::swap(reordered.allowed_key_labels.front(), reordered.allowed_key_labels.back());
+    auto unenrolled = *displayed_card;
+    unenrolled.allowed_key_labels.back() = bytes("0408");
+    auto wrong_set = *displayed_card;
+    wrong_set.key_fingerprint.value = fingerprint();
+    const auto refused_order = submit(reordered);
+    const auto refused_unenrolled = submit(unenrolled);
+    const auto refused_set = submit(wrong_set);
+    const unsigned int calls_before_accept = verifier.calls();
+    const auto accepted = submit(*displayed_card);
+    return check(accepted.has_value(), "v4 card with the enrolled key-set fingerprint consumes") &&
+           check(!refused_order.has_value(), "labels out of list order refuse") &&
+           check(!refused_unenrolled.has_value(), "an unenrolled label refuses") &&
+           check(!refused_set.has_value(), "a key field that is not the set fingerprint refuses") &&
+           check(calls_before_accept == 0U, "refused v4 cards never reach the verifier");
+}
+
 } // namespace
 
 auto main() -> int {
@@ -587,7 +740,9 @@ auto main() -> int {
                    root_signed_record_enforces_target_reply_lifetime() &&
                    admission_open_window_expires_before_reply_window() &&
                    root_signed_record_consumes_once() && rejects_expiry_and_issuer_changes() &&
-                   rejects_expiry_during_signature_verification()
+                   rejects_expiry_during_signature_verification() && puc2_round_trip_and_vector() &&
+                   puc1_bytes_unchanged() && puc2_negative_vectors_refuse() &&
+                   v4_card_consumes_only_with_enrolled_key_set()
                ? 0
                : 1;
 }

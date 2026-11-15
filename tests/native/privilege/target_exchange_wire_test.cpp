@@ -114,6 +114,8 @@ struct Fixture final {
         .attested_original_caller = attestation.requester_caller,
         .execution_uid = 0U,
         .selected_key = {.value = bytes("SHA256:0406")},
+        .allowed_keys = {},
+        .hint_key = {.value = {}},
         .administrator_policy = {.digest = bytes("administrator-policy-v1")},
         .origin_proof_binding = *binding,
         .invocation = invocation,
@@ -793,6 +795,223 @@ struct Fixture final {
                  "typed refusal preserves requested operation");
 }
 
+// The fixture's v2 challenge reissued as v4 over two listed keys, and the approval a seat sends
+// after signing it with key.
+[[nodiscard]] auto v4_approval_for(const Fixture &source,
+                                   const privilege::HardwareKeyFingerprint &key)
+    -> std::optional<privilege::Approval> {
+    auto challenge = source.challenge;
+    challenge.protocol_version = 4U;
+    challenge.purpose = privilege::SignedPurpose::challenge_v4;
+    challenge.selected_key = {};
+    challenge.allowed_keys = {{bytes("SHA256:0406")}, {bytes("SHA256:0407")}};
+    challenge.hint_key = {bytes("SHA256:0407")};
+    const auto record = privilege::approval_record_for_onward_challenge(challenge, key);
+    if (!record.has_value()) {
+        return std::nullopt;
+    }
+    return privilege::Approval{
+        .protocol_version = record->protocol_version,
+        .purpose = privilege::SignedPurpose::approval_v4,
+        .request_id = record->request_id,
+        .route_id = record->route_id,
+        .nonce = record->target_nonce,
+        .challenge_digest = record->challenge_digest,
+        .selected_key = record->selected_key,
+        .signature = bytes("hardware-approval-v4-signature"),
+        .user_present = true,
+        .user_verified = true,
+    };
+}
+
+[[nodiscard]] auto encode_approve(const privilege::Approval &approval)
+    -> privilege::Result<privilege::Bytes> {
+    return privilege::encode_target_exchange_wire_request(
+        privilege::TargetExchangeWireRequest{privilege::TargetApproveWireRequest{
+            .approval = approval,
+        }});
+}
+
+[[nodiscard]] auto decoded_approval(const privilege::ByteView frame)
+    -> std::optional<privilege::Approval> {
+    const auto decoded = privilege::decode_target_exchange_wire_request(frame, {});
+    const auto *const approve =
+        decoded.has_value() ? std::get_if<privilege::TargetApproveWireRequest>(&*decoded) : nullptr;
+    return approve == nullptr ? std::nullopt : std::optional{approve->approval};
+}
+
+[[nodiscard]] auto same_approval(const privilege::Approval &left, const privilege::Approval &right)
+    -> bool {
+    return left.protocol_version == right.protocol_version && left.purpose == right.purpose &&
+           left.request_id.value == right.request_id.value &&
+           left.route_id.value == right.route_id.value && left.nonce.value == right.nonce.value &&
+           left.challenge_digest.value == right.challenge_digest.value &&
+           left.selected_key.value == right.selected_key.value &&
+           left.signature == right.signature && left.user_present == right.user_present &&
+           left.user_verified == right.user_verified;
+}
+
+[[nodiscard]] auto v4_approve_request_round_trips_either_listed_key() -> bool {
+    const auto source = fixture();
+    if (!source.has_value()) {
+        return false;
+    }
+    bool valid = true;
+    for (const auto *const label : {"SHA256:0406", "SHA256:0407"}) {
+        const auto approval = v4_approval_for(*source, {bytes(label)});
+        const auto frame = approval.has_value()
+                               ? encode_approve(*approval)
+                               : privilege::Result<privilege::Bytes>{
+                                     std::unexpected{privilege::Error::invalid_input}};
+        const auto decoded = frame.has_value() ? decoded_approval(*frame) : std::nullopt;
+        valid = check(approval.has_value() && frame.has_value() && decoded.has_value() &&
+                          same_approval(*decoded, *approval) && decoded->protocol_version == 4U &&
+                          decoded->purpose == privilege::SignedPurpose::approval_v4,
+                      "v4 approve request round-trips under protocol 4 and approval_v4") &&
+                valid;
+    }
+    // The v2 request decodes exactly as before: protocol 2 under approval_v2.
+    const auto v2_frame = encode_approve(source->approval);
+    const auto v2_decoded = v2_frame.has_value() ? decoded_approval(*v2_frame) : std::nullopt;
+    return check(v2_decoded.has_value() && same_approval(*v2_decoded, source->approval) &&
+                     v2_decoded->purpose == privilege::SignedPurpose::approval_v2,
+                 "v2 approve request round-trips under protocol 2 and approval_v2") &&
+           valid;
+}
+
+[[nodiscard]] auto approve_request_refuses_mixed_version_and_purpose() -> bool {
+    const auto source = fixture();
+    const auto v4 =
+        source.has_value() ? v4_approval_for(*source, {bytes("SHA256:0406")}) : std::nullopt;
+    if (!source.has_value() || !v4.has_value()) {
+        return false;
+    }
+    auto v4_under_v2_purpose = *v4;
+    v4_under_v2_purpose.purpose = privilege::SignedPurpose::approval_v2;
+    auto v2_under_v4_purpose = source->approval;
+    v2_under_v4_purpose.purpose = privilege::SignedPurpose::approval_v4;
+    auto unknown_version = *v4;
+    unknown_version.protocol_version = 3U;
+    auto v1_purpose = *v4;
+    v1_purpose.purpose = privilege::SignedPurpose::approval;
+    auto no_presence = *v4;
+    no_presence.user_present = false;
+    auto no_verification = *v4;
+    no_verification.user_verified = false;
+    auto oversized_key = *v4;
+    oversized_key.selected_key.value.assign(privilege::Limits::maximum_allowed_key_bytes + 1U,
+                                            std::byte{'k'});
+    auto nul_key = *v4;
+    nul_key.selected_key.value.at(3U) = std::byte{};
+    return check(!encode_approve(v4_under_v2_purpose).has_value(),
+                 "protocol 4 under the approval_v2 purpose refuses") &&
+           check(!encode_approve(v2_under_v4_purpose).has_value(),
+                 "protocol 2 under the approval_v4 purpose refuses") &&
+           check(!encode_approve(unknown_version).has_value(), "protocol 3 approval refuses") &&
+           check(!encode_approve(v1_purpose).has_value(),
+                 "v4 approval under the v1 approval purpose refuses") &&
+           check(!encode_approve(no_presence).has_value(),
+                 "v4 approval without user presence refuses") &&
+           check(!encode_approve(no_verification).has_value(),
+                 "v4 approval without user verification refuses") &&
+           check(!encode_approve(oversized_key).has_value(),
+                 "v4 approval with a used key over 512 bytes refuses") &&
+           check(!encode_approve(nul_key).has_value(), "v4 approval with a NUL in its key refuses");
+}
+
+[[nodiscard]] auto approve_request_without_up_uv_flags_refuses() -> bool {
+    const auto source = fixture();
+    const auto v4 =
+        source.has_value() ? v4_approval_for(*source, {bytes("SHA256:0407")}) : std::nullopt;
+    if (!source.has_value() || !v4.has_value()) {
+        return false;
+    }
+    bool valid = true;
+    for (const auto *const approval : {&source->approval, &*v4}) {
+        const auto frame = encode_approve(*approval);
+        if (!check(frame.has_value() && decoded_approval(*frame).has_value(),
+                   "approve fixture encodes and decodes")) {
+            return false;
+        }
+        // The flags byte sits between the record blob and the trailing signature blob.
+        const std::size_t flags = frame->size() - approval->signature.size() - 4U - 1U;
+        if (!check(frame->at(flags) == std::byte{0x03U}, "approve frame carries UP|UV flags")) {
+            return false;
+        }
+        for (const auto value : {0x00U, 0x01U, 0x02U, 0x07U, 0x83U}) {
+            auto changed = *frame;
+            changed.at(flags) = static_cast<std::byte>(value);
+            valid = check(!decoded_approval(changed).has_value(),
+                          "approve request with flags other than UP|UV refuses") &&
+                    valid;
+        }
+    }
+    return valid;
+}
+
+[[nodiscard]] auto approve_request_refuses_malformed_pap4_records() -> bool {
+    const auto source = fixture();
+    const auto v4 =
+        source.has_value() ? v4_approval_for(*source, {bytes("SHA256:0407")}) : std::nullopt;
+    if (!source.has_value() || !v4.has_value()) {
+        return false;
+    }
+    const auto frame = encode_approve(*v4);
+    const privilege::ApprovalRecordV2 record{
+        .protocol_version = v4->protocol_version,
+        .request_id = v4->request_id,
+        .route_id = v4->route_id,
+        .target_nonce = v4->nonce,
+        .selected_key = v4->selected_key,
+        .challenge_digest = v4->challenge_digest,
+    };
+    const auto record_bytes = privilege::encode_approval_record_v2(record);
+    if (!frame.has_value() || !record_bytes.has_value()) {
+        return false;
+    }
+    const auto found = std::ranges::search(*frame, *record_bytes);
+    if (!check(!found.empty(), "approve frame embeds the PAP 0x04 record")) {
+        return false;
+    }
+    const auto record_offset = static_cast<std::size_t>(found.begin() - frame->begin());
+    // Rebuilds the frame with a replacement record blob, keeping the flags and signature.
+    const auto with_record = [&](const privilege::Bytes &replacement) {
+        privilege::Bytes result{frame->begin(),
+                                frame->begin() + static_cast<std::ptrdiff_t>(record_offset - 4U)};
+        const auto size = static_cast<std::uint32_t>(replacement.size());
+        for (const unsigned int shift : {24U, 16U, 8U, 0U}) {
+            result.push_back(static_cast<std::byte>((size >> shift) & 0xFFU));
+        }
+        result.insert(result.end(), replacement.begin(), replacement.end());
+        result.insert(result.end(),
+                      frame->begin() +
+                          static_cast<std::ptrdiff_t>(record_offset + record_bytes->size()),
+                      frame->end());
+        return result;
+    };
+    auto truncated = *record_bytes;
+    truncated.pop_back();
+    auto trailing = *record_bytes;
+    trailing.push_back(std::byte{});
+    auto pap2_magic = *record_bytes;
+    pap2_magic.at(3U) = std::byte{2};
+    return check(decoded_approval(with_record(*record_bytes)).has_value(),
+                 "rebuilt approve frame with the exact record decodes") &&
+           check(!decoded_approval(with_record(truncated)).has_value(),
+                 "approve request with a truncated PAP 0x04 record refuses") &&
+           check(!decoded_approval(with_record(trailing)).has_value(),
+                 "approve request with trailing bytes after the PAP 0x04 record refuses") &&
+           check(!decoded_approval(with_record(pap2_magic)).has_value(),
+                 "approve request with PAP 0x02 magic over a version 4 record refuses");
+}
+
+[[nodiscard]] auto v4_approve_requests_are_checked() -> bool {
+    const bool round_trips = v4_approve_request_round_trips_either_listed_key();
+    const bool mixed = approve_request_refuses_mixed_version_and_purpose();
+    const bool flags = approve_request_without_up_uv_flags_refuses();
+    return approve_request_refuses_malformed_pap4_records() && round_trips && mixed && flags;
+}
+
 } // namespace
 
 auto main() noexcept -> int {
@@ -803,7 +1022,8 @@ auto main() noexcept -> int {
                        result_requires_exact_prepared_challenge() &&
                        prepare_response_binds_distinct_target_and_broker_identities() &&
                        prepare_success_tuple_is_shared_and_exact() &&
-                       direct_prepare_bind_request_embeds_the_shared_tuple()
+                       direct_prepare_bind_request_embeds_the_shared_tuple() &&
+                       v4_approve_requests_are_checked()
                    ? 0
                    : 1;
     } catch (const std::exception &error) {

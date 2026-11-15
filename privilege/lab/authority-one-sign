@@ -18,6 +18,7 @@ magic=$(od -An -N4 -tx1 -- "$frame" | tr -d '[:space:]')
 case $magic in
     50415001) purpose=approval ;;
     50415002) purpose=approval-v2 ;;
+    50415004) purpose=approval-v4 ;;
     *) exit 64 ;;
 esac
 exec 3< <(printf A)

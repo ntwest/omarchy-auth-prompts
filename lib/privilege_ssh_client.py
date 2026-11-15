@@ -166,6 +166,7 @@ class ResolvedSession:
     host: str
     control_path: Path
     selected_route: SelectedRoute | None = None
+    only_selected_key: bool = False
 
     def __post_init__(self) -> None:
         if not self.host or self.host.startswith("-"):
@@ -418,13 +419,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = tuple(sys.argv[1:] if argv is None else argv)
     parsed = parse_supported_ssh(arguments)
     if parsed is not None:
-        resolved = resolve_session(parsed)
+        try:
+            resolved = resolve_session(parsed)
+        except SSHSessionError as error:
+            print(f"ssh: {error}", file=sys.stderr)
+            return 2
         if resolved is not None:
             session_runtime = _BoundOrdinarySession(resolved)
             coordinator = SourceRouteCoordinator(
                 resolved.hint,
                 runtime_request=session_runtime.request,
                 status_matches=session_runtime.completion_matches,
+                only_selected_key=resolved.only_selected_key,
             )
             with PrivateControlListener(resolved.hint, coordinator) as listener:
                 if _control_master_available(resolved):
@@ -552,6 +558,7 @@ class SourceRouteCoordinator:
     status_matches: Callable[[SessionHint, CompletionObservation], bool] = field(
         default_factory=lambda: _completion_matches_status
     )
+    only_selected_key: bool = False
     _opened: bool = False
     _acquiring: bool = False
     _ready: bool = False
@@ -574,6 +581,7 @@ class SourceRouteCoordinator:
                     self.hint.target,
                     "--key",
                     self.hint.key_label,
+                    *(("--only-key",) if self.only_selected_key else ()),
                     "--ttl",
                     "300s",
                 )
@@ -766,7 +774,9 @@ def resolve_session(command: ParsedSSHCommand) -> ResolvedSession | None:
         or (command.port is not None and command.port != port)
     ):
         return None
-    override = os.environ.get("OMARCHY_PRIVILEGE_SSH_KEY")
+    override = os.environ.get("OMARCHY_PRIVILEGE_SSH_KEY") or None
+    if override is not None and override not in KEY_LABELS:
+        raise SSHSessionError("OMARCHY_PRIVILEGE_SSH_KEY must name an enrolled key label")
     try:
         enrollment = load_production_enrollment()
         for target in ("main", "laptop", "basement", "asus"):
@@ -798,6 +808,7 @@ def resolve_session(command: ParsedSSHCommand) -> ResolvedSession | None:
                     host=command.host,
                     control_path=control_path,
                     selected_route=selected,
+                    only_selected_key=override is not None,
                 )
     except EnrollmentError, OSError, ValueError:
         return None

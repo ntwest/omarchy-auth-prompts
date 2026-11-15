@@ -22,7 +22,7 @@ Finish ordinary touch-only SSH with remote root approval over the same persisten
 - `4ad67bb`: `bin/pkexec-queued` creates `pkexec.lock` 0600 under umask 077, keeps the caller's umask for the command, and repairs a caller-owned 0644 lock in place through fd 9. New shell tests fail against the old wrapper.
 - `fb7fe4a`: bounded diagnostics. The privilege card's `shell.qml` warns when its verifier gate refuses, times out, or rejects or opens a verified card. The root seat service logs `seat-hardware` stages 15 to 18 for each `claim_pin` step, stage 19 when the guard's controller entry is gone, stage 20 with `lock=N`, and `seat-context` refusals and claims. One native test covers stage 20.
 - Full native gate at `fb7fe4a` exited 0: format, build, strict tidy, 92 tests. One reviewer found nothing blocking. Its test-strength note was fixed.
-- User release `fb7fe4a` is installed on all four machines with no drift. Remote clones under `/tmp/auth-rollout-e943195/source` are at `fb7fe4a`. The root set is still `cf2c66b`.
+- User release `fb7fe4a` is installed on all four machines with no drift. On each remote machine the clone under `/tmp/auth-rollout-e943195/source` is at `fb7fe4a`. The rollout files are copied to `/mnt/scratch/omarchy-auth-prompts/rollout-evidence-2026-11/auth-rollout-e943195/` on main. The root set is still `cf2c66b`.
 - Every live `pkexec.lock` is 0600 with its inode kept. Main's was 0644.
 - `ef3375a`: docs and machine notes. Shared facts were updated: `auth-ordinary-ssh-touch-conflict`, plus the new `omarchy-main-hyprland-crash-gui-sandbox-no-outputs-20261113`.
 

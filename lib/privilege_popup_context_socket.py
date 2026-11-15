@@ -27,12 +27,16 @@ from privilege_popup_card_wire import (
 from privilege_popup_verifier import (
     PopupAdmissionEnvelope,
     PopupAdmissionExpectation,
+    valid_label_choice,
 )
 from privilege_protocol import PublicKey
 
 SOCKET_PATH = Path("/run/omarchy-privilege-seat/verifier-context.sock")
 _REQUEST_MAGIC = b"PVCQ\x01"
 _RESPONSE_MAGIC = b"PVCR\x01"
+_RESPONSE_MAGIC_V2 = b"PVCR\x02"
+_MAX_KEY_LABELS = 8
+_MAX_KEY_LABEL_BYTES = 16
 MAX_PACKET_BYTES = 65_536
 _MAX_REQUEST_KEY_BYTES = 64
 _MAX_MACHINE_IDENTITY_BYTES = 512
@@ -142,6 +146,7 @@ class _Response:
     selected_key_label: bytes
     selected_key_fingerprint: bytes
     receiver: RootPopupReceiver
+    allowed_key_labels: tuple[bytes, ...] = ()
 
 
 @final
@@ -163,6 +168,9 @@ class _Reader:
         if not 0 < length <= maximum:
             raise PopupContextSocketError("popup context response field is invalid")
         return self.take(length)
+
+    def u8(self) -> int:
+        return self.take(1)[0]
 
     def u32(self) -> int:
         return int.from_bytes(self.take(4), "big")
@@ -197,20 +205,37 @@ def encode_request(envelope: PopupAdmissionEnvelope) -> bytes:
     return packet
 
 
+def _label_count(count: int) -> int:
+    if not 1 <= count <= _MAX_KEY_LABELS:
+        raise PopupContextSocketError("popup context response is invalid")
+    return count
+
+
 def decode_response(packet: bytes) -> _Response:
     """Decode one exact PVCR response before it is bound to a signed admission."""
     if not 0 < len(packet) <= MAX_PACKET_BYTES:
         raise PopupContextSocketError("popup context response length is invalid")
     reader = _Reader(packet)
-    if reader.take(len(_RESPONSE_MAGIC)) != _RESPONSE_MAGIC:
+    magic = reader.take(len(_RESPONSE_MAGIC))
+    if magic not in (_RESPONSE_MAGIC, _RESPONSE_MAGIC_V2):
         raise PopupContextSocketError("popup context response magic is invalid")
+    is_v2 = magic == _RESPONSE_MAGIC_V2
     request_id = reader.take(16)
     request_key = reader.field(_MAX_REQUEST_KEY_BYTES)
     digest = reader.take(32)
     issuer = reader.field(_MAX_MACHINE_IDENTITY_BYTES)
     boot = reader.take(32)
     seat = reader.field(_MAX_MACHINE_IDENTITY_BYTES)
-    label = reader.field(4)
+    if is_v2:
+        label = b""
+        if reader.u32() != 0:
+            raise PopupContextSocketError("popup context response is invalid")
+        allowed_key_labels = tuple(
+            reader.field(_MAX_KEY_LABEL_BYTES) for _ in range(_label_count(reader.u8()))
+        )
+    else:
+        label = reader.field(4)
+        allowed_key_labels = ()
     fingerprint = reader.take(_FINGERPRINT_BYTES)
     address = reader.field(_MAX_SOCKET_ADDRESS_BYTES)
     uid = reader.u32()
@@ -224,7 +249,7 @@ def decode_response(packet: bytes) -> _Response:
         or uid != _ROOT_UID
         or not 0 < pid <= _MAX_PID
         or start == 0
-        or label not in (b"0406", b"0407", b"0408")
+        or not valid_label_choice(label, allowed_key_labels)
         or len(fingerprint) != _FINGERPRINT_BYTES
         or not address.startswith(b"\0")
         or not any(address[1:])
@@ -245,6 +270,7 @@ def decode_response(packet: bytes) -> _Response:
             pid=pid,
             start_identity=start,
         ),
+        allowed_key_labels=allowed_key_labels,
     )
 
 
@@ -334,6 +360,7 @@ def bound_context(
         or admission.selected_key_fingerprint != response.selected_key_fingerprint
         or card.request_id != response.request_id
         or card.selected_key_label != response.selected_key_label
+        or card.allowed_key_labels != response.allowed_key_labels
         or card.key_fingerprint != response.selected_key_fingerprint
         or response.receiver.socket_address != admission.reply_socket_address
         or response.receiver.uid != admission.reply_server_uid
@@ -356,6 +383,7 @@ def bound_context(
             approval_seat=PublicKey(response.approval_seat),
             selected_key_label=response.selected_key_label,
             selected_key_fingerprint=response.selected_key_fingerprint,
+            allowed_key_labels=response.allowed_key_labels,
         )
     except ValueError as error:
         raise PopupContextSocketError("popup context expectation is invalid") from error

@@ -1,9 +1,12 @@
-"""Canonical PUC v1 records for root-verified remote privilege cards.
+"""Canonical PUC v1 and v2 records for root-verified remote privilege cards.
 
 The card record binds every fixed field that the approval panel presents before
 PIN entry.  It contains no popup admission signature, PIN, socket identity, or
 caller-provided readiness claim.  A signed PUA admission carries the SHA-256
 digest of the exact PUC bytes.
+
+A v1 card names one selected key label.  A v2 card, used with v4 challenges,
+names no selected key and lists the 1 to 8 allowed key labels instead.
 """
 
 from __future__ import annotations
@@ -14,6 +17,10 @@ from dataclasses import dataclass
 from typing import final
 
 _MAGIC = b"PUC\x01"
+_MAGIC_V2 = b"PUC\x02"
+_MAX_KEY_LABELS = 8
+_MAX_KEY_LABEL_BYTES = 16
+_KEY_LABEL = re.compile(rb"[0-9A-Za-z_-]{1,16}\Z")
 _MAX_FRAME_BYTES = 65_536
 _REQUEST_ID_BYTES = 16
 _BOOT_IDENTITY_BYTES = 32
@@ -45,6 +52,7 @@ class PopupAdmissionCardRecord:
     selected_key_label: bytes
     key_fingerprint: bytes
     argv: tuple[bytes, ...]
+    allowed_key_labels: tuple[bytes, ...] = ()
 
 
 @final
@@ -68,6 +76,9 @@ class _Reader:
 
     def u64(self) -> int:
         return int.from_bytes(self.take(8), "big")
+
+    def u8(self) -> int:
+        return self.take(1)[0]
 
     def field(self, *, maximum: int, label: str) -> bytes:
         length = self.u32()
@@ -100,6 +111,25 @@ def _safe_label(value: object, *, label: str) -> bytes:
         raise PopupAdmissionCardWireError(f"popup card {label} is invalid")
     if b"unknown" in value.lower():
         raise PopupAdmissionCardWireError(f"popup card {label} is invalid")
+    return value
+
+
+def valid_key_label(value: object) -> bool:
+    """Return whether a card key label is 1 to 16 bytes of [0-9A-Za-z_-].
+
+    This is a copy of the rule in privilege_protocol_v2, which the popup
+    verifier bundle does not carry; a test keeps the two from drifting.
+    """
+    return isinstance(value, bytes) and _KEY_LABEL.fullmatch(value) is not None
+
+
+def _key_labels(value: tuple[bytes, ...]) -> tuple[bytes, ...]:
+    if type(value) is not tuple:
+        raise PopupAdmissionCardWireError("popup card key labels are invalid")
+    if not 1 <= len(value) <= _MAX_KEY_LABELS or len(set(value)) != len(value):
+        raise PopupAdmissionCardWireError("popup card key labels are invalid")
+    if not all(valid_key_label(label) for label in value):
+        raise PopupAdmissionCardWireError("popup card key labels are invalid")
     return value
 
 
@@ -156,6 +186,14 @@ def _argv(value: tuple[bytes, ...]) -> tuple[bytes, ...]:
 def _validated(value: object) -> PopupAdmissionCardRecord:
     if not isinstance(value, PopupAdmissionCardRecord):
         raise PopupAdmissionCardWireError("popup card record type is invalid")
+    if value.allowed_key_labels:
+        allowed_key_labels = _key_labels(value.allowed_key_labels)
+        selected_key_label = _exact_field(
+            value.selected_key_label, expected=b"", label="selected key"
+        )
+    else:
+        allowed_key_labels = ()
+        selected_key_label = _exact_selected_key(value.selected_key_label)
     return PopupAdmissionCardRecord(
         request_id=_identifier(
             value.request_id, size=_REQUEST_ID_BYTES, label="request ID"
@@ -179,9 +217,10 @@ def _validated(value: object) -> PopupAdmissionCardRecord:
             expected=b"root",
             label="execution account",
         ),
-        selected_key_label=_exact_selected_key(value.selected_key_label),
+        selected_key_label=selected_key_label,
         key_fingerprint=_fingerprint(value.key_fingerprint),
         argv=_argv(value.argv),
+        allowed_key_labels=allowed_key_labels,
     )
 
 
@@ -191,16 +230,30 @@ def _exact_selected_key(value: object) -> bytes:
     return value
 
 
+def _label_count(count: int) -> int:
+    if not 1 <= count <= _MAX_KEY_LABELS:
+        raise PopupAdmissionCardWireError("popup card key labels are invalid")
+    return count
+
+
 def _field(value: bytes) -> bytes:
     return len(value).to_bytes(4, "big") + value
 
 
 def encode_popup_admission_card(value: object) -> bytes:
-    """Encode one canonical PUC v1 card record without trusting UI JSON."""
+    """Encode one canonical PUC v1 or v2 card record without trusting UI JSON."""
     card = _validated(value)
+    if card.allowed_key_labels:
+        key_section = (
+            _field(card.selected_key_label),
+            len(card.allowed_key_labels).to_bytes(1, "big"),
+            *(_field(label) for label in card.allowed_key_labels),
+        )
+    else:
+        key_section = (_field(card.selected_key_label),)
     frame = b"".join(
         (
-            _MAGIC,
+            _MAGIC_V2 if card.allowed_key_labels else _MAGIC,
             card.request_id,
             _field(card.target_boot_identity),
             card.target_remaining_lifetime_ns.to_bytes(8, "big"),
@@ -209,7 +262,7 @@ def encode_popup_admission_card(value: object) -> bytes:
             _field(card.seat_label),
             _field(card.requesting_account),
             _field(card.execution_account),
-            _field(card.selected_key_label),
+            *key_section,
             _field(card.key_fingerprint),
             len(card.argv).to_bytes(4, "big"),
             *(_field(argument) for argument in card.argv),
@@ -219,9 +272,10 @@ def encode_popup_admission_card(value: object) -> bytes:
 
 
 def decode_popup_admission_card(value: object) -> PopupAdmissionCardRecord:
-    """Decode exactly one canonical PUC v1 card record."""
+    """Decode exactly one canonical PUC v1 or v2 card record."""
     reader = _Reader(_frame(value))
-    if reader.take(len(_MAGIC)) != _MAGIC:
+    magic = reader.take(len(_MAGIC))
+    if magic not in (_MAGIC, _MAGIC_V2):
         raise PopupAdmissionCardWireError("popup card record magic is invalid")
     request_id = reader.take(_REQUEST_ID_BYTES)
     target_boot_identity = reader.field(
@@ -238,7 +292,16 @@ def decode_popup_admission_card(value: object) -> PopupAdmissionCardRecord:
     execution_account = reader.field(
         maximum=_MAX_LABEL_BYTES, label="execution account"
     )
-    selected_key_label = reader.field(maximum=4, label="selected key")
+    is_v2 = magic == _MAGIC_V2
+    selected_key_label = reader.field(maximum=0 if is_v2 else 4, label="selected key")
+    allowed_key_labels = (
+        tuple(
+            reader.field(maximum=_MAX_KEY_LABEL_BYTES, label="key label")
+            for _ in range(_label_count(reader.u8()))
+        )
+        if is_v2
+        else ()
+    )
     key_fingerprint = reader.field(maximum=_FINGERPRINT_BYTES, label="fingerprint")
     count = reader.u32()
     if not 1 <= count <= _MAX_ARGUMENTS:
@@ -261,6 +324,7 @@ def decode_popup_admission_card(value: object) -> PopupAdmissionCardRecord:
         selected_key_label=selected_key_label,
         key_fingerprint=key_fingerprint,
         argv=argv,
+        allowed_key_labels=allowed_key_labels,
     )
     canonical = encode_popup_admission_card(decoded)
     if canonical != value:

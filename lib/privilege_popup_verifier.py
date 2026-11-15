@@ -20,6 +20,7 @@ from privilege_popup_card_wire import (
     PopupAdmissionCardWireError,
     decode_popup_admission_card,
     popup_admission_card_digest,
+    valid_key_label,
 )
 from privilege_protocol import (
     BrokerPurpose,
@@ -75,6 +76,18 @@ class PopupAdmissionEnvelope:
     card_record: bytes
 
 
+def valid_label_choice(selected: bytes, allowed: tuple[bytes, ...]) -> bool:
+    """A legacy expectation names an enrolled key; V4 lists choices with none selected."""
+    if not allowed:
+        return selected in (b"0406", b"0407", b"0408")
+    return (
+        selected == b""
+        and len(allowed) <= 8
+        and len(set(allowed)) == len(allowed)
+        and all(valid_key_label(label) for label in allowed)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class PopupAdmissionExpectation:
     """Root-enrolled immutable bindings for one popup admission request."""
@@ -87,10 +100,12 @@ class PopupAdmissionExpectation:
     approval_seat: PublicKey
     selected_key_label: bytes
     selected_key_fingerprint: bytes
+    allowed_key_labels: tuple[bytes, ...] = ()
 
     def __post_init__(self) -> None:
         if (
-            len(self.request_id) != 16
+            not valid_label_choice(self.selected_key_label, self.allowed_key_labels)
+            or len(self.request_id) != 16
             or not any(self.request_id)
             or not self.request_key
             or len(self.request_key) > 64
@@ -98,7 +113,6 @@ class PopupAdmissionExpectation:
             or not self.issuer_broker.value
             or len(self.issuer_boot_identity) != 32
             or not self.approval_seat.value
-            or self.selected_key_label not in (b"0406", b"0407", b"0408")
             or len(self.selected_key_fingerprint) != 50
         ):
             raise ValueError("invalid popup admission expectation")
@@ -196,6 +210,7 @@ class PopupAdmissionVerifier:
             != expectation.selected_key_fingerprint
             or card.request_id != expectation.request_id
             or card.selected_key_label != expectation.selected_key_label
+            or card.allowed_key_labels != expectation.allowed_key_labels
             or card.key_fingerprint != expectation.selected_key_fingerprint
             or admission.displayed_card_digest != popup_admission_card_digest(card)
             or admission.reply_expires_at_ns - admission.issued_at_ns

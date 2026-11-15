@@ -267,3 +267,76 @@ def test_verifier_rejects_json_like_readiness_claims_and_substituted_native_outp
     )
     with pytest.raises(verifier.PopupAdmissionVerificationError, match="substituted"):
         unsafe.verify(envelope)
+
+
+_V4_LABELS = (b"0406", b"0407")
+_V4_FINGERPRINT = b"SHA256:8IgzCJDZBBDrOI47fxzdSRuueyfmy8iLZxGg+FSuGos"
+
+
+def _v4_expectation(
+    labels: tuple[bytes, ...] = _V4_LABELS,
+) -> verifier.PopupAdmissionExpectation:
+    return replace(
+        _expectation(),
+        selected_key_label=b"",
+        selected_key_fingerprint=_V4_FINGERPRINT,
+        allowed_key_labels=labels,
+    )
+
+
+def _v4_check(
+    expectation: verifier.PopupAdmissionExpectation,
+) -> verifier.VerifiedPopupAdmission:
+    card = replace(
+        _card(),
+        selected_key_label=b"",
+        key_fingerprint=_V4_FINGERPRINT,
+        allowed_key_labels=_V4_LABELS,
+    )
+    record = replace(_record(card), selected_key_fingerprint=_V4_FINGERPRINT)
+    encoded = admission_wire.encode_popup_admission(record)
+    now = [1_500]
+    checked = verifier.PopupAdmissionVerifier(
+        expectation=expectation,
+        receiver_identity=_Receiver(),
+        monotonic_nanoseconds=lambda: now[0],
+        native_verify=_NativeVerifier(
+            record=encoded, key=expectation.issuer_broker, now=now, advance_to=None
+        ),
+    )
+    return checked.verify(
+        verifier.PopupAdmissionEnvelope(
+            admission_record=encoded,
+            signature=b"signature",
+            card_record=card_wire.encode_popup_admission_card(card),
+        )
+    )
+
+
+def test_v4_expectation_requires_same_label_list() -> None:
+    approved = _v4_check(_v4_expectation())
+    assert approved.card.allowed_key_labels == _V4_LABELS
+
+    for other in ((b"0407", b"0406"), (b"0406",), (b"0406", b"0407", b"0408")):
+        with pytest.raises(verifier.PopupAdmissionVerificationError):
+            _v4_check(_v4_expectation(other))
+    with pytest.raises(verifier.PopupAdmissionVerificationError):
+        _v4_check(
+            replace(
+                _v4_expectation(), allowed_key_labels=(), selected_key_label=b"0406"
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"selected_key_label": b"0406"},
+        {"allowed_key_labels": (b"04.06",)},
+        {"allowed_key_labels": (b"0406", b"0406")},
+        {"allowed_key_labels": tuple(b"k%d" % n for n in range(9))},
+    ],
+)
+def test_v4_expectation_refuses_inconsistent_labels(bad: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="invalid popup admission expectation"):
+        replace(_v4_expectation(), **bad)

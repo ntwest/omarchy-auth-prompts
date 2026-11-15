@@ -218,9 +218,21 @@ auto SeatPopupAdmissionService::valid_verified_request(const SeatPopupAdmissionR
         verified.card.request_id.value != verified.request_id.value) {
         return std::unexpected{Error::denied};
     }
-    const auto enrolled = key_resolver_.resolve_displayed_key(verified.card.selected_key_label);
-    if (!enrolled.has_value() || enrolled->value != verified.card.key_fingerprint.value ||
-        enrolled->value != verified.selected_key.value) {
+    // A v2 card resolves its one label; a v4 card resolves every listed label, and its key field
+    // must be the key-set fingerprint of the verified list in the same order.
+    const auto enrolled = resolve_card_keys(verified.card, key_resolver_);
+    if (!enrolled.has_value() ||
+        verified.card.key_fingerprint.value != verified.selected_key.value) {
+        return std::unexpected{Error::denied};
+    }
+    const bool key_set = !verified.card.allowed_key_labels.empty();
+    const bool keys_match = key_set ? std::ranges::equal(*enrolled, verified.allowed_keys,
+                                                         [](const HardwareKeyFingerprint &left,
+                                                            const HardwareKeyFingerprint &right) {
+                                                             return left.value == right.value;
+                                                         })
+                                    : verified.allowed_keys.empty();
+    if (!keys_match) {
         return std::unexpected{Error::denied};
     }
     return {};
@@ -458,6 +470,7 @@ auto SeatPopupAdmissionService::verifier_context(const PopupVerifierContextReque
                         .issuer_boot_identity = admission.issuer_boot_identity,
                         .approval_seat = admission.approval_seat,
                         .selected_key_label = card->selected_key_label,
+                        .allowed_key_labels = card->allowed_key_labels,
                         .selected_key_fingerprint = card->key_fingerprint,
                         .reply_receiver =
                             {

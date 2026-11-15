@@ -346,12 +346,11 @@ auto terminate_and_reap(const ChildProcessId child, HelperReaper::Reservation &r
     return true;
 }
 
-[[nodiscard]] constexpr auto wire_purpose(const SignedPurpose purpose) noexcept -> std::byte {
-    return static_cast<std::byte>(static_cast<std::uint8_t>(purpose) + 1U);
-}
-
-static_assert(wire_purpose(SignedPurpose::origin) == std::byte{2});
-static_assert(wire_purpose(SignedPurpose::challenge_v2) == std::byte{6});
+// The verify helper's origin purpose byte. Onward challenge bytes come from
+// onward_challenge_wire_purpose, the one mapping every seat-side helper caller shares.
+constexpr auto origin_signature_purpose = std::byte{2};
+static_assert(std::to_underlying(SignedPurpose::origin) + 1 ==
+              std::to_integer<int>(origin_signature_purpose));
 constexpr auto target_admission_probe_signature_purpose = std::byte{
     std::to_underlying(TargetExchangeResultSignaturePurpose::target_admission_probe_v1),
 };
@@ -470,14 +469,18 @@ class FixedPopupSignedRecordVerifier final : public PopupSignedRecordVerifier {
                                                const ByteView record,
                                                const ByteView signature) const
         -> Result<void> override {
-        return verify_with_helper(identity, record, signature, "challenge-v2",
-                                  wire_purpose(SignedPurpose::challenge_v2));
+        const auto challenge = decode_challenge_v2(record);
+        if (!challenge.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        return verify_with_helper(identity, record, signature,
+                                  onward_challenge_helper_purpose(*challenge),
+                                  onward_challenge_wire_purpose(*challenge));
     }
     [[nodiscard]] auto verify_origin_proof(const MachineIdentity &identity, const ByteView record,
                                            const ByteView signature) const
         -> Result<void> override {
-        return verify_with_helper(identity, record, signature, "origin",
-                                  wire_purpose(SignedPurpose::origin));
+        return verify_with_helper(identity, record, signature, "origin", origin_signature_purpose);
     }
     [[nodiscard]] auto verify_target_admission_probe(const MachineIdentity &identity,
                                                      const ByteView record,
@@ -516,11 +519,67 @@ class SystemPopupAccountResolver final : public PopupAccountResolver {
     }
 };
 
+// A v2 challenge fixes one of the route's keys. A v4 challenge fixes none and must list this
+// seat's own route set in sorted order, or one member of it, with a listed hint. The seat does not
+// require the route's seat_key_choice flag: the owner raises that flag on the target only.
+[[nodiscard]] auto challenge_keys_match(const RouteEnrollment &route, const ChallengeV2 &challenge)
+    -> bool {
+    if (is_challenge_v4(challenge)) {
+        return challenge.purpose == SignedPurpose::challenge_v4 &&
+               challenge.selected_key.value.empty() && onward_list_matches_route(route, challenge);
+    }
+    return challenge.protocol_version == 2U && challenge.purpose == SignedPurpose::challenge_v2 &&
+           challenge.allowed_keys.empty() && route_allows(route, challenge.selected_key);
+}
+
+// The card's key fields for one verified challenge, each label taken from root enrollment.
+struct CardKeys final {
+    Bytes selected_key_label;
+    std::vector<Bytes> allowed_key_labels;
+    HardwareKeyFingerprint fingerprint;
+};
+
+// A v2 card names the selected key's label. A v4 card names no key and lists every listed key's
+// label in list order, with key_set_fingerprint of the list as its key field. A label that is
+// missing or fails valid_key_label refuses the admission rather than being shown.
+[[nodiscard]] auto card_keys_for(const RootPolicy &policy, const ChallengeV2 &challenge)
+    -> Result<CardKeys> {
+    if (!is_challenge_v4(challenge)) {
+        auto label = policy.label_for_displayed_key(challenge.selected_key);
+        if (!label.has_value() || !valid_key_label(*label)) {
+            return std::unexpected{Error::denied};
+        }
+        return CardKeys{
+            .selected_key_label = std::move(*label),
+            .allowed_key_labels = {},
+            .fingerprint = challenge.selected_key,
+        };
+    }
+    std::vector<Bytes> labels;
+    labels.reserve(challenge.allowed_keys.size());
+    for (const HardwareKeyFingerprint &key : challenge.allowed_keys) {
+        auto label = policy.label_for_displayed_key(key);
+        if (!label.has_value() || !valid_key_label(*label)) {
+            return std::unexpected{Error::denied};
+        }
+        labels.push_back(std::move(*label));
+    }
+    auto fingerprint = key_set_fingerprint(challenge.allowed_keys);
+    if (!fingerprint.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return CardKeys{
+        .selected_key_label = {},
+        .allowed_key_labels = std::move(labels),
+        .fingerprint = std::move(*fingerprint),
+    };
+}
+
 [[nodiscard]] auto challenge_matches(const RootPolicy &policy, const RouteEnrollment &route,
                                      const SeatPopupAdmissionRequest &request,
                                      const ChallengeV2 &challenge) -> bool {
     const Bytes administrator_policy = administrators(route);
-    return challenge.protocol_version == 2U && challenge.purpose == SignedPurpose::challenge_v2 &&
+    return challenge_keys_match(route, challenge) &&
            challenge.route_id.value == request.route_id.value &&
            nonzero(challenge.request_id.value) && nonzero(challenge.target_nonce.value) &&
            challenge.approval_deadline > std::chrono::nanoseconds{} &&
@@ -536,8 +595,7 @@ class SystemPopupAccountResolver final : public PopupAccountResolver {
            challenge.attested_original_caller.start_identity != 0U &&
            std::ranges::find(route.caller_uids, challenge.attested_original_caller.uid) !=
                route.caller_uids.end() &&
-           challenge.administrator_policy.digest == administrator_policy &&
-           route_allows(route, challenge.selected_key);
+           challenge.administrator_policy.digest == administrator_policy;
 }
 
 [[nodiscard]] auto retained_begin_is_valid(const RootPolicy &policy,
@@ -646,16 +704,16 @@ auto AuthenticatedTargetExchange::admit(const ByteView target_live_proof_record,
     const auto challenge = retained_begin_is_valid(*policy_, begin_, *signature_verifier_);
     const auto probe = decode_target_admission_probe_record(target_live_proof_record);
     const RouteEnrollment *const route = policy_->find_route(begin_.route_id);
-    const auto approval = challenge.has_value()
-                              ? approval_record_v2_for_challenge(*challenge)
-                              : Result<ApprovalRecordV2>{std::unexpected{challenge.error()}};
+    const auto digest = challenge.has_value()
+                            ? onward_challenge_digest(*challenge)
+                            : Result<ChallengeDigest>{std::unexpected{challenge.error()}};
     if (!challenge.has_value() || !probe.has_value() || route == nullptr ||
         target_live_proof_signature.empty() ||
-        target_live_proof_signature.size() > Limits::maximum_frame_bytes || !approval.has_value() ||
+        target_live_proof_signature.size() > Limits::maximum_frame_bytes || !digest.has_value() ||
         probe->request_id.value != challenge->request_id.value ||
         probe->route_id.value != begin_.route_id.value ||
         probe->seat_nonce.value != begin_.seat_nonce.value ||
-        probe->challenge_digest.value != approval->challenge_digest.value ||
+        probe->challenge_digest.value != digest->value ||
         probe->target_boot_identity.value != challenge->broker_boot_identity.value ||
         probe->remaining_lifetime <= std::chrono::nanoseconds{} ||
         probe->remaining_lifetime > challenge->approval_deadline ||
@@ -803,9 +861,9 @@ auto RootSeatPopupRequestVerifier::verify(const SeatPopupAdmissionRequest &reque
         origin->invocation_digest.value != invocation->value) {
         return std::unexpected{Error::denied};
     }
-    const auto key_label = policy_->label_for_displayed_key(challenge->selected_key);
-    if (!key_label.has_value()) {
-        return std::unexpected{key_label.error()};
+    auto card_keys = card_keys_for(*policy_, *challenge);
+    if (!card_keys.has_value()) {
+        return std::unexpected{card_keys.error()};
     }
     const auto target_verified = signature_verifier_->verify_target_challenge(
         route->target_broker, request.target_challenge_record, request.target_challenge_signature);
@@ -819,8 +877,8 @@ auto RootSeatPopupRequestVerifier::verify(const SeatPopupAdmissionRequest &reque
     }
     const auto requester = account_resolver_->name_for(challenge->attested_original_caller.uid);
     const auto execution = account_resolver_->name_for(challenge->execution_uid);
-    const auto approval = approval_record_v2_for_challenge(*challenge);
-    if (!requester.has_value() || !execution.has_value() || !approval.has_value() ||
+    const auto digest = onward_challenge_digest(*challenge);
+    if (!requester.has_value() || !execution.has_value() || !digest.has_value() ||
         *requester != Bytes{std::byte{'n'}, std::byte{'t'}, std::byte{'w'}} ||
         *execution != Bytes{std::byte{'r'}, std::byte{'o'}, std::byte{'o'}, std::byte{'t'}} ||
         challenge->broker_boot_identity.value.size() != 32U ||
@@ -843,7 +901,7 @@ auto RootSeatPopupRequestVerifier::verify(const SeatPopupAdmissionRequest &reque
     return VerifiedSeatPopupAdmission{
         .request_id = challenge->request_id,
         .route_id = challenge->route_id,
-        .target_challenge_digest = approval->challenge_digest,
+        .target_challenge_digest = *digest,
         .card =
             {
                 .request_id = challenge->request_id,
@@ -854,14 +912,16 @@ auto RootSeatPopupRequestVerifier::verify(const SeatPopupAdmissionRequest &reque
                 .seat_label = route->route.seat.pinned_key,
                 .requesting_account = *requester,
                 .execution_account = *execution,
-                .selected_key_label = *key_label,
-                .key_fingerprint = challenge->selected_key,
+                .selected_key_label = card_keys->selected_key_label,
+                .allowed_key_labels = card_keys->allowed_key_labels,
+                .key_fingerprint = card_keys->fingerprint,
                 .argv = challenge->invocation.argv,
             },
         .issuer_broker = route->seat_broker,
         .issuer_boot_identity = policy_->boot_identity(),
         .approval_seat = route->seat_broker,
-        .selected_key = challenge->selected_key,
+        .selected_key = card_keys->fingerprint,
+        .allowed_keys = challenge->allowed_keys,
     };
 }
 

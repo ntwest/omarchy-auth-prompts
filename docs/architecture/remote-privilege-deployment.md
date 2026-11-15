@@ -58,6 +58,19 @@ Main's `fb7fe4a` seat-service install used payload archive `6c38852f61833b18d21a
 
 Earlier root backups from `e943195` and `fc1e6cc` remain on each machine. User releases `fc1e6cc`, `e943195` and `42fc1cd` remain retained. Enrollment, hardware keys, PAM files and command history were preserved through every manual installation.
 
+## Key-choice flag per route
+
+Protocol v4 key choice is built on branch `feat/seat-key-choice` and is not installed on any machine. The root policy flag `seat_key_choice` is off on every route, so every route still issues, approves and signs v2 only. The table has one row per requester and target machine and one column per approval seat. Each cell is one route.
+
+| Requester and target | Seat main | Seat laptop | Seat asus |
+| --- | --- | --- | --- |
+| `main` | off | off | off |
+| `laptop` | off | off | off |
+| `basement` | off | off | off |
+| `asus` | off | off | off |
+
+The [protocol architecture](remote-privilege.md#protocol-v4-lets-the-seat-choose-among-the-routes-keys) lists the limits of v4. Before any route is flagged, the owner still needs the end-to-end v4 commit and refusal cases, which unprivileged tests do not cover, run as root lab or physical cases. Turning the flag off refuses pending v4 requests rather than finishing them. Verified 2026-11-14 by source inspection and the machine notes. No installation ran.
+
 ## Release history
 
 These releases are superseded. Exact detail lives in the linked records.

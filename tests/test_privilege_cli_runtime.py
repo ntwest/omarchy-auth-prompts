@@ -14,10 +14,13 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from privilege_cli import ParsedRequest
+    from privilege_connection import ConnectionStatus
     from privilege_enrollment import PrivilegeEnrollment
 
 
-def _local_enrollment(tmp_path: Path) -> PrivilegeEnrollment:
+def _local_enrollment(
+    tmp_path: Path, local_machine: str = "main"
+) -> PrivilegeEnrollment:
     from privilege_enrollment import load_root_owned
     from privilege_enrollment_builder import render_enrollment
     from test_privilege_enrollment_builder import enrollment_request
@@ -25,7 +28,7 @@ def _local_enrollment(tmp_path: Path) -> PrivilegeEnrollment:
     path = tmp_path / "public.json"
     path.write_bytes(
         render_enrollment(
-            replace(enrollment_request(), local_machine="main")
+            replace(enrollment_request(), local_machine=local_machine)
         ).public_enrollment.contents
     )
     return load_root_owned(path, owner_uid=os.getuid())
@@ -302,3 +305,68 @@ def test_each_remote_command_requires_a_ready_scope_controller(
         assert runtime.request(request).exit_status == 0
         assert runtime.request(request).exit_status == 0
         assert events == ["controller", "command", "controller", "command"]
+
+
+@pytest.mark.parametrize("only_key", [False, True])
+def test_open_passes_only_key_to_both_local_and_counterpart_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, only_key: bool
+) -> None:
+    import privilege_cli_runtime as runtime_module
+    from privilege_cli_runtime import ProductionPrivilegeRuntime
+    from privilege_client import ProductionPrivilegeClient
+    from test_privilege_client import (
+        BoundMasterProvider,
+        LocalBroker,
+        RouteClientFactory,
+        RouteOperations,
+    )
+
+    events: list[str] = []
+    local = RouteOperations(events)
+    counterpart = RouteOperations(events)
+    loaded = _local_enrollment(tmp_path, local_machine="laptop")
+
+    class FakeInbox:
+        def open(self, route_id: bytes, selected_key: bytes) -> None:
+            events.append(f"inbox:open:{route_id.hex()}:{selected_key.decode()}")
+
+    def local_client(**_keywords: object) -> ProductionPrivilegeClient:
+        return ProductionPrivilegeClient(
+            enrollment_loader=loaded_loader,
+            master_provider=provider,
+            local_broker_factory=LocalBroker,
+            route_client_factory=RouteClientFactory(local),
+        )
+
+    class Provider(BoundMasterProvider):
+        def status(self) -> ConnectionStatus:
+            pytest.fail("open must not read the master status")
+
+    def exchange(*_arguments: object) -> object:
+        return object()
+
+    provider = Provider(tmp_path / "ssh", events)
+
+    def loaded_loader() -> PrivilegeEnrollment:
+        return loaded
+
+    def counterpart_client(**_keywords: object) -> RouteOperations:
+        return counterpart
+
+    monkeypatch.setattr(runtime_module, "ProductionPrivilegeClient", local_client)
+    monkeypatch.setattr(runtime_module, "RouteClient", counterpart_client)
+    monkeypatch.setattr(runtime_module, "LocalBrokerChannel", object)
+    monkeypatch.setattr(runtime_module, "existing_broker_exchange", exchange)
+    monkeypatch.setattr(runtime_module, "InboxManagementClient", FakeInbox)
+
+    tokens = ("open", "--on", "main", "--key", "0407", "--ttl", "120s")
+    runtime = ProductionPrivilegeRuntime(
+        enrollment_loader=loaded_loader, master_provider_factory=lambda _route: provider
+    )
+    response = runtime.request(
+        parse_request((*tokens, "--only-key") if only_key else tokens)
+    )
+
+    assert response.exit_status == 0
+    assert [item.only_selected_key for item in local.opened] == [only_key]
+    assert [item.only_selected_key for item in counterpart.opened] == [only_key]

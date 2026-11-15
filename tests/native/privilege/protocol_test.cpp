@@ -1,6 +1,7 @@
 #include "protocol.hpp"
 #include "types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -10,8 +11,10 @@
 #include <fstream>
 #include <iterator>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace privilege = omarchy::privilege;
 
@@ -172,7 +175,8 @@ auto hex(const privilege::Bytes &data) -> std::string {
         return false;
     }
     auto unsupported_stdin = original;
-    // INVARIANT: this fixture deliberately supplies a value outside StdinPolicy's supported domain.
+    // INVARIANT: this fixture deliberately supplies a value outside StdinPolicy's
+    // supported domain.
     unsupported_stdin.stdin_policy = static_cast<privilege::StdinPolicy>(1U);
     if (privilege::encode_invocation_record(unsupported_stdin).has_value() ||
         privilege::invocation_digest(unsupported_stdin).has_value()) {
@@ -249,6 +253,8 @@ auto hex(const privilege::Bytes &data) -> std::string {
         .attested_original_caller = source.caller,
         .execution_uid = source.execution_uid,
         .selected_key = source.selected_key,
+        .allowed_keys = {},
+        .hint_key = {.value = {}},
         .administrator_policy = source.administrator_policy,
         .origin_proof_binding = *binding,
         .invocation = source.invocation,
@@ -260,18 +266,29 @@ auto hex(const privilege::Bytes &data) -> std::string {
         "2938ec19a32c7045d0a8dcc48d3e4956a152396885fc75e540857794a6d70819"};
     constexpr std::string_view challenge_golden{
         "000001520000000206000102030405060708090a0b0c0d0e0f000102030405060708090a"
-        "0b0c0d0e0f101112131415161718191a1b1c1d1e1f0000000d626f6f742d6964656e746974"
-        "790000000000000007101112131415161718191a1b1c1d1e1f0000001bf08eb0000000000d72"
-        "65717565737465722d6b65790000000a7461726765742d6b657900000008736561742d6b6579"
-        "000003e800001092000000000001e240000000000000000f5348413235363a73656c6563746564"
-        "0000000c61646d696e2d706f6c6963792938ec19a32c7045d0a8dcc48d3e4956a152396885fc75"
-        "e540857794a6d70819000000020000000b2f7573722f62696e2f6964000000062d2d7573657200"
-        "00000b2f7573722f62696e2f69640000000c6465763a696e6f3a6d6f6465000000012f0000000f"
-        "73746f636b2d706b657865632d7631000000000d7265717565737465722d6b6579000003e8"};
+        "0b0c0d0e0f101112131415161718191a1b1c1d1e1f0000000d626f6f742d6964656e7469"
+        "74"
+        "790000000000000007101112131415161718191a1b1c1d1e1f0000001bf08eb000000000"
+        "0d72"
+        "65717565737465722d6b65790000000a7461726765742d6b657900000008736561742d6b"
+        "6579"
+        "000003e800001092000000000001e240000000000000000f5348413235363a73656c6563"
+        "746564"
+        "0000000c61646d696e2d706f6c6963792938ec19a32c7045d0a8dcc48d3e4956a1523968"
+        "85fc75"
+        "e540857794a6d70819000000020000000b2f7573722f62696e2f6964000000062d2d7573"
+        "657200"
+        "00000b2f7573722f62696e2f69640000000c6465763a696e6f3a6d6f6465000000012f00"
+        "00000f"
+        "73746f636b2d706b657865632d7631000000000d7265717565737465722d6b6579000003"
+        "e8"};
     constexpr std::string_view approval_golden{
-        "5041500200000002000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e"
-        "1f000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0000000f5348"
-        "413235363a73656c6563746564c6c233e24db1af37508e41ee7a43145e6d6eca54357048d37a2b"
+        "5041500200000002000102030405060708090a0b0c0d0e0f101112131415161718191a1b"
+        "1c1d1e"
+        "1f000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000000"
+        "0f5348"
+        "413235363a73656c6563746564c6c233e24db1af37508e41ee7a43145e6d6eca54357048"
+        "d37a2b"
         "8a8dc01f4dd2"};
     const auto original = v2_challenge();
     if (!original.has_value() || hex(original->origin_proof_binding.value) != binding_golden) {
@@ -387,6 +404,459 @@ auto hex(const privilege::Bytes &data) -> std::string {
     return encoded.has_value() && decoded.has_value() &&
            decoded->broker_boot_identity.value == source->broker_boot_identity.value &&
            !privilege::encode_challenge(v1).has_value();
+}
+
+// The v4 vectors file is a fixed-layout document. These helpers read only the
+// keys the test needs and ignore the rest on purpose, so a new descriptive key
+// does not break the build.
+[[nodiscard]] auto v4_vectors_from_schema() -> std::optional<std::string> {
+    const std::filesystem::path test_source{__FILE__};
+    const auto repository =
+        test_source.parent_path().parent_path().parent_path().parent_path().lexically_normal();
+    std::ifstream input{repository / "privilege/protocol-v4.json"};
+    if (!input) {
+        return std::nullopt;
+    }
+    return std::string{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+}
+
+// Returns the text from the first `marker` at or after `from` to the end of
+// `document`.
+[[nodiscard]] auto section_after(const std::string_view document, const std::string_view marker,
+                                 const std::size_t from = 0U) -> std::optional<std::size_t> {
+    const auto found = document.find(marker, from);
+    return found == std::string_view::npos ? std::nullopt : std::optional<std::size_t>{found};
+}
+
+// Reads the quoted string value of `"name": "..."` at or after `from`, bounded
+// by `limit`.
+[[nodiscard]] auto string_value(const std::string_view document, const std::string_view name,
+                                const std::size_t from, const std::size_t limit = std::string::npos)
+    -> std::optional<std::string> {
+    const std::string marker = "\"" + std::string{name} + "\": \"";
+    const auto found = section_after(document, marker, from);
+    if (!found.has_value() || *found >= limit) {
+        return std::nullopt;
+    }
+    const auto begin = *found + marker.size();
+    const auto end = document.find('"', begin);
+    if (end == std::string_view::npos || end > limit) {
+        return std::nullopt;
+    }
+    return std::string{document.substr(begin, end - begin)};
+}
+
+[[nodiscard]] auto number_value(const std::string_view document, const std::string_view name,
+                                const std::size_t from, const std::size_t limit = std::string::npos)
+    -> std::optional<std::size_t> {
+    const std::string marker = "\"" + std::string{name} + "\": ";
+    const auto found = section_after(document, marker, from);
+    if (!found.has_value() || *found >= limit) {
+        return std::nullopt;
+    }
+    std::size_t position = *found + marker.size();
+    std::size_t value{};
+    bool any{};
+    while (position < document.size() && document[position] >= '0' && document[position] <= '9') {
+        value = value * 10U + static_cast<std::size_t>(document[position] - '0');
+        any = true;
+        ++position;
+    }
+    return any ? std::optional<std::size_t>{value} : std::nullopt;
+}
+
+[[nodiscard]] auto string_array(const std::string_view document, const std::string_view name,
+                                const std::size_t from) -> std::optional<std::vector<std::string>> {
+    const std::string marker = "\"" + std::string{name} + "\": [";
+    const auto found = section_after(document, marker, from);
+    if (!found.has_value()) {
+        return std::nullopt;
+    }
+    const auto end = document.find(']', *found);
+    if (end == std::string_view::npos) {
+        return std::nullopt;
+    }
+    std::vector<std::string> result;
+    std::size_t position = *found + marker.size();
+    while (true) {
+        const auto open = document.find('"', position);
+        if (open == std::string_view::npos || open > end) {
+            return result;
+        }
+        const auto close = document.find('"', open + 1U);
+        if (close == std::string_view::npos || close > end) {
+            return std::nullopt;
+        }
+        result.emplace_back(document.substr(open + 1U, close - open - 1U));
+        position = close + 1U;
+    }
+}
+
+[[nodiscard]] auto from_hex(const std::string_view text) -> std::optional<privilege::Bytes> {
+    const auto nibble = [](const char character) -> int {
+        if (character >= '0' && character <= '9') {
+            return character - '0';
+        }
+        return character >= 'a' && character <= 'f' ? character - 'a' + 10 : -1;
+    };
+    if (text.size() % 2U != 0U) {
+        return std::nullopt;
+    }
+    privilege::Bytes result;
+    result.reserve(text.size() / 2U);
+    for (std::size_t index{}; index < text.size(); index += 2U) {
+        const int high = nibble(text[index]);
+        const int low = nibble(text[index + 1U]);
+        if (high < 0 || low < 0) {
+            return std::nullopt;
+        }
+        result.push_back(static_cast<std::byte>(high * 16 + low));
+    }
+    return result;
+}
+
+[[nodiscard]] auto v4_challenge() -> std::optional<privilege::ChallengeV2> {
+    auto result = v2_challenge();
+    if (!result.has_value()) {
+        return std::nullopt;
+    }
+    result->protocol_version = 4U;
+    result->purpose = privilege::SignedPurpose::challenge_v4;
+    result->selected_key = {};
+    result->allowed_keys = {{bytes("SHA256:fixture-0406")}, {bytes("SHA256:fixture-0407")}};
+    result->hint_key = {bytes("SHA256:fixture-0407")};
+    return result;
+}
+
+[[nodiscard]] auto v4_records_match_python_vectors() -> bool {
+    const auto document = v4_vectors_from_schema();
+    const auto challenge = v4_challenge();
+    if (!document.has_value() || !challenge.has_value()) {
+        return false;
+    }
+    const std::string_view text{*document};
+    const auto challenge_hex = string_value(text, "golden_vector_hex", 0U);
+    const auto approval_section = section_after(text, "\"approval_record\"");
+    const auto key_section = section_after(text, "\"key_set_fingerprint\"");
+    const auto limits_section = section_after(text, "\"limits\"");
+    if (!challenge_hex.has_value() || !approval_section.has_value() || !key_section.has_value() ||
+        !limits_section.has_value()) {
+        return false;
+    }
+    const auto approval_hex = string_value(text, "golden_vector_hex", *approval_section);
+    const auto used_key = string_value(text, "used_key", *approval_section);
+    const auto fingerprint = string_value(text, "vector", *key_section);
+    if (!approval_hex.has_value() || !used_key.has_value() || !fingerprint.has_value() ||
+        number_value(text, "maximum_allowed_keys", *limits_section) !=
+            privilege::Limits::maximum_allowed_keys ||
+        number_value(text, "maximum_key_bytes", *limits_section) !=
+            privilege::Limits::maximum_allowed_key_bytes) {
+        return false;
+    }
+    const auto encoded = privilege::encode_challenge_v2(*challenge);
+    if (!encoded.has_value() || hex(*encoded) != *challenge_hex ||
+        !privilege::is_challenge_v4(*challenge)) {
+        return false;
+    }
+    const auto decoded = privilege::decode_challenge_v2(*encoded);
+    if (!decoded.has_value() || decoded->protocol_version != 4U ||
+        decoded->purpose != privilege::SignedPurpose::challenge_v4 ||
+        !decoded->selected_key.value.empty() || decoded->allowed_keys.size() != 2U ||
+        !std::ranges::equal(
+            decoded->allowed_keys, challenge->allowed_keys,
+            [](const auto &left, const auto &right) { return left.value == right.value; }) ||
+        decoded->hint_key.value != challenge->hint_key.value) {
+        return false;
+    }
+    const auto reencoded = privilege::encode_challenge_v2(*decoded);
+    if (!reencoded.has_value() || *reencoded != *encoded) {
+        return false;
+    }
+    const privilege::HardwareKeyFingerprint key{bytes(*used_key)};
+    const auto record = privilege::approval_record_for_onward_challenge(*challenge, key);
+    if (!record.has_value() || record->protocol_version != 4U) {
+        return false;
+    }
+    const auto approval = privilege::encode_approval_record_v2(*record);
+    if (!approval.has_value() || hex(*approval) != *approval_hex) {
+        return false;
+    }
+    const auto decoded_approval = privilege::decode_approval_record_v2(*approval);
+    if (!decoded_approval.has_value() || decoded_approval->protocol_version != 4U ||
+        decoded_approval->selected_key.value != key.value ||
+        decoded_approval->challenge_digest.value != record->challenge_digest.value) {
+        return false;
+    }
+    const auto digest = privilege::onward_challenge_digest(*challenge);
+    if (!digest.has_value() || digest->value != record->challenge_digest.value) {
+        return false;
+    }
+    const auto key_set = privilege::key_set_fingerprint(challenge->allowed_keys);
+    if (!key_set.has_value() || key_set->value != bytes(*fingerprint)) {
+        return false;
+    }
+    // A key outside the list and an unsorted or duplicate list never produce a
+    // record or a set.
+    const privilege::HardwareKeyFingerprint unlisted{bytes("SHA256:fixture-0408")};
+    const auto &keys = challenge->allowed_keys;
+    const std::vector<privilege::HardwareKeyFingerprint> reversed{keys[1], keys[0]};
+    const std::vector<privilege::HardwareKeyFingerprint> duplicated{keys[0], keys[0]};
+    return !privilege::approval_record_for_onward_challenge(*challenge, unlisted).has_value() &&
+           !privilege::key_set_fingerprint(reversed).has_value() &&
+           !privilege::key_set_fingerprint(duplicated).has_value() &&
+           !privilege::key_set_fingerprint(std::span<const privilege::HardwareKeyFingerprint>{})
+                .has_value();
+}
+
+// Mirrors the Python semantics: replace is bytes[:offset] + value +
+// bytes[offset + len(value):] and the result may be longer than the golden
+// frame.
+[[nodiscard]] auto apply_negative_vector(const privilege::Bytes &golden,
+                                         const std::string_view operation, const std::size_t offset,
+                                         const privilege::Bytes &value)
+    -> std::optional<privilege::Bytes> {
+    if (operation == "replace") {
+        if (offset > golden.size()) {
+            return std::nullopt;
+        }
+        privilege::Bytes result{golden.begin(),
+                                golden.begin() + static_cast<std::ptrdiff_t>(offset)};
+        result.insert(result.end(), value.begin(), value.end());
+        const auto tail = std::min(golden.size(), offset + value.size());
+        result.insert(result.end(), golden.begin() + static_cast<std::ptrdiff_t>(tail),
+                      golden.end());
+        return result;
+    }
+    if (operation == "append") {
+        privilege::Bytes result = golden;
+        result.insert(result.end(), value.begin(), value.end());
+        return result;
+    }
+    if (operation == "truncate") {
+        if (offset > golden.size()) {
+            return std::nullopt;
+        }
+        return privilege::Bytes{golden.begin(), golden.end() - static_cast<std::ptrdiff_t>(offset)};
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] auto v4_negative_vectors_refuse() -> bool {
+    const auto document = v4_vectors_from_schema();
+    if (!document.has_value()) {
+        return false;
+    }
+    const std::string_view text{*document};
+    const auto golden_hex = string_value(text, "golden_vector_hex", 0U);
+    const auto section = section_after(text, "\"negative_vectors\": [");
+    // The top-level array closes at two-space indent; later sections nest their own vectors.
+    const auto section_end =
+        section.has_value() ? section_after(text, "\n  ]", *section) : std::nullopt;
+    const auto golden = golden_hex.has_value() ? from_hex(*golden_hex) : std::nullopt;
+    if (!golden.has_value() || !section.has_value() || !section_end.has_value() ||
+        !privilege::decode_challenge_v2(*golden).has_value()) {
+        return false;
+    }
+    std::size_t count{};
+    bool saw_nul{};
+    bool saw_trailing_in_frame{};
+    std::size_t position = *section;
+    constexpr std::string_view name_marker{R"("name": ")"};
+    while (true) {
+        const auto start = section_after(text, name_marker, position);
+        if (!start.has_value() || *start > *section_end) {
+            break;
+        }
+        const auto next = section_after(text, name_marker, *start + name_marker.size());
+        const auto limit = next.value_or(text.size());
+        const auto name = string_value(text, "name", *start, limit);
+        const auto operation = string_value(text, "operation", *start, limit);
+        const auto offset = number_value(text, "offset", *start, limit);
+        const auto value_hex = string_value(text, "value_hex", *start, limit).value_or("");
+        const auto value = from_hex(value_hex);
+        if (!name.has_value() || !operation.has_value() || !offset.has_value() ||
+            !value.has_value()) {
+            return false;
+        }
+        const auto mutated = apply_negative_vector(*golden, *operation, *offset, *value);
+        if (!mutated.has_value() || privilege::decode_challenge_v2(*mutated).has_value()) {
+            return false;
+        }
+        saw_nul = saw_nul || *name == "nul_in_key";
+        saw_trailing_in_frame = saw_trailing_in_frame || *name == "trailing_in_frame";
+        ++count;
+        position = *start + name_marker.size();
+    }
+    return count >= 12U && saw_nul && saw_trailing_in_frame;
+}
+
+[[nodiscard]] auto key_label_vectors_match() -> bool {
+    const auto document = v4_vectors_from_schema();
+    if (!document.has_value()) {
+        return false;
+    }
+    const std::string_view text{*document};
+    const auto section = section_after(text, "\"key_labels\"");
+    const auto limits = section_after(text, "\"limits\"");
+    if (!section.has_value() || !limits.has_value() ||
+        number_value(text, "maximum_label_bytes", *limits) != 16U) {
+        return false;
+    }
+    const auto valid = string_array(text, "valid_hex", *section);
+    const auto invalid = string_array(text, "invalid_hex", *section);
+    if (!valid.has_value() || !invalid.has_value() || valid->empty() || invalid->empty()) {
+        return false;
+    }
+    for (const auto &entry : *valid) {
+        const auto label = from_hex(entry);
+        if (!label.has_value() || !privilege::valid_key_label(*label)) {
+            return false;
+        }
+    }
+    return std::ranges::all_of(*invalid, [](const std::string &entry) {
+        const auto label = from_hex(entry);
+        return label.has_value() && !privilege::valid_key_label(*label);
+    });
+}
+
+[[nodiscard]] auto cross_version_refuses() -> bool {
+    const auto v4 = v4_challenge();
+    const auto v2 = v2_challenge();
+    if (!v4.has_value() || !v2.has_value()) {
+        return false;
+    }
+    const auto v4_frame = privilege::encode_challenge_v2(*v4);
+    const auto v2_frame = privilege::encode_challenge_v2(*v2);
+    const auto v2_record = privilege::approval_record_v2_for_challenge(*v2);
+    const auto v2_digest = privilege::onward_challenge_digest(*v2);
+    if (!v4_frame.has_value() || !v2_frame.has_value() || !v2_record.has_value() ||
+        !v2_digest.has_value() || v2_digest->value != v2_record->challenge_digest.value) {
+        return false;
+    }
+    // A v4 body under a v2 header and a v2 body under a v4 header both refuse.
+    auto v4_under_v2 = *v4_frame;
+    v4_under_v2.at(7U) = std::byte{2};
+    auto v2_under_v4 = *v2_frame;
+    v2_under_v4.at(7U) = std::byte{4};
+    if (privilege::decode_challenge_v2(v4_under_v2).has_value() ||
+        privilege::decode_challenge_v2(v2_under_v4).has_value()) {
+        return false;
+    }
+    auto mismatched = *v4;
+    mismatched.protocol_version = 2U;
+    auto mismatched_purpose = *v2;
+    mismatched_purpose.protocol_version = 4U;
+    if (privilege::encode_challenge_v2(mismatched).has_value() ||
+        privilege::encode_challenge_v2(mismatched_purpose).has_value()) {
+        return false;
+    }
+    // PAP 0x04 under version 2 and PAP 0x02 under version 4 both refuse.
+    const auto v4_record =
+        privilege::approval_record_for_onward_challenge(*v4, v4->allowed_keys.front());
+    const auto v4_record_bytes =
+        v4_record.has_value()
+            ? privilege::encode_approval_record_v2(*v4_record)
+            : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::invalid_input}};
+    const auto v2_record_bytes = privilege::encode_approval_record_v2(*v2_record);
+    if (!v4_record_bytes.has_value() || !v2_record_bytes.has_value()) {
+        return false;
+    }
+    auto pap4_version2 = *v4_record_bytes;
+    pap4_version2.at(7U) = std::byte{2};
+    auto pap2_version4 = *v2_record_bytes;
+    pap2_version4.at(7U) = std::byte{4};
+    // The v2 entry point for a v2 challenge also keeps working with the new
+    // approval API.
+    const auto onward = privilege::approval_record_for_onward_challenge(*v2, v2->selected_key);
+    return !privilege::decode_approval_record_v2(pap4_version2).has_value() &&
+           !privilege::decode_approval_record_v2(pap2_version4).has_value() &&
+           !privilege::approval_record_v2_for_challenge(*v4).has_value() && onward.has_value() &&
+           onward->challenge_digest.value == v2_record->challenge_digest.value &&
+           onward->protocol_version == 2U &&
+           !privilege::approval_record_for_onward_challenge(*v4, v2->selected_key).has_value();
+}
+
+// The PAP 0x04 record refuses, in both directions, a used key over 512 bytes or with a NUL, and
+// refuses a truncated record or one with trailing bytes. The byte form is rebuilt by hand because
+// the encoder refuses to produce the bad keys.
+[[nodiscard]] auto v4_approval_record_negatives_refuse() -> bool {
+    const auto v4 = v4_challenge();
+    if (!v4.has_value()) {
+        return false;
+    }
+    const auto record =
+        privilege::approval_record_for_onward_challenge(*v4, v4->allowed_keys.front());
+    const auto encoded =
+        record.has_value()
+            ? privilege::encode_approval_record_v2(*record)
+            : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::invalid_input}};
+    if (!encoded.has_value() || !privilege::decode_approval_record_v2(*encoded).has_value()) {
+        return false;
+    }
+    // Magic, version, request, route and nonce precede the length-prefixed used key.
+    constexpr std::size_t key_offset{4U + 4U + 16U + 16U + 32U};
+    const auto with_key = [&encoded](const privilege::Bytes &key) {
+        privilege::Bytes result{encoded->begin(),
+                                encoded->begin() + static_cast<std::ptrdiff_t>(key_offset)};
+        const auto size = static_cast<std::uint32_t>(key.size());
+        for (const unsigned int shift : {24U, 16U, 8U, 0U}) {
+            result.push_back(static_cast<std::byte>((size >> shift) & 0xFFU));
+        }
+        result.insert(result.end(), key.begin(), key.end());
+        result.insert(result.end(), encoded->end() - 32, encoded->end());
+        return result;
+    };
+    const privilege::Bytes at_limit(privilege::Limits::maximum_allowed_key_bytes, std::byte{'k'});
+    const privilege::Bytes over_limit(privilege::Limits::maximum_allowed_key_bytes + 1U,
+                                      std::byte{'k'});
+    auto nul_key = bytes("SHA256:fixture-0406");
+    nul_key.at(6U) = std::byte{};
+    auto oversized = *record;
+    oversized.selected_key.value = over_limit;
+    auto nul_record = *record;
+    nul_record.selected_key.value = nul_key;
+    auto truncated = *encoded;
+    truncated.pop_back();
+    auto trailing = *encoded;
+    trailing.push_back(std::byte{});
+    privilege::Bytes truncated_key{encoded->begin(),
+                                   encoded->begin() + static_cast<std::ptrdiff_t>(key_offset + 6U)};
+    return with_key(record->selected_key.value) == *encoded &&
+           privilege::decode_approval_record_v2(with_key(at_limit)).has_value() &&
+           !privilege::decode_approval_record_v2(with_key(over_limit)).has_value() &&
+           !privilege::encode_approval_record_v2(oversized).has_value() &&
+           !privilege::decode_approval_record_v2(with_key(nul_key)).has_value() &&
+           !privilege::encode_approval_record_v2(nul_record).has_value() &&
+           !privilege::decode_approval_record_v2(truncated).has_value() &&
+           !privilege::decode_approval_record_v2(truncated_key).has_value() &&
+           !privilege::decode_approval_record_v2(trailing).has_value();
+}
+
+[[nodiscard]] auto onward_purpose_names_follow_version() -> bool {
+    const auto v2 = v2_challenge();
+    const auto v4 = v4_challenge();
+    if (!v2.has_value() || !v4.has_value()) {
+        return false;
+    }
+    const auto v2_record = privilege::approval_record_for_onward_challenge(*v2, v2->selected_key);
+    const auto v4_record =
+        privilege::approval_record_for_onward_challenge(*v4, v4->allowed_keys.front());
+    if (!v2_record.has_value() || !v4_record.has_value()) {
+        return false;
+    }
+    const auto same = [](const char *const actual, const std::string_view expected) {
+        return actual != nullptr && std::string_view{actual} == expected;
+    };
+    return same(privilege::onward_challenge_helper_purpose(*v2), "challenge-v2") &&
+           same(privilege::onward_approval_helper_purpose(*v2_record), "approval-v2") &&
+           privilege::onward_challenge_signed_purpose(*v2) ==
+               privilege::SignedPurpose::challenge_v2 &&
+           same(privilege::onward_challenge_helper_purpose(*v4), "challenge-v4") &&
+           same(privilege::onward_approval_helper_purpose(*v4_record), "approval-v4") &&
+           privilege::onward_challenge_signed_purpose(*v4) ==
+               privilege::SignedPurpose::challenge_v4 &&
+           privilege::onward_challenge_wire_purpose(*v2) == std::byte{6} &&
+           privilege::onward_challenge_wire_purpose(*v4) == std::byte{8};
 }
 
 } // namespace
@@ -520,7 +990,10 @@ auto main() -> int {
     auto wrong_challenge_purpose = original;
     wrong_challenge_purpose.purpose = privilege::SignedPurpose::approval;
     return privilege::approval_record_for_challenge(wrong_challenge_purpose).has_value() ||
-                   !v2_records_are_canonical() || !binary_v2_boot_identity_round_trips()
+                   !v2_records_are_canonical() || !binary_v2_boot_identity_round_trips() ||
+                   !v4_records_match_python_vectors() || !v4_negative_vectors_refuse() ||
+                   !key_label_vectors_match() || !cross_version_refuses() ||
+                   !onward_purpose_names_follow_version() || !v4_approval_record_negatives_refuse()
                ? 1
                : 0;
 }

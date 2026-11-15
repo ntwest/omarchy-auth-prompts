@@ -6,8 +6,9 @@ import base64
 import io
 import json
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TypeGuard
 
 import privilege_popup_admission_wire as admission_wire
 import privilege_popup_card_wire as card_wire
@@ -481,3 +482,41 @@ def test_context_loader_writes_nothing_when_native_signature_check_fails(
 
     assert status == 1
     assert output.getvalue() == b""
+
+
+def _is_object(value: object) -> TypeGuard[dict[str, object]]:
+    return isinstance(value, dict)
+
+
+def _object(value: object) -> dict[str, object]:
+    assert _is_object(value)
+    return value
+
+
+def test_verifier_entry_emits_keylabels_only_for_v4() -> None:
+    v4_card = replace(
+        _card(),
+        selected_key_label=b"",
+        allowed_key_labels=(b"0406", b"0407"),
+        key_fingerprint=b"SHA256:8IgzCJDZBBDrOI47fxzdSRuueyfmy8iLZxGg+FSuGos",
+    )
+    v2_card = _card()
+
+    def card_json(card: card_wire.PopupAdmissionCardRecord) -> dict[str, object]:
+        verified = verifier_core.VerifiedPopupAdmission(
+            admission=_admission(card), card=card
+        )
+        document = json.loads(
+            entry.normalized_open_envelope(
+                verified, now_monotonic_ns=1_000_000, now_epoch_ms=10_000
+            )
+        )
+        return _object(document["card"])
+
+    v4 = card_json(v4_card)
+    assert v4["keyLabel"] == ""
+    assert v4["keyLabels"] == ["0406", "0407"]
+    assert v4["keyFingerprint"] == "SHA256:8IgzCJDZBBDrOI47fxzdSRuueyfmy8iLZxGg+FSuGos"
+    v2 = card_json(v2_card)
+    assert v2["keyLabel"] == "0406"
+    assert "keyLabels" not in v2

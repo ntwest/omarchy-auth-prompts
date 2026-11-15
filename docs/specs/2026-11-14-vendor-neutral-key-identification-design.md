@@ -8,360 +8,471 @@ last_verified: 2026-11-14
 
 # Choose the security key at signing time, and probe silently only for SSH login
 
-Stop identifying the plugged-in key before a root request. The target's challenge names every enrolled key the route allows. The seat finds out which of those credentials the plugged-in key holds while it signs: by then it has the PIN, so a PIN-backed silent check can see even protected credentials. The target accepts a receipt from any allowed key of that route, and the signed outcome names the key that was used.
+Root approval should stop guessing the plugged-in key before the request. The target's challenge names every enrolled key of the route. The seat signs with whichever of those credentials the plugged-in key holds. The target accepts a receipt from any key in the list, and the signed outcome names the key that was used.
 
-A silent probe without a PIN remains for one job only: choosing which SSH login identity to offer, in `security-key-present`, the replacement for `yk-has-cred`. The YubiKey serial is dropped everywhere. The owner made these decisions on November 14, revising the first draft of this spec.
+The work comes in three phases:
 
-Nothing here weakens root approval. Only keys enrolled for the route can approve, every approval still needs PIN or user verification plus a touch, and the outcome records which key signed.
+1. **Phase 1.** A new protocol version, v4. With one key plugged in, the seat tries each allowed key handle through the existing OpenSSH signing path. Membership checks replace equality checks. The launcher's current key guess stays as the first handle to try.
+2. **Phase 2.** Touch-to-choose when two or more enrolled keys are plugged in. It is gated on a physical `authenticatorSelection` test and on root-recorded device identity.
+3. **Phase 3.** The silent login probe in `security-key-present`, then removal of the YubiKey serial and `plugged_key`.
+
+Root approval does not get weaker. Only keys enrolled for the route can approve. Every approval still needs a PIN and a touch. The signed outcome still names the key.
 
 ## Owner decisions
 
 | # | Decision |
 | --- | --- |
-| 1 | A touch-only credential is optional for each key. What a key carries depends on its capabilities: FIDO2 with PIN or built-in verification, FIDO2 touch-only, or U2F-only. |
-| 2 | Root approval moves key choice to signing time, as described below. The serial is dropped. The silent probe stays only for SSH login identity choice. |
+| 1 | A touch-only credential is optional for each key, depending on what the key can do: FIDO2 with PIN or built-in verification, FIDO2 touch-only, or U2F-only. |
+| 2 | The key is chosen at signing time. The YubiKey serial is dropped. The silent probe stays only for choosing the SSH login identity. |
 | 3 | The names are `security-key-present` and `~/.ssh/security-keys`. |
-| 4 | With two or more enrolled keys plugged in, one touch chooses the key, then the PIN goes to that key, then a second touch signs. The PIN never goes to more than one key. A configured preference order is offered instead of the extra touch. With one key plugged in, nothing changes: PIN, then one touch. |
-| 5 | Physical tests use the owner's U2F-only key now. A new USB-A key of unknown model is coming. |
-| 6 | U2F-only keys are in scope for touch-only SSH login with `ecdsa-sk` only, probed with the U2F check-only authenticate. They are never used for root approval. |
-| 7 | Signature counter increments from silent checks are accepted. Results are cached per plug-in so each probe runs once. |
-| 8 | Touch-to-choose applies only when two or more enrolled keys are plugged in. The approval card says what to do at each step. With one key plugged in, the card is unchanged. |
+| 4 | With two or more enrolled keys plugged in, the user touches once to choose a key, enters the PIN for that key only, then touches it again to sign. A preference order in root policy can replace the choosing touch. With one key plugged in, the user enters a PIN and touches once. |
+| 5 | Physical tests use the U2F-only key now and a USB-A key of unknown model when it arrives. |
+| 6 | U2F-only keys are in scope for touch-only SSH login with `ecdsa-sk` only. They are never used for root approval. |
+| 7 | Signature-counter increments from silent checks are accepted. Results are cached per plug-in. |
+| 8 | The approval card states each step plainly. Touch-to-choose appears only with two or more enrolled keys. |
+| 9 | The preference order lives in root policy. |
+| 10 | Root keeps copies of the touch-only handles for identifying devices. |
+| 11 | CTAP 2.0 keys without `authenticatorSelection` use libfido2's touch fallback. |
+| 12 | A route allows at most 8 keys. |
+| 13 | v1/v2 are removed one month after every route runs v4, or after the physical test matrix passes, whichever the owner confirms first. |
+| 14 | The generic "Security key PIN" label is accepted when the key is not yet known. |
+| 15 | A choosing timeout offers "Press Enter to try again". |
 
-## The current code assumes YubiKeys and picks one key early
+## Current state
 
 ### Vendor assumptions
 
-Today a key is identified by its AAGUID (model) and an optional YubiKey serial read with a Yubico-only command. Two keys of the same model from another vendor cannot be told apart.
-
 | Place | Assumption | Evidence |
 | --- | --- | --- |
-| `lib/yk_serial.py` | Yubico `READ_CONFIG` vendor command (CTAPHID `0xC2`), sent only after a sysfs check for USB vendor `1050` | `lib/yk_serial.py:20-22`, `30-42`, `183-209` |
-| `lib/yk_has_cred.py` | `Match exec` helper picks a key file by AAGUID and optional serial from `~/.ssh/yubikey-aaguids` | `lib/yk_has_cred.py:1-9`, `25-26`, `50-68`, `100-107` |
-| `lib/plugged_key.py` | Chooses approval label 0406 or 0407 before the request, from the same map, in a two-second turn | `lib/plugged_key.py:1-11`, `30`, `43-65`, `78-87` |
-| `lib/keys.py` | Plug record stores `aaguid`, `serial_checked`, `serial` | `lib/keys.py:47-49`, `206-223`, `249-260` |
-| `lib/privilege_ssh_client.py` | Fixed labels `0406`/`0407`, default `0407`. Calls `plugged_label` to pick the route's key. | `lib/privilege_ssh_client.py:807-808`, `811-841` |
-| `lib/privilege_install.py` | Manifest names `yk_has_cred.py` and `yk_serial.py` | `lib/privilege_install.py:108-109` |
-| `ssh/install_touch_ssh.py`, `ssh/touch-only/*` | Snapshot file `yubikey-aaguids`, Yubico comments, `Match exec` lines calling `yk-has-cred` | `ssh/install_touch_ssh.py:28-30`, `168`; `ssh/touch-only/omarchy-main/yubikey-aaguids:1-12`; `ssh/touch-only/omarchy-main/config:68-107`; `ssh/touch-only/omarchy-legion-laptop/config:25-46` |
-| `README.md` | Add a key with `ykman list --serials` | `README.md:113-131` |
-| `privilege/native/seat_hardware_signer.cpp` | The signer accepts only labels `0406` and `0407` | `privilege/native/seat_hardware_signer.cpp:408-424` |
-| `privilege/native/seat_context_socket.cpp` | The seat context accepts only labels `0406` and `0407` | `privilege/native/seat_context_socket.cpp:320-321` |
-| `lib/key_recovery.py` | USB reset limited to Yubico `1050:0406` on one tested hub port. This is deliberate and stays. | `lib/key_recovery.py:33-43` |
-| `install-yubikey-auth.sh`, `ssh-askpass/yk-ssh` | Names and user text say YubiKey; the logic is generic | `install-yubikey-auth.sh:3-6`, `66`; `ssh-askpass/yk-ssh:2-6` |
+| `lib/yk_serial.py` | Reads the key serial with a Yubico vendor command, `READ_CONFIG` (`0xC2`), after checking for USB vendor `1050` | `lib/yk_serial.py:20-22`, `30-42`, `183-209` |
+| `lib/yk_has_cred.py` | Picks the login key file by AAGUID plus an optional serial from `~/.ssh/yubikey-aaguids` | `lib/yk_has_cred.py:1-9`, `50-68`, `100-107` |
+| `lib/plugged_key.py`, `lib/privilege_ssh_client.py` | The launcher guesses the key by serial before the request, defaulting to `0407` | `lib/plugged_key.py:43-87`; `lib/privilege_ssh_client.py:769`, `807-841` |
+| `lib/keys.py` | The plug record stores `serial` | `lib/keys.py:47-49`, `206-223`, `249-260` |
+| `privilege/native/seat_hardware_signer.cpp` | The signer accepts only the labels `0406` and `0407` | `seat_hardware_signer.cpp:417-424` |
+| `privilege/native/seat_context_socket.cpp` | The context requires a 4-byte label of `0406` or `0407` | `seat_context_socket.cpp:309-322`, `658` |
+| `ssh-askpass/plugin/PrivilegeModel.js` | The card accepts only `0406` and `0407` | `PrivilegeModel.js:85` |
+| `ssh/install_touch_ssh.py`, `ssh/touch-only/*` | Map file named `yubikey-aaguids`, with Yubico comments | `ssh/install_touch_ssh.py:28-30`, `168` |
+| `lib/key_recovery.py` | The USB reset accepts only Yubico `1050:0406` on one tested port. This is deliberate and stays. | `lib/key_recovery.py:33-43` |
 
-The owner's two current keys have different AAGUIDs, `ff4dac45…` for 0406 and `d7781e5d…` for 0407 (`ssh/touch-only/omarchy-main/yubikey-aaguids:5-6`). A second key of either model would defeat the AAGUID check.
+### Routes are per triple; both keys share one route
 
-### Root approval binds one key per job
+A route is one requester, target and seat triple. Both owner keys share its `route_id`.
 
-Every signed challenge carries exactly one `selected_key`. Version 1 has it at `privilege/native/types.hpp:188` and `privilege/protocol-v1.json:38`. Version 2, the onward challenge, has it at `privilege/native/types.hpp:237` and `privilege/protocol-v2.json:92`. The approval record repeats it (`types.hpp:200`, `211`, `250`).
+`EnrolledRoutes.select` looks up `self._routes[(requester, target, seat)]` and then checks that the key is in `route.allowed_fingerprints` (`lib/privilege_enrollment.py:282-296`). Enrollment holds twelve routes: four requester/target machines times three seats (`docs/architecture/remote-privilege-deployment.md:24`). Root policy stores the key set as `RouteEnrollment::allowed_keys` (`privilege/native/broker.hpp:97-106`). The parser accepts `selected_key` and `allowed_keys` per route (`privilege/native/broker.cpp:1651-1690`).
 
-The route policy already holds a key set, `RouteEnrollment::allowed_keys` (`privilege/native/broker.hpp:97-106`), but each job is held to one key from it.
+### Each job is still held to one key
 
-A native fix is in progress in this worktree. It is uncommitted, owned by another agent, and its line numbers are as of 2026-11-14. That fix passes the key of the current route lease into each job, so the job's key can be any allowed key rather than the route default:
+Commit `9122e4b` is installed. It passes the key of the route lease into each job:
 
-- `Launcher::prepare_job` and `prepare_onward_job` take a `selected_key` and write it into the challenge (`privilege/native/launcher.cpp:1519-1532`, `1604`, `1643-1656`, `1744`).
-- The launcher's commit check holds the receipt to that key (`launcher.cpp:1935-1949`).
-- `Broker::interactive_scope_selected_key_internal` returns the lease's key (`privilege/native/broker.cpp:4252-4277`).
-- `serve_inbox_registration` puts the lease key in the registration challenge (`privilege/native/broker_server.cpp:1846-1900`). `held_inbox_frontend_is_current` drops the registration if the lease key changes (`broker_server.cpp:1937-1947`). Relay discovery and claim checks require that key (`broker_server.cpp:2497-2528`, `2578`).
-- `approve_target` checks that the challenge's key is in `allowed_keys` and verifies the receipt against it (`broker_server.cpp:3092-3140`).
-- `SeatInboxSupervisor` keys its controller on route plus key, and closes a controller opened for another key (`privilege/native/seat_inbox_supervisor.cpp:30-40`, `121-140`).
-- `bind_seat_inbox_target_generations` accepts one mapping for each allowed key, all with one generation (`privilege/native/seat_service_configuration.cpp:527-571`).
+- `Launcher::prepare_job` takes the key (`privilege/native/launcher.cpp:1537-1548`). So does `prepare_onward_job` (`launcher.cpp:1662`). Both write it to the challenge's `selected_key` (`launcher.cpp:1620`, `1760`).
+- `receipt_key_matches_job` requires the receipt key to equal the job's key (`launcher.cpp:1470-1474`). It is used at `launcher.cpp:1960`.
+- `Broker::interactive_scope_selected_key_internal` returns the lease key (`privilege/native/broker.cpp:4271-4294`).
 
-The key is still chosen before the request. On the source, `plugged_key` guesses it. The seat signer then loads the handle named by that label (`seat_hardware_signer.cpp:408-436`). If a different enrolled key is plugged in, approval fails after the PIN.
+With these changes, Legion→basement, main→basement and main→Legion all passed with key 0406 on 2026-11-14 (`docs/proof/2026-11-13-unified-ssh-touch-rollout.md:119-131`).
 
-## Root approval: the seat chooses the key while signing
+The key is still guessed before the request. With both keys plugged in, the launcher keeps the `0407` default.
 
-### Protocol change
+### The seat signs only v2 records, with one handle
 
-Add two challenge versions, so that no existing record changes meaning.
+- The seat decodes only v2 challenges (`privilege/native/root_seat_admission_controller.cpp:50`, `365`).
+- It claims the PIN (`root_seat_admission_controller.cpp:385`), then calls `signer.sign(record, pin, guard)` once (`:401`) and encodes a v2 record (`:412`).
+- `RootSeatHardwareSigner::sign` takes `hardware_mutex_` (`seat_hardware_signer.cpp:396-398`). It maps `selected_key` to a label and handle (`:408-436`) and runs the helper with a flat `maximum_signing_time` of 120 s (`:38`, `:438`).
+- The helper accepts purposes 4 and 7 only (`privilege/crypto/approval-helper.c:526`). It reports only failure diagnostics on its diagnostic fd (`approval-helper.c:473-480`).
+- The approval deadline defaults to 120 s (`privilege/native/types.hpp:155`).
+- The signed outcome already carries the key. `approval_record_for` copies `selected_key` (`privilege/native/target_exchange_wire.cpp:288`). `canonical_approval` requires it to be non-empty (`:299`). Decoding restores it (`:851`). See `types.hpp:193-213`.
 
-- **Challenge v3 (direct) and challenge v4 (onward).** Each copies v1 or v2 field for field, except that `selected_key` becomes `allowed_keys`. That field is a non-empty, sorted, duplicate-free list of fingerprints, at most 8 entries. Each version gets a new purpose byte and domain string, following the existing scheme in `privilege/crypto/approval-helper.c:410`. The list must equal the route's `allowed_keys` in the target's current policy at issue time. The challenge digest covers the list.
-- **Approval record v3 (PAP\x03).** It names `used_key`, one fingerprint, and the challenge digest of a v3 or v4 challenge. The hardware key signs this record, so the seat cannot claim one key and sign with another.
-- **Unchanged.** Route IDs, nonces, deadlines, invocation binding, the origin proof, and the v1/v2 verifier. A v3 receipt cannot pass a v1/v2 check, because the magic and purpose differ. The existing records already fail closed this way across versions (`types.hpp:242-244`).
+## Phase 1: protocol v4, the seat tries the allowed handles
 
-### Seat signing
+### Protocol v4
 
-The seat signer receives the allowed list. It keeps only fingerprints it has a root-owned handle for under `/etc/omarchy-privilege/handles/`, checked with the existing binding check (`seat_hardware_signer.cpp:430-434`). Labels are looked up, not hard-coded, which removes the `0406`/`0407` limit at `seat_hardware_signer.cpp:417-424` and `seat_context_socket.cpp:320-321`.
+Ship v4 first. It is the onward form and copies `ChallengeV2` (`types.hpp`) field for field, except that `selected_key` becomes `allowed_keys`.
 
-It then counts the candidate devices. A candidate is a FIDO device that could hold an enrolled approval credential. Each candidate must meet three conditions:
+- **`allowed_keys`.** A non-empty, strictly sorted, duplicate-free list of at most 8 fingerprints. It is covered by the challenge digest and has a new purpose byte and domain string.
+- **Approval record v4.** Names `used_key` and the v4 challenge digest. It replaces `selected_key` in the record and in the signed outcome (`target_exchange_wire.cpp:288`, `851`).
+- **Direct challenges.** A direct v3 is added only if a direct seat signing path exists. Today the seat signs only v2 (`root_seat_admission_controller.cpp:50`).
+- **No cross-version use.** v1/v2 records keep their meaning. A v4 record cannot satisfy a v2 check, because the magic and purpose differ.
 
-- It is FIDO2 with PIN or built-in verification, never U2F-only or touch-only.
-- Its AAGUID is one that root recorded for an enrolled key of this route at enrollment.
-- The cached touch-only probe has not shown that it holds none of the route's keys.
+### Which keys the list may name
 
-Touch-to-choose applies only when two or more candidates remain.
+- The target writes its route's `allowed_keys` exactly, sorted.
+- **`OMARCHY_PRIVILEGE_SSH_KEY`** (`lib/privilege_ssh_client.py:769`) narrows the list to that one key. It must be a member of the route's set. It never widens the set. An unknown label refuses.
+- The list is never derived from the plugged-in key.
 
-There is one limit. Two keys of the same model can both count as candidates even if only one is enrolled, unless a touch-only probe tells them apart. In that case the card's "no enrolled credential" state below handles a wrong touch.
+### Seat signing in Phase 1
 
-- **One candidate device.** This is today's flow: PIN card, then one touch. Before the touch, the helper runs a PIN-backed silent check on that device. That is a `getAssertion` with `up=false`, `pinUvAuthParam`, RP ID `ssh:ntw`, and every candidate's credential ID in the allow list. The key reports which credential it holds; credProtect level 3 does not hide it, because the request carries user verification. The helper then signs with that credential. A wrong PIN fails the check, costs one retry as today, and is not sent again.
-- **Two or more candidate devices.** The seat sends CTAP 2.1 `authenticatorSelection` (`0x0B`, no PIN) to every candidate and takes the first key touched. It cancels the others with `CTAPHID_CANCEL`. The PIN card then names the chosen key. The PIN-backed check and the signature go to that key only, so the owner touches twice in total. The PIN is never sent to a second key, because a different PIN there would cost that key a retry.
-- **Preference order instead of the choosing touch.** Configure an order such as `0407, 0406`. If the silent touch-only probe from the probe section can say which device carries which label, the seat sends the PIN only to the first present key in that order and skips the choosing touch. If any candidate cannot be identified without a PIN, it falls back to the choosing touch. The probe handles the seat uses for this must be root-owned copies. A hint from user-writable state could send the PIN to the wrong key and cost it a retry.
+The seat checks the verified v4 challenge before using the PIN:
 
-### The approval card says what to do at each step
+- The list equals its own policy's `allowed_keys` for that route, or is a single member of it.
+- Every listed fingerprint has a root-owned handle.
 
-The root approval card changes only when two or more candidate keys are plugged in. With one key, or when the preference order picks the key, the card stays as it is today:
+With exactly one FIDO device present, `RootSeatHardwareSigner` tries the handles in order. The session hint's key goes first; that is the launcher guess, kept until Phase 3. The rest follow in list order. Each try is the existing helper and OpenSSH sign path, run once, with no new libfido2 code.
 
-- title `root@<target>`
-- PIN field labelled "PIN for key 0406"
-- the tries line under it
-- then "Touch key 0406"
+**A wrong handle costs a touch.** Run 1 on Legion asked the 0406 device to sign with 0407's handle. It failed with `seat-hardware stage=7 error=-4` (`docs/proof/2026-11-13-unified-ssh-touch-rollout.md:125`):
 
-These strings come from `ssh-askpass/plugin/PrivilegeModel.js:179-197` and the tries wording from `polkit-dialog/PolkitModel.js:646-652`.
+- Stage 7 is `DIAGNOSTIC_SIGN` (`approval-helper.c:479`).
+- `-4` is `SSH_ERR_INVALID_FORMAT`. OpenSSH maps any general provider error to it, `FIDO_ERR_NO_CREDENTIALS` included (`sk-usbhid.c:712-725`; `ssh-sk.c:354-368`). The log does not name the FIDO error.
+- The owner reported touching the key before the failure. That report was relayed by the coordinator and is not in the proof record.
 
-The card is the shared `AuthCard.qml` (`docs/architecture/authentication-ui.md`). The root adapter is `ssh-askpass/privilege-plugin/shell.qml`. The local Polkit card is not affected: `pam_u2f` keeps its own "Touch the blinking key" line (`polkit-dialog/PolkitModel.js:106-112`).
+For a PIN-verified assertion, then, the YubiKey asked for presence before it answered that it holds no credential. **Unverified:** whether this is required by CTAP 2.1 or is a firmware choice. Physical case P5 records it per model.
 
-The steps for two or more candidate keys:
+So in Phase 1, a wrong first handle costs the owner one extra touch and one more PIN-token exchange to the same key. A correct PIN costs no retry. The launcher guess makes the first handle right in the common case.
 
-| Step | Card status line | PIN field | Tries line | Keys |
-| --- | --- | --- | --- | --- |
-| 1. Choose | "Two security keys are plugged in — touch the one you want to use". With three or more: "3 security keys are plugged in — touch the one you want to use". | Hidden | Hidden | All candidates blink |
-| 2. PIN | "Key 0406 chosen" | Shown, labelled "PIN for key 0406" | That key's line, for example "5 PIN tries left" | Stop blinking |
-| 3. Approve | "Touch key 0406 again to approve" | Hidden | Hidden | Only 0406 blinks |
+**When the seat moves to the next handle:**
 
-- **Wrong PIN in step 2.** The card shows the existing "Incorrect PIN. Try again." with the chosen key's tries line. It never moves to another key.
-- **A touched key holds no enrolled credential.** The card returns to step 1 with "This key is not enrolled for this command. Touch another key." The touched key is left out of the next round. If the seat finds out before the PIN, from the AAGUID or a probe, no PIN was sent. If it finds out only from the PIN-backed check, the PIN went to that key once; a wrong PIN there costs that key one try, as on any key. If only one candidate remains, the card goes straight to step 2 for that key.
-- **No key is touched before the choosing timeout.** The status reads "No key was touched. Press Enter to try again, or Escape to cancel." Nothing reached any key except the selection request. The request stays open until its approval deadline. After the deadline the card shows the existing "Approval expired. This request can no longer be approved." The choosing timeout is 30 seconds, never past the deadline. **To be tested:** each model's own `authenticatorSelection` timeout.
-- **Cancel (Escape).** In steps 1 and 2, the seat sends `CTAPHID_CANCEL` to every blinking key, sends no PIN, and the card shows the existing "Request cancelled" with Close. In step 3, cancellation works as it does today through signing. A key that keeps blinking until its own timeout gets the existing "Security key still waiting" notice (`polkit-dialog/PolkitAgent.qml:829`).
-- **The chosen key is unplugged before step 3.** The status reads "Key 0406 was removed. Touch the key you want to use." The card returns to step 1, or to the one-key flow if only one candidate remains.
+- The helper failed at `DIAGNOSTIC_SIGN` with `-4`.
+- No signature was produced. A successful try ends the loop, so at most one signature exists.
+- The deadline still leaves time for one touch.
 
-The card needs a few changes:
+**When it stops without trying another handle:**
 
-- A new `choose` phase in `PrivilegeModel.js`.
-- `keyLabel` may be empty during `choose`. An update may set it once, and only to a label from the challenge's `allowed_keys`. Today validation accepts only `0406`/`0407` (`ssh-askpass/plugin/PrivilegeModel.js:85`).
-- The summary's "· Key 0406" (`PrivilegeModel.js:121-124`) reads "· Key not chosen yet" until step 2.
-- The popup records carry the label as optional until chosen (`privilege/native/popup_admission.hpp:73`, `privilege/native/seat_popup_service.hpp:169-170`, `lib/privilege_popup.py:108`).
-- The tries line appears for the chosen key even though two keys are plugged in. Today `pinTriesNote` hides it whenever the key count is not 1 (`polkit-dialog/PolkitModel.js:646-652`). The root card reads the chosen device's tries without a PIN.
+- A wrong PIN: `SSH_ERR_KEY_WRONG_PASSPHRASE`, which OpenSSH maps from `PIN_INVALID`.
+- Cancellation, the deadline, or any other stage or code.
 
-**Open point.** With one key plugged in, the card today names the key before the PIN, because the challenge names it. Under v3, the seat can still name it before the PIN if the AAGUID or a touch-only probe identifies it among the route's keys. If neither can, keeping the card unchanged is impossible: the label is known only after the PIN-backed check. The fallback is the SSH card's existing "Security key PIN" label, followed by "Touch key 0406" once the check names the key. See open question 7.
+`-4` also covers other general errors. A try caused by such an error costs one touch and cannot approve with a key outside the list.
 
-### The signing helper owns the device session
+**With two or more FIDO devices in Phase 1,** the seat tries only the hinted handle, as today. OpenSSH then chooses by touch, because `sk_sign` with a PIN uses `sk_probe(NULL…)` (`sk-usbhid.c:1164-1165`). Phase 2 replaces this.
 
-The helper must choose the device, check the credential and sign in one session, on one device.
+### Seat steps, state and timing
 
-OpenSSH cannot be told which device to use from this path. `sshsk_sign` passes no options to the provider (`ssh-sk.c:641-691`; `opts` stays `NULL` at line 650). With several devices, `sk_sign` for a `verify-required` key therefore picks a device by touch (`sk-usbhid.c:1163-1166`), which would cost a third touch and might pick another key. `sk_sign` already honors a `device` option (`sk-usbhid.c:1163-1164`).
+The seat runs one sequence per request:
 
-Add a role to the reviewed helper, `privilege/crypto/approval-helper.c`. It runs the selection and the PIN-backed check through libfido2, then calls the provider's sign with a `device` option through a small change to `approval-helper.patch`. The verify role's existing rule still applies: the signature must have both the presence and the verification flag (`approval-helper.c:465`).
+| Step | Phase 1 | Phase 2 adds |
+| --- | --- | --- |
+| Admit | Verify the v4 challenge and the list against policy. Take the authentication turn (`lib/privilege_root_seat_session.py:42-50`). | Count candidates |
+| Choose | — | `authenticatorSelection` to every candidate. Record the chosen device's identity. |
+| PIN | `claim_pin` (`root_seat_admission_controller.cpp:385`) | The PIN goes to the chosen device only |
+| Check | — | PIN-backed `up=false` check on the chosen device |
+| Sign | Try the handles in order | Sign with the checked handle on the chosen device |
+| End | Wipe the PIN, release the mutex and the turn, send the record or the refusal | Same |
 
-Python cannot do this step. The PIN protocol needs ECDH P-256, which the standard library lacks.
+**State.**
 
-One alternative was set aside: a single signing `getAssertion` with the full allow list, letting the key choose. It saves the check, but it needs custom SSH signature assembly outside OpenSSH's reviewed code.
+- `hardware_mutex_` (`seat_hardware_signer.cpp:398`) and the authentication turn are held from Admit to End, through every retry.
+- The PIN buffer is wiped after each attempt, as `WipePin` does now (`root_seat_admission_controller.cpp:393`).
+- After a wrong PIN, the card returns to the PIN step for the same device. The chosen identity is kept and checked again.
 
-### Target, broker and launcher checks
+**Progress.** The seat signer sends card updates before each touch through the popup service: "touch", "touch again", "choose", "PIN for key N". Phase 1 needs no helper change for this. The Phase 2 helper role reports steps on a new progress fd, one fixed-size record per step, with no secrets.
 
-- **`approve_target`.** The receipt is accepted when four conditions hold: `used_key` is in the challenge's `allowed_keys`; `used_key` is still in the route's current `allowed_keys`; the signature verifies against `public_key_for_selected(used_key)`; and presence and verification are both set. The `job_route.selected_key` substitution at `broker_server.cpp:3124-3136` becomes a membership check.
-- **Launcher commit.** The equality `receipt.key_ == expected_key` (`launcher.cpp:1949`) becomes membership in the job challenge's list, with the result recording `used_key`.
-- **Signed target outcome.** It names `used_key`. **Unverified:** whether the current signed execution result already carries the key; add it if not.
+**Cancellation.**
+
+- The cancellation guard is checked between steps and before each helper run (`root_seat_admission_controller.cpp:390-401`).
+- A cancel during Choose sends `CTAPHID_CANCEL` to every blinking key.
+- A cancel during signing works as it does today.
+
+**Timing.**
+
+- Each step receives the time left before the approval deadline. The flat 120 s helper limit becomes the smaller of 120 s and the time left (`seat_hardware_signer.cpp:38`, `438`).
+- Choose rounds are bounded by the number of candidates. Unplug restarts are bounded at two.
+- When no time is left for one touch, the request ends as expired. The turn is released on every exit.
+
+### Pinning the session to one device
+
+When a session starts, the seat records the device's identity:
+
+- the hidraw node's USB sysfs path, `busnum:devnum` and boot id, which `lib/keys.py:123-138` computes the same way;
+- the USB VID and PID;
+- the AAGUID from `getInfo`, which needs no PIN;
+- the USB serial string, if it is not empty.
+
+The seat checks this identity again before sending the PIN and before signing. It also requires the FIDO device count to be unchanged.
+
+Any difference fails closed with "The security key changed. Start the request again." That includes a second key plugged in during a one-key flow. No PIN is sent after a mismatch.
+
+### Target, launcher and seat checks
+
+- **Target `approve_target`.** `used_key` must be in the challenge's list and in the route's current `allowed_keys`. The signature must verify against that key's enrolled public key, with presence and verification both set. The helper already requires both flags (`approval-helper.c:465`).
+- **Launcher.** `receipt_key_matches_job` (`launcher.cpp:1470-1474`, used at `:1960`) becomes a membership check against the job's v4 list.
+- **Seat.** Before signing, `used_key` must be in the verified challenge's list and in the seat's own route policy, and the list must pass the rule above.
+- **Signed outcome.** It names `used_key`. Tests check that the outcome key equals the record's `used_key`.
 
 ### Inbox registration and seat inbox mappings
 
-Under v3/v4, the lease no longer chooses a key.
+Under v4, the lease carries no key.
 
-- `InboxRegistrationChallenge`, relay discovery and the controller claim carry the digest of the route's `allowed_keys` instead of `selected_key` (`broker_server.cpp:1881-1887`, `2523-2532`, `2578`).
-- `held_inbox_frontend_is_current` stops comparing lease keys. It checks the route, the scope and the digest under the current policy.
-- `SeatInboxSupervisor` keeps one controller per route, keyed by route and key-set digest. Reopening a route never closes a controller because a different key was plugged in.
-- `bind_seat_inbox_target_generations` keeps the in-progress rule that every allowed key's mapping carries the same generation and pins (`seat_service_configuration.cpp:530-566`). The mapping becomes one entry per route with its key-set digest. Per-key entries stay readable for v1/v2.
-- **To confirm with the borrowed-transport work** (`docs/specs/2026-11-13-unified-ssh-touch-design.md`): the master verifier's `open_existing(route, selected_key)` (`seat_inbox_supervisor.cpp:141-142`) binds the SSH transport to a key. Under v3 the transport needs no tie to the approval key.
+- The registration challenge, relay discovery and controller claim carry a digest of the route's `allowed_keys` or the narrowed single key. They no longer carry the lease key.
+- `SeatInboxSupervisor` keys one controller on the route and that digest.
+- `bind_seat_inbox_target_generations` keeps one generation for every allowed key's mapping, as `9122e4b` requires.
+- **To settle with the borrowed-transport spec** (`docs/specs/2026-11-13-unified-ssh-touch-design.md`): the master verifier binds the SSH transport to a key. Under v4, the transport needs no tie to the approval key.
 
-### Machines at different root versions
+### The card in Phase 1
 
-The target issues v3/v4 only when the root policy for the route says the seat supports them. That flag is a new route enrollment field, `seat_key_choice: true`, raised by a policy generation bump after the seat is upgraded. The seat's own records are not trusted for this.
+v1/v2 cards are unchanged. A v4 card does not name a key before signing, because the seat may try more than one.
 
-| Target | Seat | Behavior |
-| --- | --- | --- |
-| old | old | v1/v2, lease key, as today |
-| old | new | v1/v2. The new seat signs only the named key. A different plugged key fails as today. |
-| new, flag off | any | v1/v2 with the in-progress lease-key fix |
-| new, flag on | new | v3/v4, key chosen at signing |
-| new, flag on | old | Cannot happen. The flag is raised only after the seat upgrade is enrolled. A stale old seat refuses the unknown purpose byte and no command runs. |
+| Moment | Text |
+| --- | --- |
+| PIN | Prompt label "Security key PIN", with the existing tries line |
+| Touch | "Touch your security key" |
+| Second handle | "Touch your security key again to try key 0407" |
+| Approved | Details add "Approved with key 0407" |
 
-Rollout: upgrade seats, then targets, then raise the flag one route at a time. Rollback: lower the flag. v1/v2 code stays until every route has run v3/v4 through the physical tests.
+Details also list "Allowed keys: 0406, 0407".
 
-### Why this does not weaken approval
+The context wire needs a new version. It carries an empty selected label and a list of up to 8 labels, each at most 16 bytes, instead of the fixed 4-byte label (`seat_context_socket.cpp:309-322`, `658`). `PrivilegeModel.js:85` accepts that form for v4 only.
 
-- **The set is fixed by root.** The list is the route's root-enrolled `allowed_keys`. The target writes it into a challenge the requester cannot alter. The seat cannot add keys, because the receipt is checked against the target's own policy. Since the in-progress lease-key fix, any allowed key can already open a lease, so allowing any of them at signing time adds no new key.
-- **Same factors.** Approval credentials stay resident, `verify-required` and credProtect level 3. The helper still requires presence and verification flags in every approval signature.
-- **Same binding.** The signed record binds the challenge digest, which includes the list, plus the nonce, request ID and route. It names the key that signed, so audits and outcomes still say which key approved.
-- **PIN exposure does not grow.** The PIN reaches one key per request, as today. The PIN-backed check runs on the key that will sign, and a wrong PIN costs one retry, as it does now.
+### Version gating, rollout and rollback
 
-### What happens to `plugged_key`
+The gate is manual. A v4 route needs a new policy field, `seat_key_choice: true`, on the target.
 
-Remove it from root approval. Under v3/v4, no key is chosen before the request, so `_plugged_key_route` (`lib/privilege_ssh_client.py:811-841`) and `lib/plugged_key.py` have nothing to decide. Keep them only while a route still runs v1/v2. Delete them, and the plug-record `serial` fields, when the last route raises the flag.
+- **Every target must accept the field first.** The root policy parser rejects unknown route fields (`broker.cpp:1651-1690`). The field may appear in a machine's policy only after that machine runs a broker that accepts it.
+- **Then the seat must be upgraded.** The owner raises the field for a route only after its seat runs v4.
+- **A wrong order fails closed.** An old seat refuses the unknown purpose byte. Every request on that route then fails and no command runs. This blocks service but grants nothing.
+- **Phase 2 adds an automatic check.** The seat's signed boot proof, which targets already verify (`privilege/native/seat_boot_proof.hpp`), gains a list of supported versions. The target issues v4 only when the list names it.
 
-Do not keep it as a hint. Under v3 a wrong hint would add nothing, and keeping it would keep the serial code alive.
+Rollout order: targets accept the field, then seats run v4, then the field is raised route by route.
 
-## SSH login: a silent probe picks the identity to offer
+Rollback means lowering the field; the target then issues v2. Rollback stays possible only while v2 code, `plugged_key` and the launcher guess remain. It ends with the Phase 3 removal release.
 
-`security-key-present` replaces `yk-has-cred` for `Match exec`. It answers whether the plugged-in key holds the given key file's credential, using a probe without a PIN.
+### Change surface
 
-### Key capabilities decide what each key carries
+- **Python:** `lib/privilege_protocol.py`, `lib/privilege_protocol_v2.py` and a v4 module; `lib/privilege_challenge.py`, `lib/privilege_challenge_v2.py`; `lib/privilege_seat_v2.py`; `lib/privilege_popup_verifier.py`; `lib/privilege_popup_card_wire.py`; `lib/privilege_popup_admission_wire.py`; `lib/privilege_ssh_client.py` for the override rule.
+- **Schemas:** a new `privilege/protocol-v4.json`, alongside `protocol-v1.json` and `protocol-v2.json`.
+- **Native:** `types.hpp`; the challenge and record codecs; `target_exchange_wire.cpp`; `launcher.cpp`; `broker.cpp` (policy parser and lease); `broker_server.cpp` (`approve_target`, inbox registration); `root_seat_admission_controller.cpp`; `seat_hardware_signer.cpp`; `seat_context_socket.cpp`; `seat_inbox_supervisor.cpp`; `seat_service_configuration.cpp`; the popup admission records.
+- **Card:** `ssh-askpass/plugin/PrivilegeModel.js`, `ssh-askpass/privilege-plugin/`.
+- **Tests:** Python and C++ golden-vector parity tests for every new record.
 
-| Capability | How it is detected | SSH login credential | Silent probe | Root approval |
-| --- | --- | --- | --- | --- |
-| FIDO2 with PIN or built-in verification | `fido2-token -I` lists `FIDO_2_0` or later and `clientPin` or `uv` | Optional touch-only `ed25519-sk`, or `ecdsa-sk` | CTAP2 `getAssertion` with `up=false`, no PIN | Yes, through a resident `verify-required` credential |
-| FIDO2 touch-only (no PIN support) | `FIDO_2_x` with neither `clientPin` nor `uv` | Touch-only `ed25519-sk` or `ecdsa-sk` | CTAP2 `getAssertion` with `up=false` | No |
-| U2F-only | Versions list only `U2F_V2` | Touch-only `ecdsa-sk` only. U2F has no Ed25519. | U2F authenticate, check-only (`0x07`) | Never |
+### Why approval does not get weaker
 
-The gate already reads `fido2-token -I` once per turn (`lib/gate.py:250-257`, `lib/keys.py:72-81`). Add a `versions` parse beside `parse_aaguid` (`lib/keys.py:111-113`) and record the capability in the plug record.
+- **The set is fixed by root.** The list is the route's root-enrolled `allowed_keys`, or one member of it. The target checks receipts against its own policy, and the seat checks the list against its own policy. Neither side can add a key. Since `9122e4b`, any allowed key could already open a lease, so v4 adds no new key.
+- **The same factors are required.** Approval credentials stay resident, `verify-required` and credProtect level 3. The helper still requires presence and verification flags.
+- **The same binding holds.** The record binds the challenge digest, which includes the list, along with the nonce, request and route. It names the key that signed.
+- **The PIN reaches one key.** In Phase 1 with one device, it goes only to that device. In Phase 2 it goes only to the chosen device.
 
-Root enrollment must refuse U2F-only and touch-only keys. OpenSSH itself refuses `verify-required` on keys without credProtect (`sk-usbhid.c:923-929`).
+## Phase 2: touch to choose between two or more enrolled keys
 
-### Why approval credentials cannot be probed without a PIN
+### Prerequisites
 
-- The approval credentials 0406/0407 were made with `ssh-keygen -t ed25519-sk -O resident -O verify-required -O application=ssh:ntw` (`plans/ssh-mesh-design.md:25`, `58`; `ssh/authorized_keys:4-5`).
-- For `verify-required`, OpenSSH sets credProtect `FIDO_CRED_PROT_UV_REQUIRED`, which is level 3 (`sk-usbhid.c:917-940`). A probe without user verification gets `NO_CREDENTIALS` from every key. Main's `yk1`/`yk2` are the same (`plans/ssh-login-keys.md:35-40`).
-- The touch credentials `ntw_touch_0406`/`0407` are non-resident and carry no `verify-required` (`README.md:101-102`; `ssh/touch-only/omarchy-main/authorized_keys:3-4`). OpenSSH requests no credProtect for them (`sk-usbhid.c:917`), so they can be probed.
-- **Unverified:** the exact `ssh-keygen` command for the touch credentials, and the keys' default credProtect level. Physical case P3 settles both.
+1. **Root-recorded device identity.** Today root records no AAGUID. `/etc/omarchy-privilege/handles/` holds only credential handles (`seat_hardware_signer.cpp:430-434`). Root enrollment must record each approval key's AAGUID from `getInfo`, which needs no PIN. Where a key has a touch-only credential, enrollment also keeps a root-owned copy of it under `/etc/omarchy-privilege/probe-handles/<label>`, per decision 10.
+2. **A physical test of `authenticatorSelection`.** It is CTAP 2.1 command `0x0B`. Case P6 must show that both owner keys answer it before Phase 2 ships. Older keys use libfido2's touch fallback, per decision 11.
 
-Root approval no longer needs to probe at all, because its check carries the PIN.
+### Candidates
 
-### OpenSSH already runs this probe
+A plugged-in device is a candidate for choosing if it meets all of these:
 
-OpenSSH 10.6p1, pinned in `privilege/crypto/upstream.lock:2` and installed as Arch `10.6p1-2`, sends `getAssertion` with `up=false` from `sk_try` (`sk-usbhid.c:377-418`). It treats the U2F answer `FIDO_ERR_USER_PRESENCE_REQUIRED` as found (`sk-usbhid.c:413-416`). It runs the probe for every non-`verify-required` signature (`sk-usbhid.c:466-496`, `1164-1167`), so every current touch-only login already sends it. That is inferred from source; no live trace was taken.
+- It is FIDO2 with PIN or built-in verification.
+- Its AAGUID matches one recorded for a key in the list.
+- The root-owned touch-handle probe, run without a PIN, has not shown it to hold none of the listed keys.
 
-Source checked: `/home/ntw/.codex/worktrees/318e/omarchy-auth-prompts/.seat-agent-build/upstream/openssh-10.6p1/`.
+Touch-to-choose runs only with two or more candidates. A preference order in root policy (decision 9) skips the choosing touch when probes identify every candidate.
 
-### Reading the credential from the key handle file
+**Remaining exposure, stated plainly.** A PIN-capable key that is not enrolled can still be a candidate. That happens when it has the same AAGUID as an enrolled key and no touch-only credential tells them apart. If the owner touches it, it receives the PIN once. A wrong PIN there costs that key one try. Recording a touch-only credential for each enrolled key removes this case.
 
-- **Format.** The private section of an `sk-*` key holds `application`, `flags`, `key_handle` and a reserved string (`PROTOCOL.u2f:71-79`). `key_handle` is the FIDO credential ID (`sk-usbhid.c:973-980`). The RP ID is `application`; the touch credentials use `ssh:ntw-touch`, decoded from `ssh/touch-only/omarchy-main/authorized_keys:3-4`.
-- **Flags.** `0x01` presence, `0x04` verification required, `0x20` resident (`sk-api.h:25-28`). A file with `0x04` set is never probed.
-- **Parser.** `lib/sshkey.py:71-99` already reads up to `flags`. Extend it to return `application`, `flags` and `key_handle`. Encrypted files cannot be probed (`lib/sshkey.py:84-85`). The installed touch handles appear to be unencrypted, inferred from `ssh/install_touch_ssh.py:120-135`; the live files were not read.
-- **Secrecy.** The handle stays in memory only. Caches and logs store only a SHA-256 fingerprint of the public key.
+### The helper role and the device-pinned signature
 
-### Probe implementation, in the standard library
+A new `privilege-sign` role does three things through libfido2, all on the chosen device:
 
-`lib/ctaphid.py` takes the transport from `lib/yk_serial.py:75-180`: lock, `INIT`, framing. It adds keepalive (`0xBB`) skipping, which the current `exchange` lacks (`lib/yk_serial.py:158-164`).
+- selection;
+- the PIN-backed `up=false` check, with every listed handle in the allow list;
+- the signature, made by calling the provider with a `device` option.
 
-`lib/cred_probe.py` builds the probe request for the key's capability.
+`sshsk_sign` passes no options today (`ssh-sk.c:641-691`, `opts` is `NULL` at `:650`). `sk_sign` already honors `device` (`sk-usbhid.c:1163-1164`), so a small change to `approval-helper.patch` is needed.
 
-- **FIDO2.** `CTAPHID_CBOR` (`0x90`), `getAssertion` (`0x02`) with `{1: rpId, 2: random 32 bytes, 3: [{"type": "public-key", "id": credId}], 5: {"up": false}}`.
-  - Present: status `0x00` with the UP bit clear.
-  - Absent: `0x2E`.
-  - Unknown: anything else, or the UP bit set.
-- **U2F-only.** `CTAPHID_MSG` (`0x83`) carrying the APDU `00 02 07 00`, with data = SHA-256(client data) ‖ SHA-256(RP ID) ‖ handle length ‖ handle. U2F handles are at most 255 bytes.
-  - Present: SW `0x6985` ("conditions not satisfied", meaning a touch would be needed).
-  - Absent: SW `0x6A80`.
-  - Unknown: anything else.
+**Unproven.** The PIN-backed check has not run on these keys. It costs a second PIN-token exchange. Cases P7 and P8 test it.
 
-Unknown is never a match and is not cached. `fido2-assert -G -t up=false` serves as the reference tool in physical tests only.
+This expands the reviewed surface. It needs new argument forms in the `argc` dispatch (`approval-helper.c:543-559`), a `--capabilities` field, `privilege/crypto/upstream.lock` if libfido2 is linked directly, `build-reviewed.sh`, and a fresh review.
 
-### The map: `~/.ssh/security-keys`
+### The card in Phase 2
 
-```text
-# <key-label> <keyfile>
-0406 ~/.ssh/id_ed25519_sk_ntw_touch_0406
-0406 ~/.ssh/id_ed25519_sk_ntw_0406
-0407 ~/.ssh/id_ed25519_sk_ntw_touch_0407
-0407 ~/.ssh/id_ed25519_sk_ntw_0407
-```
+With one candidate, the card is the Phase 1 card. With two or more:
 
-A label is one physical key, and its lines list the credentials on it. Probe-able files are found from their flags, so the map needs no marker. A touch-only credential is optional, per decision 1. A key without one can still log in with a PIN credential, as `Match` lines already allow, but `security-key-present` cannot answer for it without a PIN. For such a key, it falls back to the AAGUID when the label carries an `aaguid=` hint, and otherwise answers no.
+| Step | Status line | PIN field | Keys |
+| --- | --- | --- | --- |
+| 1. Choose | "Two security keys are plugged in — touch the one you want to use". With three or more: "3 security keys are plugged in — touch the one you want to use". | Hidden | All candidates blink |
+| 2. PIN | "Key 0406 chosen" | "PIN for key 0406", with that key's tries line | None blink |
+| 3. Approve | "Touch key 0406 again to approve" | Hidden | 0406 blinks |
 
-### Where probes run, cost and cache
+Other states:
 
-- **In the ssh's turn.** Probes run only inside the ssh's own active turn. The gate's `Match` runs before the identity `Match` lines (`ssh/omarchy-auth-prompts.conf.in`; `ssh/touch-only/omarchy-main/config:54-55`; `ssh/touch-only/omarchy-legion-laptop/config:2`). A probe takes the libfido2-style exclusive `flock` with a one-second limit (`lib/yk_serial.py:168-180`).
-- **Early exits stay.** A short-circuiting `ssh` and a live ControlMaster open nothing (`lib/yk_has_cred.py:88-91`).
-- **Cost.** One probe is one `INIT` plus one request, expected to take tens of milliseconds. **Unverified;** physical tests measure it.
-- **Cache.** Results are cached for each USB device and plug-in (sysfs path plus boot-id plug identity; `lib/keys.py:123-138`, `235-269`), as a map from public key fingerprint to `true` or `false`. Each probe runs once per plug-in, per decision 7. A map edit only probes new fingerprints. A replug or reboot clears the cache.
-- **Several keys.** With several keys plugged in, each device is probed in sysfs order until one answers present.
-- **The serial is gone.** It is not read anywhere.
+| State | Card |
+| --- | --- |
+| Wrong PIN | "Incorrect PIN. Try again.", with the chosen key's tries line. The card never moves to another key. |
+| PIN blocked after three wrong PINs | "Key 0406 is locked after three wrong PINs. Unplug it and plug it in again." The request ends. |
+| Key has no PIN set | "Key 0406 has no PIN. Set one with fido2-token -S, then try again." The request ends. |
+| Built-in verification, no PIN | "Scan your finger on key 0406", matching `polkit-dialog/PolkitModel.js:110` |
+| Touched key holds no listed credential | "This key is not enrolled for this command. Touch another key." Back to step 1 without that key. |
+| No touch before the choosing timeout (30 s, never past the deadline) | "No key was touched. Press Enter to try again, or Escape to cancel." |
+| A second key is plugged in during the PIN step | "The security key changed. Start the request again." The request ends. |
+| The chosen key is unplugged | "Key 0406 was removed. Touch the key you want to use." Back to step 1, at most twice. |
+| Deadline during choose or PIN | The existing "Approval expired. This request can no longer be approved." |
+| Cancel | The existing "Request cancelled". During choose, every blinking key is cancelled. |
+| Updates out of order or repeated | The card applies phase changes in sequence order only. The label is set once, from the list. Other updates are ignored. |
+| The popup restarts mid-request | The seat ends the request with "Request cancelled" and sends no PIN. It never resumes a half-chosen state. |
 
-## Migration keeps existing setups working
+The local Polkit card is not affected.
 
-1. **Phase 1: login side, both maps.** `security-key-present` reads `~/.ssh/security-keys`. If that file is absent, it reads `~/.ssh/yubikey-aaguids` with today's rules. `yk-has-cred` stays as an alias, so current `Match exec` lines keep working.
-2. **Phase 2: login snapshots.** Add `security-keys` to the snapshots in `ssh/touch-only/omarchy-main/` and `ssh/touch-only/omarchy-legion-laptop/`. Teach `install_touch_ssh.py` both names (`ssh/install_touch_ssh.py:28-30`, `168`). Switch the `Match exec` lines.
-3. **Phase 3: root protocol.** Ship v3/v4, the helper role and the target checks to every machine. Raise `seat_key_choice` route by route after its physical case passes.
-4. **Phase 4: removal.** Remove `yk_serial.py`, `plugged_key.py`, `_plugged_key_route`, the old map reader, the `yk-has-cred` alias and the plug-record `serial` fields. Update `lib/privilege_install.py:108-109`, `README.md:113-131` and the security-keys skill. Keep v1/v2 verification for one further release for rollback.
+## Phase 3: the login probe, then removal
+
+### `security-key-present` replaces `yk-has-cred`
+
+| Key type | Login credential | Silent probe | Root approval |
+| --- | --- | --- | --- |
+| FIDO2 with PIN or built-in verification | Optional touch-only `ed25519-sk` or `ecdsa-sk` | CTAP2 `getAssertion`, `up=false`, no PIN | Yes |
+| FIDO2 touch-only | `ed25519-sk` or `ecdsa-sk` | Same | No |
+| U2F-only | `ecdsa-sk` only | U2F authenticate, check-only (`0x07`) | Never |
+
+**Detection.** The key type comes from `fido2-token -I`, which the gate already runs (`lib/gate.py:250-257`). Add a parse of its versions line.
+
+**Approval credentials cannot be probed.** They are `verify-required`, and OpenSSH sets credProtect level 3 for that flag (`sk-usbhid.c:917-940`; `plans/ssh-mesh-design.md:25`, `58`). The touch credentials can be probed (`README.md:101-102`).
+
+**Probe replies.**
+
+| Probe | Present | Absent | Anything else |
+| --- | --- | --- | --- |
+| CTAP2 `getAssertion` | status `0x00` with the UP bit clear | `0x2E` | unknown |
+| U2F check-only (APDU `00 02 07 00`) | SW `6985` | SW `6A80` | unknown |
+
+Unknown never matches and is never cached.
+
+**Implementation.** The transport is `lib/ctaphid.py`, taken from `lib/yk_serial.py:75-180`, with keepalive skipping added. The parser is an extension of `lib/sshkey.py:71-99` that returns `application`, `flags` and the handle.
+
+**The map, `~/.ssh/security-keys`.** Each line is `<label> <keyfile>`. Files with flag `0x04` set are never probed.
+
+**When probes run.** Only inside the ssh's active turn, under the `flock`, with the early exits of `lib/yk_has_cred.py:88-91` kept. Results are cached per plug-in by public key fingerprint.
+
+OpenSSH already sends the same `up=false` probe on every touch-only login (`sk-usbhid.c:377-418`, `466-496`).
+
+### Removal
+
+The removal release does four things:
+
+- deletes `yk_serial.py`, `plugged_key.py`, `_plugged_key_route`, the old map reader, the `yk-has-cred` alias and the plug-record `serial` fields;
+- removes v1/v2 issuing, per decision 13;
+- updates `lib/privilege_install.py:108-109`;
+- ends rollback to v2.
 
 ## Safety rules
 
-- **Turns only.** No probe or check runs outside an active turn, or while the ready rule reports another prompt, a lock holder or an unlisted polkit helper (`lib/turns.py:307-352`). None runs while a `pkexec` is pending (`skills/security-keys/SKILL.md:19-53`). Seat signing already runs inside its own authentication turn (`lib/privilege_root_seat_session.py:43`).
-- **Lock or give up.** Take the lock before the first frame. A lock that is not obtained gives unknown and no retry.
-- **One PIN target.** The PIN goes to at most one key per request. It is never sent to a key chosen only by a user-writable hint.
-- **Tests never open real devices.** The existing guard stays (`lib/keys.py:55-61`).
-- **No secrets in logs.** No handle, credential ID, client data or PIN material appears in logs, events or caches.
-- **Quirks to test.** Must test: no blink during `up=false`; how each model answers `authenticatorSelection`, which CTAP 2.0 keys lack (libfido2's touch fallback must then be checked); the U2F-only key's check-only answer; and keys with built-in verification, where OpenSSH skips the probe (`sk-usbhid.c:476-481`). A key that blinks or waits is marked as not probe-able.
+- **One turn for the whole sequence.** Every key operation runs inside one authentication turn. Nothing runs while a `pkexec` is pending (`skills/security-keys/SKILL.md:19-53`).
+- **Lock first.** Take the `flock` before the first frame, or give up.
+- **The PIN goes to one device per request.** It is never sent to a device chosen from user-writable state.
+- **Fail closed on device change.** Any identity or count change ends the request.
+- **Tests never open real devices** (`lib/keys.py:55-61`).
+- **No secrets anywhere.** No handle, credential ID, client data or PIN material in logs, events, caches or progress records.
 
 ## Test plan
 
-### Automated tests, with no real device
+### Automated tests
 
-- **`sshkey`.** Synthetic `ed25519-sk` and `ecdsa-sk` files: application, flags and handle are returned; flag `0x04` and encrypted files are not probe-able.
-- **CTAP2 probe.** Golden request bytes. Replies: `0x00` with UP clear is present; `0x2E` is absent; `0x2B`, `0x36`, `0x27`, UP set, truncated replies, CTAPHID error, and a keepalive followed by success give the stated results.
-- **U2F probe.** Golden APDU bytes for `00 02 07 00`. SW `6985` is present, `6A80` is absent, anything else is unknown. A handle over 255 bytes is refused.
-- **Fake authenticators in `FakeSystem`.** Extend `tests/conftest.py:77-137` so each `hidraw` node has an injectable `exchange` holding `(rpId, credId)` pairs and a capability (FIDO2-PIN, FIDO2 touch-only, U2F-only), as `tests/test_yk_serial.py` already injects `exchange`.
-- **Login.** Two same-AAGUID devices with different credentials: `security-key-present` offers only the matching file. A U2F device with an `ecdsa-sk` handle matches. A U2F device is never matched to an `ed25519-sk` file.
-- **Turns and cache.** A busy queue or lock holder means no probe. Each probe runs once per plug-in. A replug probes again. Unknown is not cached.
-- **Migration.** With the old map only, the current `tests/test_yk_has_cred.py` cases still pass.
-- **Native protocol** (`tests/native/privilege/`, once the in-progress fix lands).
-  - v3/v4 encode and decode round trips. The list must be non-empty, sorted, duplicate-free and at most 8 entries.
-  - `approve_target` accepts `used_key` in the list and in policy. It refuses a key outside the list, a key removed from policy since issue, a v3 receipt against a v1 challenge, and a missing UV or UP flag.
-  - The launcher commit uses membership. The supervisor keeps one controller per route digest.
-  - Version gating: no v3 without `seat_key_choice`, and an old seat refuses an unknown purpose byte.
-- **Seat selection with fake devices.** One device: the PIN-backed check and signature go to it. Two devices: selection is sent to both, the PIN goes only to the touched one, and the others are cancelled. Preference order: the PIN goes to the first identified key and the choosing touch is skipped; one unidentified candidate forces the choosing touch. A wrong PIN causes one check and no retry.
+- **v4 codecs.**
+  - Round trips, with Python and C++ golden vectors that match.
+  - List decoding refuses unsorted, duplicate, empty and longer-than-8 lists. Fuzz the list decoder.
+  - Downgrade and replay: a v4 receipt against a v2 challenge, a v2 receipt against v4, and a v4 record replayed under another route or nonce. All refuse.
+- **Policy.**
+  - An old target's strict parser rejects `seat_key_choice`, so set it only after the upgrade.
+  - The new parser accepts it.
+  - No v4 is issued without it.
+  - Turning the flag off with requests pending lets the pending v4 requests finish or expire, and issues v2 for new ones.
+- **List rules.**
+  - The target writes the exact route set.
+  - The override narrows the set to one member. An unknown label refuses.
+  - The seat refuses a list that differs from its policy.
+  - `approve_target` refuses a `used_key` outside the list or removed from policy since issue, and a signature missing presence or verification.
+  - The launcher check is a membership check.
+  - The outcome key equals the record's `used_key`.
+- **Seat sequence with a fake signer.**
+  - The hinted handle goes first.
+  - A `-4` at `DIAGNOSTIC_SIGN` tries the next handle.
+  - A wrong PIN, a cancel or another code stops.
+  - At most one signature is produced.
+  - The helper limit equals the time left.
+  - A device-count or identity change fails closed.
+  - The mutex and the turn are released on every exit.
+- **Context socket.** Round trip with an empty label and a label list.
 - **Card model** (`ssh-askpass/plugin/test-privilege-model.js`, `tests/fixtures/auth-card/tst_auth_card.qml`).
-  - The `choose` phase shows the step 1 text, with "Two" or a count, and no PIN field.
-  - `keyLabel` can be set once from empty, and only to a label in `allowed_keys`.
-  - Step 2 shows "PIN for key 0406" and that key's tries line with two keys plugged in.
-  - Step 3 shows "Touch key 0406 again to approve".
-  - The not-enrolled, timeout, cancel and unplug texts appear as written.
-  - The one-key payload renders exactly as before.
-- **No leaks.** Grep the state file, events and stderr for the handle and credential bytes themselves (`skills/security-keys/SKILL.md:235-241`).
+  - The Phase 1 v4 texts.
+  - The Phase 2 steps and every state in the table.
+  - Repeated and reordered updates.
+  - Cancellation during choose.
+  - The v2 payload renders exactly as before.
+- **Login probe.** Fake authenticators in `FakeSystem` (`tests/conftest.py:77-137`):
+  - CTAP2 and U2F replies.
+  - Two keys with the same AAGUID are told apart.
+  - A U2F key never matches an `ed25519-sk` file.
+  - The cache holds results per plug-in.
 
-### Physical tests, run by the owner one step at a time
+### Physical tests
 
-Run each step with no `pkexec` pending and `auth-turn list` empty. Say before each step that the key will be read.
+Run each step with no `pkexec` pending and `auth-turn list` empty. Say before each step that the key will be used.
 
-| # | Case | Keys | Expect |
-| --- | --- | --- | --- |
-| P1 | Own touch credential, CTAP2 probe | 0407 (YubiKey 5 NFC), 0406 (5C Nano) | Present, no blink, no touch; time recorded |
-| P2 | Other key's touch credential | each with the other's file | Absent (`0x2E`) |
-| P3 | Approval credential without PIN | each with its own `ntw_04xx` | Absent, which confirms credProtect level 3. Also confirm the touch credentials are visible, which shows their level is below 3. |
-| P4 | Reference tool | P1 to P3 through `fido2-assert -G -t up=false` | Same verdicts |
-| P5 | Seat, one key, v3 | 0406 alone, then 0407 alone, route allowing both | PIN, one touch; the outcome names the key used |
-| P6 | Seat, two keys, choosing touch | 0406 and 0407 plugged | Card shows the three steps as written. Selection blinks both; touch one; PIN to it only; second touch signs. The other key's PIN tries are unchanged. |
-| P6b | Card edge cases | 0406 plus a FIDO2 key not enrolled for the route, if it counts as a candidate; then both enrolled keys | Not-enrolled text and return to step 1. Choosing timeout text, then Enter retries. Escape in steps 1, 2 and 3. Unplugging the chosen key before step 3. |
-| P7 | Seat, preference order | both plugged, order `0407, 0406` | No choosing touch; PIN goes to 0407 |
-| P8 | Wrong PIN | 0407 alone | One retry spent, no second attempt, clear refusal |
-| P9 | Mixed versions | old target with new seat, and the reverse | Behaves as in the version table |
-| P10 | End to end | fresh `ssh` main ↔ Legion after `ssh -O exit`, then `pkexec-queued /usr/bin/true` | Right identity offered; approval works with either key |
+| # | Case | Expect |
+| --- | --- | --- |
+| P1 | v4, 0406 alone, hint 0406 | PIN and one touch. "Approved with key 0406". |
+| P2 | v4, 0406 alone, hint 0407 | The first try, with the 0407 handle, fails. The card shows "Touch your security key again to try key 0406". The 0406 handle signs. The touch count and timing are recorded. |
+| P3 | v4, 0407 alone, both hints | As P1 and P2 |
+| P4 | Override `OMARCHY_PRIVILEGE_SSH_KEY=0407` with 0406 plugged in | Refused after one try. No second handle is tried. |
+| P5 | Record for each model whether `NO_CREDENTIALS` comes before or after the touch for a PIN-verified assertion | Recorded |
+| P6 | `authenticatorSelection` (`0x0B`) on 0406 and 0407 | Both answer. This gates Phase 2. |
+| P7 | PIN-backed `up=false` check, own and other handle | Returns the held credential with no touch and no blink |
+| P8 | Two keys, touch-to-choose | Three card steps. PIN to the chosen key only. The other key's tries are unchanged. |
+| P9 | Plug or unplug a key mid-flow, in the one-key and the two-key case | Fails closed with the stated text |
+| P10 | Gate order: flag raised before the seat upgrade on a test route | Fails closed and no command runs. Lowering the flag restores the route. |
+| P11 | End to end, all three tested routes, after each phase | Pass |
 
-### Physical tests for the U2F-only key
-
-The owner's U2F-only key is available now. Use a throwaway application and a scratch directory. It never goes near root approval.
+**U2F-only key, available now.** Use a throwaway application and a scratch directory. The key never takes part in root approval.
 
 | # | Step | Expect |
 | --- | --- | --- |
-| U1 | Read it with `fido2-token -I` | Versions list only `U2F_V2`; capability recorded as U2F-only |
-| U2 | Enroll `ssh-keygen -t ecdsa-sk -O application=ssh:u2f-test` into a scratch file | Succeeds after one touch |
-| U3 | Enroll `-t ed25519-sk` | Refused by the key or OpenSSH. Record the error text. |
-| U4 | Check-only probe with its own handle | SW `6985`, no blink, no touch |
-| U5 | Check-only probe with a 0406 touch handle | SW `6A80` |
-| U6 | `security-key-present` with a test `Match` line | Offers the U2F file only when that key is plugged in |
-| U7 | U2F key and 0407 plugged together, login with each file | Each file matches its own device |
-| U8 | Try to enroll it for root approval | Refused, with a clear message |
+| U1 | `fido2-token -I` | Versions show only `U2F_V2` |
+| U2 | Enroll with `ssh-keygen -t ecdsa-sk -O application=ssh:u2f-test` | Succeeds |
+| U3 | Enroll with `-t ed25519-sk` | Refused. The error is recorded. |
+| U4 | Check-only probe, own handle | `6985`, no blink |
+| U5 | Check-only probe, another key's handle | `6A80` |
+| U6 | `security-key-present` | Offers the U2F file only when that key is present |
+| U7 | U2F key and 0407 together | Each file matches its own device |
+| U8 | Root enrollment of the U2F key | Refused |
 
-### Physical tests for the new USB-A key
+**The USB-A key, when it arrives.** Run P1 to P9 and P6 with it. If it is the same model as an existing key, run the same-AAGUID cases as well.
 
-Model unknown; see the open questions. On arrival, run P1 to P8 with the new key in place of 0406. If it is the same model as an existing key, also run the same-AAGUID login case: two keys of one model, each with its own touch credential.
+## Docs to update
+
+- `docs/architecture/remote-privilege.md`: v4, the list and `used_key`.
+- `docs/architecture/authentication-ui.md`: the card states.
+- `docs/architecture/remote-privilege-deployment.md`: flag state per route.
+- `README.md:113-131`: adding a key, with no serial or `ykman`.
+- `machines/*.md`: flag and version per machine.
+- `skills/security-keys/SKILL.md`: see follow-up 2.
 
 ## Follow-ups found while writing this spec
 
-These are separate fixes. Each can land on its own.
-
-1. **`install.py:836` skips every current map line.** `compare_yk_has_cred` keeps only two-column lines (`len(w) == 2`). Every current line carries a serial, so the comparison silently checks nothing. Fix it for phase 1 and teach it the new map (`install.py:819-848`).
-2. **The skill contradicts the code.** `skills/security-keys/SKILL.md:55-57` says "Do not try to read which key is plugged in", but `plugged_key` and `yk-has-cred` do exactly that inside a turn. Rewrite the passage to say when reading is allowed: in a turn, locked, and cached per plug-in.
-3. **The PIN advice names a Yubico tool.** `polkit-dialog/PolkitModel.js:707` tells the user to run `ykman fido access change-pin`. Use vendor-neutral advice such as `fido2-token -S`, or name both.
+1. **`install.py:836` skips every current map line.** `compare_yk_has_cred` keeps only two-column lines, and every current line has a serial (`install.py:819-848`).
+2. **The skill contradicts the code.** `skills/security-keys/SKILL.md:55-57` says not to read which key is plugged in. The launcher and the login helper both do that inside a turn.
+3. **The PIN advice names a Yubico tool.** `polkit-dialog/PolkitModel.js:707` suggests `ykman fido access change-pin`. Use `fido2-token -S`.
 
 ## Open questions for the owner
 
-1. What is the model of the new USB-A key? Is it the same model as an existing key? That decides whether the same-model case can be tested.
-2. Should the preference order live in root policy, so it is the same on every seat, or in a seat-local file?
-3. To allow preference order without a choosing touch, root needs copies of each key's touch-only handle under `/etc/omarchy-privilege/`. Is that acceptable?
-4. What should happen when no candidate device answers `authenticatorSelection` (CTAP 2.0 keys)? Use libfido2's touch fallback, or require the preference order?
-5. Is a cap of 8 allowed keys per route right?
-6. When should v1/v2 be removed: after one release of v3/v4 on every route, or later?
-7. With one key plugged in that neither the AAGUID nor a touch-only probe can identify, the card cannot name the key before the PIN. Is the fallback acceptable: "Security key PIN", then "Touch key 0406"? Or should every approval key carry a touch-only credential or a unique AAGUID, so the card always stays unchanged?
-8. Is "This key is not enrolled for this command. Touch another key." the right wording? And is a 30-second choosing timeout with "Press Enter to try again" right, or should a timeout cancel the request?
+1. What is the USB-A key's model? Is it the same model as an existing key?
+   **Answered by the owner on 2026-11-13, recorded in the shared project note:** the third key is a YubiKey 5 Nano (USB-A), kept in omarchy-asus-l203m. It must work like 0406 and 0407.
+2. Is one extra touch acceptable in Phase 1 when the launcher guess is wrong? The alternative is to ship Phase 1 only together with the Phase 2 PIN-backed check.
+3. Should Phase 2's automatic version gate in the boot proof be required before any route is flagged, or is the manual gate enough for the owner's four machines?
+
+## Deviations recorded during Phase 1 planning
+
+The [Phase 1 plan](../plans/2026-11-14-key-choice-phase-1.md) departs from this spec in these ways, by controller ruling on 2026-11-14:
+
+- **One PIN for every handle try.** "Seat steps, state and timing" says the PIN buffer is wiped after each attempt. Instead, one claimed PIN serves every handle try in one approval, and it is wiped once when signing ends, on every exit path. A retry with the next handle needs the same PIN; asking again would cost the owner a PIN entry per wrong guess. The cost is that the PIN stays in root memory at most until the approval deadline, not per attempt.
+- **`used_key` is in the approval record, not the signed outcome.** "The seat signs only v2 records" and "Target, launcher and seat checks" say the signed outcome names the key. The target's signed result, `StatusOutcome` (`privilege/native/status_protocol.hpp:32-38`), has no key field; lines 288 and 851 of `target_exchange_wire.cpp` are the approve request. Phase 1 carries `used_key` in the hardware-signed `PAP\x04` approval record, and tests check that record. Adding the key to `StatusOutcome` would widen the status protocol beyond Phase 1; status replies do not name the key.
 
 ## Adversarial Review
 
-Pending: not yet reviewed.
+**Date:** 2026-11-14. **Reviewer:** one independent design reviewer. **Scope:** the previous draft of this spec. Each finding and its resolution:
+
+| # | Severity | Finding | Resolution |
+| --- | --- | --- | --- |
+| 1 | High | The draft claimed root records an AAGUID at enrollment. It does not, so a non-enrolled PIN-capable key could receive the PIN. | Root-recorded AAGUID and touch-handle copies are now a Phase 2 prerequisite. The remaining same-AAGUID exposure is stated in "Candidates". |
+| 2 | High | Choose, PIN and sign need a multi-step seat state machine. | Added "Seat steps, state and timing": steps, progress events, the held device, the mutex, cancellation. |
+| 3 | High | The session must be pinned to the chosen device. | Added "Pinning the session to one device", which fails closed on any change, including a second key plugged in. |
+| 4 | High | The reviewer claimed routes are per key. | **Rejected.** `lib/privilege_enrollment.py:282-296` selects one route per requester, target and seat. Enrollment has twelve such routes (`docs/architecture/remote-privilege-deployment.md:24`). Both keys share the `route_id`. The spec now says this, requires the list to equal the route's set, and defines `OMARCHY_PRIVILEGE_SSH_KEY` as narrowing only. |
+| 5 | Medium | Stale "in progress" wording and citations. | Removed. Citations retargeted to the installed `9122e4b` lines. |
+| 6 | Medium | The signed outcome already carries the key. | Stated, with a rename to `used_key` and a test. |
+| 7 | Medium | The seat signs only v2. | v4 ships first. v3 only if a direct seat path exists. |
+| 8 | Medium | The full change surface was missing. | Added "Change surface" and parity tests. |
+| 9 | Medium | The seat must check membership and list equality itself. | Added to "Seat signing in Phase 1" and to "Target, launcher and seat checks". |
+| 10 | Medium | Flag gating was not enforced by code. | Manual gate stated, with its fail-closed denial-of-service consequence and the strict-parser ordering. The boot-proof gate is added in Phase 2. Open question 3. |
+| 11 | Medium | Rollback. | The launcher guess and `plugged_key` stay until the removal release, where rollback ends. A test for turning the flag off with pending requests was added. |
+| 12 | Medium | `0x0B` is CTAP 2.1. | Physical gate P6. The fallback for older keys is decision 11. |
+| 13 | Medium | Timing. | Per-step deadline, bounded loops, the turn held for the whole sequence, release tested. |
+| 14 | Medium | The PIN-backed check is unproven, and the helper patch lacks the `device` option. | Moved to Phase 2 with cases P7 and P8, treated as a reviewed-surface expansion. |
+| 15 | Medium | A simpler Phase 1: try each handle. | Adopted as Phase 1. The evidence shows a wrong handle fails after the touch, so it costs one touch, mitigated by trying the launcher guess first. **Partly unresolved:** `-4` does not separate `NO_CREDENTIALS` from other general errors, and whether the touch-first order is CTAP-mandated is unverified. P5 records it. Open question 2. |
+| 16 | Low | The one-key card was contradictory. | The Phase 1 v4 card is generic, v1/v2 cards are unchanged, and the label-less context wire is defined. |
+| 17 | Low | Missing card states. | Added to the Phase 2 state table. |
+| 18 | Low | Missing tests. | Added downgrade, replay, fuzz, strict-parse, mismatch, context-socket and cancellation tests. |
+| 19 | Low | Docs to update. | Added "Docs to update". |

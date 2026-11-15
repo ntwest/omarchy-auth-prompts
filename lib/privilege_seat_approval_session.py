@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Protocol, final
 
 from privilege_challenge_v2 import SignedChallengeV2Envelope
 from privilege_protocol_v2 import (
-    approval_record_v2_for_challenge,
+    approval_record_matches_challenge,
     decode_approval_record_v2,
 )
 from privilege_seat_signing_wire import SeatSigningBootProofRequest
@@ -196,7 +196,7 @@ class SeatApprovalOperation:
                 "seat hardware approval did not complete"
             ) from error
         if (
-            record != approval_record_v2_for_challenge(self._challenge.challenge)
+            not approval_record_matches_challenge(self._challenge.challenge, record)
             or not approval.signature
         ):
             raise SeatApprovalSessionUncertainOutcome(

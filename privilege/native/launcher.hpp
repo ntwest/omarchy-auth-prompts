@@ -4,11 +4,14 @@
 #include "types.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace omarchy::privilege {
 
@@ -84,8 +87,10 @@ class OfflineApprovalVerifier final {
                                      ByteView enrolled_public_key, const Route &route,
                                      std::chrono::steady_clock::time_point target_deadline)
         -> Result<ApprovalReceipt>;
-    // Onward approvals use only PAP2 and the approval-v2 helper namespace. The separate
-    // overload prevents a caller from passing a V2 challenge through the V1 verification path.
+    // Onward approvals use PAP2 under approval-v2 for a v2 challenge, and PAP4 under approval-v4
+    // for a v4 challenge. A v4 approval names the listed key that signed it, and the route must
+    // carry that same key. The separate overload prevents a caller from passing a V2 challenge
+    // through the V1 verification path.
     [[nodiscard]] static auto verify(const ChallengeV2 &target_challenge, const Approval &approval,
                                      ByteView enrolled_public_key, const Route &route,
                                      std::chrono::steady_clock::time_point target_deadline)
@@ -94,7 +99,21 @@ class OfflineApprovalVerifier final {
     [[nodiscard]] static auto helper_response_matches_for_test(ByteView response, ByteView key,
                                                                ByteView frame,
                                                                std::byte expected_purpose) -> bool;
+    // The privilege-verify purpose name to wire byte table the verifier uses, exposed so a native
+    // test can pin it against approval-helper.c. Unknown names have no byte.
+    [[nodiscard]] static auto approval_helper_purpose_byte_for_test(std::string_view name)
+        -> std::optional<std::byte>;
 };
+
+// The pure field checks of the onward verify, without the root, deadline and helper steps. A v2
+// approval must be PAP2 under approval_v2 for the challenge's fixed key. A v4 approval must be
+// PAP4 under approval_v4, and its used key must be listed, be the route's key and be the key the
+// enrolled public key fingerprints to. Both bind the request, route and nonce, and require UP and
+// UV and a signature.
+[[nodiscard]] auto onward_approval_preflight_matches(const ChallengeV2 &target_challenge,
+                                                     const Approval &approval,
+                                                     ByteView enrolled_public_key,
+                                                     const Route &route) -> bool;
 
 // OpenSSH public-key fingerprint over the raw SSH wire blob, in canonical SHA256: form.
 [[nodiscard]] auto fingerprint_public_key_blob(ByteView public_key_blob)
@@ -195,11 +214,33 @@ class ProcessHandoff final {
 [[nodiscard]] auto job_challenge_key(const Challenge &challenge,
                                      const std::optional<ChallengeV2> &challenge_v2) noexcept
     -> const HardwareKeyFingerprint &;
-// A receipt commits a job only when it names exactly the key the job's own challenge carries.
+// A receipt commits a job only when it names a key the job's own challenge accepts: exactly the
+// fixed key of a V1 or V2 challenge, or any listed key of a v4 challenge.
 [[nodiscard]] auto receipt_key_matches_job(const HardwareKeyFingerprint &receipt_key,
                                            const Challenge &challenge,
                                            const std::optional<ChallengeV2> &challenge_v2) noexcept
     -> bool;
+// The approval record a job holds its receipt to. A V1 or V2 job's record is fixed by its
+// challenge. A v4 job's record is the PAP4 record for the receipt's key, and no record exists for
+// a key the challenge does not list.
+[[nodiscard]] auto approval_frame_for_job(const Challenge &challenge,
+                                          const std::optional<ChallengeV2> &challenge_v2,
+                                          const HardwareKeyFingerprint &receipt_key)
+    -> Result<Bytes>;
+
+// The keys an onward challenge offers, chosen by the root broker from root policy and the route
+// lease. An empty allowed list makes a v2 challenge fixed to hint. A non-empty list makes a v4
+// challenge that lists those keys, with hint as the one the seat tries first.
+struct OnwardKeyChoice final {
+    HardwareKeyFingerprint hint;
+    std::vector<HardwareKeyFingerprint> allowed;
+};
+// Sets the version, purpose and key fields of an onward challenge whose other fields are already
+// set. An empty list leaves a v2 challenge with hint as its selected key; a non-empty list makes
+// it v4 with no selected key. Refuses an empty hint, a list valid_allowed_keys rejects and a hint
+// the list does not hold. The launcher holds no route key set, so the broker checks membership.
+[[nodiscard]] auto set_onward_challenge_keys(ChallengeV2 &challenge, const OnwardKeyChoice &keys)
+    -> Result<void>;
 
 class Launcher final {
   private:
@@ -237,12 +278,13 @@ class Launcher final {
                                    const VerifiedRequestOwner &owner,
                                    const HardwareKeyFingerprint &selected_key) -> Result<OwnedJob>;
     // Onward preparation consumes a broker-claimed origin preflight. It never makes a nonce or
-    // owner from relay data, and it always creates a ChallengeV2/PAP2 job.
+    // owner from relay data. It creates a v2 challenge for the lease key when keys.allowed is
+    // empty, and otherwise a v4 challenge listing keys.allowed. Broker builds keys from root
+    // policy and the lease (onward_key_choice); the launcher only checks their form.
     [[nodiscard]] auto prepare_onward_job(const Invocation &invocation, const Scope &scope,
                                           const VerifiedOriginPreflight &preflight,
                                           const VerifiedRuntimeEligibility *eligibility,
-                                          const HardwareKeyFingerprint &selected_key)
-        -> Result<OwnedJob>;
+                                          const OnwardKeyChoice &keys) -> Result<OwnedJob>;
     // The root broker must present the exact authority, route and requester-broker enrollment
     // used when this launcher was made. Any replacement invalidates pending admission.
     [[nodiscard]] auto matches_admission_context(const AuthorityInstance &instance,

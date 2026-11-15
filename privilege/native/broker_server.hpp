@@ -86,6 +86,14 @@ struct BrokerRuntimePaths final {
     std::filesystem::path requester_status_signing_key{};
 };
 
+// The key rule applied when a target approval arrives, after the policy-equality check. For a v2
+// challenge, its fixed key must still be in the current route's allowed keys; the used key is not
+// read, because the verifier then holds the approval to exactly that key. For a v4 challenge, the
+// current route must still be flagged and the used key must be in both the retained challenge's
+// list and the current route's allowed keys.
+[[nodiscard]] auto approval_key_allowed(const RouteEnrollment &current, const ChallengeV2 &retained,
+                                        const HardwareKeyFingerprint &used) -> bool;
+
 // Status is deliberately ID-only Unknown. Route operations require a verified active authority.
 class BrokerStatusServer final {
   private:

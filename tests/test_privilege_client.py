@@ -293,6 +293,13 @@ class _RouteClientFactory:
         return self.operations
 
 
+# Public names for the route fakes that other test modules reuse.
+BoundMasterProvider = _BoundMasterProvider
+LocalBroker = _LocalBroker
+RouteClientFactory = _RouteClientFactory
+RouteOperations = _RouteOperations
+
+
 def test_open_resolves_only_exact_root_enrolled_routes_and_selected_key(
     tmp_path: Path,
 ) -> None:

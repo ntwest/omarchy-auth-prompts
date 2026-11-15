@@ -1,6 +1,7 @@
 #include "seat_popup_service.hpp"
 
 #include "popup_admission.hpp"
+#include "protocol.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace omarchy::privilege::detail {
 struct SeatPopupAdmissionTestAccess final {
@@ -147,17 +149,39 @@ class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
     [[nodiscard]] auto resolve_displayed_key(const privilege::ByteView label)
         -> privilege::Result<privilege::HardwareKeyFingerprint> override {
         ++calls;
-        if (!std::ranges::equal(label, bytes("0406"))) {
-            return std::unexpected{privilege::Error::denied};
+        // The malformed 04.06 resolves like 0406, so a refusal of it is the label rule alone.
+        if (std::ranges::equal(label, bytes("0406")) || std::ranges::equal(label, bytes("04.06"))) {
+            return result;
         }
-        return result;
+        if (std::ranges::equal(label, bytes("0407"))) {
+            return second;
+        }
+        return std::unexpected{privilege::Error::denied};
     }
 
     privilege::HardwareKeyFingerprint result{
         .value = bytes("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
     };
+    privilege::HardwareKeyFingerprint second{
+        .value = bytes("SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
+    };
     unsigned int calls{};
 };
+
+// A verified v4 admission over the fixture's two enrolled keys, labelled in list order.
+[[nodiscard]] auto verified_v4() -> privilege::VerifiedSeatPopupAdmission {
+    auto result = verified();
+    result.allowed_keys = {
+        {.value = bytes("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")},
+        {.value = bytes("SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")},
+    };
+    const auto set = privilege::key_set_fingerprint(result.allowed_keys);
+    result.card.selected_key_label = {};
+    result.card.allowed_key_labels = {bytes("0406"), bytes("0407")};
+    result.card.key_fingerprint = set.value_or(privilege::HardwareKeyFingerprint{});
+    result.selected_key = result.card.key_fingerprint;
+    return result;
+}
 
 class FixtureNonces final : public privilege::SeatPopupNonceSource {
   public:
@@ -1053,6 +1077,105 @@ struct ContextRecords final {
                  "invalid reply-key entropy opens and signs no root endpoint");
 }
 
+[[nodiscard]] auto v4_admission_carries_key_set_and_labels() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    verifier.result = verified_v4();
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto admitted = (*service)->admit(request());
+    const auto records =
+        admitted.has_value()
+            ? context_records(*admitted)
+            : privilege::Result<ContextRecords>{std::unexpected{privilege::Error::denied}};
+    const auto context = records.has_value()
+                             ? (*service)->verifier_context(context_request(*records))
+                             : privilege::Result<privilege::PopupVerifierContext>{
+                                   std::unexpected{privilege::Error::denied}};
+    const auto trusted = verified_v4();
+    return check(admitted.has_value(), "v4 verified admission is admitted") &&
+           check(issuer.seen.selected_key.value == trusted.card.key_fingerprint.value &&
+                     issuer.seen.selected_key.value.size() == 50U,
+                 "signed PUA carries the 50-byte key-set fingerprint") &&
+           check(records.has_value() && records->card_record.size() > 4U &&
+                     records->card_record[3] == std::byte{2},
+                 "v4 card record is PUC 2") &&
+           check(context.has_value() && context->selected_key_label.empty() &&
+                     context->allowed_key_labels == trusted.card.allowed_key_labels &&
+                     context->selected_key_fingerprint.value == trusted.card.key_fingerprint.value,
+                 "v4 verifier context carries the label list and set fingerprint");
+}
+
+[[nodiscard]] auto v4_policy_label_with_bad_charset_refuses_admission() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    auto bad_label = verified_v4();
+    bad_label.card.allowed_key_labels.front() = bytes("04.06");
+    verifier.result = bad_label;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto refused = (*service)->admit(request());
+    return check(!refused.has_value() && refused.error() == privilege::Error::denied,
+                 "a 04.06 policy label refuses the admission") &&
+           check(listener.calls == 0U && issuer.calls == 0U,
+                 "a bad label refuses before the card opens");
+}
+
+[[nodiscard]] auto v4_admission_refuses_card_that_does_not_match_the_verified_list() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto refuses = [&](const privilege::VerifiedSeatPopupAdmission &value) {
+        verifier.result = value;
+        const auto result = (*service)->admit(request());
+        return !result.has_value() && result.error() == privilege::Error::denied;
+    };
+    auto reordered_labels = verified_v4();
+    std::swap(reordered_labels.card.allowed_key_labels.front(),
+              reordered_labels.card.allowed_key_labels.back());
+    auto other_list = verified_v4();
+    other_list.allowed_keys.pop_back();
+    auto single_key_field = verified_v4();
+    single_key_field.card.key_fingerprint = single_key_field.allowed_keys.front();
+    single_key_field.selected_key = single_key_field.card.key_fingerprint;
+    auto pua_key = verified_v4();
+    pua_key.selected_key = pua_key.allowed_keys.front();
+    auto v2_with_list = verified();
+    v2_with_list.allowed_keys = verified_v4().allowed_keys;
+    return check(refuses(reordered_labels), "labels out of list order refuse") &&
+           check(refuses(other_list),
+                 "a card whose labels differ from the verified list refuses") &&
+           check(refuses(single_key_field), "a v4 card naming one key refuses") &&
+           check(refuses(pua_key), "a PUA key other than the set fingerprint refuses") &&
+           check(refuses(v2_with_list), "a v2 card beside a verified list refuses") &&
+           check(listener.calls == 0U, "no mismatched v4 card opens a reply endpoint");
+}
+
 } // namespace
 
 auto main() -> int {
@@ -1076,11 +1199,15 @@ auto main() -> int {
     const bool root_request_key = root_generates_request_key_independently_of_verifier();
     const bool reused_root_nonce = refuses_reused_root_nonce_before_opening_listener();
     const bool zero_reply_key_entropy = refuses_zero_reply_key_entropy_before_opening_listener();
+    const bool v4_admission = v4_admission_carries_key_set_and_labels();
+    const bool v4_bad_label = v4_policy_label_with_bad_charset_refuses_admission();
+    const bool v4_mismatch = v4_admission_refuses_card_that_does_not_match_the_verified_list();
     return verifier_context && concurrent_context && changed_context && context_expiry &&
                    locked_context && uncertain_context && admitted && open_and_reply_deadlines &&
                    target_shortens_reply && setup_latency && lock_closes_reply && refused &&
                    expired && bindings_and_reclamation && reservation_capacity && request_key &&
-                   root_request_key && reused_root_nonce && zero_reply_key_entropy
+                   root_request_key && reused_root_nonce && zero_reply_key_entropy &&
+                   v4_admission && v4_bad_label && v4_mismatch
                ? 0
                : 1;
 }

@@ -259,3 +259,25 @@ def test_launch_encoder_refuses_invalid_client_requests(
 ) -> None:
     with pytest.raises(RouteProtocolError):
         encode_launch(invalid_request)
+
+
+def test_encode_open_appends_scope_byte_only_when_narrowed() -> None:
+    """The narrowed frame is the native v1 open frame plus one 0x01 byte (broker_wire_test)."""
+    module = _route_module()
+    plain = module.encode_open(
+        module.OpenRoute(
+            route_id=ROUTE_A, requested_lifetime_ns=600_000_000_000, selected_key=b"0407"
+        )
+    )
+    narrowed = module.encode_open(
+        module.OpenRoute(
+            route_id=ROUTE_A,
+            requested_lifetime_ns=600_000_000_000,
+            selected_key=b"0407",
+            only_selected_key=True,
+        )
+    )
+
+    assert module.OpenRoute(ROUTE_A, 1, b"0407").only_selected_key is False
+    assert plain.endswith(b"0407")
+    assert narrowed == plain + b"\x01"

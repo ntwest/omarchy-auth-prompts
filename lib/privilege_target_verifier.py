@@ -77,17 +77,25 @@ class NativeTargetExchangeSignatureVerifier:
         if value.signer != broker_pin or not _binding_is_valid(route_id, request_id):
             return False
         try:
+            framed_challenge = decode_challenge_v2(value.frame)
+            if framed_challenge.protocol_version == 2:
+                purpose = BrokerPurpose.CHALLENGE_V2
+            elif framed_challenge.protocol_version == 4:
+                purpose = BrokerPurpose.CHALLENGE_V4
+            else:
+                return False
             verified = self._native_verify(
                 value.frame,
                 value.signature,
                 broker_pin,
-                BrokerPurpose.CHALLENGE_V2,
+                purpose,
             )
             challenge = decode_challenge_v2(verified.record)
             if (
                 verified.record != value.frame
                 or verified.key != broker_pin
-                or verified.purpose is not BrokerPurpose.CHALLENGE_V2
+                or verified.purpose is not purpose
+                or challenge != framed_challenge
                 or challenge != value.challenge
                 or encode_challenge_v2(challenge) != value.frame
             ):

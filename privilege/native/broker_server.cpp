@@ -568,7 +568,22 @@ struct ReleasedInteractiveControllerCandidate final {
            left.origin_signer.pinned_key == right.origin_signer.pinned_key;
 }
 
+[[nodiscard]] auto key_is_listed(const std::span<const HardwareKeyFingerprint> keys,
+                                 const HardwareKeyFingerprint &key) -> bool {
+    return std::ranges::any_of(
+        keys, [&key](const HardwareKeyFingerprint &listed) { return listed.value == key.value; });
+}
+
 } // namespace
+
+auto approval_key_allowed(const RouteEnrollment &current, const ChallengeV2 &retained,
+                          const HardwareKeyFingerprint &used) -> bool {
+    if (!is_challenge_v4(retained)) {
+        return key_is_listed(current.allowed_keys, retained.selected_key);
+    }
+    return current.seat_key_choice && !used.value.empty() &&
+           key_is_listed(retained.allowed_keys, used) && key_is_listed(current.allowed_keys, used);
+}
 
 class DirectQueuedBinder final : public OnwardPrecommitBinder {
   public:
@@ -3121,19 +3136,16 @@ struct BrokerStatusServer::Impl final {
             report_target_approve_stage("deadline", deadline.error());
             return std::unexpected{deadline.error()};
         }
-        // The verifier holds the receipt to route.selected_key. The job's key is the lease key,
-        // which may differ from the enrolled default, so verify against the challenge's key once
-        // it is known to be one of the route's allowed keys.
-        const auto key_allowed = std::ranges::any_of(
-            enrollment->allowed_keys, [challenge](const HardwareKeyFingerprint &key) {
-                return key.value == challenge->challenge.selected_key.value;
-            });
-        if (!key_allowed) {
+        // The verifier holds the receipt to route.selected_key. For v2 that is the challenge's
+        // fixed key, which may be a lease key other than the enrolled default. For v4 it is the
+        // listed key the approval names as the one that signed. Either way the key must still be
+        // allowed by current policy.
+        if (!approval_key_allowed(*enrollment, challenge->challenge, approval.selected_key)) {
             report_target_approve_stage("route_key", Error::denied);
             return std::unexpected{Error::denied};
         }
         Route job_route = enrollment->route;
-        job_route.selected_key = challenge->challenge.selected_key;
+        job_route.selected_key = approval.selected_key;
         auto receipt = OfflineApprovalVerifier::verify(challenge->challenge, approval, *public_key,
                                                        job_route, *deadline);
         if (!receipt.has_value()) {
@@ -3341,8 +3353,8 @@ struct BrokerStatusServer::Impl final {
             return std::unexpected{Error::expired};
         }
         const auto remaining = total_remaining - signer_reserve;
-        const auto approval = approval_record_v2_for_challenge(retained->challenge);
-        if (!approval.has_value() || remaining <= std::chrono::nanoseconds{0} ||
+        const auto digest = onward_challenge_digest(retained->challenge);
+        if (!digest.has_value() || remaining <= std::chrono::nanoseconds{0} ||
             remaining > retained->challenge.approval_deadline ||
             remaining > policy->limits().maximum_approval_lifetime) {
             return std::unexpected{Error::denied};
@@ -3357,7 +3369,7 @@ struct BrokerStatusServer::Impl final {
                 .request_id = request.request_id,
                 .route_id = request.route_id,
                 .seat_nonce = request.seat_nonce,
-                .challenge_digest = approval->challenge_digest,
+                .challenge_digest = *digest,
                 .target_boot_identity = policy->boot_identity(),
                 .remaining_lifetime = remaining,
             },
@@ -3890,17 +3902,17 @@ struct BrokerStatusServer::Impl final {
             return encode_direct_queued_prepare_bind_reply(DirectQueuedPrepareBindReply{
                 InteractiveCommandWireRefusal{.error = bound.error()}});
         }
-        const auto approval = approval_record_v2_for_challenge(request->challenge.challenge);
-        if (!approval.has_value()) {
+        const auto digest = onward_challenge_digest(request->challenge.challenge);
+        if (!digest.has_value()) {
             return encode_direct_queued_prepare_bind_reply(DirectQueuedPrepareBindReply{
-                InteractiveCommandWireRefusal{.error = approval.error()}});
+                InteractiveCommandWireRefusal{.error = digest.error()}});
         }
         return encode_direct_queued_prepare_bind_reply(
             DirectQueuedPrepareBindReply{DirectQueuedPrepareBindSuccess{
                 .request_id = request->request_id,
                 .route_id = request->route_id,
                 .target_nonce = request->challenge.challenge.target_nonce,
-                .challenge_digest = approval->challenge_digest,
+                .challenge_digest = *digest,
             }});
     }
 

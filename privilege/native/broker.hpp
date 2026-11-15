@@ -1,5 +1,6 @@
 #pragma once
 
+#include "launcher.hpp"
 #include "protocol.hpp"
 #include "queued_command.hpp"
 #include "scope.hpp"
@@ -103,7 +104,14 @@ struct RouteEnrollment final {
     std::vector<HardwareKeyFingerprint> allowed_keys;
     std::vector<UserId> caller_uids;
     std::vector<UserId> administrator_uids;
+    // The seat may offer the route's allowed keys for the user to choose from.
+    bool seat_key_choice{false};
 };
+
+// The one field-by-field comparison of two route enrollments. Every policy comparison uses it so
+// that a new RouteEnrollment field is compared everywhere or nowhere.
+[[nodiscard]] auto route_enrollments_equal(const RouteEnrollment &first,
+                                           const RouteEnrollment &second) noexcept -> bool;
 
 // Root-owned mapping for the short label shown by the privilege panel. The panel may supply a
 // label for lookup, but it never chooses the fingerprint associated with that label.
@@ -175,10 +183,15 @@ class RootPolicy final {
 [[nodiscard]] auto root_policies_equal(const RootPolicy &left, const RootPolicy &right) noexcept
     -> bool;
 
+// route_set keeps the whole route key list. selected_only narrows the lease to the key chosen at
+// open; it can never widen the list the root policy enrolled.
+enum class LeaseKeyScope : std::uint8_t { route_set = 0, selected_only = 1 };
+
 struct OpenRequest final {
     RouteId route_id;
     std::chrono::nanoseconds requested_lifetime{};
     HardwareKeyFingerprint selected_key;
+    LeaseKeyScope key_scope{LeaseKeyScope::route_set};
 };
 
 struct LaunchRequest final {
@@ -231,6 +244,13 @@ struct RouteLease final {
     // An expired scope stays recorded so its descendants keep refusing until close_scope()
     // durably marks it closed. A lease without a scope may be reclaimed at its deadline.
     std::optional<Scope> scope;
+    LeaseKeyScope key_scope{LeaseKeyScope::route_set};
+};
+
+// The key an onward job runs under and whether its lease was narrowed to that key.
+struct OnwardLeaseKey final {
+    HardwareKeyFingerprint key;
+    LeaseKeyScope scope{LeaseKeyScope::route_set};
 };
 
 struct RouteList final {
@@ -482,13 +502,13 @@ class Broker final {
                                  std::chrono::steady_clock::time_point now) noexcept
         -> std::chrono::steady_clock::time_point;
     auto discard_expired(std::chrono::steady_clock::time_point now) -> void;
-    // Caller holds mutex_. Returns the key of the lease that an onward job for this scope runs
-    // under, after checking that the lease is live, holds exactly this scope, and allows the uid
-    // with that key. The key may differ from the enrolled default key.
+    // Caller holds mutex_. Returns the key and key scope of the lease that an onward job for
+    // this scope runs under, after checking that the lease is live, holds exactly this scope,
+    // and allows the uid with that key. The key may differ from the enrolled default key.
     [[nodiscard]] auto onward_lease_key_locked(const RouteEnrollment &enrollment, UserId uid,
                                                const Scope &scope,
                                                std::chrono::steady_clock::time_point now) const
-        -> Result<HardwareKeyFingerprint>;
+        -> Result<OnwardLeaseKey>;
     auto discard_queued_for_route(const RouteId &route_id) noexcept -> void;
     [[nodiscard]] auto queued_owner_is_at_capacity(UserId owner) const -> bool;
     [[nodiscard]] auto retire_pending(std::span<const BrokerLauncherBinding> launchers,
@@ -939,5 +959,24 @@ class CommitmentSequencer final {
 [[nodiscard]] auto request_payload_matches_operation(const Request &request) noexcept -> bool;
 [[nodiscard]] auto route_enrollment_allows(const RouteEnrollment &route, UserId caller_uid,
                                            const HardwareKeyFingerprint &key) noexcept -> bool;
+
+// The keys an onward challenge offers on this route, read only from root policy and the lease.
+// An unflagged route gets a v2 choice fixed to the lease key. A flagged route gets a v4 choice:
+// the route's allowed keys sorted bytewise, or only the lease key when the lease is narrowed.
+// The hint is always the lease key. Refuses a lease key outside the route's set, and a set that
+// valid_allowed_keys rejects, such as more than 8 keys; it never truncates.
+[[nodiscard]] auto onward_key_choice(const RouteEnrollment &enrollment,
+                                     const HardwareKeyFingerprint &lease_key, LeaseKeyScope scope)
+    -> Result<OnwardKeyChoice>;
+// True when a v4 challenge's list is the route's whole allowed set in sorted order, or exactly
+// one member of it, and its hint is listed. The target checks this before signing and the seat
+// checks it before showing a card.
+[[nodiscard]] auto onward_list_matches_route(const RouteEnrollment &enrollment,
+                                             const ChallengeV2 &challenge) -> bool;
+// True when a challenge carries exactly the keys of one lease's choice: for v2, the hint as its
+// selected key and no list; for v4, the same list in the same order and the same hint. The target
+// checks this on its own held challenge before signing it.
+[[nodiscard]] auto onward_challenge_matches_key_choice(const ChallengeV2 &challenge,
+                                                       const OnwardKeyChoice &keys) -> bool;
 
 } // namespace omarchy::privilege
