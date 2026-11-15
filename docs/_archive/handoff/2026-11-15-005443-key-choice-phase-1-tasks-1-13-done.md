@@ -1,19 +1,21 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-11-15"
+kind: archive
+status: retired
 created_at: "2026-11-15T00:54:44Z"
-owner: ntw
-branch: feat/seat-key-choice
-scope: seat-key-choice
-worktree: /mnt/work/worktrees/omarchy-auth-prompts/seat-key-choice
-base_commit: 713c7ce
-supersedes: ""
-handoff_reason: user_requested
-host: claude-code
+owner: "ntw"
+branch: "feat/seat-key-choice"
+scope: "seat-key-choice"
+worktree: "/mnt/work/worktrees/omarchy-auth-prompts/seat-key-choice"
+base_commit: "713c7ce"
+handoff_reason: "user_requested"
+host: "claude-code"
+created: "2026-11-15"
+last_verified: "2026-11-15"
 ---
 
 # Key choice phase 1: tasks 1–13 built and reviewed; task 14 left
+
+> **Retired — superseded by `docs/handoff/2026-11-15-133526-seat-key-choice-live-rejected-restored.md`.**
 
 ## Goal
 
