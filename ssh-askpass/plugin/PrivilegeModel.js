@@ -82,7 +82,7 @@ function validate(payload) {
       !/^[0-9a-f]{32}$/.test(payload.requestId) ||
       !plainLabel(payload.requester, 80) || !plainLabel(payload.target, 80) ||
       !plainLabel(payload.seat, 80) || payload.requesterUser !== "ntw" ||
-      payload.executionUser !== "root" || !/^(0406|0407)$/.test(payload.keyLabel) ||
+      payload.executionUser !== "root" || !/^(0406|0407|0408)$/.test(payload.keyLabel) ||
       !/^SHA256:[A-Za-z0-9+/]{43}$/.test(payload.keyFingerprint) ||
       !Number.isInteger(payload.expiresInSeconds) ||
       payload.expiresInSeconds < 0 || payload.expiresInSeconds > 600 ||

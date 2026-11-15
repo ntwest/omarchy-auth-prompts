@@ -36,6 +36,9 @@ function payload(phase = "approval") {
 
 const good = payload()
 assert.equal(model.validate(good), true)
+assert.equal(model.validate({...good, keyLabel: "0408"}), true)
+assert.equal(model.rows({...good, keyLabel: "0408"}).selectedKey, "0408")
+assert.equal(model.validate({...good, keyLabel: "0409"}), false)
 const view = model.rows(good)
 assert.equal(view.heading, "Approve root command on Basement")
 assert.equal(view.route, "Runs on Basement · User: ntw → root")
