@@ -20,6 +20,7 @@
 #include <string>
 #include <sys/poll.h>
 #include <sys/socket.h>
+#include <sys/syslog.h>
 #include <unistd.h>
 #include <variant>
 
@@ -28,6 +29,12 @@ namespace runtime = privilege::inbox_runtime;
 namespace {
 constexpr char verify_helper[]{"/usr/libexec/omarchy-privilege/privilege-verify"};
 constexpr char approval_helper[]{"/usr/libexec/omarchy-privilege/privilege-inbox-approval"};
+
+// Controller diagnostics identify only the failed boundary. They never include frames, request
+// data, keys, identities, PINs, socket addresses or helper output.
+auto log_controller_event(const char *const event) -> void {
+    ::syslog(LOG_INFO, "event=%s", event);
+}
 [[nodiscard]] auto verify(const privilege::MachineIdentity &identity,
                           const privilege::ByteView record, const privilege::ByteView signature,
                           const std::string &purpose, const std::byte domain) -> bool {
@@ -107,6 +114,22 @@ constexpr char approval_helper[]{"/usr/libexec/omarchy-privilege/privilege-inbox
 }
 [[nodiscard]] auto progress_session(privilege::SeatInboxHelperSession &session, const int helper_fd,
                                     const privilege::SeatInboxChildContext &context) -> bool {
+    constexpr std::array channel_closed_events{
+        "session_helper_channel_closed",
+        "session_relay_channel_closed",
+    };
+    constexpr std::array input_unavailable_events{
+        "session_helper_packet_unavailable",
+        "session_target_frame_unavailable",
+    };
+    constexpr std::array output_refused_events{
+        "session_helper_request_refused",
+        "session_target_response_refused",
+    };
+    constexpr std::array output_write_failed_events{
+        "session_relay_write_failed",
+        "session_helper_write_failed",
+    };
     std::array<pollfd, 2U> ready{
         {
             {.fd = helper_fd, .events = POLLIN, .revents = 0},
@@ -114,10 +137,12 @@ constexpr char approval_helper[]{"/usr/libexec/omarchy-privilege/privilege-inbox
         },
     };
     if (::poll(ready.data(), ready.size(), 25) < 0) {
+        log_controller_event("session_poll_failed");
         return false;
     }
     for (std::size_t index{}; index < ready.size(); ++index) {
         if (runtime::events_contain(ready[index].revents, POLLHUP | POLLERR | POLLNVAL)) {
+            log_controller_event(channel_closed_events[index]);
             return false;
         }
         if (!runtime::events_contain(ready[index].revents, POLLIN)) {
@@ -125,15 +150,22 @@ constexpr char approval_helper[]{"/usr/libexec/omarchy-privilege/privilege-inbox
         }
         const auto input =
             index == 0U ? runtime::receive_packet(helper_fd) : runtime::read_frame(4);
-        if (!input || (index == 1U && !verify_target_response(*input, context))) {
+        if (!input) {
+            log_controller_event(input_unavailable_events[index]);
+            return false;
+        }
+        if (index == 1U && !verify_target_response(*input, context)) {
+            log_controller_event("session_target_response_refused");
             return false;
         }
         const auto output = index == 0U ? session.request(*input) : session.response(*input);
         if (!output) {
+            log_controller_event(output_refused_events[index]);
             return false;
         }
         if (!(index == 0U ? runtime::write_frame(4, *output)
                           : runtime::send_packet(helper_fd, *output))) {
+            log_controller_event(output_write_failed_events[index]);
             return false;
         }
     }
@@ -152,11 +184,13 @@ constexpr char approval_helper[]{"/usr/libexec/omarchy-privilege/privilege-inbox
                 privilege::onward_challenge_wire_purpose(challenge->challenge)) ||
         !verify(context.requester_broker, envelope.origin_sidecar_record,
                 envelope.origin_sidecar_signature, "origin", std::byte{2})) {
+        log_controller_event("session_validation_failed");
         return false;
     }
     const auto deadline = std::chrono::steady_clock::now() + challenge->challenge.approval_deadline;
     std::array<int, 2U> channels{-1, -1};
     if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, channels.data()) != 0) {
+        log_controller_event("session_socketpair_failed");
         return false;
     }
     runtime::Descriptor const channel{channels[0]};
@@ -164,10 +198,13 @@ constexpr char approval_helper[]{"/usr/libexec/omarchy-privilege/privilege-inbox
     auto helper = runtime::spawn("/usr/bin/python3", {"/usr/bin/python3", "-I", approval_helper},
                                  {{child_endpoint.get(), 3}}, 1000U);
     if (!helper) {
+        log_controller_event("session_helper_start_failed");
         return false;
     }
+    log_controller_event("session_helper_started");
     child_endpoint = runtime::Descriptor{};
     if (!runtime::send_packet(channel.get(), *initialization)) {
+        log_controller_event("session_helper_initialization_failed");
         return false;
     }
     privilege::SeatInboxHelperSession session{envelope};
@@ -177,7 +214,22 @@ constexpr char approval_helper[]{"/usr/libexec/omarchy-privilege/privilege-inbox
             return false;
         }
     }
-    return session.complete() && helper->finish(std::chrono::milliseconds{1'000}).has_value();
+    if (!session.complete()) {
+        if (!root_alive()) {
+            log_controller_event("session_root_unavailable");
+        } else if (!helper->live()) {
+            log_controller_event("session_helper_exited");
+        } else {
+            log_controller_event("session_deadline_reached");
+        }
+        return false;
+    }
+    if (!helper->finish(std::chrono::milliseconds{1'000}).has_value()) {
+        log_controller_event("session_helper_finish_failed");
+        return false;
+    }
+    log_controller_event("session_completed");
+    return true;
 }
 [[nodiscard]] auto register_controller(const privilege::SeatInboxChildContext &context)
     -> privilege::Result<privilege::InboxRelayDiscovery> {
@@ -270,5 +322,9 @@ auto main() -> int {
     if (::geteuid() != 1000U || std::signal(13, SIG_IGN) == SIG_ERR) {
         return 1;
     }
-    return run();
+    ::openlog("omarchy-privilege-seat-inbox-controller", LOG_PID, LOG_AUTHPRIV);
+    const int result = run();
+    log_controller_event(result == 0 ? "controller_exit_success" : "controller_exit_failure");
+    ::closelog();
+    return result;
 }

@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -45,6 +46,31 @@ constexpr mode_t socket_mode{0666U};
 constexpr int packet_wait_milliseconds{1'000};
 constexpr std::size_t maximum_pending_clients{16U};
 constexpr std::size_t maximum_accepts_per_progress{8U};
+
+// Socket events intentionally avoid peer identity fields, request IDs and packet contents. The
+// journal timestamp and the serial admission flow are sufficient to join these records with the
+// controller's fixed-name events.
+auto log_socket_event(const char *const event) -> void {
+    std::cerr << "omarchy-privilege seat-admission-socket event=" << event << '\n';
+}
+
+auto log_socket_event(const char *const event, const bool approval) -> void {
+    std::cerr << "omarchy-privilege seat-admission-socket event=" << event
+              << " approval=" << (approval ? 1 : 0) << '\n';
+}
+
+[[nodiscard]] auto peer_is_unavailable(pollfd &peer_state, const bool approval) -> bool {
+    constexpr auto closed_events = static_cast<short>(POLLERR | POLLHUP | POLLNVAL | POLLRDHUP);
+    if (::poll(&peer_state, 1U, 0) < 0) {
+        log_socket_event("peer_poll_failed", approval);
+        return true;
+    }
+    if (std::bit_and<short>{}(peer_state.revents, closed_events) != 0) {
+        log_socket_event("peer_closed", approval);
+        return true;
+    }
+    return false;
+}
 
 class Descriptor final {
   public:
@@ -274,6 +300,20 @@ auto close_received_descriptors(msghdr &message) noexcept -> void {
     return {};
 }
 
+[[nodiscard]] auto send_response_pending(const int descriptor, const ByteView packet,
+                                         const bool approval) -> bool {
+    const auto sent = send_packet(descriptor, packet);
+    if (sent.has_value()) {
+        log_socket_event("response_sent", approval);
+        return false;
+    }
+    if (sent.error() == Error::unavailable && errno == EAGAIN) {
+        return true;
+    }
+    log_socket_event("response_send_failed", approval);
+    return false;
+}
+
 [[nodiscard]] auto safe_root_directory() -> bool {
     if (::mkdir(socket_directory, directory_mode) != 0 && errno != EEXIST) {
         return false;
@@ -358,6 +398,10 @@ class HardwareResponse final : public detail::SeatAdmissionResponseTask {
     auto operator=(HardwareResponse &&) -> HardwareResponse & = delete;
     ~HardwareResponse() override {
         if (result_.valid()) {
+            const bool completed =
+                result_.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
+            std::cerr << "omarchy-privilege seat-admission-socket event=approval_task_cleanup"
+                      << " completed=" << (completed ? 1 : 0) << " action=cancel\n";
             const auto cancelled =
                 controller_.handle(SeatAdmissionCancelWireRequest{.request_id = request_id_});
             static_cast<void>(cancelled);
@@ -442,6 +486,7 @@ class SeatAdmissionSocket::Impl final {
         std::chrono::steady_clock::time_point deadline;
         std::optional<Bytes> response;
         std::unique_ptr<detail::SeatAdmissionResponseTask> task;
+        bool approval{};
 
         PendingPeer(Descriptor accepted, ProcessIdentity peer,
                     std::chrono::steady_clock::time_point expires_at) noexcept
@@ -486,6 +531,9 @@ auto SeatAdmissionSocket::Impl::accept_pending(const int listener) -> Result<voi
             pending_.emplace_back(std::move(accepted), *identity,
                                   std::chrono::steady_clock::now() +
                                       std::chrono::milliseconds{packet_wait_milliseconds});
+            log_socket_event("peer_accepted");
+        } else {
+            log_socket_event("peer_refused");
         }
     }
     return {};
@@ -493,12 +541,11 @@ auto SeatAdmissionSocket::Impl::accept_pending(const int listener) -> Result<voi
 
 auto SeatAdmissionSocket::Impl::advance(PendingPeer &pending) -> bool {
     if (std::chrono::steady_clock::now() >= pending.deadline) {
+        log_socket_event("peer_deadline", pending.approval);
         return false;
     }
     pollfd peer_state{.fd = pending.descriptor.get(), .events = POLLRDHUP, .revents = 0};
-    constexpr auto closed_events = static_cast<short>(POLLERR | POLLHUP | POLLNVAL | POLLRDHUP);
-    if (::poll(&peer_state, 1U, 0) < 0 ||
-        std::bit_and<short>{}(peer_state.revents, closed_events) != 0) {
+    if (peer_is_unavailable(peer_state, pending.approval)) {
         return false;
     }
     if (!pending.response.has_value() && !pending.task) {
@@ -506,17 +553,23 @@ auto SeatAdmissionSocket::Impl::advance(PendingPeer &pending) -> bool {
         const auto after = peer_identity(pending.descriptor.get(), expected_uid_);
         if (!packet.has_value() || !after.has_value() || after->pid != pending.identity.pid ||
             after->start_identity != pending.identity.start_identity) {
+            log_socket_event("peer_identity_or_receive_failed", pending.approval);
             return false;
         }
         if (packet->has_value()) {
             const SeatAdmissionPacketMetadata metadata{};
             const auto request = decode_seat_admission_wire_request(**packet, metadata);
             if (!request.has_value()) {
+                log_socket_event("request_refused");
                 return false;
             }
             if (std::holds_alternative<SeatAdmissionApprovalWireRequest>(*request)) {
+                pending.approval = true;
                 pending.deadline =
                     std::chrono::steady_clock::now() + Limits::maximum_approval_duration;
+                log_socket_event("approval_request_started", true);
+            } else {
+                log_socket_event("request_started", false);
             }
             pending.task = endpoint_.start(*request);
         }
@@ -526,16 +579,17 @@ auto SeatAdmissionSocket::Impl::advance(PendingPeer &pending) -> bool {
         if (value.has_value()) {
             auto response = encode_seat_admission_wire_response(*value);
             if (!response.has_value()) {
+                log_socket_event("response_encoding_failed", pending.approval);
                 return false;
             }
             pending.response = std::move(*response);
+            log_socket_event("response_ready", pending.approval);
         }
     }
     if (!pending.response.has_value()) {
         return true;
     }
-    const auto sent = send_packet(pending.descriptor.get(), *pending.response);
-    return !sent.has_value() && sent.error() == Error::unavailable && errno == EAGAIN;
+    return send_response_pending(pending.descriptor.get(), *pending.response, pending.approval);
 }
 
 auto SeatAdmissionSocket::Impl::advance_pending() -> void {

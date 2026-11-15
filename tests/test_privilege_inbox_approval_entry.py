@@ -338,6 +338,7 @@ def test_inbox_approval_bundle_builds_with_v4_imports(tmp_path: Path) -> None:
             "privilege_challenge_v2",
             "privilege_inbox_helper_entry",
             "privilege_root_seat_controller",
+            "privilege_safe_logging",
             "privilege_seat_approval_session",
             "privilege_seat_v2",
         ):

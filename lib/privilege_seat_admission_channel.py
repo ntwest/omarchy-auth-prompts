@@ -6,12 +6,16 @@ import math
 import os
 import socket
 import struct
+import time
 from pathlib import Path
-from typing import Protocol, final
+from typing import Literal, Protocol, final
 
+from privilege_safe_logging import DiagnosticStage, elapsed_milliseconds, log_event
 from privilege_seat_admission_client import SeatAdmissionClientUnknown
 from privilege_seat_admission_wire import (
-    SeatAdmissionApprovalRequest,
+    SeatAdmissionAdmitRequest,
+    SeatAdmissionBeginRequest,
+    SeatAdmissionCancelRequest,
     SeatAdmissionProtocolError,
     decode_seat_admission_request,
 )
@@ -24,6 +28,8 @@ _MAX_PID = 0x7FFF_FFFF
 _CONNECT_AND_SEND_TIMEOUT_SECONDS = 1.0
 _DEFAULT_APPROVAL_TIMEOUT_SECONDS = 120.0
 _MAX_APPROVAL_TIMEOUT_SECONDS = 120.0
+
+type _AdmissionOperation = Literal["begin", "admit", "cancel", "approval"]
 
 
 class _Socket(Protocol):
@@ -111,14 +117,20 @@ def _receive_one(connected: _Socket) -> bytes:
     return packet
 
 
-def _approval_request(message: object) -> bool:
+def _request_operation(message: object) -> _AdmissionOperation:
     if not isinstance(message, bytes) or not 0 < len(message) <= MAX_PACKET_BYTES:
         raise SeatAdmissionClientUnknown("seat admission request is malformed")
     try:
         request = decode_seat_admission_request(message)
     except SeatAdmissionProtocolError as error:
         raise SeatAdmissionClientUnknown("seat admission request is malformed") from error
-    return isinstance(request, SeatAdmissionApprovalRequest)
+    if isinstance(request, SeatAdmissionBeginRequest):
+        return "begin"
+    if isinstance(request, SeatAdmissionAdmitRequest):
+        return "admit"
+    if isinstance(request, SeatAdmissionCancelRequest):
+        return "cancel"
+    return "approval"
 
 
 @final
@@ -146,38 +158,106 @@ class UnixSeatAdmissionChannel:
 
     def exchange(self, message: bytes) -> bytes:
         """Send one canonical SAQ packet and return one safe packet without retries."""
-        is_approval = _approval_request(message)
+        operation = _request_operation(message)
+        is_approval = operation == "approval"
         receive_timeout = (
             self._approval_timeout_seconds
             if is_approval
             else _CONNECT_AND_SEND_TIMEOUT_SECONDS
         )
+        started = time.monotonic_ns()
+        stage: DiagnosticStage = "connect"
+        log_event(
+            "seat-admission-channel",
+            "exchange",
+            "start",
+            operation=operation,
+            stage=stage,
+        )
         try:
             connected = self._socket_factory()
         except OSError as error:
+            log_event(
+                "seat-admission-channel",
+                "exchange",
+                "os-error",
+                elapsed_ms=elapsed_milliseconds(started),
+                operation=operation,
+                stage=stage,
+            )
             raise SeatAdmissionClientUnknown(
                 "seat admission socket is unavailable"
             ) from error
         try:
             connected.settimeout(_CONNECT_AND_SEND_TIMEOUT_SECONDS)
             connected.connect(os.fspath(SOCKET_PATH))
+            stage = "peer-before"
             before = _root_peer(connected, self._process_start_identity)
+            stage = "send"
             sent = connected.send(message)
             if sent != len(message):
                 raise SeatAdmissionClientUnknown(
                     "seat admission request was not sent completely"
                 )
             connected.settimeout(receive_timeout)
+            stage = "receive"
             response = _receive_one(connected)
+            stage = "peer-after"
             after = _root_peer(connected, self._process_start_identity)
-        except (OSError, TimeoutError) as error:
+        except SeatAdmissionClientUnknown as error:
+            log_event(
+                "seat-admission-channel",
+                "exchange",
+                "timeout" if isinstance(error.__cause__, TimeoutError) else "rejected",
+                elapsed_ms=elapsed_milliseconds(started),
+                operation=operation,
+                stage=stage,
+            )
+            raise
+        except TimeoutError as error:
+            log_event(
+                "seat-admission-channel",
+                "exchange",
+                "timeout",
+                elapsed_ms=elapsed_milliseconds(started),
+                operation=operation,
+                stage=stage,
+            )
+            raise SeatAdmissionClientUnknown(
+                "seat admission socket is unavailable"
+            ) from error
+        except OSError as error:
+            log_event(
+                "seat-admission-channel",
+                "exchange",
+                "os-error",
+                elapsed_ms=elapsed_milliseconds(started),
+                operation=operation,
+                stage=stage,
+            )
             raise SeatAdmissionClientUnknown(
                 "seat admission socket is unavailable"
             ) from error
         finally:
             connected.close()
         if before != after:
+            log_event(
+                "seat-admission-channel",
+                "exchange",
+                "peer-changed",
+                elapsed_ms=elapsed_milliseconds(started),
+                operation=operation,
+                stage=stage,
+            )
             raise SeatAdmissionClientUnknown(
                 "seat admission root service changed during exchange"
             )
+        log_event(
+            "seat-admission-channel",
+            "exchange",
+            "ok",
+            elapsed_ms=elapsed_milliseconds(started),
+            operation=operation,
+            stage=stage,
+        )
         return response

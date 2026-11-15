@@ -200,6 +200,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_protocol_v2": "user/lib/privilege_protocol_v2.py",
     "privilege_root_lifecycle": "user/lib/privilege_root_lifecycle.py",
     "privilege_root_seat_controller": "user/lib/privilege_root_seat_controller.py",
+    "privilege_safe_logging": "user/lib/privilege_safe_logging.py",
     "privilege_root_seat_session": "user/lib/privilege_root_seat_session.py",
     "privilege_router": "user/lib/privilege_router.py",
     "privilege_route_client": "user/lib/privilege_route_client.py",

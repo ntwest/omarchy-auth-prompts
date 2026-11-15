@@ -12,10 +12,11 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, final
+from typing import TYPE_CHECKING, Literal, Protocol, final
 
 from privilege_pin import MAX_PIN_BYTES
 from privilege_popup import build_open_envelope
+from privilege_safe_logging import elapsed_milliseconds, log_event
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -34,6 +35,8 @@ _CAPABILITY = {
 }
 _HEADER_SIZE = 65
 _FRAME_LIMIT = _HEADER_SIZE + MAX_PIN_BYTES
+
+type _ShellOperation = Literal["status", "summon", "close"]
 
 
 class PopupUnavailable(RuntimeError):
@@ -67,7 +70,9 @@ class SubprocessPrivilegePopupShell:
         self._tool = tool
         self._timeout_seconds = timeout_seconds
 
-    def _call(self, arguments: list[str]) -> str:
+    def _call(self, operation: _ShellOperation, arguments: list[str]) -> str:
+        started = time.monotonic_ns()
+        log_event("popup-shell", operation, "start", operation=operation)
         try:
             result = subprocess.run(
                 [self._tool, *arguments],
@@ -77,17 +82,53 @@ class SubprocessPrivilegePopupShell:
                 timeout=self._timeout_seconds,
                 check=False,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except subprocess.TimeoutExpired:
+            log_event(
+                "popup-shell",
+                operation,
+                "timeout",
+                elapsed_ms=elapsed_milliseconds(started),
+                operation=operation,
+            )
             return ""
-        return result.stdout.strip() if result.returncode == 0 else ""
+        except OSError:
+            log_event(
+                "popup-shell",
+                operation,
+                "os-error",
+                elapsed_ms=elapsed_milliseconds(started),
+                operation=operation,
+            )
+            return ""
+        if result.returncode != 0:
+            log_event(
+                "popup-shell",
+                operation,
+                "exit",
+                elapsed_ms=elapsed_milliseconds(started),
+                operation=operation,
+            )
+            return ""
+        output = result.stdout.strip()
+        outcome: Literal["ok", "unexpected-output"] = "ok"
+        if operation in {"summon", "close"} and output != "ok":
+            outcome = "unexpected-output"
+        log_event(
+            "popup-shell",
+            operation,
+            outcome,
+            elapsed_ms=elapsed_milliseconds(started),
+            operation=operation,
+        )
+        return output
 
     def status(self) -> str:
         """Ask the installed card for its exact privilege capability."""
-        return self._call(["privilege-seat", "status"])
+        return self._call("status", ["privilege-seat", "status"])
 
     def summon(self, envelope: str) -> bool:
         """Send the complete verified request to the installed panel plugin."""
-        return self._call(["shell", "summon", _PLUGIN, envelope]) == "ok"
+        return self._call("summon", ["shell", "summon", _PLUGIN, envelope]) == "ok"
 
     def close(self, request_id: str, request_key: str) -> bool:
         """Close this request's card without accepting a replacement request."""
@@ -95,7 +136,7 @@ class SubprocessPrivilegePopupShell:
             {"action": "close", "requestId": request_id, "requestKey": request_key},
             separators=(",", ":"),
         )
-        return self._call(["shell", "summon", _PLUGIN, payload]) == "ok"
+        return self._call("close", ["shell", "summon", _PLUGIN, payload]) == "ok"
 
 
 def _strict_object(value: str) -> dict[str, object] | None:

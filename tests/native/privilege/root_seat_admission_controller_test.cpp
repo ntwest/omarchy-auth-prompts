@@ -72,8 +72,8 @@ template <std::size_t Size>
 constexpr std::string_view key_0406{"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"};
 constexpr std::string_view key_0407{"SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"};
 
-// The v2 route allows 0407 only. A key-choice route allows 0406 and 0407, which sort in that
-// order, and enrolls a label for each.
+// The v2 route allows 0407 only. A key-choice route allows 0406 and 0407, which
+// sort in that order, and enrolls a label for each.
 [[nodiscard]] auto root_policy(const bool key_choice = false)
     -> std::shared_ptr<const privilege::RootPolicy> {
     privilege::RouteEnrollment route{
@@ -136,7 +136,8 @@ constexpr std::string_view key_0407{"SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
     };
 }
 
-// A v4 request lists both keys and names hint as the hint; a v2 request fixes 0407.
+// A v4 request lists both keys and names hint as the hint; a v2 request fixes
+// 0407.
 [[nodiscard]] auto popup_request(const privilege::RootPolicy &policy,
                                  const std::byte request_id_byte = std::byte{2},
                                  const std::optional<std::string_view> hint = std::nullopt)
@@ -229,9 +230,10 @@ constexpr std::string_view key_0407{"SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
     });
 }
 
-// Observes the controller's claimed PIN buffer after signing returns. A fake signer arms it with
-// the PIN view it received; the controller's next clock read comes from its after-signing guard
-// check, which runs after the WipePin scope closes and while the buffer is still alive.
+// Observes the controller's claimed PIN buffer after signing returns. A fake
+// signer arms it with the PIN view it received; the controller's next clock
+// read comes from its after-signing guard check, which runs after the WipePin
+// scope closes and while the buffer is still alive.
 struct PinProbe final {
     privilege::ByteView pin;
     bool armed{};
@@ -654,8 +656,9 @@ class HardwareSigner final : public privilege::SeatHardwareApprovalSigner {
                    : privilege::Result<privilege::Bytes>{
                          std::unexpected{privilege::Error::cancelled}};
     }
-    // Runs the production try loop with scripted helper outcomes, so every v4 exit path goes
-    // through the same loop RootSeatHardwareSigner uses. A try beyond the script signs.
+    // Runs the production try loop with scripted helper outcomes, so every v4
+    // exit path goes through the same loop RootSeatHardwareSigner uses. A try
+    // beyond the script signs.
     [[nodiscard]] auto sign_listed(const privilege::ChallengeV2 &challenge, privilege::ByteView pin,
                                    const privilege::SeatHardwareApprovalGuard &guard,
                                    const std::chrono::nanoseconds time_left)
@@ -688,7 +691,8 @@ class HardwareSigner final : public privilege::SeatHardwareApprovalSigner {
     bool missing_binding{};
     bool forge_key{};
     std::size_t devices{1U};
-    // The census check that first reports a change, counted from 1; 0 never changes.
+    // The census check that first reports a change, counted from 1; 0 never
+    // changes.
     unsigned int change_at_census{};
     std::vector<privilege::SeatHelperOutcome> outcomes;
     std::atomic_bool *cancel_after_first_try{};
@@ -828,7 +832,8 @@ class CancellingHardwareSigner final : public privilege::SeatHardwareApprovalSig
            check(signer.correct_pin, "only the root signer receives the admitted PIN") &&
            check(encoded.has_value() && seen == encoded && signed_approval->record == *encoded &&
                      signed_approval->signature == bytes("hardware-signature"),
-                 "PAP2 and selected key derive from the retained verified challenge");
+                 "PAP2 and selected key derive from the retained verified "
+                 "challenge");
 }
 
 [[nodiscard]] auto test_signing_loss_and_failure_consume_approval() -> bool {
@@ -846,7 +851,8 @@ class CancellingHardwareSigner final : public privilege::SeatHardwareApprovalSig
         const auto result = value.controller->sign_approval(challenge->request_id, signer);
         const auto replay = value.controller->sign_approval(challenge->request_id, signer);
         if (!check(!result.has_value() && !replay.has_value() && signer.calls == 1U,
-                   "lock, expiry, cancellation and helper failure consume the PIN and refuse")) {
+                   "lock, expiry, cancellation and helper failure consume the PIN "
+                   "and refuse")) {
             return false;
         }
     }
@@ -928,8 +934,12 @@ class CancellingHardwareSigner final : public privilege::SeatHardwareApprovalSig
     return check(!result.has_value() && result.error() == privilege::Error::cancelled &&
                      signer.calls == 0U,
                  "an uncertain seat lock cancels before the hardware signer") &&
-           check(log == "omarchy-privilege seat-hardware stage=20 lock=2 exit=0\n",
-                 "the guard names the uncertain lock state and nothing else");
+           check(log.contains("omarchy-privilege seat-admission event=approval_started\n") &&
+                     log.contains("omarchy-privilege seat-hardware stage=20 lock=2 "
+                                  "exit=0\n") &&
+                     log.contains("omarchy-privilege seat-admission "
+                                  "event=approval_stopped_before_pin error="),
+                 "the guard records the lock refusal and its approval phase");
 }
 
 [[nodiscard]] auto controller_v4_returns_pap4_naming_the_signing_key() -> bool {
@@ -966,9 +976,10 @@ class CancellingHardwareSigner final : public privilege::SeatHardwareApprovalSig
                      expected_record.has_value() && result->record == *expected_record &&
                      result->signature == bytes("hardware-signature"),
                  "the controller returns PAP4 naming the key that signed") &&
-           check(captured.str() == "omarchy-privilege seat-hardware stage=21 used=0406 tries=2 "
-                                   "exit=0\n",
-                 "stage 21 names the label that signed and the number of tries");
+           check(
+               captured.str().contains("omarchy-privilege seat-hardware stage=21 used=0406 tries=2 "
+                                       "exit=0\n"),
+               "stage 21 names the label that signed and the number of tries");
 }
 
 [[nodiscard]] auto controller_refuses_v4_record_outside_the_list() -> bool {
@@ -1004,7 +1015,34 @@ class CancellingHardwareSigner final : public privilege::SeatHardwareApprovalSig
            check(result.has_value() && encoded.has_value() && result->record == *encoded &&
                      std::ranges::equal(std::span{result->record}.first(4U), bytes("PAP\x02")),
                  "the v2 record is the fixed PAP2 record") &&
-           check(captured.str().empty(), "a v2 approval logs no stage 21 line");
+           check(!captured.str().contains("stage=21"), "a v2 approval logs no selected-key line");
+}
+
+[[nodiscard]] auto cancellation_logs_origin_without_sensitive_data() -> bool {
+    auto value = fixture();
+    const auto challenge = admit_for_signing(value);
+    if (!challenge.has_value()) {
+        return false;
+    }
+    HardwareSigner signer;
+    signer.cancel_controller = value.controller.get();
+    const std::ostringstream captured;
+    auto *const previous = std::cerr.rdbuf(captured.rdbuf());
+    const auto result = value.controller->sign_approval(challenge->request_id, signer);
+    std::cerr.rdbuf(previous);
+    const std::string log = captured.str();
+    return check(!result.has_value() && result.error() == privilege::Error::cancelled,
+                 "an explicit cancellation stops the approval") &&
+           check(log.contains("omarchy-privilege seat-admission event=cancel_received\n") &&
+                     log.contains("event=pending_retired reason=explicit_cancel "
+                                  "elapsed_ms=") &&
+                     log.contains("event=approval_stopped_after_signing error="),
+                 "cancellation logs its source and the interrupted signing "
+                 "phase") &&
+           check(!log.contains("123456") && !log.contains("hardware-signature") &&
+                     !log.contains("PAP"),
+                 "cancellation diagnostics contain no PIN, signature or approval "
+                 "record");
 }
 
 [[nodiscard]] auto pin_reused_across_tries_and_wiped_once() -> bool {
@@ -1023,7 +1061,8 @@ class CancellingHardwareSigner final : public privilege::SeatHardwareApprovalSig
     return check(result.has_value() && signer.pins_seen.size() == 2U &&
                      signer.pins_seen[0] == bytes("123456") &&
                      signer.pins_seen[1] == bytes("123456"),
-                 "both handle tries see the same claimed PIN, unwiped between them") &&
+                 "both handle tries see the same claimed PIN, unwiped between "
+                 "them") &&
            check(probe.zero_after_signing == true,
                  "the controller's PIN buffer is all zero once signing returns");
 }
@@ -1068,7 +1107,8 @@ enum class ExitPath : std::uint8_t {
         signer.change_at_census = 2U;
         break;
     case ExitPath::expiry:
-        // The admission deadline is 12 s after the clock; 3 s later under 10 s remain.
+        // The admission deadline is 12 s after the clock; 3 s later under 10 s
+        // remain.
         value.clock->value += std::chrono::seconds{3};
         break;
     case ExitPath::missing_binding:
@@ -1081,7 +1121,8 @@ enum class ExitPath : std::uint8_t {
     std::cerr.rdbuf(previous);
     value.clock->probe = nullptr;
     const bool signed_expected = path == ExitPath::signature;
-    // Expiry and a missing binding end before any helper run; every other path runs one.
+    // Expiry and a missing binding end before any helper run; every other path
+    // runs one.
     const std::size_t expected_tries =
         path == ExitPath::expiry || path == ExitPath::missing_binding ? 0U : 1U;
     const bool expiry_reached =
@@ -1125,7 +1166,8 @@ int main() {
                    controller_v4_returns_pap4_naming_the_signing_key() &&
                    controller_refuses_v4_record_outside_the_list() &&
                    controller_v2_path_unchanged() && pin_reused_across_tries_and_wiped_once() &&
-                   pin_wiped_on_every_exit_path()
+                   pin_wiped_on_every_exit_path() &&
+                   cancellation_logs_origin_without_sensitive_data()
                ? 0
                : 1;
 }

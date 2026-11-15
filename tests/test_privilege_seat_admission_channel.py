@@ -5,6 +5,7 @@ from __future__ import annotations
 import socket
 import struct
 from dataclasses import dataclass, field
+from typing import override
 
 import pytest
 from privilege_seat_admission_channel import (
@@ -195,3 +196,44 @@ def test_channel_rejects_a_root_process_change_during_exchange() -> None:
         channel.exchange(_cancel_request())
 
     assert connected.closed
+
+
+def test_channel_logs_timeout_stage_without_request_contents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import privilege_safe_logging
+
+    @dataclass
+    class _TimeoutSocket(_Socket):
+        @override
+        def recvmsg(
+            self, buffer_size: int, ancillary_size: int, /
+        ) -> tuple[bytes, list[tuple[int, int, bytes]], int, str | bytes]:
+            raise TimeoutError("request=secret")
+
+    messages: list[str] = []
+
+    def record(_priority: int, message: str) -> None:
+        messages.append(message)
+
+    monkeypatch.setattr(
+        privilege_safe_logging.syslog,
+        "syslog",
+        record,
+    )
+    connected = _TimeoutSocket()
+    channel = UnixSeatAdmissionChannel(
+        socket_factory=lambda: connected,
+        process_start_identity=lambda _pid: 44,
+    )
+
+    with pytest.raises(SeatAdmissionClientUnknown, match="unavailable"):
+        channel.exchange(_approval_request())
+
+    captured = "\n".join(messages)
+    assert (
+        "component=seat-admission-channel event=exchange outcome=timeout "
+        "operation=approval stage=receive"
+    ) in captured
+    assert REQUEST_ID.hex() not in captured
+    assert "secret" not in captured

@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, final
 
@@ -24,6 +25,12 @@ from privilege_protocol_v2 import (
     ProtocolV2Error,
     approval_record_matches_challenge,
     decode_approval_record_v2,
+)
+from privilege_safe_logging import (
+    DiagnosticEvent,
+    DiagnosticOutcome,
+    elapsed_milliseconds,
+    log_event,
 )
 from privilege_seat_admission_wire import (
     SeatAdmissionAdmitRequest,
@@ -50,6 +57,21 @@ class RootSeatControllerError(ValueError):
 
 class RootSeatControllerCleanupError(RuntimeError):
     """A completed controller flow could not close its exact popup card."""
+
+
+def _failure_outcome(error: BaseException) -> DiagnosticOutcome:
+    """Map exceptions to a fixed diagnostic field without exposing their text."""
+    if isinstance(error, KeyboardInterrupt):
+        return "interrupted"
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, OSError):
+        return "os-error"
+    if isinstance(error, RootSeatControllerError):
+        return "rejected"
+    if isinstance(error, ValueError):
+        return "value-error"
+    return "other-error"
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,10 +202,37 @@ class RootSeatController:
     def run(self, envelope: object, origin_sidecar: object) -> ApprovalV2:
         """Show one signed card and return its root-produced PAP2 signature."""
         self._require_retained_inputs(envelope, origin_sidecar)
-        if not _complete_popup_capability(self._shell.status()):
+        flow_started = time.monotonic_ns()
+        log_event("root-seat-controller", "status", "start", operation="status")
+        try:
+            capable = _complete_popup_capability(self._shell.status())
+        except BaseException as error:
+            log_event(
+                "root-seat-controller",
+                "status",
+                _failure_outcome(error),
+                elapsed_ms=elapsed_milliseconds(flow_started),
+                operation="status",
+            )
+            raise
+        if not capable:
+            log_event(
+                "root-seat-controller",
+                "status",
+                "unexpected-output",
+                elapsed_ms=elapsed_milliseconds(flow_started),
+                operation="status",
+            )
             raise RootSeatControllerError(
                 "privilege popup lacks the complete ready capability"
             )
+        log_event(
+            "root-seat-controller",
+            "status",
+            "ok",
+            elapsed_ms=elapsed_milliseconds(flow_started),
+            operation="status",
+        )
 
         request_id = self._challenge.challenge.request_id
         cancellation_needed = True
@@ -191,7 +240,11 @@ class RootSeatController:
         summon_attempted = False
         close_identity: tuple[str, str] | None = None
         primary_error: BaseException | None = None
+        event: DiagnosticEvent = "begin"
+        event_started = flow_started
         try:
+            event_started = time.monotonic_ns()
+            log_event("root-seat-controller", "begin", "start", operation="begin")
             begin_request = SeatAdmissionBeginRequest(
                 route_id=self._challenge.challenge.route_id,
                 target_challenge_record=self._challenge.frame,
@@ -200,9 +253,28 @@ class RootSeatController:
                 requester_origin_signature=self._origin.signature,
             )
             begin = self._admission.begin(begin_request)
+            log_event(
+                "root-seat-controller",
+                "begin",
+                "ok",
+                elapsed_ms=elapsed_milliseconds(event_started),
+                operation="begin",
+            )
+            event = "target-probe"
+            event_started = time.monotonic_ns()
+            log_event("root-seat-controller", event, "start")
             probe = self._target.admission_probe(
                 challenge=self._challenge, seat_nonce=begin.nonce
             )
+            log_event(
+                "root-seat-controller",
+                event,
+                "ok",
+                elapsed_ms=elapsed_milliseconds(event_started),
+            )
+            event = "admit"
+            event_started = time.monotonic_ns()
+            log_event("root-seat-controller", event, "start", operation="admit")
             admitted = self._admission.admit(
                 SeatAdmissionAdmitRequest(
                     begin=begin_request,
@@ -210,12 +282,39 @@ class RootSeatController:
                     target_live_proof_signature=probe.signature,
                 )
             )
+            log_event(
+                "root-seat-controller",
+                event,
+                "ok",
+                elapsed_ms=elapsed_milliseconds(event_started),
+                operation="admit",
+            )
             close_identity = _popup_close_identity(admitted, self._challenge)
+            event = "summon"
+            event_started = time.monotonic_ns()
+            log_event("root-seat-controller", event, "start", operation="summon")
             summon_attempted = True
             if not self._shell.summon(_popup_envelope(admitted)):
                 raise RootSeatControllerError("privilege popup card could not be opened")
+            log_event(
+                "root-seat-controller",
+                event,
+                "ok",
+                elapsed_ms=elapsed_milliseconds(event_started),
+                operation="summon",
+            )
+            event = "approval"
+            event_started = time.monotonic_ns()
+            log_event("root-seat-controller", event, "start", operation="approval")
             signed = self._admission.approval(request_id)
             signing_completed = True
+            log_event(
+                "root-seat-controller",
+                event,
+                "ok",
+                elapsed_ms=elapsed_milliseconds(event_started),
+                operation="approval",
+            )
             try:
                 returned = decode_approval_record_v2(signed.approval_record)
             except ProtocolV2Error as error:
@@ -230,6 +329,12 @@ class RootSeatController:
             )
         except BaseException as error:
             primary_error = error
+            log_event(
+                "root-seat-controller",
+                event,
+                _failure_outcome(error),
+                elapsed_ms=elapsed_milliseconds(event_started),
+            )
             raise
         finally:
             cleanup_error = self._cleanup(
@@ -268,15 +373,60 @@ class RootSeatController:
     ) -> RootSeatControllerCleanupError | None:
         cleanup_failed = False
         if summon_attempted and close_identity is not None:
+            close_started = time.monotonic_ns()
+            log_event(
+                "root-seat-controller",
+                "cleanup-close",
+                "start",
+                operation="close",
+            )
             try:
-                cleanup_failed = not self._shell.close(*close_identity)
+                closed = self._shell.close(*close_identity)
             except Exception:
                 cleanup_failed = True
+                log_event(
+                    "root-seat-controller",
+                    "cleanup-close",
+                    "other-error",
+                    elapsed_ms=elapsed_milliseconds(close_started),
+                    operation="close",
+                )
+            else:
+                cleanup_failed = not closed
+                log_event(
+                    "root-seat-controller",
+                    "cleanup-close",
+                "ok" if closed else "unexpected-output",
+                    elapsed_ms=elapsed_milliseconds(close_started),
+                    operation="close",
+                )
         if cancellation_needed:
+            cancel_started = time.monotonic_ns()
+            log_event(
+                "root-seat-controller",
+                "cleanup-cancel",
+                "start",
+                operation="cancel",
+            )
             try:
                 self._admission.cancel(request_id)
             except Exception:
                 cleanup_failed = True
+                log_event(
+                    "root-seat-controller",
+                    "cleanup-cancel",
+                    "other-error",
+                    elapsed_ms=elapsed_milliseconds(cancel_started),
+                    operation="cancel",
+                )
+            else:
+                log_event(
+                    "root-seat-controller",
+                    "cleanup-cancel",
+                    "ok",
+                    elapsed_ms=elapsed_milliseconds(cancel_started),
+                    operation="cancel",
+                )
         return (
             RootSeatControllerCleanupError(
                 "root seat cleanup did not complete"

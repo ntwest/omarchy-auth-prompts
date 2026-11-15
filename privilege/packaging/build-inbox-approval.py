@@ -42,6 +42,7 @@ INBOX_APPROVAL_MODULES: Final = (
     "privilege_protocol_v2",
     "privilege_root_seat_controller",
     "privilege_root_seat_session",
+    "privilege_safe_logging",
     "privilege_seat",
     "privilege_seat_admission_channel",
     "privilege_seat_admission_client",

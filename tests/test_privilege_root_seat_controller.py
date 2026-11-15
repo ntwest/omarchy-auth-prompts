@@ -448,6 +448,62 @@ def test_failed_signing_closes_the_exact_card_and_cancels_without_replacing_erro
     assert admission.cancellations == [REQUEST_ID]
 
 
+def test_failed_signing_logs_fixed_approval_and_cleanup_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import privilege_safe_logging
+
+    messages: list[str] = []
+
+    def record(_priority: int, message: str) -> None:
+        messages.append(message)
+
+    monkeypatch.setattr(
+        privilege_safe_logging.syslog,
+        "syslog",
+        record,
+    )
+    challenge = _challenge()
+    origin = _origin()
+    admission = _admission(challenge)
+    admission.approval_error = ValueError("PIN=2468 request=secret")
+
+    with pytest.raises(ValueError, match="PIN=2468"):
+        _controller(
+            challenge, origin, _Target(_probe(challenge)), admission, _Shell()
+        ).run(SignedChallengeV2Envelope(challenge.frame, challenge.signature), origin)
+
+    captured = "\n".join(messages)
+    assert "component=root-seat-controller event=approval outcome=value-error" in captured
+    assert "component=root-seat-controller event=cleanup-cancel outcome=start" in captured
+    assert "component=root-seat-controller event=cleanup-cancel outcome=ok" in captured
+    assert "2468" not in captured
+    assert REQUEST_ID.hex() not in captured
+
+
+@pytest.mark.parametrize("sink_error", [OSError, RuntimeError])
+def test_diagnostic_sink_failure_does_not_replace_the_approval_result(
+    monkeypatch: pytest.MonkeyPatch,
+    sink_error: type[Exception],
+) -> None:
+    import privilege_safe_logging
+
+    def unavailable(_priority: int, _message: str) -> None:
+        raise sink_error("syslog unavailable")
+
+    monkeypatch.setattr(privilege_safe_logging.syslog, "syslog", unavailable)
+    challenge = _challenge()
+    origin = _origin()
+    admission = _admission(challenge)
+
+    approval = _controller(
+        challenge, origin, _Target(_probe(challenge)), admission, _Shell()
+    ).run(SignedChallengeV2Envelope(challenge.frame, challenge.signature), origin)
+
+    assert approval.approval_record == admission.approval_result.approval_record
+    assert admission.cancellations == []
+
+
 def test_failed_signing_keeps_its_error_and_notes_cleanup_failure() -> None:
     challenge = _challenge()
     origin = _origin()

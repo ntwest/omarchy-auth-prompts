@@ -40,6 +40,26 @@ constexpr unsigned int guard_lock_stage{20U};
 // A v4 approval signed: names the root label of the key that signed and the helper runs it took.
 constexpr unsigned int signed_key_stage{21U};
 
+// These messages deliberately carry no request, route, credential, PIN or socket data. The
+// journal timestamp and the serialized admission flow provide the correlation needed for a live
+// diagnosis without turning the journal into a second copy of authentication material.
+auto log_admission_event(const char *const event) -> void {
+    std::cerr << "omarchy-privilege seat-admission event=" << event << '\n';
+}
+
+auto log_admission_event(const char *const event, const Error error) -> void {
+    std::cerr << "omarchy-privilege seat-admission event=" << event
+              << " error=" << static_cast<int>(error) << '\n';
+}
+
+auto log_pending_retirement(const char *const reason, const std::chrono::nanoseconds now,
+                            const std::chrono::nanoseconds receipt_at) -> void {
+    const auto elapsed = now > receipt_at ? now - receipt_at : std::chrono::nanoseconds{};
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+    std::cerr << "omarchy-privilege seat-admission event=pending_retired reason=" << reason
+              << " elapsed_ms=" << elapsed_ms << '\n';
+}
+
 auto log_guard_lock_state(const int observed) -> void {
     std::cerr << "omarchy-privilege seat-hardware stage=" << guard_lock_stage
               << " lock=" << observed << " exit=0\n";
@@ -202,6 +222,8 @@ class RootSeatAdmissionController::ApprovalGuard final : public SeatHardwareAppr
         const auto pending = controller_.pending_.find(request_id_.value);
         if (pending != controller_.pending_.end() &&
             pending->second.begin.seat_nonce.value == nonce_.value) {
+            log_pending_retirement("approval_finished", controller_.dependencies_.clock->now(),
+                                   pending->second.begin.receipt_at);
             controller_.retire_locked(request_id_, deadline_);
         }
     }
@@ -235,9 +257,11 @@ class RootSeatAdmissionController::ApprovalGuard final : public SeatHardwareAppr
         const auto found = controller_.pending_.find(request_id_.value);
         if (found == controller_.pending_.end() || !found->second.signing ||
             found->second.begin.seat_nonce.value != nonce_.value) {
+            log_admission_event("approval_guard_rejected", Error::cancelled);
             return std::unexpected{Error::cancelled};
         }
         if (controller_.dependencies_.clock->now() >= deadline_) {
+            log_admission_event("approval_guard_rejected", Error::expired);
             return std::unexpected{Error::expired};
         }
         return {};
@@ -394,9 +418,14 @@ auto RootSeatAdmissionController::prune_locked(const std::chrono::nanoseconds no
         }
         const RequestId request_id{.value = pending->first};
         if (stale_admission) {
+            log_pending_retirement("approval_deadline", now, pending->second.begin.receipt_at);
             const auto cancelled = popup_service_->cancel(request_id);
             static_cast<void>(cancelled);
             dispatch_verifier_->erase(request_id);
+        } else {
+            log_pending_retirement(begin_deadline_overflow ? "begin_clock_overflow"
+                                                           : "begin_deadline",
+                                   now, pending->second.begin.receipt_at);
         }
         pending = pending_.erase(pending);
     }
@@ -417,15 +446,18 @@ auto RootSeatAdmissionController::sign_approval(const RequestId &request_id,
         const std::scoped_lock lock{mutex_};
         const auto found = pending_.find(request_id.value);
         if (found == pending_.end() || !found->second.admitted || found->second.signing) {
+            log_admission_event("approval_start_refused", Error::denied);
             return std::unexpected{Error::denied};
         }
         auto decoded = decode_challenge_v2(found->second.begin.target_challenge_record);
         if (!decoded.has_value()) {
+            log_admission_event("approval_start_refused", Error::denied);
             return std::unexpected{Error::denied};
         }
         if (!is_challenge_v4(*decoded)) {
             const auto derived = approval_record_v2_for_challenge(*decoded);
             if (!derived.has_value()) {
+                log_admission_event("approval_start_refused", derived.error());
                 return std::unexpected{derived.error()};
             }
             fixed_record = *derived;
@@ -434,10 +466,12 @@ auto RootSeatAdmissionController::sign_approval(const RequestId &request_id,
         deadline = found->second.deadline;
         nonce = found->second.begin.seat_nonce;
         found->second.signing = true;
+        log_admission_event("approval_started");
     }
     const ApprovalGuard guard{*this, request_id, deadline, nonce};
     const auto live = guard.check();
     if (!live.has_value()) {
+        log_admission_event("approval_stopped_before_pin", live.error());
         const auto cancelled = popup_service_->cancel(request_id);
         static_cast<void>(cancelled);
         return std::unexpected{live.error()};
@@ -445,8 +479,10 @@ auto RootSeatAdmissionController::sign_approval(const RequestId &request_id,
     auto claimed_pin = popup_service_->claim_pin(request_id, &guard);
     if (!claimed_pin.has_value()) {
         log_admission_failure(claim_pin_stage, claimed_pin.error());
+        log_admission_event("approval_pin_unavailable", claimed_pin.error());
         return std::unexpected{claimed_pin.error()};
     }
+    log_admission_event("approval_pin_claimed");
     const PostPinCancellationGuard cancellation_guard{guard, *claimed_pin};
     Result<SignedSeatKeyApproval> signed_approval{std::unexpected{Error::cancelled}};
     {
@@ -457,27 +493,33 @@ auto RootSeatAdmissionController::sign_approval(const RequestId &request_id,
         const auto before_signing = cancellation_guard.check();
         if (!before_signing.has_value()) {
             log_admission_failure(before_signing_stage, before_signing.error());
+            log_admission_event("approval_stopped_before_signing", before_signing.error());
             signed_approval = std::unexpected{before_signing.error()};
         } else {
+            log_admission_event("approval_signing_started");
             signed_approval = run_signer(signer, challenge, fixed_record, claimed_pin->pin,
                                          cancellation_guard, *dependencies_.clock, deadline);
         }
     }
     const auto after_signing = cancellation_guard.check();
     if (!after_signing.has_value()) {
+        log_admission_event("approval_stopped_after_signing", after_signing.error());
         return std::unexpected{after_signing.error()};
     }
     if (!signed_approval.has_value() || signed_approval->signature.empty() ||
         signed_approval->signature.size() > Limits::maximum_frame_bytes) {
-        return std::unexpected{signed_approval.has_value() ? Error::denied
-                                                           : signed_approval.error()};
+        const Error error = signed_approval.has_value() ? Error::denied : signed_approval.error();
+        log_admission_event("approval_signing_failed", error);
+        return std::unexpected{error};
     }
     const auto encoded = fixed_record.has_value()
                              ? encode_approval_record_v2(*fixed_record)
                              : checked_listed_record(challenge, *signed_approval);
     if (!encoded.has_value()) {
+        log_admission_event("approval_record_refused", encoded.error());
         return std::unexpected{encoded.error()};
     }
+    log_admission_event("approval_signed");
     return SignedSeatHardwareApproval{
         .record = *encoded,
         .signature = std::move(signed_approval->signature),
@@ -551,9 +593,11 @@ auto RootSeatAdmissionController::begin(const SeatAdmissionBeginWireRequest &req
     prune_locked(dependencies_.clock->now());
     if (pending_.contains(*id) || retired_.contains(*id) ||
         pending_.size() + retired_.size() >= policy_.maximum_tracked_requests) {
+        log_admission_event("begin_refused", Error::denied);
         return std::unexpected{Error::denied};
     }
     pending_.emplace(*id, Pending{.begin = std::move(retained), .exchange = std::move(*exchange)});
+    log_admission_event("begin_accepted");
     return SeatAdmissionBeginWireSuccess{.nonce = *nonce};
 }
 
@@ -572,18 +616,24 @@ auto RootSeatAdmissionController::admit(const SeatAdmissionWireRequest &request)
     const auto session = found->second.exchange->admit(request.target_live_proof_record,
                                                        request.target_live_proof_signature);
     if (!session.has_value()) {
+        log_pending_retirement("target_session_refused", dependencies_.clock->now(),
+                               found->second.begin.receipt_at);
         pending_.erase(found);
         return std::unexpected{session.error()};
     }
     auto verifier =
         dependencies_.authority->create_request_verifier(*session, *dependencies_.clock);
     if (!verifier.has_value()) {
+        log_pending_retirement("popup_verifier_refused", dependencies_.clock->now(),
+                               found->second.begin.receipt_at);
         pending_.erase(found);
         return std::unexpected{verifier.error()};
     }
     const RequestId request_id{.value = *id};
     const auto installed = dispatch_verifier_->install(request_id, std::move(*verifier));
     if (!installed.has_value()) {
+        log_pending_retirement("popup_verifier_duplicate", dependencies_.clock->now(),
+                               found->second.begin.receipt_at);
         pending_.erase(found);
         return std::unexpected{installed.error()};
     }
@@ -596,6 +646,8 @@ auto RootSeatAdmissionController::admit(const SeatAdmissionWireRequest &request)
     };
     const auto reply = popup_service_->admit(popup_request);
     if (!reply.has_value()) {
+        log_pending_retirement("popup_admission_refused", dependencies_.clock->now(),
+                               found->second.begin.receipt_at);
         dispatch_verifier_->erase(request_id);
         pending_.erase(found);
         return std::unexpected{reply.error()};
@@ -603,10 +655,13 @@ auto RootSeatAdmissionController::admit(const SeatAdmissionWireRequest &request)
     found->second.exchange.reset();
     found->second.admitted = true;
     found->second.deadline = reply->reply_deadline;
+    log_admission_event("admission_accepted");
     const auto admission_record = encode_popup_admission_record(reply->admission.admission);
     const auto card_record = encode_popup_admission_card(reply->card);
     if (!admission_record.has_value() || !card_record.has_value() ||
         reply->admission.signature.empty()) {
+        log_pending_retirement("popup_record_refused", dependencies_.clock->now(),
+                               found->second.begin.receipt_at);
         const auto cancelled = popup_service_->cancel(request_id);
         static_cast<void>(cancelled);
         retire_locked(request_id, found->second.deadline);
@@ -624,16 +679,23 @@ auto RootSeatAdmissionController::cancel(const SeatAdmissionCancelWireRequest &r
     const std::scoped_lock lock{mutex_};
     const auto found = pending_.find(request.request_id.value);
     if (found == pending_.end()) {
+        log_admission_event("cancel_refused", Error::denied);
         return std::unexpected{Error::denied};
     }
     if (found->second.admitted) {
+        log_admission_event("cancel_received");
         const auto cancelled = popup_service_->cancel(request.request_id);
         if (!cancelled.has_value() && cancelled.error() != Error::denied) {
+            log_admission_event("cancel_popup_failed", cancelled.error());
             return std::unexpected{cancelled.error()};
         }
+        log_pending_retirement("explicit_cancel", dependencies_.clock->now(),
+                               found->second.begin.receipt_at);
         retire_locked(request.request_id, found->second.deadline);
         return SeatAdmissionCancelWireSuccess{.request_id = request.request_id};
     }
+    log_pending_retirement("explicit_cancel_before_admission", dependencies_.clock->now(),
+                           found->second.begin.receipt_at);
     pending_.erase(found);
     return SeatAdmissionCancelWireSuccess{.request_id = request.request_id};
 }

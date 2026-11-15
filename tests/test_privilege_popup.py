@@ -290,6 +290,39 @@ def test_adapter_refuses_old_fifo_ui_capability_before_creating_a_socket(
     assert not (tmp_path / "omarchy-privilege").exists()
 
 
+def test_shell_timeout_logs_only_fixed_safe_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import privilege_popup_adapter
+    import privilege_safe_logging
+
+    messages: list[str] = []
+
+    def record(_priority: int, message: str) -> None:
+        messages.append(message)
+
+    monkeypatch.setattr(
+        privilege_safe_logging.syslog,
+        "syslog",
+        record,
+    )
+
+    def timeout(*_arguments: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired("secret-command", 0.2, output="PIN=2468")
+
+    monkeypatch.setattr(privilege_popup_adapter.subprocess, "run", timeout)
+
+    from privilege_popup_adapter import SubprocessPrivilegePopupShell
+
+    assert SubprocessPrivilegePopupShell("secret-tool").status() == ""
+    assert messages
+    captured = "\n".join(messages)
+    assert "component=popup-shell event=status outcome=start operation=status" in captured
+    assert "component=popup-shell event=status outcome=timeout operation=status" in captured
+    assert "secret-command" not in captured
+    assert "2468" not in captured
+
+
 def test_adapter_refuses_inactive_ui_before_binding_a_socket(tmp_path: Path) -> None:
     from privilege_popup_adapter import PopupUnavailable, PrivilegePopupAdapter
 
