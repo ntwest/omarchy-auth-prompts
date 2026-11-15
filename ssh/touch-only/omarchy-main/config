@@ -99,9 +99,27 @@ Match user ntw host omarchy-legion-laptop exec "~/.local/bin/yk-has-cred ~/.ssh/
 Match user root host omarchy-legion-laptop exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0406 ~/.ssh/cm-%r@%k:%p"
     IdentityFile ~/.ssh/id_ed25519_sk_ntw_0406
 
-Match host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0407 ~/.ssh/cm-%r@%h:%p"
+Match user root host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0407 ~/.ssh/cm-%r@%h:%p"
     IdentityFile ~/.ssh/id_ed25519_sk_ntw_0407
     IdentitiesOnly yes
-Match host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0406 ~/.ssh/cm-%r@%h:%p"
+Match user root host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0406 ~/.ssh/cm-%r@%h:%p"
     IdentityFile ~/.ssh/id_ed25519_sk_ntw_0406
+    IdentitiesOnly yes
+
+# Third YubiKey: 0408 Nano.
+Match user ntw host omarchy-basement,omarchy-legion-laptop exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_touch_0408 ~/.ssh/cm-%r@%k:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_touch_0408
+Match user root host omarchy-basement,omarchy-legion-laptop exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0408 ~/.ssh/cm-%r@%k:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_0408
+
+Match user ntw host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_touch_0406 ~/.ssh/cm-%r@%h:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_touch_0406
+
+Match user ntw host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_touch_0407 ~/.ssh/cm-%r@%h:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_touch_0407
+
+Match user ntw host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_touch_0408 ~/.ssh/cm-%r@%h:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_touch_0408
+Match user root host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0408 ~/.ssh/cm-%r@%h:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_0408
     IdentitiesOnly yes

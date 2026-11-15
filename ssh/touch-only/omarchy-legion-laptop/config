@@ -40,7 +40,24 @@ Host asus-l203m omarchy-asus-l203m
     ControlMaster auto
     ControlPath ~/.ssh/cm-%r@%k:%p
     ControlPersist 24h
-Match host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0406 ~/.ssh/cm-%r@%k:%p"
+Match user root host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0406 ~/.ssh/cm-%r@%k:%p"
     IdentityFile ~/.ssh/id_ed25519_sk_ntw_0406
-Match host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0407 ~/.ssh/cm-%r@%k:%p"
+Match user root host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0407 ~/.ssh/cm-%r@%k:%p"
     IdentityFile ~/.ssh/id_ed25519_sk_ntw_0407
+
+# Third YubiKey: 0408 Nano.
+Match user ntw host omarchy-main,omarchy-basement,localhost exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_touch_0408 ~/.ssh/cm-%r@%k:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_touch_0408
+Match user root host omarchy-main,omarchy-basement,localhost exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0408 ~/.ssh/cm-%r@%k:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_0408
+
+Match user ntw host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_touch_0406 ~/.ssh/cm-%r@%k:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_touch_0406
+
+Match user ntw host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_touch_0407 ~/.ssh/cm-%r@%k:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_touch_0407
+
+Match user ntw host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_touch_0408 ~/.ssh/cm-%r@%k:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_touch_0408
+Match user root host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0408 ~/.ssh/cm-%r@%k:%p"
+    IdentityFile ~/.ssh/id_ed25519_sk_ntw_0408

@@ -7,3 +7,5 @@ verify-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY
 from="100.64.0.10",restrict,command="/usr/bin/python3 -I /usr/local/libexec/vault-systemd-collect" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINjmlxIIPNI0rApT2C72BCzTD1hICXFX/E8Bk/yXU4jW vault-systemd-dashboard
 sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIL56ygkifLT4C+WY3bpaQzgiqrin4kB/xI4XZKmuEtNKAAAADXNzaDpudHctdG91Y2g= ntw-touch-0407
 sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIIWjdxJDLGSXLg6xfkO9loUqpE4slP6EQ8Y+QQcqyl4MAAAADXNzaDpudHctdG91Y2g= ntw-touch-0406
+sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIPf5aaoBJwP10Wqfpf3mrYdyd6Hffmp3a6rFBJtBqRiaAAAADXNzaDpudHctdG91Y2g= ntw-touch-0408
+verify-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIIRhctYSjIHRb4w+vEpVWhCs+rNyhN7NXSh4aMU/cGWtAAAAB3NzaDpudHc= ntw@yk-0408
