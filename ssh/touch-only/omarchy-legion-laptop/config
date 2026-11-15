@@ -61,3 +61,4 @@ Match user ntw host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_
     IdentityFile ~/.ssh/id_ed25519_sk_ntw_touch_0408
 Match user root host omarchy-asus-l203m exec "~/.local/bin/yk-has-cred ~/.ssh/id_ed25519_sk_ntw_0408 ~/.ssh/cm-%r@%k:%p"
     IdentityFile ~/.ssh/id_ed25519_sk_ntw_0408
+    IdentitiesOnly yes
