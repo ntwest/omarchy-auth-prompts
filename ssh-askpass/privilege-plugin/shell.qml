@@ -100,16 +100,17 @@ Item {
 
     function sendCancel(state) {
         var message = TransportModel.cancelMessage(state)
-        if (message) writeReply(state, message)
+        if (message) writeReply(state, message, false)
     }
 
-    function writeReply(state, message) {
+    function writeReply(state, message, approval) {
         if (!state || !state.reply || !message) return
         var writer = replyProcess.createObject(root, {
             replyAddress: state.reply,
             replyServerPid: state.replyServerPid,
             replyServerStart: state.replyServerStart,
-            message: message
+            message: message,
+            approvalReply: approval === true
         })
         if (writer) writer.running = true
     }
@@ -122,7 +123,7 @@ Item {
         }
         if (result.effect !== "approve") return
         activeState = result.state
-        writeReply(result.state, result.message)
+        writeReply(result.state, result.message, true)
         // The target still decides the result. This local phase only removes the editable field.
         displayCard = Object.assign({}, result.state.card, {phase: "touch"})
         Qt.callLater(function() { if (root.opened) card.focusInput() })
@@ -196,15 +197,23 @@ Item {
             property int replyServerPid: 0
             property double replyServerStart: 0
             property string message: ""
+            property bool didStart: false
+            property bool approvalReply: false
             command: ["/usr/libexec/omarchy-privilege/privilege-popup-reply",
                 replyAddress, String(replyServerPid), String(replyServerStart)]
             stdinEnabled: true
             onStarted: {
+                didStart = true
                 write(message)
                 message = ""
                 stdinEnabled = false
             }
-            onExited: destroy()
+            onExited: function(exitCode, exitStatus) {
+                console.warn("ntw.privilege-seat: reply delivery approval=" + approvalReply +
+                    " started=" + didStart +
+                    " exit=" + exitCode + " status=" + exitStatus)
+                destroy()
+            }
         }
     }
 
