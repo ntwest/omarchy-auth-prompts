@@ -1,19 +1,22 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-11-15"
+kind: archive
+status: retired
 created_at: "2026-11-15T19:34:31Z"
-owner: ntw
-branch: fix/seat-approval-cancellation-20261115
-scope: seat-key-choice
-worktree: /mnt/work/worktrees/omarchy-auth-prompts/seat-key-choice
-base_commit: 0cd45941aec1c81d407c096b537ad0b44b32d43d
-supersedes: 2026-11-15-184229-seat-key-choice-diagnostics-installed.md
-handoff_reason: material_resume_change
-host: codex
+owner: "ntw"
+branch: "fix/seat-approval-cancellation-20261115"
+scope: "seat-key-choice"
+worktree: "/mnt/work/worktrees/omarchy-auth-prompts/seat-key-choice"
+base_commit: "0cd45941aec1c81d407c096b537ad0b44b32d43d"
+supersedes: "2026-11-15-184229-seat-key-choice-diagnostics-installed.md"
+handoff_reason: "material_resume_change"
+host: "codex"
+created: "2026-11-15"
+last_verified: "2026-11-15"
 ---
 
 # All hosts installed; Asus admission latency remains
+
+> **Retired — superseded by `docs/handoff/2026-11-15-231052-seat-key-choice-five-second-window-gx-yolo.md`.**
 
 ## Goal
 
