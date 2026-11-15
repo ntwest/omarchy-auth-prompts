@@ -26,7 +26,11 @@ if TYPE_CHECKING:
 
 _HOSTNAME: Final = re.compile(r"[a-z0-9][a-z0-9-]*\Z")
 _NAMES: Final = frozenset({"config", "authorized_keys", "yubikey-aaguids"})
-_HANDLES: Final = ("id_ed25519_sk_ntw_touch_0406", "id_ed25519_sk_ntw_touch_0407")
+_HANDLES: Final = (
+    "id_ed25519_sk_ntw_touch_0406",
+    "id_ed25519_sk_ntw_touch_0407",
+    "id_ed25519_sk_ntw_touch_0408",
+)
 _CLIENT: Final = frozenset({"config", "authorized_keys", "yubikey-aaguids"})
 _SERVER: Final = frozenset({"authorized_keys"})
 
@@ -112,7 +116,7 @@ def _approved_fingerprints(snapshot: Snapshot) -> dict[str, str]:
                 values[handle] = _fingerprint(_key_fields(line))
     if set(values) != set(_HANDLES):
         raise InstallError(
-            "SSH snapshot does not contain both approved touch public keys"
+            "SSH snapshot does not contain every approved touch public key"
         )
     return values
 

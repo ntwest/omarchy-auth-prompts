@@ -186,6 +186,58 @@ def test_rendered_two_machine_subset_uses_the_existing_v2_public_loader(
     )
 
 
+def test_renderer_adds_an_explicit_third_owner_key_without_changing_route_ids(
+    tmp_path: Path,
+) -> None:
+    public_0408, fingerprint_0408 = _security_key(8)
+    request = replace(
+        enrollment_request(),
+        owner_keys=(
+            *enrollment_request().owner_keys,
+            OwnerSecurityKey("0408", public_0408, fingerprint_0408),
+        ),
+        routes=(
+            replace(
+                enrollment_request().routes[0],
+                identity_file_0408="/home/ntw/.ssh/id_ed25519_sk_ntw_0408",
+            ),
+        ),
+    )
+
+    bundle = render_enrollment(request)
+    path = tmp_path / "public-enrollment-v3.json"
+    _write_root_fixture(path, bundle.public_enrollment.contents)
+    loaded = enrollment.load_root_owned(path, owner_uid=os.getuid())
+    document = json.loads(bundle.public_enrollment.contents)
+    root_policy = json.loads(bundle.root_policy.contents)
+
+    selected = loaded.select_by_key_label(
+        requester="main", target="main", seat="laptop", key_label="0408"
+    )
+    assert selected.key.fingerprint == fingerprint_0408
+    assert str(selected.host.identity_file).endswith("id_ed25519_sk_ntw_0408")
+    assert document["keys"][-1]["label"] == "0408"
+    assert document["routes"][0]["selected_keys"][-1] == fingerprint_0408
+    assert root_policy["routes"][0]["allowed_keys"][-1] == fingerprint_0408
+    assert root_policy["routes"][0]["id"] == json.loads(
+        render_enrollment(enrollment_request()).root_policy.contents
+    )["routes"][0]["id"]
+
+
+def test_renderer_requires_the_third_identity_path_with_the_third_key() -> None:
+    public_0408, fingerprint_0408 = _security_key(8)
+    request = replace(
+        enrollment_request(),
+        owner_keys=(
+            *enrollment_request().owner_keys,
+            OwnerSecurityKey("0408", public_0408, fingerprint_0408),
+        ),
+    )
+
+    with pytest.raises(EnrollmentRenderError, match="0408 requires"):
+        render_enrollment(request)
+
+
 def test_route_identifiers_bind_broker_pins_and_keep_owner_key_rotation_separate() -> (
     None
 ):

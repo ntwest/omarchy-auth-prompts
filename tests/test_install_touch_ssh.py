@@ -78,10 +78,10 @@ def _setup(tmp_path: Path, *, client: bool = True) -> tuple[Path, Path]:
     ssh.mkdir(parents=True, mode=0o700)
     bundle = tmp_path / "bundle/main"
     bundle.mkdir(parents=True)
-    first, second = _public("0406"), _public("0407")
+    first, second, third = _public("0406"), _public("0407"), _public("0408")
     _write(
         bundle / "authorized_keys",
-        f"{first[0]} {first[1]} ntw-touch-0406\n{second[0]} {second[1]} ntw-touch-0407\n",
+        f"{first[0]} {first[1]} ntw-touch-0406\n{second[0]} {second[1]} ntw-touch-0407\n{third[0]} {third[1]} ntw-touch-0408\n",
     )
     if client:
         _write(bundle / "config", "Host peer\n    User ntw\n")
@@ -90,11 +90,14 @@ def _setup(tmp_path: Path, *, client: bool = True) -> tuple[Path, Path]:
             "a" * 32
             + " ~/.ssh/id_ed25519_sk_ntw_touch_0406\n"
             + "b" * 32
-            + " ~/.ssh/id_ed25519_sk_ntw_touch_0407\n",
+            + " ~/.ssh/id_ed25519_sk_ntw_touch_0407\n"
+            + "c" * 32
+            + " ~/.ssh/id_ed25519_sk_ntw_touch_0408\n",
         )
         for name, public in (
             ("id_ed25519_sk_ntw_touch_0406", first),
             ("id_ed25519_sk_ntw_touch_0407", second),
+            ("id_ed25519_sk_ntw_touch_0408", third),
         ):
             _write(ssh / name, "private handle\n")
             _write(ssh / f"{name}.pub", f"{public[0]} {public[1]} {name}\n", 0o644)

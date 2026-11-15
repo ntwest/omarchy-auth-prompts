@@ -805,7 +805,7 @@ def resolve_session(command: ParsedSSHCommand) -> ResolvedSession | None:
 
 
 DEFAULT_KEY_LABEL = "0407"
-KEY_LABELS = ("0406", "0407")
+KEY_LABELS = ("0406", "0407", "0408")
 
 
 def _plugged_key_route(

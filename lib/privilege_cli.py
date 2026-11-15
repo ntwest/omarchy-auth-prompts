@@ -24,7 +24,7 @@ Operation = Literal["open", "enter", "run", "launch", "list", "status", "close"]
 _MACHINE_NAMES = frozenset(("main", "laptop", "basement", "asus"))
 _REQUESTER_NAMES = _MACHINE_NAMES
 _SEAT_NAMES = frozenset(("main", "laptop", "asus"))
-_KEY_LABELS = frozenset(("0406", "0407"))
+_KEY_LABELS = frozenset(("0406", "0407", "0408"))
 _DEFAULT_ROUTE_TTL_SECONDS = 600
 _MAX_ROUTE_TTL_SECONDS = 86_400
 _DEFAULT_APPROVAL_TTL_SECONDS = 120
@@ -136,7 +136,7 @@ def _seat(value: str, option: str) -> str:
 def _key(value: str) -> str:
     if value not in _KEY_LABELS:
         raise CLIError(
-            "--key must name exactly one enrolled security key: 0406 or 0407"
+            "--key must name exactly one enrolled security key: 0406, 0407, or 0408"
         )
     return value
 

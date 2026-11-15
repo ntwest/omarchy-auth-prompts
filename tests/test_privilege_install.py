@@ -194,6 +194,7 @@ def _bundle(tmp_path: Path) -> Path:
     keys = {
         "0406": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIFeaWb7JplXw887WzS6P6buVRlvnqoYjpmlWe+eb5yLXAAAAB3NzaDpudHc=",
         "0407": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICOLfb8sDuYqE/H0ERmDpaRCLkGql1pgt1OEtSS/LEV9AAAAB3NzaDpudHc=",
+        "0408": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIIRhctYSjIHRb4w+vEpVWhCs+rNyhN7NXSh4aMU/cGWtAAAAB3NzaDpudHc=",
     }
     manifest = {
         "version": 1,
@@ -285,6 +286,7 @@ def _production_activation_bundle(tmp_path: Path) -> Path:
     keys = {
         "0406": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIFeaWb7JplXw887WzS6P6buVRlvnqoYjpmlWe+eb5yLXAAAAB3NzaDpudHc=",
         "0407": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICOLfb8sDuYqE/H0ERmDpaRCLkGql1pgt1OEtSS/LEV9AAAAB3NzaDpudHc=",
+        "0408": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIIRhctYSjIHRb4w+vEpVWhCs+rNyhN7NXSh4aMU/cGWtAAAAB3NzaDpudHc=",
     }
     paths = {
         **privilege_install.PRODUCTION_ARTIFACT_PATHS,
@@ -845,6 +847,10 @@ def test_activation_bundle_rejects_an_unpinned_selected_key_before_root_lifecycl
         "0407": {
             "public_key": "candidate-2",
             "sha256": _digest(b"candidate-2"),
+        },
+        "0408": {
+            "public_key": "candidate-3",
+            "sha256": _digest(b"candidate-3"),
         },
     }
     _save_manifest(bundle, manifest)

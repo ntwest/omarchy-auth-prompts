@@ -77,6 +77,7 @@ _PLAN_FILES: Final = (
     "seat-inbox-v1.json",
     "owner-0406",
     "owner-0407",
+    "owner-0408",
 )
 _RUNTIME_DESTINATIONS: Final = {
     "root_upgrade_coordinator": "/usr/libexec/omarchy-privilege/upgrade.py",
@@ -181,8 +182,7 @@ class _EnrollmentPlan:
     root_policy_sha256: str
     seat_inbox_configuration_sha256: str
     bootstrap_private_key_sha256: str
-    owner_0406_sha256: str
-    owner_0407_sha256: str
+    owner_handles_sha256: Mapping[str, str]
 
 
 class RootPreparationError(ValueError):
@@ -246,7 +246,10 @@ def _read_enrollment_plan(
     ):
         raise RootPreparationError("enrollment plan is invalid")
     owner_handles = value.get("owner_handles")
-    if not _is_object(owner_handles) or set(owner_handles) != {"0406", "0407"}:
+    if not _is_object(owner_handles) or set(owner_handles) not in (
+        {"0406", "0407"},
+        {"0406", "0407", "0408"},
+    ):
         raise RootPreparationError("enrollment owner handles are invalid")
     candidate = value.get("candidate_sha256")
     profile_source = value.get("profile_source_sha256")
@@ -256,8 +259,10 @@ def _read_enrollment_plan(
     root_policy = value.get("root_policy_sha256")
     seat_inbox_configuration = value.get("seat_inbox_configuration_sha256")
     bootstrap_private_key = value.get("bootstrap_private_key_sha256")
-    owner_0406 = owner_handles.get("0406")
-    owner_0407 = owner_handles.get("0407")
+    handle_digests = {
+        label: _required_sha256(owner_handles[label])
+        for label in sorted(owner_handles)
+    }
     plan = _EnrollmentPlan(
         candidate_sha256=_required_sha256(candidate),
         profile_source_sha256=_required_sha256(profile_source),
@@ -267,16 +272,17 @@ def _read_enrollment_plan(
         root_policy_sha256=_required_sha256(root_policy),
         seat_inbox_configuration_sha256=_required_sha256(seat_inbox_configuration),
         bootstrap_private_key_sha256=_required_sha256(bootstrap_private_key),
-        owner_0406_sha256=_required_sha256(owner_0406),
-        owner_0407_sha256=_required_sha256(owner_0407),
+        owner_handles_sha256=handle_digests,
     )
     expected_files = {
         "public-enrollment-v2.json": plan.public_enrollment_sha256,
         "administrator-enrollment-v1": plan.administrator_enrollment_sha256,
         "root-policy-v1.json": plan.root_policy_sha256,
         "seat-inbox-v1.json": plan.seat_inbox_configuration_sha256,
-        "owner-0406": plan.owner_0406_sha256,
-        "owner-0407": plan.owner_0407_sha256,
+        **{
+            f"owner-{label}": digest
+            for label, digest in plan.owner_handles_sha256.items()
+        },
     }
     for name, digest in expected_files.items():
         if (
@@ -603,10 +609,10 @@ def _public_keys(public: dict[str, object]) -> dict[str, tuple[str, str]]:
         public_key = _required_text(
             record.get("public_key"), label="public enrollment key"
         )
-        if label not in {"0406", "0407"} or label in keys:
+        if label not in {"0406", "0407", "0408"} or label in keys:
             raise RootPreparationError("public enrollment key is invalid")
         keys[label] = (fingerprint, public_key)
-    if set(keys) != {"0406", "0407"}:
+    if set(keys) not in ({"0406", "0407"}, {"0406", "0407", "0408"}):
         raise RootPreparationError("public enrollment keys are incomplete")
     return keys
 
@@ -1137,18 +1143,10 @@ def enroll(
             policy_directory / "policy.enrollment", enrollment_evidence, 0o600
         )
         _write_initial(policy_directory / "policy.review", review_evidence, 0o600)
-        _copy_pinned(
-            plan_directory / "owner-0406",
-            handles / "0406",
-            plan.owner_0406_sha256,
-            0o600,
-        )
-        _copy_pinned(
-            plan_directory / "owner-0407",
-            handles / "0407",
-            plan.owner_0407_sha256,
-            0o600,
-        )
+        for label, digest in plan.owner_handles_sha256.items():
+            _copy_pinned(
+                plan_directory / f"owner-{label}", handles / label, digest, 0o600
+            )
         _copy_pinned(
             plan_directory / "plan.json",
             state / "enrollment-plan.json",

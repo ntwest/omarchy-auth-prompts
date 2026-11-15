@@ -74,7 +74,7 @@ def build_open_envelope(
         or not 0 < reply_server_start <= _MAX_SAFE_INTEGER
         or context.requesting_account != "ntw"
         or context.execution_account != "root"
-        or context.selected_key not in {"0406", "0407"}
+        or context.selected_key not in {"0406", "0407", "0408"}
         or _FINGERPRINT.fullmatch(context.key_fingerprint) is None
         or any(
             not _safe_label(label)

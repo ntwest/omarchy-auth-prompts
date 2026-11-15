@@ -167,7 +167,7 @@ def _validate_request(request: RemoteEntryRequest) -> None:
         or not _valid_machine(request.target_machine)
         or not _valid_machine(request.seat_machine)
         or _FINGERPRINT.fullmatch(request.selected_key_fingerprint) is None
-        or request.selected_key_label not in {"0406", "0407"}
+        or request.selected_key_label not in {"0406", "0407", "0408"}
         or len(request.route_id) != 16
         or not any(request.route_id)
         or not 0 < request.approval_ttl_seconds <= _MAX_APPROVAL_TTL_SECONDS

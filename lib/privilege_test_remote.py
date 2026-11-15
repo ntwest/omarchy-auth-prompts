@@ -60,7 +60,7 @@ _SSH = "/usr/bin/ssh"
 _ROUTE_LIFETIME_SECONDS = 120
 _REQUEST_ID_BYTES = 16
 _DIRECT_REQUESTERS = frozenset(("main", "laptop"))
-_DIRECT_KEYS = frozenset(("0406", "0407"))
+_DIRECT_KEYS = frozenset(("0406", "0407", "0408"))
 
 
 class BasicRemoteTestError(ValueError):
@@ -189,21 +189,21 @@ class _RunDriverFactory(Protocol):
 
 
 def parse_basic_remote_test_request(argv: Sequence[str]) -> BasicRemoteTestRequest:
-    """Parse exactly ``--on main|laptop --key 0406|0407`` and nothing else."""
+    """Parse exactly ``--on main|laptop --key 0406|0407|0408`` and nothing else."""
     if len(argv) != 4:
         raise BasicRemoteTestError(
-            "usage: privilege-test-remote --on main|laptop --key 0406|0407"
+            "usage: privilege-test-remote --on main|laptop --key 0406|0407|0408"
         )
     options = {argv[index]: argv[index + 1] for index in range(0, len(argv), 2)}
     if len(options) != 2 or set(options) != {"--on", "--key"}:
         raise BasicRemoteTestError(
-            "usage: privilege-test-remote --on main|laptop --key 0406|0407"
+            "usage: privilege-test-remote --on main|laptop --key 0406|0407|0408"
         )
     requester = options["--on"]
     key_label = options["--key"]
     if requester not in _DIRECT_REQUESTERS or key_label not in _DIRECT_KEYS:
         raise BasicRemoteTestError(
-            "the direct test accepts only --on main|laptop and --key 0406|0407"
+            "the direct test accepts only --on main|laptop and --key 0406|0407|0408"
         )
     return BasicRemoteTestRequest(requester=requester, key_label=key_label)
 

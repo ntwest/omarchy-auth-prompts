@@ -224,7 +224,7 @@ def decode_response(packet: bytes) -> _Response:
         or uid != _ROOT_UID
         or not 0 < pid <= _MAX_PID
         or start == 0
-        or label not in (b"0406", b"0407")
+        or label not in (b"0406", b"0407", b"0408")
         or len(fingerprint) != _FINGERPRINT_BYTES
         or not address.startswith(b"\0")
         or not any(address[1:])

@@ -92,6 +92,7 @@ def _staging(
     public_version: object = 2,
     public_generation: object = 1,
     policy_generation: int = 1,
+    third_owner_key: bool = False,
 ) -> tuple[Path, str, str, dict[Path, str], Path]:
     root = tmp_path / "root-staging"
     root.mkdir(mode=0o700)
@@ -107,7 +108,18 @@ def _staging(
     }
     fingerprint_0406, public_0406 = _owner_key("0406")
     fingerprint_0407, public_0407 = _owner_key("0407")
+    fingerprint_0408, public_0408 = _owner_key("0408")
     route_id = "4" * 32
+    public_keys: list[dict[str, str]] = [
+        {"label": "0406", "fingerprint": fingerprint_0406, "public_key": public_0406},
+        {"label": "0407", "fingerprint": fingerprint_0407, "public_key": public_0407},
+    ]
+    selected_keys = [fingerprint_0406, fingerprint_0407]
+    if third_owner_key:
+        public_keys.append(
+            {"label": "0408", "fingerprint": fingerprint_0408, "public_key": public_0408}
+        )
+        selected_keys.append(fingerprint_0408)
     public: dict[str, object] = {
         "version": public_version,
         "local_machine": machine,
@@ -115,25 +127,14 @@ def _staging(
             {"id": identifier, "label": identifier, "broker_public_key": pin}
             for identifier, pin in pins.items()
         ],
-        "keys": [
-            {
-                "label": "0406",
-                "fingerprint": fingerprint_0406,
-                "public_key": public_0406,
-            },
-            {
-                "label": "0407",
-                "fingerprint": fingerprint_0407,
-                "public_key": public_0407,
-            },
-        ],
+        "keys": public_keys,
         "routes": [
             {
                 "route_id": route_id,
                 "requester": machine,
                 "target": machine,
                 "seat": "main",
-                "selected_keys": [fingerprint_0406, fingerprint_0407],
+                "selected_keys": selected_keys,
                 "host": {"ignored": "by cross-document binding"},
             }
         ],
@@ -141,6 +142,8 @@ def _staging(
     if public_version == 3:
         public["policy_generation"] = public_generation
     boot = _sha(Path("/proc/sys/kernel/random/boot_id").read_bytes())
+    displayed_keys: list[dict[str, str]] = list(public_keys)
+    allowed_keys = list(selected_keys)
     policy = {
         "version": 1,
         "boot_identity": boot,
@@ -162,24 +165,13 @@ def _staging(
                 "target_broker": "ssh-ed25519 " + pins[machine],
                 "seat_broker": "ssh-ed25519 " + pins["main"],
                 "selected_key": fingerprint_0407,
-                "allowed_keys": [fingerprint_0406, fingerprint_0407],
+                "allowed_keys": allowed_keys,
                 "caller_uids": [1000],
                 "administrator_uids": [1000],
                 "route_seconds": 600,
             }
         ],
-        "displayed_keys": [
-            {
-                "label": "0406",
-                "fingerprint": fingerprint_0406,
-                "public_key": public_0406,
-            },
-            {
-                "label": "0407",
-                "fingerprint": fingerprint_0407,
-                "public_key": public_0407,
-            },
-        ],
+        "displayed_keys": displayed_keys,
     }
     public_bytes = (
         json.dumps(public, separators=(",", ":"), sort_keys=True).encode() + b"\n"
@@ -232,6 +224,8 @@ def _staging(
         "owner-0406": b"owner-handle-0406",
         "owner-0407": b"owner-handle-0407",
     }
+    if third_owner_key:
+        plan_inputs["owner-0408"] = b"owner-handle-0408"
     plan = {
         "version": 1,
         "operation": "initial-enrollment",
@@ -246,6 +240,11 @@ def _staging(
         "owner_handles": {
             "0406": _sha(plan_inputs["owner-0406"]),
             "0407": _sha(plan_inputs["owner-0407"]),
+            **(
+                {"0408": _sha(plan_inputs["owner-0408"])}
+                if third_owner_key
+                else {}
+            ),
         },
     }
     candidate = root / "candidate-source"
@@ -308,6 +307,11 @@ def _staging(
             bootstrap: "ssh-ed25519 " + pins[machine],
             plan_directory / "owner-0406": public_0406,
             plan_directory / "owner-0407": public_0407,
+            **(
+                {plan_directory / "owner-0408": public_0408}
+                if third_owner_key
+                else {}
+            ),
         },
         profile_directory,
     )
@@ -370,6 +374,33 @@ def test_initial_enrollment_publishes_only_bound_fixed_artifacts(
     assert installed.stat().st_ino == staged.stat().st_ino
     broker_relay = destination / "usr/libexec/omarchy-privilege/privilege-broker-relay"
     assert stat.S_IMODE(broker_relay.stat().st_mode) == 0o755
+
+
+def test_initial_enrollment_publishes_the_optional_third_owner_handle(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    root, candidate_sha, plan_sha, keys, _profile_directory = _staging(
+        tmp_path, public_version=3, third_owner_key=True
+    )
+    destination = tmp_path / "destination"
+    destination.mkdir(mode=0o700)
+
+    module.enroll(
+        candidate_sha,
+        plan_sha,
+        staging_root=root,
+        destination_root=destination,
+        required_uid=os.getuid(),
+        effective_uid=os.getuid(),
+        ssh_public_key=keys.__getitem__,
+    )
+
+    assert (destination / "etc/omarchy-privilege/handles/0408").is_file()
+    public = json.loads(
+        (destination / "etc/omarchy-privilege/public-enrollment-v2.json").read_bytes()
+    )
+    assert public["keys"][-1]["label"] == "0408"
 
 
 def test_initial_enrollment_accepts_v3_public_enrollment_bound_to_root_policy(

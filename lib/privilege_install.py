@@ -50,11 +50,12 @@ _REVIEWED_LOCK_SHA256: Final = (
 )
 _TRUSTED_ROSTER: Final = "ssh/authorized_keys"
 _TRUSTED_ROSTER_SHA256: Final = (
-    "f9f0d398ea0efeabea494ccc39d62ea1480a23b5e6eb7da14389c9cca182cf75"
+    "20ebe222dcebb89e38f6ee71463ba01f1d117b90fc4549f592f7da25f2fa0bf7"
 )
 _TRUSTED_KEY_FINGERPRINTS: Final = {
     "0406": "SHA256:v+/v9gjS6ojgZdvD/fMO6HsSeo0zeiCJMvLKPseVetA",
     "0407": "SHA256:Zu4xqFPW8D4nZh+bDX30Jvh7zZHDeGxiX3E9EQwRScw",
+    "0408": "SHA256:CLsTKz+nfV2BmZNa1IYs6yfDTSBio6GIlMkC0H4YpsQ",
 }
 _REVIEWED_LOCK_NAMES: Final = {
     "helper_verify": ".privilege-build/crypto/review24-production/privilege-verify",
@@ -613,12 +614,12 @@ def _trusted_selected_keys() -> dict[str, str]:
 
 
 def _keys(value: object) -> dict[str, str]:
-    mapping = _mapping(value, "bundle must bind exactly keys 0406 and 0407")
-    if frozenset(mapping) != frozenset({"0406", "0407"}):
-        raise PrivilegeBundleError("bundle must bind exactly keys 0406 and 0407")
+    mapping = _mapping(value, "bundle must bind exactly the trusted security keys")
+    if frozenset(mapping) != frozenset(_TRUSTED_KEY_FINGERPRINTS):
+        raise PrivilegeBundleError("bundle must bind exactly the trusted security keys")
     trusted = _trusted_selected_keys()
     keys: dict[str, str] = {}
-    for label in ("0406", "0407"):
+    for label in sorted(_TRUSTED_KEY_FINGERPRINTS):
         entry = _mapping(mapping[label], f"invalid selected key record: {label}")
         if frozenset(entry) != frozenset({"public_key", "sha256"}):
             raise PrivilegeBundleError(f"invalid selected key record: {label}")
@@ -633,7 +634,7 @@ def _keys(value: object) -> dict[str, str]:
         ):
             raise PrivilegeBundleError(f"selected key binding differs: {label}")
         keys[label] = public_key
-    if keys["0406"] == keys["0407"]:
+    if len(set(keys.values())) != len(keys):
         raise PrivilegeBundleError("selected privilege keys must be distinct")
     return keys
 

@@ -98,7 +98,7 @@ class PopupAdmissionExpectation:
             or not self.issuer_broker.value
             or len(self.issuer_boot_identity) != 32
             or not self.approval_seat.value
-            or self.selected_key_label not in (b"0406", b"0407")
+            or self.selected_key_label not in (b"0406", b"0407", b"0408")
             or len(self.selected_key_fingerprint) != 50
         ):
             raise ValueError("invalid popup admission expectation")

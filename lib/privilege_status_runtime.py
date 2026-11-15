@@ -103,7 +103,7 @@ class ProductionStatusResolver:
     def _existing(
         self, enrollment: PrivilegeEnrollment, *, requester: str, target: str
     ) -> tuple[SelectedRoute, PrivilegeSshLease]:
-        for label in ("0406", "0407"):
+        for label in ("0406", "0407", "0408"):
             try:
                 selected = enrollment.select_by_key_label(
                     requester=requester,
