@@ -7,6 +7,17 @@ from dataclasses import replace
 
 import privilege_popup_card_wire as card_wire
 import pytest
+from privilege_protocol_v2 import key_set_fingerprint, valid_key_label
+from privilege_v4_vectors import key_label_vectors, record_vectors
+
+
+def _record_v4() -> card_wire.PopupAdmissionCardRecord:
+    return replace(
+        _record(),
+        selected_key_label=b"",
+        allowed_key_labels=(b"0406", b"0407"),
+        key_fingerprint=b"SHA256:8IgzCJDZBBDrOI47fxzdSRuueyfmy8iLZxGg+FSuGos",
+    )
 
 
 def _record() -> card_wire.PopupAdmissionCardRecord:
@@ -95,3 +106,75 @@ def test_popup_card_record_rejects_mutable_or_non_tuple_arguments(
 
     with pytest.raises(card_wire.PopupAdmissionCardWireError, match="arguments"):
         card_wire.encode_popup_admission_card(record)
+
+
+def test_puc2_matches_native_vector() -> None:
+    vectors = record_vectors("card_record_v2")
+
+    assert card_wire.encode_popup_admission_card(_record_v4()) == vectors.golden
+    assert card_wire.decode_popup_admission_card(vectors.golden) == _record_v4()
+    assert vectors.allowed_key_labels == (b"0406", b"0407")
+
+
+def test_puc1_unchanged() -> None:
+    encoded = card_wire.encode_popup_admission_card(_record())
+
+    assert encoded.startswith(b"PUC\x01")
+    assert card_wire.decode_popup_admission_card(encoded).allowed_key_labels == ()
+
+
+def test_puc2_negative_vectors_refuse() -> None:
+    negatives = record_vectors("card_record_v2").negatives
+
+    assert len(negatives) == 8
+    for name, frame in negatives:
+        with pytest.raises(card_wire.PopupAdmissionCardWireError):
+            card_wire.decode_popup_admission_card(frame)
+        assert name
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        replace(_record_v4(), selected_key_label=b"0406"),
+        replace(_record_v4(), allowed_key_labels=(b"0406", b"0406")),
+        replace(_record_v4(), allowed_key_labels=(b"04.06",)),
+        replace(_record_v4(), allowed_key_labels=tuple(b"k%d" % n for n in range(9))),
+        replace(_record(), selected_key_label=b""),
+    ],
+)
+def test_puc2_encoder_refuses_inconsistent_records(
+    changed: card_wire.PopupAdmissionCardRecord,
+) -> None:
+    with pytest.raises(card_wire.PopupAdmissionCardWireError):
+        card_wire.encode_popup_admission_card(changed)
+
+
+def test_card_label_rule_matches_key_label_vectors() -> None:
+    vectors = key_label_vectors()
+
+    assert all(card_wire.valid_key_label(label) for label in vectors.valid)
+    assert not any(card_wire.valid_key_label(label) for label in vectors.invalid)
+
+
+def test_card_label_rule_has_no_drift_from_protocol_v2() -> None:
+    probes = [bytes([n]) for n in range(256)] + [
+        b"",
+        b"a" * 16,
+        b"a" * 17,
+        b"0406\n",
+        b"0-_Zz9",
+        b"\xc3\xa9",
+    ]
+
+    assert all(card_wire.valid_key_label(p) == valid_key_label(p) for p in probes)
+
+
+@pytest.mark.parametrize("section", ["card_record_v2", "verifier_context_v2"])
+def test_vector_key_inputs_recompute_the_fingerprint(section: str) -> None:
+    vectors = record_vectors(section)
+
+    assert (
+        key_set_fingerprint(vectors.key_fingerprint_inputs) == vectors.key_fingerprint
+    )
+    assert len(vectors.key_fingerprint_inputs) == len(vectors.allowed_key_labels)

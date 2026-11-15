@@ -252,7 +252,11 @@ def normalized_open_envelope(
     requester = _text(card.requester_label, label="requester")
     target = _text(card.target_label, label="target")
     seat = _text(card.seat_label, label="seat")
-    selected_key = _text(card.selected_key_label, label="selected key")
+    selected_key = (
+        ""
+        if card.allowed_key_labels
+        else _text(card.selected_key_label, label="selected key")
+    )
     fingerprint = _text(card.key_fingerprint, label="key fingerprint")
     output: dict[str, object] = {
         "action": "open",
@@ -281,6 +285,16 @@ def normalized_open_envelope(
             "requesterUser": "ntw",
             "executionUser": "root",
             "keyLabel": selected_key,
+            **(
+                {
+                    "keyLabels": [
+                        _text(label, label="key label")
+                        for label in card.allowed_key_labels
+                    ]
+                }
+                if card.allowed_key_labels
+                else {}
+            ),
             "keyFingerprint": fingerprint,
             "expiresInSeconds": reply_seconds,
             "expiresLabel": f"within {reply_seconds} seconds",
