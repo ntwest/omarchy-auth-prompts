@@ -12,8 +12,7 @@ Ordinary SSH root approval works from main and from Legion. On 2026-11-14, root 
 
 ## Installed versions
 
-- Root `9122e4b` is on main, Legion and basement: the root side approves with any key enrolled for the route. Asus still runs root `cf2c66b`.
-- User release `74efb15` is on main and Legion. Basement and Asus run `fb7fe4a`.
+- Root and user release `b98bb3b` are installed on all four machines. Their remote-approval enrollment includes 0406, 0407 and 0408. The [0408 enrollment record](../proof/2026-11-14-yubikey-0408-enrollment.md) owns artifact hashes, backups and the remaining physical checks.
 - Policy generations: main 4, Legion 3, basement 2, Asus 2.
 - Main, Legion and Asus are approval seats. Basement is a target only.
 
@@ -21,7 +20,7 @@ The [deployment architecture](../architecture/remote-privilege-deployment.md) ow
 
 ## Verification
 
-The `c9bcbf4` source passed `make gate` and `make test`: 4,726 Python tests, the shell suite and 20 Qt checks. The `cf2c66b` native gate passed 199 clang-tidy inputs and 92 tests.
+The `b98bb3b` source passed `make gate` and `make test`: 4,759 Python tests, the JavaScript and shell suites and 20 Qt checks. The native gate passed a strict 450-target build, 199 clang-tidy inputs and 92 tests. All four staged policies passed the native checker. Loaded broker hashes matched on all four machines; loaded seat-service hashes matched on main, Legion and Asus.
 
 ## Known limits
 

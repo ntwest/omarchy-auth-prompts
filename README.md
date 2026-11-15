@@ -36,7 +36,7 @@ privilege-connection disconnect --on laptop --key 0407
 
 The default connection lifetime is one hour; the maximum is 24 hours. Calling Connect again reports the existing expiry without renewing it. Status may check the existing SSH control socket but never starts authentication. Disconnect closes only the checked connection and does not undo a committed command.
 
-Main has approved root `id -u` requests on Legion and basement through the normal installed CLI with physical key 0407. All four machines are installed at generation two. Release `20261107-ordinary-ssh-a754a36` also supports per-command approval from ordinary enrolled SSH sessions. Main-to-Legion `pkexec-queued /usr/bin/true` returned exit zero without manual route opening. Repeated requests, cancellation and the wider physical matrix remain open.
+Main has approved root `id -u` requests on Legion and basement through the normal installed CLI with physical key 0407. All four machines now run `b98bb3b`, with generations main 4, Legion 3, basement 2 and Asus 2. Ordinary enrolled SSH sessions support per-command approval. Main-to-Legion `pkexec-queued /usr/bin/true` returned exit zero without manual route opening. The [0408 enrollment record](docs/proof/2026-11-14-yubikey-0408-enrollment.md) records the new key's results; the wider physical matrix remains open.
 
 Read the [protocol and operating commands](docs/architecture/remote-privilege.md), [shared UI](docs/architecture/authentication-ui.md), and [installed versions and acceptance](docs/architecture/remote-privilege-deployment.md). The [roadmap](plans/README.md) puts ordinary-SSH acceptance first, then missing live cases, diagnostics and recovery acceptance. Upgrader/reinstall tooling is not a prerequisite.
 
@@ -81,14 +81,18 @@ tower's installed copy keeps working), `fido-contention-watch.py` (root service,
 ## Touch-only non-root SSH on main and Legion
 
 Since 2026-11-12, `ntw` uses separate `ssh:ntw-touch` credentials for main ↔ Legion
-and both clients → basement. Either enrolled key works on either client. Main
+and both clients → basement. On 2026-11-14, Asus joined the touch-only setup and all three
+clients received 0408 alongside 0406 and 0407. Main
 refuses root SSH. The separate Legion and basement root paths keep their existing
-PIN-required credentials. Asus is excluded.
+PIN-required credentials. Asus also retains PIN verification for root SSH.
 
 The public user configuration is saved in `ssh/touch-only/<hostname>/`.
 The original `ssh/authorized_keys` is the PIN-required list and must not replace
-these current user snapshots. Each client keeps both private key handles at
-`~/.ssh/id_ed25519_sk_ntw_touch_0406` and `_0407`, mode `600`. Handles are not in Git.
+these current user snapshots. Each client keeps three private key handles at
+`~/.ssh/id_ed25519_sk_ntw_touch_0406`, `_0407` and `_0408`, mode `600`. Handles are not in Git.
+
+The [0408 enrollment record](docs/proof/2026-11-14-yubikey-0408-enrollment.md) records the four-machine
+installation, physical results and remaining checks.
 
 Run these commands from this checkout on the target machine:
 

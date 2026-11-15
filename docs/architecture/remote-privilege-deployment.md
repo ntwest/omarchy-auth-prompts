@@ -8,7 +8,7 @@ last_verified: 2026-11-14
 
 # Four-machine installation and verified behavior
 
-Remote root approval is installed on all four machines. Each runs user release `fb7fe4a` and the root controller set from `cf2c66b`. Main also runs the `fb7fe4a` root seat service and user release `c9bcbf4`. On 2026-11-14, main approved root commands on basement and Legion from ordinary SSH sessions that reused their existing connections.
+Remote root approval is installed on all four machines. Each runs user release `b98bb3b` and the matching three-key root candidate. The [0408 enrollment record](../proof/2026-11-14-yubikey-0408-enrollment.md) owns its hashes, backups and physical results. On 2026-11-14, main approved root commands on basement and Legion from ordinary SSH sessions that reused their existing connections.
 
 The [protocol architecture](remote-privilege.md) owns command authority and operating commands. The [UI architecture](authentication-ui.md) owns presentation. The [roadmap](../../plans/README.md) owns remaining delivery work. The [November 13 rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) owns exact hashes, logs and limits for the current installation.
 
@@ -25,11 +25,17 @@ Enrollment contains twelve direct routes: four requester/target machines times t
 
 Each machine keeps its own policy generation. The final root installer synchronized each route's target-generation floor to the target's generation: main 4, laptop 3, basement 2 and Asus 2.
 
-Both owner keys, 0406 and 0407, are enrolled. Every live root check so far used key 0407 at main. Enrollment is not proof that all twelve routes or both physical keys work. Physical root approval from Legion and Asus remains open.
+Owner keys 0406, 0407 and 0408 are enrolled. Initial live root checks used 0407 at main. Later November 14 checks passed with 0406 on main and Legion, as recorded in the November 13 rollout record below. Physical remote approval with 0408 on Asus remains under test. Enrollment is not proof that all twelve routes or all three keys work.
 
 The root seat service is active on main, Legion and Asus. Its binary is installed but inactive on basement, which is a target only. The broker is active on all four. Each machine's runtime `pkexec.lock` is mode 0600.
 
 ## Current artifact identity
+
+All four machines now run user release `b98bb3b`. Their root candidate manifest SHA-256 is
+`216cb18abc28cf80692cb2632be4047e4bcb7158b91ae59799a3e3997adce496`.
+The latest root backups and rollback script are under
+`/var/lib/omarchy-privilege-staging/manual-yubikey-0408/` on each machine.
+The following table preserves the earlier recorded installation states, rather than the current release:
 
 | Machine | User release | Root artifacts | Previous root files and rollback script |
 | --- | --- | --- | --- |

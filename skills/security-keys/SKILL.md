@@ -116,8 +116,8 @@ Every `pkexec` is a dialog and a touch. The user has said the goal is fewer prom
 | Piece | What |
 |---|---|
 | PAM | `auth sufficient pam_u2f.so debug cue authfile=/etc/fido2/fido2` first in `/etc/pam.d/polkit-1`; `/etc/pam.d/sudo` carries the same line without `debug` (since 2026-09-16), then `include system-auth` (faillock `deny=10 unlock_time=120`, then `pam_unix`) |
-| Authfile | `/etc/fido2/fido2`, **mode 0600 since 2026-09-20**, two credentials for `ntw`, both `es256` and `+presence` (touch only, no PIN) |
-| Keys | `0407` serial REDACTED-NFC-A (this machine's) and `0406` serial REDACTED-NANO-C (the laptop's, also registered here). Both report USB `1050:0406` |
+| Authfile | `/etc/fido2/fido2`, **mode 0600 since 2026-09-20**, three credentials for `ntw`, all `es256` and `+presence` (touch only, no PIN; enrollment checked 2026-11-14) |
+| Keys | `0407` serial REDACTED-NFC-A on main and `0408` serial REDACTED-NANO-A on Asus each report USB `1050:0407` (sysfs checked 2026-11-14). `0406` is serial REDACTED-NANO-C; its current USB ID was not rechecked in this session. The labels remain names. 0408 is a USB-A YubiKey 5 Nano, firmware 5.8.0, AAGUID `0a3571579b184c8a920ed156e972b2f8`. |
 | Device | usually `/dev/hidraw0`, but the number tracks plug order (a keyboard, mouse and UPS hold 1–5 here) — confirm by the FIDO usage page `06 d0 f1` in `report_descriptor`, never by number |
 | Dialog | `ntw.polkit`, a user-writable clone of `omarchy.polkit`, in `~/.config/omarchy/plugins/ntw.polkit/`. Canonical source is `yubikey/polkit-dialog/` in the repo |
 
