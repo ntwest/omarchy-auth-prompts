@@ -1,19 +1,22 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-11-15"
+kind: archive
+status: retired
 created_at: "2026-11-15T18:42:29Z"
-owner: ntw
-branch: fix/seat-approval-cancellation-20261115
-scope: seat-key-choice
-worktree: /mnt/work/worktrees/omarchy-auth-prompts/seat-key-choice
-base_commit: 1343a9fdb42612b3ee435f499890a9b04ea3b158
-supersedes: 2026-11-15-144301-seat-key-choice-installed-final-checks-pending.md
-handoff_reason: material_resume_change
-host: codex
+owner: "ntw"
+branch: "fix/seat-approval-cancellation-20261115"
+scope: "seat-key-choice"
+worktree: "/mnt/work/worktrees/omarchy-auth-prompts/seat-key-choice"
+base_commit: "1343a9fdb42612b3ee435f499890a9b04ea3b158"
+supersedes: "2026-11-15-144301-seat-key-choice-installed-final-checks-pending.md"
+handoff_reason: "material_resume_change"
+host: "codex"
+created: "2026-11-15"
+last_verified: "2026-11-15"
 ---
 
 # Detailed cancellation logs installed; fresh two-key check passed
+
+> **Retired — superseded by `docs/handoff/2026-11-15-193431-seat-key-choice-all-hosts-installed.md`.**
 
 ## Goal
 

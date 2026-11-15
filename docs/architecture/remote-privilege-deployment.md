@@ -3,14 +3,14 @@ kind: architecture
 status: active
 owner: ntw
 created: 2026-11-06
-last_verified: 2026-11-14
+last_verified: 2026-11-15
 ---
 
 # Four-machine installation and verified behavior
 
-Remote root approval is installed on all four machines. Each runs user release `b98bb3b` and the matching three-key root candidate. The [0408 enrollment record](../proof/2026-11-14-yubikey-0408-enrollment.md) owns its hashes, backups and physical results. On 2026-11-14, main approved root commands on basement and Legion from ordinary SSH sessions that reused their existing connections.
+Root and user release `1343a9f` are installed on all four machines. Root files, active service hashes and user manifests were verified. All desktops reloaded and answered `ok`. Key choice remains off. Two main-to-Asus checks exceeded the existing two-second admission window before a card opened; that route is not accepted. The [current state](../context/current-state.md) owns the latest acceptance details. The [0408 enrollment record](../proof/2026-11-14-yubikey-0408-enrollment.md) owns the earlier three-key baseline.
 
-The [protocol architecture](remote-privilege.md) owns command authority and operating commands. The [UI architecture](authentication-ui.md) owns presentation. The [roadmap](../../plans/README.md) owns remaining delivery work. The [November 13 rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) owns exact hashes, logs and limits for the current installation.
+The [protocol architecture](remote-privilege.md) owns command authority and operating commands. The [UI architecture](authentication-ui.md) owns presentation. The [roadmap](../../plans/README.md) owns remaining delivery work. The [November 13 rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) owns the historical attempts.
 
 ## Installed topology
 
@@ -19,7 +19,7 @@ The [protocol architecture](remote-privilege.md) owns command authority and oper
 | `main` | `omarchy-main` | Yes | Yes | 4 | 2026-11-13: local `pkexec-queued /usr/bin/true` returned zero. |
 | `laptop` | `omarchy-legion-laptop` | Yes | Yes | 3 | 2026-11-14 06:31: ordinary SSH from main, approved on main; `id -u` printed `0`, exit 0. |
 | `basement` | `omarchy-basement`, SSH alias `office-tower-omarchy` | Yes | No | 2 | 2026-11-14 06:25: ordinary SSH from main, approved on main; `id -u` printed `0`, exit 0. |
-| `asus` | `omarchy-asus-l203m` | Yes | Yes | 2 | Installed and hash-checked; live root approval remains untested. |
+| `asus` | `omarchy-asus-l203m` | Yes | Yes | 2 | Installed and hash-checked; two main-to-Asus checks exceeded the admission window. Asus as an approval seat remains untested. |
 
 Enrollment contains twelve direct routes: four requester/target machines times three approval seats. Requester and target are the same machine within each route. Main can approve a basement command without becoming its original requester. This does not implement onward execution where requester and target differ.
 
@@ -31,9 +31,17 @@ The root seat service is active on main, Legion and Asus. Its binary is installe
 
 ## Current artifact identity
 
-All four machines now run user release `b98bb3b`. Their root candidate manifest SHA-256 is
+All four machines run root and user release `1343a9f`, with no user-file drift.
+Its candidate manifest SHA-256 is
+`4bf2a2bc9014c2952c47ca0bab8a2bb84342c0dab216c0da541f3e5f3dbab36b`.
+Root backups and corrected rollback scripts are under
+`/var/lib/omarchy-privilege-staging/manual-rollout-1343a9f/` on each machine.
+The latest evidence is under
+`/mnt/scratch/omarchy-auth-prompts/seat-detailed-all-hosts-1343a9f/`.
+
+The earlier three-key baseline ran user release `b98bb3b`. Its candidate manifest SHA-256 was
 `216cb18abc28cf80692cb2632be4047e4bcb7158b91ae59799a3e3997adce496`.
-The latest root backups and rollback script are under
+That baseline's root backups and rollback script are under
 `/var/lib/omarchy-privilege-staging/manual-yubikey-0408/` on each machine.
 The following table preserves the earlier recorded installation states, rather than the current release:
 
@@ -60,7 +68,7 @@ Earlier root backups from `e943195` and `fc1e6cc` remain on each machine. User r
 
 ## Key-choice flag per route
 
-Protocol v4 key choice is built on branch `feat/seat-key-choice` and is not installed on any machine. The root policy flag `seat_key_choice` is off on every route, so every route still issues, approves and signs v2 only. The table has one row per requester and target machine and one column per approval seat. Each cell is one route.
+The V4-capable `1343a9f` runtime is installed on all four machines. The root policy flag `seat_key_choice` is off on every route, so every route still issues, approves and signs v2 only. Physical V4 acceptance and the old-seat compatibility negative gate remain unproved. The table has one row per requester and target machine and one column per approval seat. Each cell is one route.
 
 | Requester and target | Seat main | Seat laptop | Seat asus |
 | --- | --- | --- | --- |
