@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import socket
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Never
 
 import pytest
@@ -26,9 +26,11 @@ from privilege_protocol import Invocation, PublicKey
 from privilege_protocol_v2 import (
     ChallengeV2,
     SignaturePurposeV2,
+    approval_record_for_onward_challenge,
     approval_record_v2_for_challenge,
     encode_approval_record_v2,
     encode_challenge_v2,
+    onward_challenge_digest,
     origin_proof_binding_digest,
 )
 from privilege_queued_requester_wire import (
@@ -78,7 +80,7 @@ def _binding(challenge: SignedTargetChallenge | None = None) -> InboxBinding:
         challenge_digest=(
             b"d" * 32
             if challenge is None
-            else approval_record_v2_for_challenge(challenge.challenge).challenge_digest
+            else onward_challenge_digest(challenge.challenge)
         ),
     )
 
@@ -139,15 +141,26 @@ def _challenge() -> SignedTargetChallenge:
     )
 
 
+def _challenge_v4() -> SignedTargetChallenge:
+    base = _challenge()
+    value = replace(
+        base.challenge,
+        protocol_version=4,
+        purpose=SignaturePurposeV2.CHALLENGE_V4,
+        selected_key=b"",
+        allowed_keys=(b"SHA256:key-a", b"SHA256:key-b"),
+        hint_key=b"SHA256:key-b",
+    )
+    return replace(base, challenge=value, frame=encode_challenge_v2(value))
+
+
 def _prepared(challenge: SignedTargetChallenge) -> PreparedDirectQueuedCommand:
     return PreparedDirectQueuedCommand(
         request_id=REQUEST_ID,
         route_id=ROUTE_ID,
         ticket_digest=hashlib.sha256(b"ticket").digest(),
         target_preflight_nonce=TARGET_NONCE,
-        challenge_digest=approval_record_v2_for_challenge(
-            challenge.challenge
-        ).challenge_digest,
+        challenge_digest=onward_challenge_digest(challenge.challenge),
         challenge=challenge,
     )
 
@@ -171,9 +184,7 @@ def _result(
         request_id=REQUEST_ID,
         route_id=ROUTE_ID,
         target_preflight_nonce=TARGET_NONCE,
-        challenge_digest=approval_record_v2_for_challenge(
-            challenge.challenge
-        ).challenge_digest,
+        challenge_digest=onward_challenge_digest(challenge.challenge),
         kind=TargetOutcomeKind.COMMITTED,
     )
     state = TargetExecutionResult(operation=operation, outcome=outcome)
@@ -236,9 +247,7 @@ class _Target:
             request_id=REQUEST_ID,
             route_id=ROUTE_ID,
             seat_nonce=response_nonce,
-            challenge_digest=approval_record_v2_for_challenge(
-                self.challenge.challenge
-            ).challenge_digest,
+            challenge_digest=onward_challenge_digest(self.challenge.challenge),
             target_boot_identity=b"b" * 32,
             remaining_lifetime_ns=1_000_000,
         )
@@ -766,6 +775,80 @@ def test_dispatcher_forwards_a_target_admission_refusal_without_cancelling() -> 
         response = decode_inbox_target_response(relay.recv(65_536))
         assert response.operation is TargetExchangeOperation.ADMISSION_PROBE
         assert target.cancellations == 0
+    finally:
+        frontend.close()
+        relay.close()
+
+
+def _v4_run(key: bytes) -> tuple[_Target, object]:
+    from privilege_inbox_dispatch import InboxApprovalDispatcher
+
+    challenge = _challenge_v4()
+    binding = _binding(challenge)
+    reply = encode_inbox_approval_reply_delivery(
+        InboxApprovalReply(
+            binding,
+            encode_approval_record_v2(
+                approval_record_for_onward_challenge(challenge.challenge, key)
+            ),
+            b"approval-signature",
+        )
+    )
+    frontend, relay = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    target = _Target(challenge)
+    try:
+        notification = InboxApprovalDispatcher.notification_for_test(
+            endpoint=frontend,
+            binding=binding,
+            deadline_monotonic=time.monotonic() + 1.0,
+        )
+        relay.sendall(reply)
+        result = InboxApprovalDispatcher(notification=notification, target=target).run(
+            _envelope(binding, challenge), _prepared(challenge)
+        )
+    finally:
+        frontend.close()
+        relay.close()
+    return target, result
+
+
+@pytest.mark.parametrize("key", [b"SHA256:key-a", b"SHA256:key-b"])
+def test_inbox_dispatch_accepts_pap4_for_listed_key(key: bytes) -> None:
+    target, result = _v4_run(key)
+
+    assert len(target.approvals) == 1
+    assert target.approvals[0].record.selected_key == key
+    assert target.approvals[0].record.protocol_version == 4
+    assert result is not None
+
+
+def test_inbox_dispatch_refuses_pap4_for_unlisted_key_without_approving() -> None:
+    from privilege_inbox_dispatch import InboxApprovalDispatcher
+
+    challenge = _challenge_v4()
+    binding = _binding(challenge)
+    listed = approval_record_for_onward_challenge(challenge.challenge, b"SHA256:key-a")
+    reply = encode_inbox_approval_reply_delivery(
+        InboxApprovalReply(
+            binding,
+            encode_approval_record_v2(replace(listed, selected_key=b"SHA256:other")),
+            b"approval-signature",
+        )
+    )
+    frontend, relay = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    target = _Target(challenge)
+    try:
+        notification = InboxApprovalDispatcher.notification_for_test(
+            endpoint=frontend,
+            binding=binding,
+            deadline_monotonic=time.monotonic() + 1.0,
+        )
+        relay.sendall(reply)
+        with pytest.raises(Exception, match="changed prepared challenge"):
+            InboxApprovalDispatcher(notification=notification, target=target).run(
+                _envelope(binding, challenge), _prepared(challenge)
+            )
+        assert target.approvals == []
     finally:
         frontend.close()
         relay.close()

@@ -32,7 +32,7 @@ from privilege_origin_wire import (
     decode_origin_relay_response,
     encode_origin_relay_request,
 )
-from privilege_protocol_v2 import approval_record_v2_for_challenge
+from privilege_protocol_v2 import onward_challenge_digest
 from privilege_queued_requester_wire import QueryQueuedCommandRequest
 from privilege_route_client import BrokerErrorCode
 from privilege_safe_diagnostic import QueuedDiagnostic
@@ -385,9 +385,7 @@ class DirectQueuedControllerClient:
         challenge: SignedTargetChallenge,
         binding: PreparedCommandBinding,
     ) -> None:
-        expected_digest = approval_record_v2_for_challenge(
-            challenge.challenge
-        ).challenge_digest
+        expected_digest = onward_challenge_digest(challenge.challenge)
         if (
             binding.request_id != dispatch.request_id
             or binding.route_id != dispatch.route_id

@@ -109,7 +109,7 @@ class SeatAdmissionClient:
             approval = decode_approval_record_v2(response.approval_record)
         except ProtocolV2Error as error:
             raise SeatAdmissionClientUnknown(
-                "seat approval response carried invalid PAP2"
+                "seat approval response carried an invalid approval record"
             ) from error
         if approval.request_id != request_id:
             raise SeatAdmissionClientUnknown(

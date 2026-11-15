@@ -486,3 +486,35 @@ def test_mismatched_origin_identity_refuses_before_lock_turn_popup_or_pin() -> N
     assert events == ["target", "origin"]
     assert turns.events == []
     assert popup.contexts == []
+
+
+def test_seat_controller_v2_refuses_v4_challenge() -> None:
+    v2 = _challenge()
+    challenge = replace(
+        v2,
+        protocol_version=4,
+        purpose=SignaturePurposeV2.CHALLENGE_V4,
+        selected_key=b"",
+        allowed_keys=(_KEY,),
+        hint_key=_KEY,
+    )
+    events: list[str] = []
+    turns = _Turns()
+    popup = _Popup()
+    signer = _Signer()
+    controller = _controller(
+        challenge=challenge,
+        origin=_proof(challenge),
+        events=events,
+        turns=turns,
+        popup=popup,
+        signer=signer,
+    )
+
+    with pytest.raises(UnknownV2EnrolledKey, match="key-choice"):
+        controller.run(object(), _sidecar(challenge))
+
+    assert turns.events == []
+    assert popup.contexts == []
+    assert signer.calls == []
+

@@ -21,6 +21,7 @@ from privilege_protocol import Invocation, PublicKey
 from privilege_protocol_v2 import (
     ChallengeV2,
     SignaturePurposeV2,
+    approval_record_for_onward_challenge,
     approval_record_v2_for_challenge,
     encode_approval_record_v2,
     encode_challenge_v2,
@@ -99,6 +100,39 @@ def _challenge() -> SignedTargetChallenge:
         origin_signature=b"origin-signature",
         origin_signer=PublicKey(b"requester-broker"),
     )
+
+
+_KEY_0406 = b"SHA256:fixture-0406"
+_KEY_0407 = b"SHA256:fixture-0407"
+
+
+def _challenge_v4() -> SignedTargetChallenge:
+    base = _challenge()
+    challenge = replace(
+        base.challenge,
+        protocol_version=4,
+        purpose=SignaturePurposeV2.CHALLENGE_V4,
+        selected_key=b"",
+        allowed_keys=(_KEY_0406, _KEY_0407),
+        hint_key=_KEY_0407,
+    )
+    return replace(base, challenge=challenge, frame=encode_challenge_v2(challenge))
+
+
+def _admission_with(
+    challenge: SignedTargetChallenge, key: bytes
+) -> _Admission:
+    admission = _admission(_challenge())
+    admission.admitted = replace(
+        admission.admitted, admission_record=_admission_record(challenge)
+    )
+    admission.approval_result = SeatAdmissionApprovalSuccess(
+        approval_record=encode_approval_record_v2(
+            approval_record_for_onward_challenge(challenge.challenge, key)
+        ),
+        signature=b"pap4-signature",
+    )
+    return admission
 
 
 def _origin() -> OriginProofSidecar:
@@ -492,3 +526,39 @@ def test_controller_rejects_replaced_envelope_or_origin_before_any_exchange() ->
 
     assert admission.begins == []
     assert shell.summoned == []
+
+
+@pytest.mark.parametrize("key", [_KEY_0406, _KEY_0407])
+def test_root_seat_controller_accepts_pap4_for_any_listed_key(key: bytes) -> None:
+    challenge = _challenge_v4()
+    origin = _origin()
+    admission = _admission_with(challenge, key)
+    shell = _Shell()
+
+    approval = _controller(
+        challenge, origin, _Target(_probe(challenge)), admission, shell
+    ).run(SignedChallengeV2Envelope(challenge.frame, challenge.signature), origin)
+
+    assert approval.approval_record == admission.approval_result.approval_record
+    assert admission.cancellations == []
+
+
+def test_root_seat_controller_refuses_pap4_for_unlisted_key() -> None:
+    challenge = _challenge_v4()
+    origin = _origin()
+    admission = _admission_with(challenge, _KEY_0406)
+    listed = approval_record_for_onward_challenge(challenge.challenge, _KEY_0406)
+    admission.approval_result = SeatAdmissionApprovalSuccess(
+        approval_record=encode_approval_record_v2(
+            replace(listed, selected_key=b"SHA256:unlisted")
+        ),
+        signature=b"pap4-signature",
+    )
+    shell = _Shell()
+
+    with pytest.raises(RootSeatControllerError, match="another challenge"):
+        _controller(
+            challenge, origin, _Target(_probe(challenge)), admission, shell
+        ).run(SignedChallengeV2Envelope(challenge.frame, challenge.signature), origin)
+
+    assert shell.closed == [(REQUEST_ID.hex(), "a" * 32)]

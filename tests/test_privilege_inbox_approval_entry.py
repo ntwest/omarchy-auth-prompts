@@ -233,6 +233,55 @@ def test_route_authority_uses_seat_bindings_not_target_policy_generation(
             )
 
 
+def test_inbox_approval_entry_selects_route_by_hint(tmp_path: Path) -> None:
+    document = _v2_document()
+    document.update(version=3, policy_generation=3)
+    path = tmp_path / "enrollment.json"
+    path.write_text(json.dumps(document))
+    path.chmod(0o600)
+    enrollment = load_root_owned(path, owner_uid=os.getuid())
+    keys = tuple(sorted((_KEY_0406.encode("ascii"), _KEY_0407.encode("ascii"))))
+    v4 = replace(
+        _challenge(),
+        protocol_version=4,
+        purpose=SignaturePurposeV2.CHALLENGE_V4,
+        policy_generation=2,
+        requester=b"main",
+        target=b"basement",
+        seat=b"main",
+        selected_key=b"",
+        allowed_keys=keys,
+        hint_key=keys[0],
+        route_id=bytes.fromhex(_ROUTE_ID),
+    )
+    context = replace(
+        _context(),
+        route_id=v4.route_id,
+        requester_broker_pin=b"m" * 51,
+        target_broker_pin=b"b" * 51,
+        seat_broker_pin=b"m" * 51,
+    )
+    labels = {
+        _KEY_0406.encode("ascii"): "YubiKey 0406",
+        _KEY_0407.encode("ascii"): "YubiKey 0407",
+    }
+    for hint in keys:
+        challenge = replace(v4, hint_key=hint)
+        selected = enrolled_inbox_route(
+            replace(context, challenge_record=encode_challenge_v2(challenge)),
+            enrollment,
+        )
+        assert selected.key.label == labels[hint]
+    unenrolled = replace(
+        v4, allowed_keys=(b"SHA256:unknown",), hint_key=b"SHA256:unknown"
+    )
+    with pytest.raises((SealedInboxHelperError, EnrollmentError)):
+        enrolled_inbox_route(
+            replace(context, challenge_record=encode_challenge_v2(unenrolled)),
+            enrollment,
+        )
+
+
 def test_fixed_helper_rejects_arguments_without_consuming_fd3() -> None:
     assert main(["--socket", "/tmp/attacker"]) == 2
 
@@ -266,6 +315,38 @@ def test_inbox_helper_bundle_is_deterministic_and_isolated(tmp_path: Path) -> No
     )
     assert refused.returncode == 2, refused.stderr
     assert refused.stdout == b""
+
+
+def test_inbox_approval_bundle_builds_with_v4_imports(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[1]
+    artifact = tmp_path / "bundle"
+    built = subprocess.run(
+        [
+            "/usr/bin/python3",
+            "-I",
+            str(repo / "privilege/packaging/build-inbox-approval.py"),
+            str(artifact),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert built.returncode == 0, built.stderr
+    with zipfile.ZipFile(artifact) as archive:
+        protocol = archive.read("privilege_protocol_v2.py")
+        assert b"def approval_record_matches_challenge" in protocol
+        for module in (
+            "privilege_challenge_v2",
+            "privilege_inbox_helper_entry",
+            "privilege_root_seat_controller",
+            "privilege_seat_approval_session",
+            "privilege_seat_v2",
+        ):
+            assert (
+                archive.read(f"{module}.py")
+                == (repo / f"lib/{module}.py").read_bytes()
+            )
+    refused = subprocess.run([artifact, "--untrusted"], capture_output=True, check=False)
+    assert refused.returncode == 2, refused.stderr
 
 
 def inbox_test_enrollment(tmp_path: Path) -> PrivilegeEnrollment:

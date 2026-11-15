@@ -23,6 +23,7 @@ from privilege_protocol_v2 import (
     ChallengeV2,
     approval_record_v2_for_challenge,
     encode_approval_record_v2,
+    is_challenge_v4,
 )
 
 if TYPE_CHECKING:
@@ -245,6 +246,8 @@ class SeatControllerV2:
         account = self._account_roster.account_for(origin.caller_uid)
         if account != "ntw":
             raise UnverifiedV2Approval("verified origin has no requesting account mapping")
+        if is_challenge_v4(challenge):
+            raise UnknownV2EnrolledKey("the version-two seat does not approve a key-choice challenge")
         label = _key_label(self._roster, challenge.selected_key)
         requester = _machine_label(self._machine_roster, challenge.requester)
         target = _machine_label(self._machine_roster, challenge.target)

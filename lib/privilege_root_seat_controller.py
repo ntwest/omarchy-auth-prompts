@@ -22,7 +22,7 @@ from privilege_popup_admission_wire import (
 )
 from privilege_protocol_v2 import (
     ProtocolV2Error,
-    approval_record_v2_for_challenge,
+    approval_record_matches_challenge,
     decode_approval_record_v2,
 )
 from privilege_seat_admission_wire import (
@@ -216,12 +216,13 @@ class RootSeatController:
                 raise RootSeatControllerError("privilege popup card could not be opened")
             signed = self._admission.approval(request_id)
             signing_completed = True
-            expected = approval_record_v2_for_challenge(self._challenge.challenge)
             try:
                 returned = decode_approval_record_v2(signed.approval_record)
             except ProtocolV2Error as error:
                 raise RootSeatControllerError("root returned invalid PAP2") from error
-            if returned != expected:
+            if not approval_record_matches_challenge(
+                self._challenge.challenge, returned
+            ):
                 raise RootSeatControllerError("root returned PAP2 for another challenge")
             return ApprovalV2(
                 approval_record=signed.approval_record,

@@ -578,3 +578,16 @@ def approval_record_for_onward_challenge(challenge: ChallengeV2, key: bytes) -> 
         selected_key=key,
         challenge_digest=onward_challenge_digest(value),
     )
+
+
+def approval_record_matches_challenge(challenge: ChallengeV2, record: ApprovalRecordV2) -> bool:
+    """Return whether a returned record is the exact approval for this challenge.
+
+    The signing key is the record's own ``selected_key``.  A v2 challenge fixes
+    that key; a v4 challenge needs it to be listed.  Every site that compares a
+    returned record with its challenge calls this and nothing else.
+    """
+    try:
+        return record == approval_record_for_onward_challenge(challenge, record.selected_key)
+    except ProtocolV2Error:
+        return False

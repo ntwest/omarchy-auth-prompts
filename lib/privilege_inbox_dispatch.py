@@ -21,8 +21,9 @@ from privilege_inbox_freshness_wire import (
 )
 from privilege_inbox_frontend import InboxNotificationClient, InboxNotificationError
 from privilege_protocol_v2 import (
-    approval_record_v2_for_challenge,
+    approval_record_matches_challenge,
     decode_approval_record_v2,
+    onward_challenge_digest,
 )
 from privilege_queued_requester_wire import QueuedCommandPhase
 from privilege_safe_diagnostic import QueuedDiagnostic
@@ -162,9 +163,7 @@ def _validate_envelope(
     envelope: InboxApprovalEnvelope, prepared: PreparedDirectQueuedCommand
 ) -> None:
     binding = envelope.binding
-    expected_digest = approval_record_v2_for_challenge(
-        prepared.challenge.challenge
-    ).challenge_digest
+    expected_digest = onward_challenge_digest(prepared.challenge.challenge)
     if (
         binding.request_id != prepared.request_id
         or binding.route_id != prepared.route_id
@@ -566,8 +565,9 @@ class InboxApprovalDispatcher:
             )
         except ValueError as error:
             raise _unknown("approval reply was invalid") from error
-        expected = approval_record_v2_for_challenge(prepared.challenge.challenge)
-        if approval.record != expected:
+        if not approval_record_matches_challenge(
+            prepared.challenge.challenge, approval.record
+        ):
             raise _unknown("approval reply changed prepared challenge")
         self._committed = True
         result = self._target.approve(approval)

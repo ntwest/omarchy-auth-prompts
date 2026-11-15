@@ -69,15 +69,15 @@ def _blob(value: object, *, label: str) -> bytes:
 
 def _approval_record(value: object) -> bytes:
     if not isinstance(value, bytes):
-        raise SeatAdmissionProtocolError("approval record is not canonical PAP2")
+        raise SeatAdmissionProtocolError("approval record is not canonical PAP2 or PAP4")
     try:
         canonical = encode_approval_record_v2(decode_approval_record_v2(value))
     except ProtocolV2Error as error:
         raise SeatAdmissionProtocolError(
-            "approval record is not canonical PAP2"
+            "approval record is not canonical PAP2 or PAP4"
         ) from error
     if canonical != value:
-        raise SeatAdmissionProtocolError("approval record is not canonical PAP2")
+        raise SeatAdmissionProtocolError("approval record is not canonical PAP2 or PAP4")
     return canonical
 
 

@@ -23,6 +23,7 @@ from privilege_protocol_v2 import (
     ProtocolV2Error,
     SignaturePurposeV2,
     approval_record_for_onward_challenge,
+    approval_record_matches_challenge,
     approval_record_v2_for_challenge,
     decode_approval_record_v2,
     decode_challenge_v2,
@@ -550,3 +551,21 @@ def test_v4_decoder_survives_random_mutation() -> None:
         except ProtocolV2Error:
             continue
         assert encode_challenge_v2(decoded) == mutated
+
+
+def test_approval_record_matches_challenge() -> None:
+    v2 = _challenge()
+    v4 = _challenge_v4()
+    v2_record = approval_record_for_onward_challenge(v2, v2.selected_key)
+    assert approval_record_matches_challenge(v2, v2_record)
+    for key in (_KEY_0406, _KEY_0407):
+        assert approval_record_matches_challenge(
+            v4, approval_record_for_onward_challenge(v4, key)
+        )
+    v4_record = approval_record_for_onward_challenge(v4, _KEY_0406)
+    unlisted = replace(v4_record, selected_key=b"SHA256:other")
+    assert not approval_record_matches_challenge(v4, unlisted)
+    assert not approval_record_matches_challenge(v4, v2_record)
+    assert not approval_record_matches_challenge(v2, v4_record)
+    other_nonce = replace(v4_record, target_preflight_nonce=b"z" * 32)
+    assert not approval_record_matches_challenge(v4, other_nonce)

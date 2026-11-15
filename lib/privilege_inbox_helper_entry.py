@@ -23,9 +23,9 @@ from privilege_inbox_helper_wire import (
 from privilege_origin_v2 import OriginProofSidecar
 from privilege_protocol import PublicKey
 from privilege_protocol_v2 import (
-    approval_record_v2_for_challenge,
     decode_challenge_v2,
     encode_approval_record_v2,
+    onward_challenge_digest,
 )
 from privilege_seat_wire import (
     encode_seat_boot_proof_record,
@@ -214,9 +214,7 @@ def build_inbox_target_client(
             origin_signature=context.origin_signature,
             origin_signer=PublicKey(context.requester_broker_pin),
         )
-        expected_digest = approval_record_v2_for_challenge(
-            challenge_value
-        ).challenge_digest
+        expected_digest = onward_challenge_digest(challenge_value)
     except ValueError as error:
         raise SealedInboxHelperError("sealed helper challenge is invalid") from error
     if (
