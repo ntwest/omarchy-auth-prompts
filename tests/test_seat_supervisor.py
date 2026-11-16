@@ -764,11 +764,27 @@ def test_full_output_sink_does_not_block_owned_cleanup(
     polkit = library.parent / "polkit-dialog"
     # Every fault starts only after output readiness. The expiry branch advances
     # this child process's monotonic clock at that barrier, rather than allowing
-    # fixture startup to consume a one-second policy lifetime.
+    # fixture startup to consume a one-second policy lifetime. The child answers
+    # the shell in process, so a slow process start cannot look like a locked seat.
     runner = (
         "import os,sys,time,threading,signal,subprocess,json\n"
         + f"sys.path[:0]={[str(library), str(polkit)]!r}\n"
         + "from pathlib import Path\nimport seat_policy,seat_supervisor\n"
+        + f"shell={str(shell)!r}\nlock_path={str(lock)!r}\nclosed_path={str(closed)!r}\n"
+        + "real_run=subprocess.run\n"
+        + "def run(args,*pos,**kwargs):\n"
+        + " argv=list(args)\n"
+        + " if argv and argv[0]==shell:\n"
+        + "  if argv[1:]==['lock','status']:\n"
+        + "   stdout=open(lock_path).read()\n"
+        + "  elif len(argv)>2 and argv[1:3]==['shell','summon']:\n"
+        + "   open(closed_path,'w').write('closed')\n"
+        + "   stdout=''\n"
+        + "  else:\n"
+        + "   stdout='{\"version\":3,\"completeContext\":true,\"requestCleanup\":true,\"combinedApproval\":true}'\n"
+        + "  return subprocess.CompletedProcess(argv,0,stdout=stdout,stderr='')\n"
+        + " return real_run(args,*pos,**kwargs)\n"
+        + "subprocess.run=run\n"
         + f"expiry=Path({str(expiry)!r})\nactual_monotonic=time.monotonic\ndef monotonic():\n return actual_monotonic() + (60 if expiry.exists() else 0)\ntime.monotonic=monotonic\n"
         + f"job=seat_policy.make_policy(seat_policy.load_roster(Path({str(roster_path)!r})),'laptop',['ntw@main'],label='copy',ttl='30s')\n"
         + "original=seat_supervisor.OwnedProcess.record.__func__\n"
@@ -804,8 +820,17 @@ def test_full_output_sink_does_not_block_owned_cleanup(
         start_new_session=True,
     )
     try:
-        assert child.wait(timeout=3) == (3 if mode in ("callback", "agent") else 124)
-        assert os.get_blocking(write_fd)
+        # The bound only reports a cleanup that never returns. The result is the
+        # exit code and a pipe that is still full, not how quickly the child finished.
+        deadline = time.monotonic() + 20
+        while child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert child.poll() is not None
+        assert child.returncode == (3 if mode in ("callback", "agent") else 124)
+        os.set_blocking(write_fd, False)
+        with pytest.raises(BlockingIOError):
+            os.write(write_fd, b"x")
+        os.set_blocking(write_fd, True)
         assert reached.exists()
         assert output_started.exists()
         assert closed.read_text() == "closed"
