@@ -14,8 +14,8 @@ This is the full list of open work, with the source of each item. The [roadmap](
 
 | Need | State | Source |
 | --- | --- | --- |
-| Asus as the approving seat | Untested. Legion passed on 2026-11-14 with key 0406. Main to basement and Legion to basement now pass. All four machines run release `1343a9f`. | Unified SSH touch plan; [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
-| Asus as target | Three main-to-Asus checks on 2026-11-15 returned unknown, exit 69. Probes took 2,316 ms, 2,293 ms and 2,267 ms. Pending begins were retired at 2,003 ms, 2,036 ms and 2,042 ms. No card opened. None was replayed. The 2,267 ms check is request `ecb68fc341bbf282cfeaa0374dd54378` at 22:47 UTC. Source commit `5344538` raises the limit to five seconds. It is not installed. | [Current state](current-state.md); [protocol architecture](../architecture/remote-privilege.md#a-begin-stays-open-for-five-seconds) |
+| Asus as the approving seat | Untested. Legion passed on 2026-11-14 with key 0406. Main to basement and Legion to basement now pass. Main's user release and the other three hosts remain at their last recorded release `1343a9f`. Main's root seat was updated on 2026-11-16. | Unified SSH touch plan; [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
+| Asus as target | Three main-to-Asus checks on 2026-11-15 returned unknown, exit 69. Probes took 2,316 ms, 2,293 ms and 2,267 ms. Pending begins were retired at 2,003 ms, 2,036 ms and 2,042 ms. No card opened. None was replayed. The 2,267 ms check is request `ecb68fc341bbf282cfeaa0374dd54378` at 22:47 UTC. Source commit `5344538` raises the limit to five seconds. Main's root seat has had that limit since 2026-11-16. No fresh check has passed. | [Current state](current-state.md); [protocol architecture](../architecture/remote-privilege.md#a-begin-stays-open-for-five-seconds) |
 | Key 0406 | Passed on 2026-11-14: Legion approved a root command on basement, and main on basement and Legion, with 0406 (`55f9658`, `af82215`, `9122e4b`, `74efb15`). Other routes with 0406 are untested. | [Rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
 | Cold login then root | Untested: a fresh hardware-key SSH login followed by a root command. | Unified SSH touch plan |
 | Two queued requests | The unit test passes; the live queue is untested. | Post-PIN cancellation plan |
@@ -25,7 +25,7 @@ This is the full list of open work, with the source of each item. The [roadmap](
 
 ## Machine and UI checks
 
-- The request to install root `9122e4b` and user `74efb15` is finished. All four machines run root and user release `1343a9f`. Key choice is off. Source commit `5344538` is not installed.
+- The request to install root `9122e4b` and user `74efb15` is finished. Main's root seat was replaced on 2026-11-16 with the five-second window. Main's user release, and the last recorded root and user release on Legion, basement and Asus, remain `1343a9f`. Key choice is off.
 - Open a fresh local password dialog on Legion. This came from the November 4 simplification plan.
 - Inspect the card on basement and Asus. The `1343a9f` rollout reloaded all four desktops. Each health check returned `ok`. That check is not a visual inspection of the card.
 

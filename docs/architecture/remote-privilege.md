@@ -66,15 +66,19 @@ Tests on a fake clock admit a begin at 2,300 ms and at 4,999 ms. They refuse one
 
 Source commit `5344538` sets this limit.
 
-This source change is not installed.
+Main's root seat has used it since 2026-11-16.
 
-The installed release `1343a9f` still uses two seconds.
+That install came from source `7838fd7`.
+
+Main's user release remains `1343a9f`.
+
+Legion, basement and Asus were not updated. Their last recorded root and user release is `1343a9f`, which uses two seconds.
 
 The recorded main-to-Asus checks ended unknown, exit 69.
 
 They were not replayed.
 
-They hit that installed limit.
+They hit the two-second seat that was installed then.
 
 The [current state](../context/current-state.md) keeps the timings, including the 22:47 UTC retry at 2,267 ms.
 
@@ -283,6 +287,6 @@ The [ordinary-SSH architecture](ordinary-ssh.md) records selection, refusal, out
 - Root upgrade source: [coordinator](../../privilege/packaging/upgrade.py), [native guard](../../privilege/native/upgrade_guard.cpp), [cold runtime and masks](../../privilege/native/lifecycle_cold_runtime.cpp), and [preview image builder](../../privilege/packaging/build-policy-image.py).
 - Tests: [wire vectors](../../tests/test_privilege_direct_queued_wire.py), [output ordering](../../tests/test_privilege_prepared_output.py), [entry runtime](../../tests/test_privilege_entry_runtime.py) including `test_signed_signal_maps_only_at_process_boundary`, `test_signed_not_started_is_confirmed_nonexecution` and `test_lost_result_after_commitment_never_retries_or_falls_back`, [status runtime](../../tests/test_privilege_status_runtime.py), [lifecycle executor](../../tests/test_privilege_lifecycle_executor.py), [recovery admission](../../tests/native/privilege/recovery_admission_test.cpp), [interactive scope](../../tests/native/privilege/scope_test.cpp) including `interactive_stdio_rejects_wrong_shape_and_unsafe_descriptors`, [server regressions](../../tests/native/privilege/broker_server_test.cpp), and [Launcher regressions](../../tests/native/privilege/launcher_test.cpp).
 - v4 key choice: [protocol vectors](../../privilege/protocol-v4.json), [native seat signer](../../privilege/native/seat_hardware_signer.cpp) and [lease key scope](../../privilege/native/broker.hpp). Source and unit tests only; no installation or physical test.
-- Begin-to-probe age: [shared constant](../../privilege/native/seat_popup_request_verifier.hpp) `maximum_begin_to_probe_age`. The approval seat prunes an unadmitted begin in [root_seat_admission_controller.cpp](../../privilege/native/root_seat_admission_controller.cpp) and expires admission in `AuthenticatedTargetExchange::admit` ([seat_popup_request_verifier.cpp](../../privilege/native/seat_popup_request_verifier.cpp)). The target does not apply this cutoff. Tests: [seat admission](../../tests/native/privilege/root_seat_admission_controller_test.cpp) `test_five_second_begin_window` (2,300 ms and 4,999 ms admitted; 5,000 ms and 5,001 ms refused) and [verifier](../../tests/native/privilege/seat_popup_request_verifier_test.cpp) ("TAP at the five-second deadline is refused"). Source commit `5344538`. Not installed. Verified 2026-11-16 by source inspection.
+- Begin-to-probe age: [shared constant](../../privilege/native/seat_popup_request_verifier.hpp) `maximum_begin_to_probe_age`. The approval seat prunes an unadmitted begin in [root_seat_admission_controller.cpp](../../privilege/native/root_seat_admission_controller.cpp) and expires admission in `AuthenticatedTargetExchange::admit` ([seat_popup_request_verifier.cpp](../../privilege/native/seat_popup_request_verifier.cpp)). The target does not apply this cutoff. Tests: [seat admission](../../tests/native/privilege/root_seat_admission_controller_test.cpp) `test_five_second_begin_window` (2,300 ms and 4,999 ms admitted; 5,000 ms and 5,001 ms refused) and [verifier](../../tests/native/privilege/seat_popup_request_verifier_test.cpp) ("TAP at the five-second deadline is refused"). Source commit `5344538`. Installed on main's root seat on 2026-11-16. The installer compared the loaded broker and seat with the capsule. Legion, basement and Asus were not updated. Verified 2026-11-16 by source inspection and that installer log.
 - Verified 2026-11-14 by source inspection. No test, installation or authentication ran for that update. The begin-to-probe bullet above is the 2026-11-16 addition.
 

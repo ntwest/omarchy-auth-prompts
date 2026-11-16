@@ -36,7 +36,13 @@ Task 14, the owner rollout, has not been done.
 
 Its checklist still compares against release `9122e4b`.
 
-Installed hosts run `1343a9f`, recorded in the [deployment architecture](../architecture/remote-privilege-deployment.md).
+Main's user release, and the last recorded root and user release on Legion, basement and Asus, remain `1343a9f`.
+
+Main's root seat was replaced on 2026-11-16 from source `7838fd7`.
+
+That replacement is recorded in the [deployment architecture](../architecture/remote-privilege-deployment.md).
+
+This note is not a new verification of the task boxes below.
 
 ## Global Constraints
 

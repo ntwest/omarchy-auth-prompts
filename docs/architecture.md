@@ -42,7 +42,9 @@ An uncertain command is never replayed.
 
 In source, a pending begin stays open for five seconds.
 
-The installed release still uses two seconds.
+Main's root seat uses five seconds.
+
+Legion, basement and Asus still use two seconds.
 
 Details: [remote privilege architecture](architecture/remote-privilege.md).
 

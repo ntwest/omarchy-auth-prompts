@@ -8,28 +8,30 @@ last_verified: 2026-11-16
 
 # Current authentication delivery state
 
-Root and user release `1343a9f` are installed on all four machines, with no user-file drift.
+Main's root broker and seat use the five-second begin window.
 
-All desktops reloaded and answered `ok`.
+They were installed on 2026-11-16 at 14:49 EST from source `7838fd7`, which contains `5344538`.
+
+Main's user release is still `1343a9f`.
+
+Legion, basement and Asus were not updated. Their last recorded root and user release is `1343a9f`.
 
 Key choice remains off.
 
 The main-to-Asus route is not accepted.
 
-Three recorded main-to-Asus checks exceeded the installed two-second admission window before a card opened.
+Three recorded main-to-Asus checks exceeded the two-second window that was installed then.
 
-Source commit `5344538` raises that limit to five seconds.
-
-It is not installed.
+No fresh check has passed.
 
 ## Installed versions
 
-- Main, Legion, basement and Asus run root and user release `1343a9f`. The owner requested the all-host rollout, superseding the Asus hold. Old runtime backups remain available; the old-seat compatibility negative test remains unproved.
+- Main's root broker and seat were replaced on 2026-11-16. Generation stayed 4. The installer reported key choice off, no routes raised, and no committed jobs. Main's user release remains `1343a9f`. Legion, basement and Asus were not part of this install. Their last recorded root and user release is `1343a9f`. The old-seat compatibility negative test remains unproved.
 - All three keys, 0406, 0407 and 0408, remain enrolled. The [0408 enrollment record](../proof/2026-11-14-yubikey-0408-enrollment.md) owns the prior baseline hashes and enrollment history.
 - Policy generations: main 4, Legion 3, basement 2, Asus 2.
 - Main, Legion and Asus are approval seats. Basement is a target only.
 
-The [current handoff](../handoff/2026-11-15-231052-seat-key-choice-five-second-window-gx-yolo.md) owns the November 15 state and evidence paths. The [deployment architecture](../architecture/remote-privilege-deployment.md) owns deployment details. The [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) owns the November 13–14 attempts, including the failures.
+The [current handoff](../handoff/2026-11-15-231052-seat-key-choice-five-second-window-gx-yolo.md) owns the November 15 state and evidence paths. Its text still says the five-second change is not installed. That sentence is the pre-install record. This page is the later record. The [deployment architecture](../architecture/remote-privilege-deployment.md) owns deployment details. The [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) owns the November 13–14 attempts, including the failures.
 
 ## Verification
 
@@ -73,7 +75,25 @@ It was not replayed.
 
 Source commit `5344538` uses five seconds.
 
-It is not installed, so these results still stand.
+Main's root seat has used that limit since 2026-11-16.
+
+These unknown results were recorded against the previous two-second seat.
+
+They were not replayed, so they still stand.
+
+On 2026-11-16 the main root installer exited 0.
+
+It printed generation 4, an unchanged profile, no committed jobs, no routes raised, and key choice off.
+
+The broker and seat restarted at 14:49:43 EST.
+
+Their process ids were 1904297 and 1904329.
+
+The installer compared those loaded binaries with the capsule.
+
+This session did not repeat that root hash check.
+
+No new main-to-Asus command has run.
 
 The earlier `b98bb3b` baseline passed `make gate` and `make test`: 4,759 Python tests, the JavaScript and shell suites and 20 Qt checks. Its native gate passed a strict 450-target build, 199 clang-tidy inputs and 92 tests. All four staged policies passed the native checker. At that rollout, loaded broker hashes matched on all four machines. Loaded seat-service hashes matched on main, Legion and Asus.
 
@@ -83,21 +103,21 @@ On 2026-11-14, root commands approved on main passed on basement at 06:25 and on
 
 - Why the November 13 root attempts failed is unproved.
 - The November 15 stalled-touch failure also occurred on the restored baseline. Its cause remains unproved. The failed two-key check reproduced cancellation before PIN acceptance; the later successful check does not establish a fix. Unknown requests were not replayed. Detailed cancellation logging is active on main.
-- The Asus pre-card admission expiry is distinct from the earlier post-card cancellation. The installed release was not given a longer begin window. Source commit `5344538` uses five seconds. It is not installed, so those unknown results still stand. They were not replayed.
+- The Asus pre-card admission expiry is distinct from the earlier post-card cancellation. Those checks ran against the two-second seat. Main's root seat has used five seconds since 2026-11-16. The unknown results were not replayed, so they still stand.
 - When this agent runs under herdr, its processes descend from an SSH login, not the desktop session. `pkexec` then finds no graphical agent and exits 127. Running it through `systemd-run --user --wait --pipe` puts it in the desktop session.
 - Herdr retries an unreachable saved machine about every 2 minutes 11 seconds. With `c9bcbf4` those retries no longer hold the queue on main. The retry pause itself belongs to herdr.
 
 ## Next work
 
-The five-second begin window is in source at `5344538`.
+Main's root seat uses the five-second begin window, installed 2026-11-16 from source `7838fd7`.
 
-It is not installed.
+Legion, basement and Asus were not updated.
 
 The recorded Asus checks ended unknown.
 
 They were not replayed.
 
-They still stand until a release that contains the five-second limit is installed and a fresh check passes.
+They still stand until a fresh check on this seat passes.
 
 If post-card cancellation recurs, use the new events to identify its source.
 

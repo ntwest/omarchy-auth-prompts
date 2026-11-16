@@ -81,7 +81,7 @@ With main as the approving seat and key 0407, root commands from ordinary SSH se
 These cases remain open:
 
 - Asus as the approving seat. Legion approved a basement command with key 0406 on 2026-11-14.
-- Asus as a target. Three checks on 2026-11-15 exceeded the installed two-second window. They ended unknown, exit 69. They were not replayed. Source commit `5344538` uses five seconds. It is not installed.
+- Asus as a target. Three checks on 2026-11-15 exceeded the two-second window that was installed then. They ended unknown, exit 69. They were not replayed. Main's root seat has used five seconds since 2026-11-16. No fresh check has passed.
 - Key 0406 on routes other than the November 14 passes.
 - Remote approval with key 0408.
 - Fresh hardware-key SSH login followed by a root request.

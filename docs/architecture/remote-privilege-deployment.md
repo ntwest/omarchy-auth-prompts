@@ -8,21 +8,21 @@ last_verified: 2026-11-16
 
 # Four-machine installation and verified behavior
 
-Root and user release `1343a9f` are installed on all four machines.
+Main's root broker and seat use the five-second begin window.
 
-Root files, active service hashes and user manifests were verified.
+They were installed on 2026-11-16 at 14:49 EST from source `7838fd7`, which contains `5344538`.
 
-All desktops reloaded and answered `ok`.
+Main's user release is still `1343a9f`.
+
+Legion, basement and Asus were not updated. Their last recorded root and user release is `1343a9f`.
 
 Key choice remains off.
 
 The main-to-Asus route is not accepted.
 
-Three recorded main-to-Asus checks exceeded the installed two-second admission window before a card opened.
+Three recorded main-to-Asus checks exceeded the two-second window that was installed then.
 
-Source commit `5344538` raises that begin-to-probe limit to five seconds.
-
-It is not installed.
+No fresh check has passed.
 
 The [protocol architecture](remote-privilege.md#a-begin-stays-open-for-five-seconds) owns the source rule.
 
@@ -42,10 +42,10 @@ The [November 13 rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.m
 
 | CLI ID | Host | Root target | Approval seat | Policy generation | Latest live root check |
 | --- | --- | --- | --- | --- | --- |
-| `main` | `omarchy-main` | Yes | Yes | 4 | 2026-11-13: local `pkexec-queued /usr/bin/true` returned zero. |
+| `main` | `omarchy-main` | Yes | Yes | 4 | 2026-11-13: local `pkexec-queued /usr/bin/true` returned zero. Root binaries were replaced on 2026-11-16. No newer command check has passed. |
 | `laptop` | `omarchy-legion-laptop` | Yes | Yes | 3 | 2026-11-14 06:31: ordinary SSH from main, approved on main; `id -u` printed `0`, exit 0. |
 | `basement` | `omarchy-basement`, SSH alias `office-tower-omarchy` | Yes | No | 2 | 2026-11-14 06:25: ordinary SSH from main, approved on main; `id -u` printed `0`, exit 0. |
-| `asus` | `omarchy-asus-l203m` | Yes | Yes | 2 | Installed and hash-checked on `1343a9f`. Three recorded main-to-Asus checks exceeded the installed two-second window. Asus as an approval seat remains untested. |
+| `asus` | `omarchy-asus-l203m` | Yes | Yes | 2 | Installed and hash-checked on `1343a9f`. Three recorded main-to-Asus checks exceeded main's then-installed two-second window. Asus as an approval seat remains untested. |
 
 Enrollment contains twelve direct routes: four requester/target machines times three approval seats. Requester and target are the same machine within each route. Main can approve a basement command without becoming its original requester. This does not implement onward execution where requester and target differ.
 
@@ -57,12 +57,24 @@ The root seat service is active on main, Legion and Asus. Its binary is installe
 
 ## Current artifact identity
 
-All four machines run root and user release `1343a9f`, with no user-file drift.
-Its candidate manifest SHA-256 is
+Main's root runtime was replaced on 2026-11-16.
+The capsule SHA-256 is
+`1a02b12285a531dd477d4ae9bd011e65fe9fc1000266942d23640224409ea3e7`.
+The candidate manifest SHA-256 is
+`a4cbb103feba7ae46739fcc0c53056b8ef9be231aaed0465d73133815b2f349b`.
+The backup and rollback script are under
+`/var/lib/omarchy-privilege-staging/manual-rollout-five-second-20261115/` on main.
+The build evidence is under
+`/mnt/scratch/omarchy-auth-prompts/five-second-window-20261115/`.
+Main's user release remains `1343a9f`.
+
+Legion, basement and Asus were not updated.
+Their last recorded root and user release is `1343a9f`, with no user-file drift.
+That candidate manifest SHA-256 is
 `4bf2a2bc9014c2952c47ca0bab8a2bb84342c0dab216c0da541f3e5f3dbab36b`.
-Root backups and corrected rollback scripts are under
-`/var/lib/omarchy-privilege-staging/manual-rollout-1343a9f/` on each machine.
-The latest evidence is under
+Their root backups remain under
+`/var/lib/omarchy-privilege-staging/manual-rollout-1343a9f/`.
+The evidence for that rollout is under
 `/mnt/scratch/omarchy-auth-prompts/seat-detailed-all-hosts-1343a9f/`.
 
 The earlier three-key baseline ran user release `b98bb3b`. Its candidate manifest SHA-256 was
@@ -94,7 +106,7 @@ Earlier root backups from `e943195` and `fc1e6cc` remain on each machine. User r
 
 ## Key-choice flag per route
 
-The V4-capable `1343a9f` runtime is installed on all four machines. The root policy flag `seat_key_choice` is off on every route, so every route still issues, approves and signs v2 only. Physical V4 acceptance and the old-seat compatibility negative gate remain unproved. The table has one row per requester and target machine and one column per approval seat. Each cell is one route.
+The V4-capable runtime is installed on all four machines. Main's root copy is the 2026-11-16 five-second seat. The other three machines, and main's user release, remain `1343a9f`. The root policy flag `seat_key_choice` is off on every route, so every route still issues, approves and signs v2 only. Physical V4 acceptance and the old-seat compatibility negative gate remain unproved. The table has one row per requester and target machine and one column per approval seat. Each cell is one route.
 
 | Requester and target | Seat main | Seat laptop | Seat asus |
 | --- | --- | --- | --- |

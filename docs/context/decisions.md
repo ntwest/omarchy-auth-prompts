@@ -212,6 +212,7 @@ Also archived, not deleted: the [November 7 documentation review](../_archive/co
 
 ## 2026-11-16 — Promoted the five-second begin window
 
+- Superseded for the install claim by [the same day's install entry](#2026-11-16--installed-the-five-second-window-on-mains-root-seat). The source-rule text below stays.
 - Decision: The source begin-to-probe limit of five seconds is protocol behavior. It now lives in [remote privilege](../architecture/remote-privilege.md#a-begin-stays-open-for-five-seconds). Installed release `1343a9f` still uses two seconds. Deployment, current state, the roadmap and the intent map say that. They no longer ask to install `9122e4b` or `74efb15`.
 - Evidence: source inspection on 2026-11-16 of `maximum_begin_to_probe_age`, the seat's pending-begin prune, and the seat's admit check of the target probe. The target does not apply this cutoff. Commit `5344538` is a descendant of installed `1343a9f`. It is not installed. `docgraph check --strict` before these edits reported 4 stale warnings and no errors. Index health reported no field conflicts and no abandonment candidates. The same check after these edits reported the same 4 stale warnings and no errors.
 - Not retired:
@@ -221,3 +222,9 @@ Also archived, not deleted: the [November 7 documentation review](../_archive/co
   - `docs/plans/2026-11-14-key-choice-phase-1.md` stays. Its task boxes are open. The owner rollout has not been done. A status note points at the architecture section. The checklist still names `9122e4b` as its comparison baseline.
   - The M4 boot design and plan, proposals, research, proof, handoffs and the other `plans/` runbooks stay. Docgraph marks the M4 files as misplaced. They were not moved.
 - Removed files: none.
+
+## 2026-11-16 — Installed the five-second window on main's root seat
+
+- Decision: Main's root broker and seat run the five-second begin window. Legion, basement and Asus stay on their last recorded release `1343a9f`. Main's user release stays `1343a9f`. Key choice stays off. The three unknown main-to-Asus checks are not replayed and are not accepted.
+- Evidence: the installer exited 0 at 14:49 EST on 2026-11-16. It printed generation 4, an unchanged profile, `routes_raised` 0, quiesced with no committed jobs, and key choice off. Broker process 1904297 and seat process 1904329 started at 14:49:43 EST. Capsule SHA-256 `1a02b12285a531dd477d4ae9bd011e65fe9fc1000266942d23640224409ea3e7`. Candidate manifest SHA-256 `a4cbb103feba7ae46739fcc0c53056b8ef9be231aaed0465d73133815b2f349b`. Source `7838fd7`. The user release file on main still reads `1343a9f`. The change was not pushed.
+- This entry follows [the same day's promotion](#2026-11-16--promoted-the-five-second-begin-window). That entry recorded the source rule before this install.
