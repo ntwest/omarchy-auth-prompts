@@ -74,13 +74,13 @@ Main's user release remains `1343a9f`.
 
 Legion, basement and Asus were not updated. Their last recorded root and user release is `1343a9f`, which uses two seconds.
 
-The recorded main-to-Asus checks ended unknown, exit 69.
+Three recorded main-to-Asus checks hit the two-second seat and ended unknown, exit 69, before a card opened.
 
-They were not replayed.
+A fourth check on 2026-11-16 passed this five-second admission, opened a card, and was cancelled one second later. It also ended unknown, exit 69.
 
-They hit the two-second seat that was installed then.
+None was replayed.
 
-The [current state](../context/current-state.md) keeps the timings, including the 22:47 UTC retry at 2,267 ms.
+The [current state](../context/current-state.md) keeps the timings, including the 22:47 UTC retry at 2,267 ms and request `6c426880fd84b3eecc7873e818f3b773`.
 
 ## Protocol v4 lets the seat choose among the route's keys
 
