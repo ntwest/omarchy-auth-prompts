@@ -3,7 +3,7 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-14
+last_verified: 2026-11-16
 ---
 
 # Remaining authentication work
@@ -14,8 +14,8 @@ This is the full list of open work, with the source of each item. The [roadmap](
 
 | Need | State | Source |
 | --- | --- | --- |
-| Asus as the approving seat | Untested. Legion passed on 2026-11-14 with key 0406 (main to basement and Legion to basement now pass). Asus needs root `9122e4b` and user `74efb15` first. | Unified SSH touch plan; [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
-| Asus as target | Untested. | Ordinary SSH entry plan |
+| Asus as the approving seat | Untested. Legion passed on 2026-11-14 with key 0406. Main to basement and Legion to basement now pass. All four machines run release `1343a9f`. | Unified SSH touch plan; [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
+| Asus as target | Three main-to-Asus checks on 2026-11-15 returned unknown, exit 69. Probes took 2,316 ms, 2,293 ms and 2,267 ms. Pending begins were retired at 2,003 ms, 2,036 ms and 2,042 ms. No card opened. None was replayed. The 2,267 ms check is request `ecb68fc341bbf282cfeaa0374dd54378` at 22:47 UTC. Source commit `5344538` raises the limit to five seconds. It is not installed. | [Current state](current-state.md); [protocol architecture](../architecture/remote-privilege.md#a-begin-stays-open-for-five-seconds) |
 | Key 0406 | Passed on 2026-11-14: Legion approved a root command on basement, and main on basement and Legion, with 0406 (`55f9658`, `af82215`, `9122e4b`, `74efb15`). Other routes with 0406 are untested. | [Rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
 | Cold login then root | Untested: a fresh hardware-key SSH login followed by a root command. | Unified SSH touch plan |
 | Two queued requests | The unit test passes; the live queue is untested. | Post-PIN cancellation plan |
@@ -25,9 +25,9 @@ This is the full list of open work, with the source of each item. The [roadmap](
 
 ## Machine and UI checks
 
-- Install root `9122e4b` on Asus, and the current user release on basement and Asus. Main and Legion run user `74efb15`; main, Legion and basement run root `9122e4b`.
+- The request to install root `9122e4b` and user `74efb15` is finished. All four machines run root and user release `1343a9f`. Key choice is off. Source commit `5344538` is not installed.
 - Open a fresh local password dialog on Legion. This came from the November 4 simplification plan.
-- Reload and inspect the card on basement and Asus.
+- Inspect the card on basement and Asus. The `1343a9f` rollout reloaded all four desktops. Each health check returned `ok`. That check is not a visual inspection of the card.
 
 ## Failures, recovery and release
 
@@ -59,7 +59,7 @@ This is the full list of open work, with the source of each item. The [roadmap](
 | Boot unlock (M4) | Phases 1A to 5. Only phase 0 is done; no boot code exists. | [M4 design](../superpowers/specs/2026-10-09-m4-boot-unlock-design.md), [M4 plan](../superpowers/plans/2026-10-10-m4-boot-unlock.md), [LUKS overview](../../plans/luks.md) |
 | Manual USB reset | Check the physical voltage cutoff, and whether a reset recovers a wedged applet. | [Local authentication architecture](../architecture/local-authentication.md) |
 | Upstream and distribution | Decide whether to send the Quickshell report; upstream PR #800 and issue #1016 now exist. Recheck the lock-asymmetry draft against current versions and try the second key. Prototype the interrupted pam-u2f wait. Send the locked-and-remote report. Decide whether to finish the root-owned dialog patch and pacman hook. | [Quickshell report](../../handoffs/quickshell-polkit-queue-upstream-report.md), [lock asymmetry](../../plans/upstream-lock-asymmetry.md), [pam-u2f](../../plans/pam-u2f.md), [locked and remote](../../plans/security-locked-and-remote.md) |
-| Any FIDO2 key | Identify keys by credential, not YubiKey model or serial. Approvals accept any enrolled key of the route and the seat chooses at signing time; with two keys plugged in, touch to choose with clear card steps. U2F-only keys for touch-only SSH login only. Owner decisions are recorded; the design is a draft awaiting review and physical tests with a U2F-only key and a second USB-A key. | [Vendor-neutral key identification design](../specs/2026-11-14-vendor-neutral-key-identification-design.md) |
+| Any FIDO2 key | Identify keys by credential, not YubiKey model or serial. Phase 1 is in source and unit tests. In Phase 1, the seat tries the route's handles. In Phase 1, membership replaces equality. Phase 1 is not installed. `seat_key_choice` is off. Phases 2 and 3 are not built. They are touch-to-choose, and the silent login probe that drops the YubiKey serial. The design stays a draft. A 2026-11-14 review covered the previous draft. It does not cover the current text. Physical tests with a U2F-only key and a second USB-A key remain open. | [Vendor-neutral key identification design](../specs/2026-11-14-vendor-neutral-key-identification-design.md) |
 | Contention watch | Decide whether `fido-contention-watch` should be ported to main. Investigate the third-helper anomaly seen during the Quickshell patch work. | [Device contention](../../plans/device-contention.md) |
 
 The wording for a key timeout and for a second key's PIN needs a confirmed requirement before it blocks delivery.
@@ -73,4 +73,12 @@ The wording for a key timeout and for a second key's PIN needs a confirmed requi
 
 ## Documentation governance
 
-There is no `docgraph.toml`. Default discovery skips parts of `plans/` and `machines/`, so docgraph coverage of this repo is incomplete. The 2026-11-14 check reported 13 stale warnings and no errors before this cleanup.
+Docgraph coverage of this repo is incomplete because default discovery skips parts of `plans/` and `machines/`.
+
+There is no `docgraph.toml`.
+
+The 2026-11-14 check reported 13 stale warnings and no errors before that cleanup.
+
+The 2026-11-16 check, before this update, reported 4 stale warnings and no errors.
+
+Index health reported no field conflicts and no abandonment candidates.

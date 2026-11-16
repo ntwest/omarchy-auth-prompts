@@ -3,14 +3,40 @@ kind: architecture
 status: active
 owner: ntw
 created: 2026-11-06
-last_verified: 2026-11-15
+last_verified: 2026-11-16
 ---
 
 # Four-machine installation and verified behavior
 
-Root and user release `1343a9f` are installed on all four machines. Root files, active service hashes and user manifests were verified. All desktops reloaded and answered `ok`. Key choice remains off. Two main-to-Asus checks exceeded the existing two-second admission window before a card opened; that route is not accepted. The [current state](../context/current-state.md) owns the latest acceptance details. The [0408 enrollment record](../proof/2026-11-14-yubikey-0408-enrollment.md) owns the earlier three-key baseline.
+Root and user release `1343a9f` are installed on all four machines.
 
-The [protocol architecture](remote-privilege.md) owns command authority and operating commands. The [UI architecture](authentication-ui.md) owns presentation. The [roadmap](../../plans/README.md) owns remaining delivery work. The [November 13 rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) owns the historical attempts.
+Root files, active service hashes and user manifests were verified.
+
+All desktops reloaded and answered `ok`.
+
+Key choice remains off.
+
+The main-to-Asus route is not accepted.
+
+Three recorded main-to-Asus checks exceeded the installed two-second admission window before a card opened.
+
+Source commit `5344538` raises that begin-to-probe limit to five seconds.
+
+It is not installed.
+
+The [protocol architecture](remote-privilege.md#a-begin-stays-open-for-five-seconds) owns the source rule.
+
+The [current state](../context/current-state.md) owns the latest acceptance details.
+
+The [0408 enrollment record](../proof/2026-11-14-yubikey-0408-enrollment.md) owns the earlier three-key baseline.
+
+The [protocol architecture](remote-privilege.md) owns command authority and operating commands.
+
+The [UI architecture](authentication-ui.md) owns presentation.
+
+The [roadmap](../../plans/README.md) owns remaining delivery work.
+
+The [November 13 rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) owns the historical attempts.
 
 ## Installed topology
 
@@ -19,7 +45,7 @@ The [protocol architecture](remote-privilege.md) owns command authority and oper
 | `main` | `omarchy-main` | Yes | Yes | 4 | 2026-11-13: local `pkexec-queued /usr/bin/true` returned zero. |
 | `laptop` | `omarchy-legion-laptop` | Yes | Yes | 3 | 2026-11-14 06:31: ordinary SSH from main, approved on main; `id -u` printed `0`, exit 0. |
 | `basement` | `omarchy-basement`, SSH alias `office-tower-omarchy` | Yes | No | 2 | 2026-11-14 06:25: ordinary SSH from main, approved on main; `id -u` printed `0`, exit 0. |
-| `asus` | `omarchy-asus-l203m` | Yes | Yes | 2 | Installed and hash-checked; two main-to-Asus checks exceeded the admission window. Asus as an approval seat remains untested. |
+| `asus` | `omarchy-asus-l203m` | Yes | Yes | 2 | Installed and hash-checked on `1343a9f`. Three recorded main-to-Asus checks exceeded the installed two-second window. Asus as an approval seat remains untested. |
 
 Enrollment contains twelve direct routes: four requester/target machines times three approval seats. Requester and target are the same machine within each route. Main can approve a basement command without becoming its original requester. This does not implement onward execution where requester and target differ.
 

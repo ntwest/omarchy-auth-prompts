@@ -3,7 +3,7 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-14
+last_verified: 2026-11-16
 ---
 
 # Documentation migration decisions
@@ -209,3 +209,15 @@ The accepted live scope is main approving laptop requester/target commands with 
 | `handoffs/2026-10-06-polkit-dialog-flow-change-guard.md` | Implemented in `723039a`; live-tested 2026-10-07. | [Local authentication](../architecture/local-authentication.md) | None |
 
 Also archived, not deleted: the [November 7 documentation review](../_archive/context/2026-11-07-documentation-review.md) and the November 2 direct-queued handoff, now under `docs/_archive/handoff/`.
+
+## 2026-11-16 — Promoted the five-second begin window
+
+- Decision: The source begin-to-probe limit of five seconds is protocol behavior. It now lives in [remote privilege](../architecture/remote-privilege.md#a-begin-stays-open-for-five-seconds). Installed release `1343a9f` still uses two seconds. Deployment, current state, the roadmap and the intent map say that. They no longer ask to install `9122e4b` or `74efb15`.
+- Evidence: source inspection on 2026-11-16 of `maximum_begin_to_probe_age`, the seat's pending-begin prune, and the seat's admit check of the target probe. The target does not apply this cutoff. Commit `5344538` is a descendant of installed `1343a9f`. It is not installed. `docgraph check --strict` before these edits reported 4 stale warnings and no errors. Index health reported no field conflicts and no abandonment candidates. The same check after these edits reported the same 4 stale warnings and no errors.
+- Not retired:
+  - `docs/specs/2026-11-13-unified-ssh-touch-design.md` has no Adversarial Review section. Its built behavior is already in [ordinary SSH](../architecture/ordinary-ssh.md).
+  - `plans/ssh-seat-signing-design.md` and `plans/ssh-seat-signing-reuse-design.md` have no review record. The 2026-11-14 decision already kept them.
+  - `docs/specs/2026-11-14-vendor-neutral-key-identification-design.md` stays a draft. A 2026-11-14 review covered the previous draft. Phase 1 is in source. It is not installed. Phases 2 and 3 are not built.
+  - `docs/plans/2026-11-14-key-choice-phase-1.md` stays. Its task boxes are open. The owner rollout has not been done. A status note points at the architecture section. The checklist still names `9122e4b` as its comparison baseline.
+  - The M4 boot design and plan, proposals, research, proof, handoffs and the other `plans/` runbooks stay. Docgraph marks the M4 files as misplaced. They were not moved.
+- Removed files: none.

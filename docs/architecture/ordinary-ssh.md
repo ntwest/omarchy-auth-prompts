@@ -3,7 +3,7 @@ kind: architecture
 status: active
 owner: ntw
 created: 2026-11-07
-last_verified: 2026-11-14
+last_verified: 2026-11-16
 ---
 
 # Ordinary SSH uses a separate scope for each root request
@@ -80,13 +80,17 @@ With main as the approving seat and key 0407, root commands from ordinary SSH se
 
 These cases remain open:
 
-- Legion or Asus as the approving seat, and Asus as a target.
-- The second key.
+- Asus as the approving seat. Legion approved a basement command with key 0406 on 2026-11-14.
+- Asus as a target. Three checks on 2026-11-15 exceeded the installed two-second window. They ended unknown, exit 69. They were not replayed. Source commit `5344538` uses five seconds. It is not installed.
+- Key 0406 on routes other than the November 14 passes.
+- Remote approval with key 0408.
 - Fresh hardware-key SSH login followed by a root request.
 - Concurrent queue progression, expiry, disconnect and a locked seat.
 - Crash and reboot behavior.
 
-The [roadmap](../../plans/README.md) orders these cases. The [deployment architecture](remote-privilege-deployment.md) holds installed artifact identities.
+The [roadmap](../../plans/README.md) orders these cases.
+
+The [deployment architecture](remote-privilege-deployment.md) holds installed artifact identities.
 
 ## Evidence
 

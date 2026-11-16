@@ -1,7 +1,7 @@
 ---
 kind: process
 status: active
-last_verified: 2026-11-07
+last_verified: 2026-11-16
 ---
 
 # omarchy-auth-prompts
@@ -36,7 +36,17 @@ privilege-connection disconnect --on laptop --key 0407
 
 The default connection lifetime is one hour; the maximum is 24 hours. Calling Connect again reports the existing expiry without renewing it. Status may check the existing SSH control socket but never starts authentication. Disconnect closes only the checked connection and does not undo a committed command.
 
-Main has approved root `id -u` requests on Legion and basement through the normal installed CLI with physical key 0407. All four machines now run `b98bb3b`, with generations main 4, Legion 3, basement 2 and Asus 2. Ordinary enrolled SSH sessions support per-command approval. Main-to-Legion `pkexec-queued /usr/bin/true` returned exit zero without manual route opening. The [0408 enrollment record](docs/proof/2026-11-14-yubikey-0408-enrollment.md) records the new key's results; the wider physical matrix remains open.
+Main has approved root `id -u` requests on Legion and basement through the normal installed CLI with physical key 0407.
+
+Installed releases and which routes have passed are in the [deployment architecture](docs/architecture/remote-privilege-deployment.md).
+
+Ordinary enrolled SSH sessions support per-command approval.
+
+Main-to-Legion `pkexec-queued /usr/bin/true` returned exit zero without manual route opening.
+
+The [0408 enrollment record](docs/proof/2026-11-14-yubikey-0408-enrollment.md) records the new key's results.
+
+The wider physical matrix remains open.
 
 Read the [protocol and operating commands](docs/architecture/remote-privilege.md), [shared UI](docs/architecture/authentication-ui.md), and [installed versions and acceptance](docs/architecture/remote-privilege-deployment.md). The [roadmap](plans/README.md) puts ordinary-SSH acceptance first, then missing live cases, diagnostics and recovery acceptance. Upgrader/reinstall tooling is not a prerequisite.
 

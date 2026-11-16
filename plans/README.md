@@ -3,7 +3,7 @@ kind: plan
 status: active
 owner: ntw
 created: 2026-11-06
-last_verified: 2026-11-14
+last_verified: 2026-11-16
 ---
 
 # Authentication delivery roadmap
@@ -14,20 +14,32 @@ Architecture docs own built behavior: [local authentication](../docs/architectur
 
 ## What is built and installed
 
-| Area | State on 2026-11-14 | Open |
+The deployment record, last checked 2026-11-15, is root and user release `1343a9f` on all four machines.
+
+Key choice is off.
+
+Source commit `5344538` raises the begin-to-probe limit from two seconds to five.
+
+It is not installed.
+
+| Area | State | Open |
 | --- | --- | --- |
-| Local queue and polkit | Shared turns, SSH gate, PAM waiter and polkit companion run on all four machines. An SSH login to a server that does not answer takes no turn; this is installed on main and Legion (`74efb15`). | Install it on basement and Asus. Arbitrary FIDO programs still do not take turns. |
-| Shared authentication card | Polkit, SSH and remote root share one card. | Check the card after a reload on basement and Asus. |
-| Ordinary SSH root approval | Root `9122e4b` on main, Legion and basement; Asus still on `cf2c66b`. User `74efb15` on main and Legion, `fb7fe4a` on basement and Asus. Ordinary SSH keeps its login identity, borrows the persistent connection and asks for the plugged-in key; the root side accepts any enrolled key of the route. Root commands passed from main to basement and Legion, and from Legion to basement with key 0406, on 2026-11-14. | Asus approving and as target, 0406 on other routes, queue and failure cases. |
+| Local queue and polkit | Shared turns, SSH gate, PAM waiter and polkit companion run on all four machines. An SSH login to a server that does not answer takes no turn. That behavior is in user release `1343a9f` on all four. | Arbitrary FIDO programs still do not take turns. |
+| Shared authentication card | Polkit, SSH and remote root share one card. The `1343a9f` rollout reloaded all four desktops. Each health check returned `ok`. | Look at the card on basement and Asus. A health check of `ok` is not that look. |
+| Ordinary SSH root approval | All four machines run root and user `1343a9f`. Ordinary SSH keeps its login identity. It borrows the persistent connection. It asks for the plugged-in key. The root side accepts any enrolled key of the route. Root commands passed from main to basement and Legion, and from Legion to basement with key 0406, on 2026-11-14. Three main-to-Asus checks on 2026-11-15 exceeded the installed two-second window. They ended unknown. They were not replayed. | Asus as the approving seat. A fresh Asus-as-target check after the five-second change is installed. Key 0406 on other routes. Queue and failure cases. |
 | Remote privilege core | Broker, enrollment, inbox, direct path, lifecycle and status recovery are built. Policy generations are main 4, Legion 3, basement 2 and Asus 2. | Recovery and crash acceptance. |
 | Delegated SSH signing | Built. Main-to-Legion and delegated Legion-to-main demonstrations passed. | Its [physical runbook](ssh-seat-signing-live-validation.md). |
 
 ## 1. Prove ordinary SSH approval from every seat
 
-Done means each claimed route has a real result. Each result records seat, target, physical key, command, output, exit status and cancellation. Untested cells stay visible.
+Done means each claimed route has a real result.
 
-- Approve a root command with Asus as the seat. Main and Legion are proven seats; Legion passed with key 0406 on 2026-11-14.
-- Run a root command with Asus as the target.
+Each result records seat, target, physical key, command, output, exit status and cancellation.
+
+Untested cells stay visible.
+
+- Approve a root command with Asus as the seat. Main is a proven seat. Legion passed with key 0406 on 2026-11-14, approving a basement command.
+- Run a root command with Asus as the target. Three checks on 2026-11-15 returned unknown, exit 69. Their probes took 2,316 ms, 2,293 ms and 2,267 ms. The pending begins were retired at 2,003 ms, 2,036 ms and 2,042 ms. No card opened. None was replayed. The last check, at 22:47 UTC, is request `ecb68fc341bbf282cfeaa0374dd54378`. Source commit `5344538` is not installed, so this cell stays open.
 - Repeat key 0406 on other routes. Legion to basement, main to basement and main to Legion passed with 0406 on 2026-11-14.
 - Start from a cold login: a fresh hardware-key SSH login, then a root command.
 - Queue two requests. The first finishes or is cancelled, then the second appears and can finish.
@@ -38,9 +50,9 @@ Administrative root SSH, software-key guests and diagnostic wrappers do not coun
 
 ## 2. Finish the remaining machine checks
 
-- Install root `9122e4b` on Asus, and user release `74efb15` on basement and Asus.
+- The install of root `9122e4b` and user `74efb15` is finished. All four machines run `1343a9f`.
 - Open a fresh local password dialog on Legion.
-- Reload and look at the card on basement and Asus while their queues are idle.
+- Look at the card on basement and Asus while their queues are idle. Desktop health returned `ok` after the `1343a9f` reload. That is not a visual check of the card.
 
 ## 3. Make failures clear
 

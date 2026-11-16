@@ -18,6 +18,26 @@ The work comes in three phases:
 
 Root approval does not get weaker. Only keys enrolled for the route can approve. Every approval still needs a PIN and a touch. The signed outcome still names the key.
 
+Phase 1 is in source and unit tests.
+
+The [remote privilege architecture](../architecture/remote-privilege.md#protocol-v4-lets-the-seat-choose-among-the-routes-keys) describes what was built.
+
+One PIN serves every handle try.
+
+`used_key` is on the hardware-signed approval record.
+
+`StatusOutcome` has no key field.
+
+Nothing in this spec is installed.
+
+`seat_key_choice` is off.
+
+Phases 2 and 3 are not built.
+
+The 2026-11-14 review covered the previous draft.
+
+It does not cover this text, so this file stays a draft.
+
 ## Owner decisions
 
 | # | Decision |

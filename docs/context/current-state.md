@@ -3,12 +3,24 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-15
+last_verified: 2026-11-16
 ---
 
 # Current authentication delivery state
 
-Root and user release `1343a9f` are installed on all four machines, with no user-file drift. All desktops reloaded and answered `ok`. Key choice remains off. Two main-to-Asus checks exceeded the existing two-second admission window before a card opened; that route is not accepted.
+Root and user release `1343a9f` are installed on all four machines, with no user-file drift.
+
+All desktops reloaded and answered `ok`.
+
+Key choice remains off.
+
+The main-to-Asus route is not accepted.
+
+Three recorded main-to-Asus checks exceeded the installed two-second admission window before a card opened.
+
+Source commit `5344538` raises that limit to five seconds.
+
+It is not installed.
 
 ## Installed versions
 
@@ -33,7 +45,35 @@ Main's diagnostic installation preserved generation 4, enrollment and disabled f
 
 The later all-host rollout verified 42 root files per machine and active service hashes. Generations and enrollment stayed unchanged. Legion and Asus reloaded after the owner unlocked them. All four user releases have empty drift and all four desktop health checks returned `ok`.
 
-Two distinct main-to-Asus checks returned unknown, exit 69. Their target probes took 2,316 and 2,293 ms. Main retired their pending begins at 2,003 and 2,036 ms under the existing two-second limit. No card opened. The warm check also exceeded the limit, so startup latency alone is not established. Neither request was replayed.
+Two distinct main-to-Asus checks returned unknown, exit 69.
+
+Their target probes took 2,316 and 2,293 ms.
+
+Main retired their pending begins at 2,003 and 2,036 ms under the installed two-second limit.
+
+No card opened.
+
+The warm check also exceeded the limit, so startup latency alone is not established.
+
+Neither request was replayed.
+
+A later retry at 22:47 UTC did the same.
+
+The probe took 2,267 ms.
+
+The begin was retired at 2,042 ms.
+
+The request was `ecb68fc341bbf282cfeaa0374dd54378`.
+
+It returned unknown, exit 69.
+
+No card opened.
+
+It was not replayed.
+
+Source commit `5344538` uses five seconds.
+
+It is not installed, so these results still stand.
 
 The earlier `b98bb3b` baseline passed `make gate` and `make test`: 4,759 Python tests, the JavaScript and shell suites and 20 Qt checks. Its native gate passed a strict 450-target build, 199 clang-tidy inputs and 92 tests. All four staged policies passed the native checker. At that rollout, loaded broker hashes matched on all four machines. Loaded seat-service hashes matched on main, Legion and Asus.
 
@@ -43,12 +83,28 @@ On 2026-11-14, root commands approved on main passed on basement at 06:25 and on
 
 - Why the November 13 root attempts failed is unproved.
 - The November 15 stalled-touch failure also occurred on the restored baseline. Its cause remains unproved. The failed two-key check reproduced cancellation before PIN acceptance; the later successful check does not establish a fix. Unknown requests were not replayed. Detailed cancellation logging is active on main.
-- The Asus pre-card admission expiry is distinct from the earlier post-card cancellation. Authentication timeouts were not changed during this rollout.
+- The Asus pre-card admission expiry is distinct from the earlier post-card cancellation. The installed release was not given a longer begin window. Source commit `5344538` uses five seconds. It is not installed, so those unknown results still stand. They were not replayed.
 - When this agent runs under herdr, its processes descend from an SSH login, not the desktop session. `pkexec` then finds no graphical agent and exits 127. Running it through `systemd-run --user --wait --pipe` puts it in the desktop session.
 - Herdr retries an unreachable saved machine about every 2 minutes 11 seconds. With `c9bcbf4` those retries no longer hold the queue on main. The retry pause itself belongs to herdr.
 
 ## Next work
 
-Resolve the main-to-Asus admission latency before claiming route acceptance. If post-card cancellation recurs, use the new events to identify its source. Complete the old-seat compatibility gate and physical key-choice checks before enabling any route. Follow the [roadmap](../../plans/README.md) for the broader remaining work. The [intent map](intent-map.md) lists the open work.
+The five-second begin window is in source at `5344538`.
+
+It is not installed.
+
+The recorded Asus checks ended unknown.
+
+They were not replayed.
+
+They still stand until a release that contains the five-second limit is installed and a fresh check passes.
+
+If post-card cancellation recurs, use the new events to identify its source.
+
+Complete the old-seat compatibility gate and physical key-choice checks before setting `seat_key_choice` on any route.
+
+Follow the [roadmap](../../plans/README.md) for the broader remaining work.
+
+The [intent map](intent-map.md) lists the open work.
 
 Never reset counters, invent a settlement, replay an uncertain command, or fall back to local authentication after selecting remote routing. Manual installation, restart and policy replacement are separate operations. The owner rejected upgrader and reinstall tools on 2026-11-04.

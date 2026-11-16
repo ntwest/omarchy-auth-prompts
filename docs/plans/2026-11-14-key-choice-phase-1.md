@@ -18,6 +18,26 @@ last_verified: "2026-11-14"
 
 **Spec:** [Vendor-neutral key identification design](../specs/2026-11-14-vendor-neutral-key-identification-design.md), Phase 1 only. Phase 2 (touch-to-choose, `authenticatorSelection`, device identity with AAGUID) and Phase 3 (`security-key-present`, serial and `plugged_key` removal) are out of scope.
 
+**Status on 2026-11-16.** Phase 1 behavior is in source and unit tests.
+
+It is not installed.
+
+`seat_key_choice` is off on every host.
+
+The built behavior is in the [remote privilege architecture](../architecture/remote-privilege.md#protocol-v4-lets-the-seat-choose-among-the-routes-keys).
+
+The task boxes below are still open.
+
+Do not read them as a claim that source has no v4 path.
+
+Do not read them as a claim that rollout is finished.
+
+Task 14, the owner rollout, has not been done.
+
+Its checklist still compares against release `9122e4b`.
+
+Installed hosts run `1343a9f`, recorded in the [deployment architecture](../architecture/remote-privilege-deployment.md).
+
 ## Global Constraints
 
 - Load `skills/security-keys/SKILL.md` first. Never run `ykman`, `fido2-*`, `ssh`, `ssh-keygen -K` or any libfido2 tool while a `pkexec` may be waiting. No task runs hardware, `pkexec`, `install.py install` or a root install; the rollout stops for the owner.

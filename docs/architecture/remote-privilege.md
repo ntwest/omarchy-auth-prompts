@@ -3,7 +3,7 @@ kind: architecture
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-14
+last_verified: 2026-11-16
 ---
 
 # Remote privilege approval and retained command ownership
@@ -12,7 +12,7 @@ A root command on one enrolled machine can be approved with a hardware key on an
 
 ## Agent Index
 
-- Read when: changing direct queued commands, approval ownership, output binding, inbox registration, lifecycle operations, or checked transport reuse.
+- Read when: changing direct queued commands, approval ownership, output binding, inbox registration, lifecycle operations, checked transport reuse, or the begin-to-probe age.
 - Evidence: the source and tests named under each section, and the [bounded guest proof](../proof/2026-11-01-direct-queued-software-seat-proof.md).
 - Remaining work: [roadmap](../../plans/README.md) and [intent map](../context/intent-map.md).
 - Boundary: component implementation, guest acceptance, physical acceptance, and deployment are separate results.
@@ -47,6 +47,36 @@ Every broker has its own root-only software identity key. Its public key is pinn
 The approval signature covers the full invocation. The fixed crypto helper accepts approval signatures only from a security key with application `ssh:ntw`, and only when both the user-presence and user-verification flags are set. It refuses a security key for a broker signature. Each signature purpose has its own SSHSIG namespace, so a signature for one purpose cannot be replayed as another.
 
 The OutcomeStore keeps terminal command records for at most 30 days.
+
+## A begin stays open for five seconds
+
+The approval seat limits how old a pending begin may be when the target probe arrives. The limit is five seconds. It covers only that gap.
+
+It is not the five-second PIN handoff in seat signing. It is not the five-second `ssh -O check` bound in ordinary SSH.
+
+The seat drops a begin that has not been admitted once the clock is at or after the begin receipt plus five seconds.
+
+When the seat checks the target's probe, it expires the admission if that receipt is five seconds or more after the begin receipt.
+
+Both checks read `maximum_begin_to_probe_age`.
+
+The target does not apply this cutoff.
+
+Tests on a fake clock admit a begin at 2,300 ms and at 4,999 ms. They refuse one at 5,000 ms and at 5,001 ms.
+
+Source commit `5344538` sets this limit.
+
+This source change is not installed.
+
+The installed release `1343a9f` still uses two seconds.
+
+The recorded main-to-Asus checks ended unknown, exit 69.
+
+They were not replayed.
+
+They hit that installed limit.
+
+The [current state](../context/current-state.md) keeps the timings, including the 22:47 UTC retry at 2,267 ms.
 
 ## Protocol v4 lets the seat choose among the route's keys
 
@@ -253,5 +283,6 @@ The [ordinary-SSH architecture](ordinary-ssh.md) records selection, refusal, out
 - Root upgrade source: [coordinator](../../privilege/packaging/upgrade.py), [native guard](../../privilege/native/upgrade_guard.cpp), [cold runtime and masks](../../privilege/native/lifecycle_cold_runtime.cpp), and [preview image builder](../../privilege/packaging/build-policy-image.py).
 - Tests: [wire vectors](../../tests/test_privilege_direct_queued_wire.py), [output ordering](../../tests/test_privilege_prepared_output.py), [entry runtime](../../tests/test_privilege_entry_runtime.py) including `test_signed_signal_maps_only_at_process_boundary`, `test_signed_not_started_is_confirmed_nonexecution` and `test_lost_result_after_commitment_never_retries_or_falls_back`, [status runtime](../../tests/test_privilege_status_runtime.py), [lifecycle executor](../../tests/test_privilege_lifecycle_executor.py), [recovery admission](../../tests/native/privilege/recovery_admission_test.cpp), [interactive scope](../../tests/native/privilege/scope_test.cpp) including `interactive_stdio_rejects_wrong_shape_and_unsafe_descriptors`, [server regressions](../../tests/native/privilege/broker_server_test.cpp), and [Launcher regressions](../../tests/native/privilege/launcher_test.cpp).
 - v4 key choice: [protocol vectors](../../privilege/protocol-v4.json), [native seat signer](../../privilege/native/seat_hardware_signer.cpp) and [lease key scope](../../privilege/native/broker.hpp). Source and unit tests only; no installation or physical test.
-- Verified 2026-11-14 by source inspection. No test, installation or authentication ran for this update.
+- Begin-to-probe age: [shared constant](../../privilege/native/seat_popup_request_verifier.hpp) `maximum_begin_to_probe_age`. The approval seat prunes an unadmitted begin in [root_seat_admission_controller.cpp](../../privilege/native/root_seat_admission_controller.cpp) and expires admission in `AuthenticatedTargetExchange::admit` ([seat_popup_request_verifier.cpp](../../privilege/native/seat_popup_request_verifier.cpp)). The target does not apply this cutoff. Tests: [seat admission](../../tests/native/privilege/root_seat_admission_controller_test.cpp) `test_five_second_begin_window` (2,300 ms and 4,999 ms admitted; 5,000 ms and 5,001 ms refused) and [verifier](../../tests/native/privilege/seat_popup_request_verifier_test.cpp) ("TAP at the five-second deadline is refused"). Source commit `5344538`. Not installed. Verified 2026-11-16 by source inspection.
+- Verified 2026-11-14 by source inspection. No test, installation or authentication ran for that update. The begin-to-probe bullet above is the 2026-11-16 addition.
 

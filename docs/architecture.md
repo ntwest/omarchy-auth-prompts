@@ -1,12 +1,12 @@
 ---
 kind: architecture
 status: active
-last_verified: 2026-11-14
+last_verified: 2026-11-16
 ---
 
 # Authentication prompts and remote approval architecture
 
-The project has four built layers: local authentication turns, a shared authentication card, delegated SSH signing and remote root approval. Ordinary SSH ties the last one to a plain `ssh` login. Boot unlock is a planned fifth layer with no code yet. The [roadmap](../plans/README.md) holds delivery order; the [current state](context/current-state.md) holds what is installed today.
+The project has four built layers: local authentication turns, a shared authentication card, delegated SSH signing and remote root approval. Ordinary SSH ties the last one to a plain `ssh` login. Boot unlock is a planned fifth layer with no code yet. The [roadmap](../../plans/README.md) holds delivery order; the [current state](context/current-state.md) holds what is installed today.
 
 The [agent context](../CLAUDE.md) records the development and authentication rules.
 
@@ -28,13 +28,25 @@ Details: [authentication UI architecture](architecture/authentication-ui.md).
 
 Seat signing lets the owner approve an onward SSH authentication at the machine where they sit. A local supervisor owns a per-job signing agent with pinned requester and destination policy, expiry, a signature budget and an authentication turn. Lock, expiry, disconnect and cancellation end the signer. They do not revoke a shell that already logged in. Initial policy covers `ntw`, not delegated root.
 
-Details: [seat-signing architecture](architecture/seat-signing.md). Physical acceptance is open in the [live runbook](../plans/ssh-seat-signing-live-validation.md).
+Details: [seat-signing architecture](architecture/seat-signing.md). Physical acceptance is open in the [live runbook](../../plans/ssh-seat-signing-live-validation.md).
 
 ## Remote root approval has its own root authority
 
-A root Broker binds one privileged command to reviewed policy, the caller's kernel identity, a fresh approval signed at the seat, and a durable outcome. A reused SSH connection carries the request but grants no command authority. The original requester keeps its output streams, and an uncertain command is never replayed.
+A root Broker binds one privileged command to reviewed policy, the caller's kernel identity, a fresh approval signed at the seat, and a durable outcome.
 
-Details: [remote privilege architecture](architecture/remote-privilege.md). Installed versions, generations and accepted routes: [deployment architecture](architecture/remote-privilege-deployment.md).
+A reused SSH connection carries the request but grants no command authority.
+
+The original requester keeps its output streams.
+
+An uncertain command is never replayed.
+
+In source, a pending begin stays open for five seconds.
+
+The installed release still uses two seconds.
+
+Details: [remote privilege architecture](architecture/remote-privilege.md).
+
+Installed versions, generations and accepted routes: [deployment architecture](architecture/remote-privilege-deployment.md).
 
 ## Ordinary SSH reaches root approval without extra steps
 
