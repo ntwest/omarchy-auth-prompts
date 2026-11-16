@@ -20,9 +20,9 @@ Key choice remains off.
 
 The main-to-Asus route is not accepted.
 
-Three recorded main-to-Asus checks exceeded the two-second window that was installed then.
+Three recorded main-to-Asus checks on 2026-11-15 exceeded the two-second window that was installed then.
 
-No fresh check has passed.
+A fourth check on 2026-11-16 passed the five-second admission and opened a card, then the seat cancelled it. It ended unknown, exit 69. The route is not accepted.
 
 The [protocol architecture](remote-privilege.md#a-begin-stays-open-for-five-seconds) owns the source rule.
 
@@ -45,7 +45,7 @@ The [November 13 rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.m
 | `main` | `omarchy-main` | Yes | Yes | 4 | 2026-11-13: local `pkexec-queued /usr/bin/true` returned zero. Root binaries were replaced on 2026-11-16. No newer command check has passed. |
 | `laptop` | `omarchy-legion-laptop` | Yes | Yes | 3 | 2026-11-14 06:31: ordinary SSH from main, approved on main; `id -u` printed `0`, exit 0. |
 | `basement` | `omarchy-basement`, SSH alias `office-tower-omarchy` | Yes | No | 2 | 2026-11-14 06:25: ordinary SSH from main, approved on main; `id -u` printed `0`, exit 0. |
-| `asus` | `omarchy-asus-l203m` | Yes | Yes | 2 | Installed and hash-checked on `1343a9f`. Three recorded main-to-Asus checks exceeded main's then-installed two-second window. Asus as an approval seat remains untested. |
+| `asus` | `omarchy-asus-l203m` | Yes | Yes | 2 | Installed and hash-checked on `1343a9f`. Three 2026-11-15 checks exceeded main's then-installed two-second window. The 2026-11-16 check opened a card and was then cancelled. Asus as an approval seat remains untested. |
 
 Enrollment contains twelve direct routes: four requester/target machines times three approval seats. Requester and target are the same machine within each route. Main can approve a basement command without becoming its original requester. This does not implement onward execution where requester and target differ.
 

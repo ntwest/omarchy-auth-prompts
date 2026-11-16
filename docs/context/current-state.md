@@ -20,9 +20,9 @@ Key choice remains off.
 
 The main-to-Asus route is not accepted.
 
-Three recorded main-to-Asus checks exceeded the two-second window that was installed then.
+Three recorded main-to-Asus checks on 2026-11-15 exceeded the two-second window that was installed then. No card opened.
 
-No fresh check has passed.
+A fourth check on 2026-11-16, label `APPROVE-five-second-20261116-1`, passed the five-second admission. The probe took 2,306 ms. The card opened. One second later the inbox relay closed and the seat cancelled the approval. The command ended unknown, exit 69, request `6c426880fd84b3eecc7873e818f3b773`. It was not replayed. The card stayed on screen after that cancel.
 
 ## Installed versions
 
@@ -93,7 +93,7 @@ The installer compared those loaded binaries with the capsule.
 
 This session did not repeat that root hash check.
 
-No new main-to-Asus command has run.
+The 2026-11-16 check is separate from those three. Its probe took 2,306 ms and the seat admitted it. The card opened at 15:14:51 EST with about 107 seconds remaining. At 15:14:52 the inbox relay closed, the controller exited, and the seat retired the approval as an explicit cancel. The logged error is `cancelled`. The command printed an unknown outcome for request `6c426880fd84b3eecc7873e818f3b773` and exited 69. It was not replayed. The owner saw the card stay open, entered the key, saw the key icon, and then nothing further happened.
 
 The earlier `b98bb3b` baseline passed `make gate` and `make test`: 4,759 Python tests, the JavaScript and shell suites and 20 Qt checks. Its native gate passed a strict 450-target build, 199 clang-tidy inputs and 92 tests. All four staged policies passed the native checker. At that rollout, loaded broker hashes matched on all four machines. Loaded seat-service hashes matched on main, Legion and Asus.
 
@@ -113,11 +113,11 @@ Main's root seat uses the five-second begin window, installed 2026-11-16 from so
 
 Legion, basement and Asus were not updated.
 
-The recorded Asus checks ended unknown.
+The four recorded Asus checks ended unknown.
 
-They were not replayed.
+None was replayed.
 
-They still stand until a fresh check on this seat passes.
+The 2026-11-16 check shows that the five-second admission can open a card. It does not accept the route. The next failure to explain is the post-card cancel.
 
 If post-card cancellation recurs, use the new events to identify its source.
 
