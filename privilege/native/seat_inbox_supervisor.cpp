@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <expected>
+#include <iostream>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -63,8 +64,15 @@ SeatInboxSupervisor::SeatInboxSupervisor(std::vector<RouteEnrollment> routes,
                                          ConstructionToken) noexcept
     : routes_{std::move(routes)}, masters_{std::move(masters)}, processes_{std::move(processes)} {}
 
+// Names the seat path about to kill the passenger. A line before the controller's relay-closed
+// event means the seat closed it. A controller line first means the remote side closed it.
+static auto log_seat_close(const char *const reason) -> void {
+    std::cerr << "omarchy-privilege seat-inbox event=seat_close reason=" << reason << '\n';
+}
+
 SeatInboxSupervisor::~SeatInboxSupervisor() {
     for (const auto &active : active_) {
+        log_seat_close("destructor");
         processes_->close(active.second.controller);
     }
 }
@@ -104,16 +112,31 @@ auto SeatInboxSupervisor::enrolled(const SeatInboxManagementRequest &request) co
     return route == routes_.end() ? nullptr : &*route;
 }
 
+// Emitted before the caller closes the passenger. A seat-side kill therefore precedes the
+// controller's relay-closed line. A remote close logs the controller line first.
+static auto log_supervisor_close(const char *const reason, const Error error) -> void {
+    std::cerr << "omarchy-privilege seat-inbox event=supervisor_close reason=" << reason
+              << " error=" << static_cast<int>(error) << '\n';
+}
+
 auto SeatInboxSupervisor::healthy(const ActiveController &active) -> Result<void> {
     const auto master = masters_->current(active.master);
     if (!master.has_value()) {
+        log_supervisor_close("master", master.error());
         return std::unexpected{master.error()};
     }
-    return processes_->current(active.controller);
+    const auto process = processes_->current(active.controller);
+    if (!process.has_value()) {
+        log_supervisor_close("process", process.error());
+        return std::unexpected{process.error()};
+    }
+    return {};
 }
 
 auto SeatInboxSupervisor::close(
-    const std::map<std::array<std::byte, 16U>, ActiveController>::iterator active) -> void {
+    const std::map<std::array<std::byte, 16U>, ActiveController>::iterator active,
+    const char *const reason) -> void {
+    log_seat_close(reason);
     processes_->close(active->second.controller);
     active_.erase(active);
 }
@@ -131,7 +154,7 @@ auto SeatInboxSupervisor::open(const SeatInboxManagementRequest &request)
     if (active != active_.end() && !other_key_active) {
         const auto current = healthy(active->second);
         if (!current.has_value()) {
-            close(active);
+            close(active, "open_unhealthy");
             return refusal(request.operation, Error::unavailable);
         }
         return success(request.operation, SeatInboxManagementState::ready);
@@ -145,6 +168,7 @@ auto SeatInboxSupervisor::open(const SeatInboxManagementRequest &request)
     auto controller = processes_->launch(*master);
     if (!controller.has_value() || !valid_controller(*controller)) {
         if (controller.has_value()) {
+            log_seat_close("launch_rejected");
             processes_->close(*controller);
         }
         return refusal(request.operation,
@@ -153,10 +177,11 @@ auto SeatInboxSupervisor::open(const SeatInboxManagementRequest &request)
     if (other_key_active) {
         const auto stale = active_.find(request.route_id.value);
         if (stale != active_.end()) {
-            close(stale);
+            close(stale, "key_replaced");
         }
     }
     if (active_.contains(request.route_id.value)) {
+        log_seat_close("launch_conflict");
         processes_->close(*controller);
         return refusal(request.operation, Error::unavailable);
     }
@@ -166,7 +191,7 @@ auto SeatInboxSupervisor::open(const SeatInboxManagementRequest &request)
                                                                   });
     const auto current = healthy(inserted.first->second);
     if (!current.has_value()) {
-        close(inserted.first);
+        close(inserted.first, "open_unhealthy");
         return refusal(request.operation, Error::unavailable);
     }
     return success(request.operation, SeatInboxManagementState::ready);
@@ -184,7 +209,7 @@ auto SeatInboxSupervisor::status(const SeatInboxManagementRequest &request)
     }
     const auto current = healthy(active->second);
     if (!current.has_value()) {
-        close(active);
+        close(active, "status");
         return refusal(request.operation, Error::unavailable);
     }
     return success(request.operation, SeatInboxManagementState::ready);
@@ -197,7 +222,7 @@ auto SeatInboxSupervisor::close_request(const SeatInboxManagementRequest &reques
     }
     const auto active = active_.find(request.route_id.value);
     if (active != active_.end()) {
-        close(active);
+        close(active, "request");
     }
     return success(request.operation, SeatInboxManagementState::closed);
 }
@@ -238,7 +263,7 @@ auto SeatInboxSupervisor::active_for_signing(const InboxRelayDiscovery &discover
     }
     if (active == active_.end() || !healthy(active->second).has_value()) {
         if (active != active_.end()) {
-            close(active);
+            close(active, "signing");
         }
         return std::unexpected{Error::unavailable};
     }
@@ -252,7 +277,7 @@ auto SeatInboxSupervisor::tick() -> void {
             continue;
         }
         const auto expired = active++;
-        close(expired);
+        close(expired, "tick");
     }
 }
 

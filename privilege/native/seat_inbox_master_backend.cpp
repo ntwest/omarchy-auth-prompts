@@ -18,6 +18,7 @@
 #include <expected>
 #include <fcntl.h>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <linux/netlink.h>
 #include <linux/sock_diag.h>
@@ -50,6 +51,17 @@ namespace {
 constexpr UserId managed_uid{1'000U};
 constexpr char fixed_ssh_path[]{"/usr/bin/ssh"};
 constexpr std::size_t maximum_record_bytes{16'384U};
+
+// Failure lines name the check that failed. They carry no path, key, frame or command text.
+auto log_inbox(const char *const event) -> void {
+    std::cerr << "omarchy-privilege seat-inbox event=" << event << '\n';
+}
+auto log_inbox_revents(const char *const event, const int revents) -> void {
+    std::cerr << "omarchy-privilege seat-inbox event=" << event << " revents=" << revents << '\n';
+}
+auto log_master_check(const char *const outcome) -> void {
+    std::cerr << "omarchy-privilege seat-inbox event=master_check outcome=" << outcome << '\n';
+}
 [[nodiscard]] auto safe_directories(const std::filesystem::path &path, UserId owner,
                                     bool require_private = true) -> bool;
 
@@ -748,30 +760,59 @@ using RuntimeWitness = std::array<std::pair<std::uint64_t, std::uint64_t>, 5U>;
     return public_blob && private_blob && *public_blob == *expected && offset == contents->size() &&
            private_fields_match(*private_blob, *expected);
 }
-[[nodiscard]] auto validate_master(const SeatInboxMappedRoute &mapping,
-                                   const SeatInboxRuntimeRecord &record) -> Result<RuntimeWitness> {
-    if (std::chrono::steady_clock::now().time_since_epoch() >= record.deadline_monotonic ||
-        !safe_directories(record.root, record.master.uid) ||
-        (record.borrowed &&
-         !safe_directories(record.control.parent_path(), record.master.uid, false)) ||
-        !inbox_runtime::same_process(record.master.pid, record.master.uid,
-                                     record.master.start_identity)) {
-        return std::unexpected{Error::denied};
+[[nodiscard]] auto master_environment_failure(const SeatInboxRuntimeRecord &record) -> const
+    char * {
+    if (std::chrono::steady_clock::now().time_since_epoch() >= record.deadline_monotonic) {
+        return "master_deadline";
     }
+    if (!safe_directories(record.root, record.master.uid)) {
+        return "master_directory";
+    }
+    if (record.borrowed &&
+        !safe_directories(record.control.parent_path(), record.master.uid, false)) {
+        return "master_control_directory";
+    }
+    if (!inbox_runtime::same_process(record.master.pid, record.master.uid,
+                                     record.master.start_identity)) {
+        return "master_process";
+    }
+    return nullptr;
+}
+[[nodiscard]] auto master_file_failure(const SeatInboxMappedRoute &mapping,
+                                       const SeatInboxRuntimeRecord &record) -> const char * {
     const auto config = read_private(record.root / "config", record.master.uid);
     const auto known = read_private(record.root / "known_hosts", record.master.uid);
     const auto identity = read_private(record.root / "identity", record.master.uid);
     const auto enrolled_identity = read_private(mapping.host.identity_file, record.master.uid);
-    if (!config || *config != expected_config(mapping, record) || !known ||
-        *known != mapping.host.id + " " + mapping.host.public_key + "\n" || !identity ||
-        !enrolled_identity || *identity != *enrolled_identity ||
-        !handle_matches(*identity, mapping.host.security_key_public)) {
+    if (!config || *config != expected_config(mapping, record)) {
+        return "master_config";
+    }
+    if (!known || *known != mapping.host.id + " " + mapping.host.public_key + "\n") {
+        return "master_known_hosts";
+    }
+    if (!identity || !enrolled_identity || *identity != *enrolled_identity) {
+        return "master_identity_file";
+    }
+    if (!handle_matches(*identity, mapping.host.security_key_public)) {
+        return "master_handle";
+    }
+    return nullptr;
+}
+[[nodiscard]] auto validate_master(const SeatInboxMappedRoute &mapping,
+                                   const SeatInboxRuntimeRecord &record) -> Result<RuntimeWitness> {
+    if (const char *const environment = master_environment_failure(record)) {
+        log_inbox(environment);
+        return std::unexpected{Error::denied};
+    }
+    if (const char *const files = master_file_failure(mapping, record)) {
+        log_inbox(files);
         return std::unexpected{Error::denied};
     }
     const auto installed = inbox_runtime::executable_digest(fixed_ssh_path, true);
     const auto executable = inbox_runtime::executable_digest(
         "/proc/" + std::to_string(record.master.pid) + "/exe", false);
     if (!installed || !executable || *installed != *executable) {
+        log_inbox("master_exe");
         return std::unexpected{Error::denied};
     }
     const Descriptor command{
@@ -781,11 +822,13 @@ using RuntimeWitness = std::array<std::pair<std::uint64_t, std::uint64_t>, 5U>;
     const ssize_t count =
         command.get() >= 0 ? ::read(command.get(), bytes.data(), bytes.size()) : -1;
     if (count <= 0 || std::cmp_greater(count, maximum_record_bytes)) {
+        log_inbox("master_cmdline");
         return std::unexpected{Error::denied};
     }
     // INVARIANT: positive count fits the bounded command buffer.
     if (!record.borrowed && std::string_view{bytes.data(), static_cast<std::size_t>(count)} !=
                                 expected_command(mapping, record)) {
+        log_inbox("master_cmdline");
         return std::unexpected{Error::denied};
     }
     RuntimeWitness result{};
@@ -804,6 +847,7 @@ using RuntimeWitness = std::array<std::pair<std::uint64_t, std::uint64_t>, 5U>;
             (index == 0U   ? !S_ISDIR(state.st_mode)
              : index == 4U ? !S_ISSOCK(state.st_mode)
                            : !S_ISREG(state.st_mode))) {
+            log_inbox("master_stat");
             return std::unexpected{Error::denied};
         }
         // INVARIANT: Linux device and inode types are unsigned and fit the retained uint64 fields.
@@ -813,6 +857,7 @@ using RuntimeWitness = std::array<std::pair<std::uint64_t, std::uint64_t>, 5U>;
     if (result.back().first != record.control_device ||
         result.back().second != record.control_inode ||
         (record.borrowed && !borrowed_peer_matches(record))) {
+        log_inbox("master_inode");
         return std::unexpected{Error::denied};
     }
     return result;
@@ -830,7 +875,13 @@ class RootMasterProcesses final : public SeatInboxMasterProcessInspector {
         Descriptor pidfd{static_cast<int>(opened)};
         pollfd state{.fd = pidfd.get(), .events = POLLIN, .revents = 0};
         const auto witness = validate_master(mapping, record);
-        if (!witness || ::poll(&state, 1U, 0) != 0) {
+        if (!witness) {
+            return std::unexpected{Error::denied};
+        }
+        const int polled = ::poll(&state, 1U, 0);
+        if (polled != 0) {
+            const int revents = polled > 0 ? static_cast<int>(state.revents) : -1;
+            log_inbox_revents("master_not_live", revents);
             return std::unexpected{Error::denied};
         }
         retained_.insert_or_assign(mapping.route_id.value, Retained{
@@ -847,11 +898,24 @@ class RootMasterProcesses final : public SeatInboxMasterProcessInspector {
         });
         if (entry == retained_.end() || entry->second.record.master.uid != master.uid ||
             entry->second.record.master.start_identity != master.start_identity) {
+            log_inbox("master_lease");
             return std::unexpected{Error::denied};
         }
         pollfd state{.fd = entry->second.pidfd.get(), .events = POLLIN, .revents = 0};
         const auto current = validate_master(entry->second.mapping, entry->second.record);
-        if (::poll(&state, 1U, 0) != 0 || !current || *current != entry->second.witness) {
+        const int polled = ::poll(&state, 1U, 0);
+        if (polled != 0) {
+            if (current) {
+                const int revents = polled > 0 ? static_cast<int>(state.revents) : -1;
+                log_inbox_revents("master_not_live", revents);
+            }
+            return std::unexpected{Error::unavailable};
+        }
+        if (!current) {
+            return std::unexpected{Error::unavailable};
+        }
+        if (*current != entry->second.witness) {
+            log_inbox("master_witness");
             return std::unexpected{Error::unavailable};
         }
         return {};
@@ -874,10 +938,14 @@ class RootControlChecker final : public SeatInboxControlChecker {
     [[nodiscard]] auto check(const SeatInboxMappedRoute &mapping,
                              const SeatInboxRuntimeRecord &record) -> Result<void> override {
         const auto owner = runner_->check(mapping, record);
-        return owner.has_value() && *owner == record.master.pid
-                   ? Result<void>{}
-                   : Result<void>{
-                         std::unexpected{owner.has_value() ? Error::denied : owner.error()}};
+        if (!owner.has_value()) {
+            return std::unexpected{owner.error()};
+        }
+        if (*owner != record.master.pid) {
+            log_master_check("pid_mismatch");
+            return std::unexpected{Error::denied};
+        }
+        return {};
     }
 
   private:
@@ -890,6 +958,7 @@ class ProductionControlRunner final : public SeatInboxControlCommandRunner {
                              const SeatInboxRuntimeRecord &record) -> Result<ProcessId> override {
         std::array<int, 2U> pair{-1, -1};
         if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair.data()) != 0) {
+            log_master_check("spawn_failed");
             return std::unexpected{Error::unavailable};
         }
         inbox_runtime::Descriptor const output{pair[0]};
@@ -912,21 +981,28 @@ class ProductionControlRunner final : public SeatInboxControlCommandRunner {
                                  },
                                  {{child_output.get(), 1}, {child_output.get(), 2}}, managed_uid);
         if (!child) {
+            log_master_check("spawn_failed");
             return std::unexpected{child.error()};
         }
         child_output = inbox_runtime::Descriptor{};
-        if (!child->finish(std::chrono::milliseconds{2'000})) {
+        const auto finished = child->finish(std::chrono::milliseconds{2'000});
+        if (!finished) {
+            // finish reports a non-zero exit as denied and a wait failure as unavailable.
+            // Callers still see one unavailable result.
+            log_master_check(finished.error() == Error::denied ? "check_exit" : "timeout");
             return std::unexpected{Error::unavailable};
         }
         std::array<char, 4'096U> text{};
         const ssize_t count = ::recv(output.get(), text.data(), text.size(), MSG_DONTWAIT);
         if (count <= 0 || std::cmp_greater_equal(count, text.size())) {
+            log_master_check("output_rejected");
             return std::unexpected{Error::denied};
         }
         // INVARIANT: positive count fits the bounded output array.
         const std::string_view reply{text.data(), static_cast<std::size_t>(count)};
         constexpr std::string_view prefix{"Master running (pid="};
         if (!reply.starts_with(prefix) || !reply.ends_with(")\r\n")) {
+            log_master_check("output_rejected");
             return std::unexpected{Error::denied};
         }
         const std::string_view digits =
@@ -936,6 +1012,7 @@ class ProductionControlRunner final : public SeatInboxControlCommandRunner {
             std::from_chars(digits.data(), digits.data() + digits.size(), pid);
         if (digits.empty() || error != std::errc{} || parsed != digits.data() + digits.size() ||
             pid <= 0) {
+            log_master_check("output_rejected");
             return std::unexpected{Error::denied};
         }
         return pid;

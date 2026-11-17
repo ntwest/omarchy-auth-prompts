@@ -31,9 +31,14 @@ constexpr char verify_helper[]{"/usr/libexec/omarchy-privilege/privilege-verify"
 constexpr char approval_helper[]{"/usr/libexec/omarchy-privilege/privilege-inbox-approval"};
 
 // Controller diagnostics identify only the failed boundary. They never include frames, request
-// data, keys, identities, PINs, socket addresses or helper output.
+// data, keys, identities, PINs, socket addresses or helper output. revents is the poll mask.
 auto log_controller_event(const char *const event) -> void {
     ::syslog(LOG_INFO, "event=%s", event);
+}
+auto log_channel_closed(const char *const endpoint, const short revents) -> void {
+    const int input_pending = runtime::events_contain(revents, POLLIN) ? 1 : 0;
+    ::syslog(LOG_INFO, "event=session_channel_closed_flags endpoint=%s revents=%d input_pending=%d",
+             endpoint, static_cast<int>(revents), input_pending);
 }
 [[nodiscard]] auto verify(const privilege::MachineIdentity &identity,
                           const privilege::ByteView record, const privilege::ByteView signature,
@@ -70,13 +75,20 @@ auto log_controller_event(const char *const event) -> void {
     while (root_alive()) {
         pollfd channel{.fd = 4, .events = POLLIN, .revents = 0};
         const int count = ::poll(&channel, 1U, 25);
-        if (count < 0 || runtime::events_contain(channel.revents, POLLHUP | POLLERR | POLLNVAL)) {
+        if (count < 0) {
+            log_controller_event("passenger_wait_failed");
+            return false;
+        }
+        if (runtime::events_contain(channel.revents, POLLHUP | POLLERR | POLLNVAL)) {
+            log_controller_event("passenger_wait_closed");
+            log_channel_closed("relay", channel.revents);
             return false;
         }
         if (runtime::events_contain(channel.revents, POLLIN)) {
             return true;
         }
     }
+    log_controller_event("passenger_wait_root_closed");
     return false;
 }
 [[nodiscard]] auto verify_target_response(const privilege::ByteView frame,
@@ -143,6 +155,7 @@ auto log_controller_event(const char *const event) -> void {
     for (std::size_t index{}; index < ready.size(); ++index) {
         if (runtime::events_contain(ready[index].revents, POLLHUP | POLLERR | POLLNVAL)) {
             log_controller_event(channel_closed_events[index]);
+            log_channel_closed(index == 0U ? "helper" : "relay", ready[index].revents);
             return false;
         }
         if (!runtime::events_contain(ready[index].revents, POLLIN)) {

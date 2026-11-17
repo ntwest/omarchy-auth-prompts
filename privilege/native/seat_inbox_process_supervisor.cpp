@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <expected>
 #include <filesystem>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <optional>
@@ -73,19 +74,32 @@ struct Retained final {
     std::optional<ProcessIdentity> passenger_identity;
 };
 
-[[nodiscard]] auto checked_passenger(const Retained &entry) -> bool {
+// Failure lines name the check that failed. They carry no path, frame, key or command text.
+auto log_inbox(const char *const event) -> void {
+    std::cerr << "omarchy-privilege seat-inbox event=" << event << '\n';
+}
+auto log_inbox_revents(const char *const event, const int revents) -> void {
+    std::cerr << "omarchy-privilege seat-inbox event=" << event << " revents=" << revents << '\n';
+}
+// nullptr means the passenger still matches the retained identity.
+[[nodiscard]] auto passenger_failure(const Retained &entry) -> const char * {
     if (!entry.passenger) {
-        return !entry.passenger_identity;
+        return entry.passenger_identity ? "passenger_identity" : nullptr;
     }
     if (!entry.passenger_identity || !entry.passenger->live()) {
-        return false;
+        return "passenger_not_live";
     }
     const auto &identity = *entry.passenger_identity;
     const auto installed = runtime::executable_digest("/usr/bin/ssh", true);
     const auto executable =
         runtime::executable_digest("/proc/" + std::to_string(identity.pid) + "/exe", false);
-    return installed && executable && *installed == *executable &&
-           runtime::same_process(identity.pid, identity.uid, identity.start_identity);
+    if (!installed || !executable || *installed != *executable) {
+        return "passenger_exe";
+    }
+    if (!runtime::same_process(identity.pid, identity.uid, identity.start_identity)) {
+        return "passenger_identity";
+    }
+    return nullptr;
 }
 
 class Processes final : public SeatInboxProcessSupervisor {
@@ -214,23 +228,45 @@ class Processes final : public SeatInboxProcessSupervisor {
             return same(entry.second.lease.controller, controller.controller);
         });
         if (found == active_.end() || controller.controller_executable_sha256 != digest_) {
+            log_inbox("controller_lease");
             return std::unexpected{Error::denied};
         }
         Retained const &entry = found->second;
         pollfd channel{.fd = entry.channel.get(), .events = POLLIN, .revents = 0};
         const auto actual = runtime::executable_digest(
             "/proc/" + std::to_string(controller.controller.pid) + "/exe", false);
-        const bool channel_idle = ::poll(&channel, 1U, 0) == 0;
-        if (!channel_idle || !entry.controller.live() || !checked_passenger(entry) || !actual ||
-            *actual != digest_ ||
-            !runtime::same_process(controller.controller.pid, controller.controller.uid,
+        const int polled = ::poll(&channel, 1U, 0);
+        if (polled != 0) {
+            const int revents = polled > 0 ? static_cast<int>(channel.revents) : -1;
+            log_inbox_revents("channel_not_idle", revents);
+            return std::unexpected{Error::unavailable};
+        }
+        if (!entry.controller.live()) {
+            log_inbox("controller_dead");
+            return std::unexpected{Error::unavailable};
+        }
+        if (const char *const failure = passenger_failure(entry)) {
+            log_inbox(failure);
+            return std::unexpected{Error::unavailable};
+        }
+        if (!actual || *actual != digest_) {
+            log_inbox("controller_exe");
+            return std::unexpected{Error::unavailable};
+        }
+        if (!runtime::same_process(controller.controller.pid, controller.controller.uid,
                                    controller.controller.start_identity)) {
+            log_inbox("controller_identity");
             return std::unexpected{Error::unavailable};
         }
         if (!fixture_) {
             const auto installed = runtime::executable_digest(controller_path, true);
             const auto helper = runtime::executable_digest(helper_path, true);
-            if (!installed || *installed != digest_ || !helper || *helper != helper_digest_) {
+            if (!installed || *installed != digest_) {
+                log_inbox("controller_installed");
+                return std::unexpected{Error::denied};
+            }
+            if (!helper || *helper != helper_digest_) {
+                log_inbox("installed_helper_mismatch");
                 return std::unexpected{Error::denied};
             }
         }

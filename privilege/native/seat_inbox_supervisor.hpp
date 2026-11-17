@@ -90,7 +90,8 @@ class SeatInboxSupervisor final {
     [[nodiscard]] auto enrolled(const SeatInboxManagementRequest &request) const
         -> const RouteEnrollment *;
     [[nodiscard]] auto healthy(const ActiveController &active) -> Result<void>;
-    auto close(std::map<std::array<std::byte, 16U>, ActiveController>::iterator active) -> void;
+    auto close(std::map<std::array<std::byte, 16U>, ActiveController>::iterator active,
+               const char *reason) -> void;
     [[nodiscard]] auto open(const SeatInboxManagementRequest &request)
         -> SeatInboxManagementWireResponse;
     [[nodiscard]] auto status(const SeatInboxManagementRequest &request)

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <expected>
+#include <iostream>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -15,6 +16,11 @@ namespace omarchy::privilege {
 namespace {
 
 constexpr UserId managed_uid{1'000U};
+
+// Failure lines name the check that failed. They carry no path, key, frame or socket address.
+auto log_inbox(const char *const event) -> void {
+    std::cerr << "omarchy-privilege seat-inbox event=" << event << '\n';
+}
 
 [[nodiscard]] auto valid_mapping(const SeatInboxMappedRoute &mapping) noexcept -> bool {
     return std::ranges::any_of(mapping.route_id.value,
@@ -125,11 +131,13 @@ auto RootSeatInboxMasterVerifier::current(const SeatInboxMasterLease &lease) -> 
                entry.seat_broker.pinned_key == lease.seat_broker.pinned_key;
     });
     if (mapping == mappings_.end()) {
+        log_inbox("master_mapping");
         return std::unexpected{Error::denied};
     }
     const auto record = dependencies_.records->load(*mapping);
     const auto saved = opened_.find(lease.route_id.value);
     if (!record.has_value() || !valid_record(*record) || !matches_lease(*record, lease)) {
+        log_inbox("master_record");
         return std::unexpected{record.has_value() ? Error::denied : record.error()};
     }
     if (saved == opened_.end() || saved->second.root != record->root ||
@@ -137,6 +145,7 @@ auto RootSeatInboxMasterVerifier::current(const SeatInboxMasterLease &lease) -> 
         saved->second.control_device != record->control_device ||
         saved->second.control_inode != record->control_inode ||
         saved->second.deadline_monotonic != record->deadline_monotonic) {
+        log_inbox("master_drift");
         return std::unexpected{Error::denied};
     }
     const auto process = dependencies_.processes->current(lease.master);
