@@ -14,6 +14,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <poll.h>
 #include <set>
@@ -39,6 +40,15 @@ auto log_channel_closed(const char *const endpoint, const short revents) -> void
     const int input_pending = runtime::events_contain(revents, POLLIN) ? 1 : 0;
     ::syslog(LOG_INFO, "event=session_channel_closed_flags endpoint=%s revents=%d input_pending=%d",
              endpoint, static_cast<int>(revents), input_pending);
+}
+auto log_session_hangup(const pollfd &channel, const char *const closed_event,
+                        const char *const endpoint, const bool datagram) -> void {
+    log_controller_event(closed_event);
+    log_channel_closed(endpoint, channel.revents);
+    if (runtime::events_contain(channel.revents, POLLIN)) {
+        privilege::log_pending_channel_close(channel.fd, datagram, "session_channel_pending",
+                                             endpoint);
+    }
 }
 [[nodiscard]] auto verify(const privilege::MachineIdentity &identity,
                           const privilege::ByteView record, const privilege::ByteView signature,
@@ -71,25 +81,34 @@ auto log_channel_closed(const char *const endpoint, const short revents) -> void
     pollfd channel{.fd = 3, .events = POLLIN, .revents = 0};
     return ::poll(&channel, 1U, 0) == 0;
 }
-[[nodiscard]] auto wait_passenger() -> bool {
+struct PassengerPoll {
+    enum class Kind : std::uint8_t { frame, finished, failed };
+    Kind kind{Kind::failed};
+    short revents{};
+};
+[[nodiscard]] auto wait_passenger() -> PassengerPoll {
     while (root_alive()) {
         pollfd channel{.fd = 4, .events = POLLIN, .revents = 0};
         const int count = ::poll(&channel, 1U, 25);
         if (count < 0) {
             log_controller_event("passenger_wait_failed");
-            return false;
+            return {.kind = PassengerPoll::Kind::failed};
         }
-        if (runtime::events_contain(channel.revents, POLLHUP | POLLERR | POLLNVAL)) {
-            log_controller_event("passenger_wait_closed");
-            log_channel_closed("relay", channel.revents);
-            return false;
+        const auto closed = runtime::poll_close(channel.revents);
+        if (closed == runtime::PollClose::close) {
+            log_session_hangup(channel, "passenger_wait_closed", "relay", false);
+            return {.kind = PassengerPoll::Kind::finished, .revents = channel.revents};
         }
         if (runtime::events_contain(channel.revents, POLLIN)) {
-            return true;
+            if (closed == runtime::PollClose::deliver_then_close) {
+                log_controller_event("passenger_wait_closed");
+                log_channel_closed("relay", channel.revents);
+            }
+            return {.kind = PassengerPoll::Kind::frame, .revents = channel.revents};
         }
     }
     log_controller_event("passenger_wait_root_closed");
-    return false;
+    return {.kind = PassengerPoll::Kind::failed};
 }
 [[nodiscard]] auto verify_target_response(const privilege::ByteView frame,
                                           const privilege::SeatInboxChildContext &context) -> bool {
@@ -153,10 +172,17 @@ auto log_channel_closed(const char *const endpoint, const short revents) -> void
         return false;
     }
     for (std::size_t index{}; index < ready.size(); ++index) {
-        if (runtime::events_contain(ready[index].revents, POLLHUP | POLLERR | POLLNVAL)) {
-            log_controller_event(channel_closed_events[index]);
-            log_channel_closed(index == 0U ? "helper" : "relay", ready[index].revents);
+        const auto closed = runtime::poll_close(ready[index].revents);
+        const char *const endpoint = index == 0U ? "helper" : "relay";
+        if (closed == runtime::PollClose::close) {
+            log_session_hangup(ready[index], channel_closed_events[index], endpoint, index == 0U);
             return false;
+        }
+        // The relay can exit in the same poll that carries its last frame. Read that frame
+        // before the next poll observes the hangup with nothing left queued.
+        if (closed == runtime::PollClose::deliver_then_close) {
+            log_controller_event(channel_closed_events[index]);
+            log_channel_closed(endpoint, ready[index].revents);
         }
         if (!runtime::events_contain(ready[index].revents, POLLIN)) {
             continue;
@@ -246,7 +272,7 @@ auto log_channel_closed(const char *const endpoint, const short revents) -> void
 }
 [[nodiscard]] auto register_controller(const privilege::SeatInboxChildContext &context)
     -> privilege::Result<privilege::InboxRelayDiscovery> {
-    if (!wait_passenger()) {
+    if (wait_passenger().kind != PassengerPoll::Kind::frame) {
         return std::unexpected{privilege::Error::unavailable};
     }
     const auto frame = runtime::read_frame(4);
@@ -286,6 +312,41 @@ auto log_channel_closed(const char *const endpoint, const short revents) -> void
     }
     return *discovery;
 }
+enum class DeliveryStep : std::uint8_t { again, finished, failed };
+[[nodiscard]] auto accept_delivery(const privilege::InboxRelayDiscovery &discovery,
+                                   const privilege::SeatInboxChildContext &context,
+                                   std::set<std::array<std::byte, 32U>> &used_nonces,
+                                   const bool completed) -> DeliveryStep {
+    const auto waited = wait_passenger();
+    if (waited.kind == PassengerPoll::Kind::failed) {
+        return DeliveryStep::failed;
+    }
+    const auto outcome =
+        waited.kind == PassengerPoll::Kind::frame
+            ? runtime::read_frame_outcome(4)
+            : runtime::FrameOutcome{.kind = runtime::FrameRead::closed, .bytes = {}};
+    const auto read = outcome.kind == runtime::FrameRead::frame    ? runtime::CloseRead::bytes
+                      : outcome.kind == runtime::FrameRead::closed ? runtime::CloseRead::empty
+                                                                   : runtime::CloseRead::io_error;
+    const auto observed =
+        waited.kind == PassengerPoll::Kind::finished ? runtime::CloseRead::not_read : read;
+    const auto stop = runtime::channel_stop(waited.revents, observed, completed);
+    if (stop == runtime::ChannelStop::finished) {
+        return DeliveryStep::finished;
+    }
+    if (stop == runtime::ChannelStop::failed || outcome.kind != runtime::FrameRead::frame) {
+        return DeliveryStep::failed;
+    }
+    const auto envelope = privilege::decode_inbox_approval_delivery(outcome.bytes, {});
+    if (!envelope || envelope->binding.route_id.value != discovery.route_id.value ||
+        envelope->binding.scope_id.value != discovery.scope_id.value ||
+        envelope->binding.inbox_nonce.value != discovery.inbox_nonce.value ||
+        !used_nonces.insert(envelope->binding.approval_session_nonce.value).second ||
+        !run_session(*envelope, context)) {
+        return DeliveryStep::failed;
+    }
+    return DeliveryStep::again;
+}
 [[nodiscard]] auto run() -> int {
     const auto initialization = runtime::receive_packet(3);
     const auto context = initialization
@@ -309,25 +370,18 @@ auto log_channel_closed(const char *const endpoint, const short revents) -> void
         return 1;
     }
     std::set<std::array<std::byte, 32U>> used_nonces;
+    bool completed{false};
     while (used_nonces.size() < 16U) {
-        if (!wait_passenger()) {
+        const auto step = accept_delivery(*discovery, *context, used_nonces, completed);
+        if (step == DeliveryStep::finished) {
+            return 0;
+        }
+        if (step == DeliveryStep::failed) {
             return 1;
         }
-        const auto delivery = runtime::read_frame(4);
-        const auto envelope = delivery ? privilege::decode_inbox_approval_delivery(*delivery, {})
-                                       : privilege::Result<privilege::InboxApprovalEnvelope>{
-                                             std::unexpected{privilege::Error::denied}};
-        if (!envelope || envelope->binding.route_id.value != discovery->route_id.value ||
-            envelope->binding.scope_id.value != discovery->scope_id.value ||
-            envelope->binding.inbox_nonce.value != discovery->inbox_nonce.value) {
-            return 1;
-        }
-        if (!used_nonces.insert(envelope->binding.approval_session_nonce.value).second ||
-            !run_session(*envelope, *context)) {
-            return 1;
-        }
+        completed = true;
     }
-    return 1;
+    return completed ? 0 : 1;
 }
 } // namespace
 

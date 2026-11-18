@@ -41,4 +41,8 @@ class SeatInboxHelperSession final {
     bool approval_{};
     bool complete_{};
 };
+
+// Names one queued frame after a channel hangup. The caller still fails the session.
+auto log_pending_channel_close(int fd, bool datagram, const char *event, const char *endpoint)
+    -> void;
 } // namespace omarchy::privilege

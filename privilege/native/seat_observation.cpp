@@ -15,7 +15,7 @@
 namespace omarchy::privilege {
 namespace {
 
-constexpr auto freshness_lifetime = std::chrono::seconds{2};
+constexpr auto freshness_lifetime = seat_observation_freshness_lifetime;
 constexpr std::size_t maximum_tracked_requests_limit{
     Limits::maximum_pending_jobs_per_uid * 64U,
 };

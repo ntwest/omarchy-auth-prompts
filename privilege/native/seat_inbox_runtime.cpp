@@ -374,6 +374,18 @@ auto events_contain(const short events, const unsigned int mask) noexcept -> boo
     // INVARIANT: negative poll flags are invalid; checked nonnegative values widen exactly.
     return events >= 0 && (static_cast<unsigned int>(events) & mask) != 0U;
 }
+auto poll_close(const short revents) noexcept -> PollClose {
+    if (events_contain(revents,
+                       static_cast<unsigned int>(POLLERR) | static_cast<unsigned int>(POLLNVAL))) {
+        return PollClose::close;
+    }
+    if (!events_contain(revents, static_cast<unsigned int>(POLLHUP))) {
+        return PollClose::none;
+    }
+    return events_contain(revents, static_cast<unsigned int>(POLLIN))
+               ? PollClose::deliver_then_close
+               : PollClose::close;
+}
 auto set_nonblocking(const int fd) -> bool {
     const int flags = ::fcntl(fd, F_GETFL);
     if (flags < 0) {
@@ -416,9 +428,9 @@ auto send_packet(const int fd, const ByteView packet) -> Result<void> {
                ? Result<void>{}
                : Result<void>{std::unexpected{Error::unavailable}};
 }
-auto receive_packet(const int fd) -> Result<Bytes> {
+auto read_datagram_outcome(const int fd) -> FrameOutcome {
     if (!wait(fd, POLLIN, io_timeout)) {
-        return std::unexpected{Error::unavailable};
+        return {.kind = FrameRead::failed, .error = Error::unavailable, .bytes = {}};
     }
     Bytes bytes(Limits::maximum_frame_bytes);
     alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(int) * 16U)> control{};
@@ -446,13 +458,24 @@ auto receive_packet(const int fd) -> Result<Bytes> {
     constexpr unsigned int rejected_flags{MSG_TRUNC | MSG_CTRUNC};
     // INVARIANT: conversion preserves all kernel flag bits; only the unsigned mask is inspected.
     const auto received_flags = static_cast<unsigned int>(message.msg_flags);
+    // A plain zero-length read is the peer closing. Rights or truncation on that read are not.
+    if (count == 0 && !ancillary && (received_flags & rejected_flags) == 0U) {
+        return {.kind = FrameRead::closed, .error = Error::denied, .bytes = {}};
+    }
     if (count <= 0 || std::cmp_greater(count, bytes.size()) || ancillary ||
         (received_flags & rejected_flags) != 0U) {
-        return std::unexpected{Error::denied};
+        return {.kind = FrameRead::failed, .error = Error::denied, .bytes = {}};
     }
     // INVARIANT: positive count fits the allocated packet buffer.
     bytes.resize(static_cast<std::size_t>(count));
-    return bytes;
+    return {.kind = FrameRead::frame, .bytes = std::move(bytes)};
+}
+auto receive_packet(const int fd) -> Result<Bytes> {
+    const auto outcome = read_datagram_outcome(fd);
+    if (outcome.kind != FrameRead::frame) {
+        return std::unexpected{outcome.error};
+    }
+    return outcome.bytes;
 }
 auto append_field(Bytes &output, const ByteView value) -> bool {
     if (value.empty() || value.size() > Limits::maximum_frame_bytes ||
@@ -493,22 +516,77 @@ auto write_frame(const int fd, const ByteView packet) -> Result<void> {
     framed.insert(framed.end(), packet.begin(), packet.end());
     return transfer(fd, framed, true);
 }
-auto read_frame(const int fd) -> Result<Bytes> {
+namespace {
+[[nodiscard]] auto read_prefix(const int fd, const std::span<std::byte> dest) -> FrameRead {
+    std::size_t got{};
+    while (got < dest.size()) {
+        if (!wait(fd, POLLIN, io_timeout)) {
+            return FrameRead::failed;
+        }
+        const ssize_t amount = ::read(fd, dest.data() + got, dest.size() - got);
+        if (amount < 0 && (errno == EINTR || errno == EAGAIN)) {
+            continue;
+        }
+        if (amount < 0) {
+            return FrameRead::failed;
+        }
+        if (amount == 0) {
+            return got == 0U ? FrameRead::closed : FrameRead::failed;
+        }
+        // INVARIANT: a positive read count is bounded by the remaining prefix length.
+        got += static_cast<std::size_t>(amount);
+    }
+    return FrameRead::frame;
+}
+} // namespace
+auto read_frame_outcome(const int fd) -> FrameOutcome {
     std::array<std::byte, 4U> size{};
-    const auto prefix = transfer(fd, size, false);
-    if (!prefix) {
-        return std::unexpected{prefix.error()};
+    const auto prefix = read_prefix(fd, size);
+    if (prefix == FrameRead::closed) {
+        return {.kind = FrameRead::closed, .error = Error::unavailable, .bytes = {}};
+    }
+    if (prefix != FrameRead::frame) {
+        return {.kind = FrameRead::failed, .error = Error::unavailable, .bytes = {}};
     }
     std::size_t length{};
     for (const auto byte : size) {
         length = (length << 8U) | std::to_integer<unsigned int>(byte);
     }
     if (length == 0U || length > Limits::maximum_frame_bytes) {
-        return std::unexpected{Error::denied};
+        return {.kind = FrameRead::failed, .error = Error::denied, .bytes = {}};
     }
     Bytes result(length);
     const auto body = transfer(fd, result, false);
-    return body ? Result<Bytes>{std::move(result)} : Result<Bytes>{std::unexpected{body.error()}};
+    if (!body) {
+        return {.kind = FrameRead::failed, .error = body.error(), .bytes = {}};
+    }
+    return {.kind = FrameRead::frame, .bytes = std::move(result)};
+}
+auto read_frame(const int fd) -> Result<Bytes> {
+    const auto outcome = read_frame_outcome(fd);
+    if (outcome.kind != FrameRead::frame) {
+        return std::unexpected{outcome.error};
+    }
+    return outcome.bytes;
+}
+auto channel_stop(const short revents, const CloseRead read, const bool work_finished) noexcept
+    -> ChannelStop {
+    if (events_contain(revents,
+                       static_cast<unsigned int>(POLLERR) | static_cast<unsigned int>(POLLNVAL)) ||
+        read == CloseRead::io_error) {
+        return ChannelStop::failed;
+    }
+    if (read == CloseRead::empty) {
+        return work_finished ? ChannelStop::finished : ChannelStop::failed;
+    }
+    const auto closed = poll_close(revents);
+    if (closed == PollClose::none || read == CloseRead::bytes) {
+        return ChannelStop::resume;
+    }
+    if (closed == PollClose::close && read == CloseRead::not_read) {
+        return work_finished ? ChannelStop::finished : ChannelStop::failed;
+    }
+    return ChannelStop::failed;
 }
 auto connect_root_socket(const std::filesystem::path &path) -> Result<Descriptor> {
     const std::string name = path.string();

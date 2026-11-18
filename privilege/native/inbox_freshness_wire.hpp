@@ -96,4 +96,14 @@ decode_inbox_approval_reply_delivery(ByteView frame, const InboxFreshnessPacketM
                                                   const InboxFreshnessPacketMetadata &metadata)
     -> Result<InboxTargetRequest>;
 
+// Names a queued inbox frame by its type code and operation. It does not expose frame bytes,
+// bindings, keys, or signatures. decoded is true only when the matching decoder accepts it.
+struct PendingInboxFrame final {
+    const char *kind;
+    const char *operation;
+    bool decoded;
+};
+
+[[nodiscard]] auto describe_pending_inbox_frame(ByteView frame) -> PendingInboxFrame;
+
 } // namespace omarchy::privilege

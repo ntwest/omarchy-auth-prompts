@@ -276,7 +276,7 @@ class ReentrantVerifier final : public privilege::SeatObservationVerifier {
     if (!first.has_value()) {
         return false;
     }
-    clock.value += std::chrono::seconds{2};
+    clock.value += privilege::seat_observation_freshness_lifetime;
     const auto expired = (*session)->accept(observation(*first));
     const auto second = (*session)->begin(context(std::byte{2}));
     if (!second.has_value()) {
@@ -325,7 +325,7 @@ class ReentrantVerifier final : public privilege::SeatObservationVerifier {
                  "uncertain request is terminal");
 }
 
-[[nodiscard]] auto freshness_has_two_second_bound() -> bool {
+[[nodiscard]] auto freshness_expires_at_the_lifetime() -> bool {
     FixtureNonces nonces;
     FixtureVerifier verifier;
     FixtureClock clock;
@@ -337,13 +337,13 @@ class ReentrantVerifier final : public privilege::SeatObservationVerifier {
     if (!initial.has_value() || !(*session)->accept(observation(*initial)).has_value()) {
         return false;
     }
-    clock.value += std::chrono::milliseconds{1'999};
+    clock.value += privilege::seat_observation_freshness_lifetime - std::chrono::milliseconds{1};
     const auto fresh = (*session)->is_fresh(initial->context.request_id);
     clock.value += std::chrono::milliseconds{1};
     const auto expired = (*session)->is_fresh(initial->context.request_id);
-    return check(fresh.has_value(), "observation stays fresh before two seconds") &&
+    return check(fresh.has_value(), "observation stays fresh before its lifetime") &&
            check(!expired.has_value() && expired.error() == privilege::Error::expired,
-                 "observation expires at two seconds");
+                 "observation expires at its lifetime");
 }
 
 [[nodiscard]] auto delayed_reply_does_not_extend_freshness() -> bool {
@@ -359,7 +359,7 @@ class ReentrantVerifier final : public privilege::SeatObservationVerifier {
         return false;
     }
     const auto before_reply = (*session)->is_fresh(initial->context.request_id);
-    clock.value += std::chrono::milliseconds{1'999};
+    clock.value += privilege::seat_observation_freshness_lifetime - std::chrono::milliseconds{1};
     const auto accepted = (*session)->accept(observation(*initial));
     const auto briefly_fresh = (*session)->is_fresh(initial->context.request_id);
     clock.value += std::chrono::milliseconds{1};
@@ -383,7 +383,7 @@ class ReentrantVerifier final : public privilege::SeatObservationVerifier {
     if (!initial.has_value()) {
         return false;
     }
-    verifier.advance_clock_on_verify(clock, std::chrono::seconds{2});
+    verifier.advance_clock_on_verify(clock, privilege::seat_observation_freshness_lifetime);
     const auto delayed = (*session)->accept(observation(*initial));
     const auto fresh = (*session)->is_fresh(initial->context.request_id);
     return check(!delayed.has_value() && delayed.error() == privilege::Error::expired,
@@ -407,7 +407,7 @@ class ReentrantVerifier final : public privilege::SeatObservationVerifier {
     if (!heartbeat.has_value()) {
         return false;
     }
-    clock.value += std::chrono::seconds{2};
+    clock.value += privilege::seat_observation_freshness_lifetime;
     const auto expired = (*session)->issue_next(initial->context.request_id);
     const auto late = (*session)->accept(observation(*heartbeat));
     return check(!expired.has_value() && expired.error() == privilege::Error::expired,
@@ -473,6 +473,72 @@ class ReentrantVerifier final : public privilege::SeatObservationVerifier {
                  "wide clock jump expires observation");
 }
 
+// The seat sends the first observation after one round trip. Each later observation waits out
+// that round trip plus the default half-second interval. The previous challenge's original
+// deadline still applies, so the third observation is the steady-state check.
+[[nodiscard]] auto keep_three_observations(const std::chrono::milliseconds route) -> bool {
+    FixtureNonces nonces;
+    FixtureVerifier verifier;
+    FixtureClock clock;
+    const auto session = make_session(nonces, verifier, clock);
+    if (!session.has_value()) {
+        return false;
+    }
+    const auto interval = std::chrono::milliseconds{500};
+    const auto first = (*session)->begin(context(std::byte{1}));
+    if (!first.has_value()) {
+        return false;
+    }
+    clock.value += route;
+    if (!(*session)->accept(observation(*first)).has_value()) {
+        return false;
+    }
+    const auto second = (*session)->issue_next(first->context.request_id);
+    if (!second.has_value()) {
+        return false;
+    }
+    clock.value += route + interval;
+    if (!(*session)->accept(observation(*second)).has_value()) {
+        return false;
+    }
+    const auto third = (*session)->issue_next(first->context.request_id);
+    if (!third.has_value()) {
+        return false;
+    }
+    clock.value += route + interval;
+    const auto accepted = (*session)->accept(observation(*third));
+    const auto fresh = (*session)->is_fresh(first->context.request_id);
+    return accepted.has_value() && fresh.has_value();
+}
+
+[[nodiscard]] auto measured_route_keeps_three_observations() -> bool {
+    return check(keep_three_observations(std::chrono::milliseconds{2'300}),
+                 "a 2300 ms route keeps three observations");
+}
+
+[[nodiscard]] auto admitted_route_keeps_three_observations() -> bool {
+    return check(keep_three_observations(std::chrono::milliseconds{4'999}),
+                 "a 4999 ms route keeps three observations");
+}
+
+[[nodiscard]] auto reply_at_the_freshness_lifetime_is_expired() -> bool {
+    FixtureNonces nonces;
+    FixtureVerifier verifier;
+    FixtureClock clock;
+    const auto session = make_session(nonces, verifier, clock);
+    if (!session.has_value()) {
+        return false;
+    }
+    const auto initial = (*session)->begin(context(std::byte{1}));
+    if (!initial.has_value()) {
+        return false;
+    }
+    clock.value += privilege::seat_observation_freshness_lifetime;
+    const auto expired = (*session)->accept(observation(*initial));
+    return check(!expired.has_value() && expired.error() == privilege::Error::expired,
+                 "a reply at the freshness lifetime is expired");
+}
+
 } // namespace
 
 auto main() -> int {
@@ -480,7 +546,11 @@ auto main() -> int {
                    unbound_seat_boot_cannot_start_a_request() && rejects_wrong_binding() &&
                    expires_and_cancels_on_locked_state() &&
                    handles_uncertain_and_independent_requests() &&
-                   freshness_has_two_second_bound() && delayed_reply_does_not_extend_freshness() &&
+                   freshness_expires_at_the_lifetime() &&
+                   measured_route_keeps_three_observations() &&
+                   admitted_route_keeps_three_observations() &&
+                   reply_at_the_freshness_lifetime_is_expired() &&
+                   delayed_reply_does_not_extend_freshness() &&
                    verifier_delay_cannot_refresh_observation() &&
                    late_heartbeat_cannot_revive_request() &&
                    retired_request_id_stays_tombstoned() && clock_overflow_fails_closed() &&

@@ -393,12 +393,102 @@ struct ApprovalEnvelopeFixture final {
            check(!privilege::encode_inbox_target_request(wrong_binding),
                  "PIFB refuses a substituted preflight nonce");
 }
+
+[[nodiscard]] auto expect_tokens(const bool present, const privilege::Bytes &frame,
+                                 const std::string_view kind, const std::string_view operation,
+                                 const bool decoded, const std::string_view label) -> bool {
+    const privilege::PendingInboxFrame described = privilege::describe_pending_inbox_frame(frame);
+    return check(present && described.kind != nullptr && described.operation != nullptr &&
+                     std::string_view{described.kind} == kind &&
+                     std::string_view{described.operation} == operation &&
+                     described.decoded == decoded,
+                 label);
+}
+
+[[nodiscard]] auto pending_inbox_frame_tokens_are_fixed() -> bool {
+    const auto fixture = approval_envelope_fixture(0x01U);
+    if (!fixture.has_value()) {
+        return check(false, "pending frame fixture");
+    }
+    const privilege::InboxBinding request_binding = fixture->envelope.binding;
+    const privilege::InboxApprovalEnvelope envelope = fixture->envelope;
+    const auto delivered = privilege::encode_inbox_approval_delivery(envelope);
+    const auto encoded_cancel = privilege::encode_inbox_cancel_request(request_binding);
+    const auto canonical_refusal = privilege::encode_target_exchange_wire_response(
+        privilege::TargetExchangeWireResponse{privilege::TargetExchangeWireRefusal{
+            .operation = privilege::TargetExchangeOperation::admission_probe,
+            .error = privilege::Error::denied,
+        }});
+    const auto encoded_response = privilege::encode_inbox_target_response({
+        .binding = request_binding,
+        .operation = privilege::TargetExchangeOperation::admission_probe,
+        .canonical_target_response = canonical_refusal.value_or(privilege::Bytes{}),
+    });
+    const auto canonical_approve = privilege::encode_target_exchange_wire_response(
+        privilege::TargetExchangeWireResponse{privilege::TargetExchangeWireRefusal{
+            .operation = privilege::TargetExchangeOperation::approve,
+            .error = privilege::Error::denied,
+        }});
+    const auto encoded_approval = privilege::encode_inbox_approval_result({
+        .binding = request_binding,
+        .operation = privilege::TargetExchangeOperation::approve,
+        .canonical_target_response = canonical_approve.value_or(privilege::Bytes{}),
+    });
+    privilege::Bytes response_prefix = encoded_response.value_or(privilege::Bytes{});
+    if (response_prefix.size() > 182U) {
+        response_prefix.resize(182U);
+    }
+    const privilege::Bytes short_frame{std::byte{1}, std::byte{2}, std::byte{3}};
+    const privilege::Bytes unknown{
+        std::byte{'X'}, std::byte{'X'}, std::byte{'X'}, std::byte{'X'}, std::byte{1},
+    };
+    privilege::Bytes helper_call{
+        std::byte{'S'}, std::byte{'I'}, std::byte{'H'}, std::byte{'A'}, std::byte{1}, std::byte{1},
+    };
+    helper_call.resize(39U);
+    helper_call[38U] = std::byte{4};
+    const privilege::Bytes helper_short{helper_call.begin(), helper_call.begin() + 6};
+    const privilege::Bytes ready{
+        std::byte{'S'}, std::byte{'I'}, std::byte{'R'}, std::byte{'R'}, std::byte{1},
+    };
+    const privilege::Bytes discovery{
+        std::byte{'P'}, std::byte{'I'}, std::byte{'C'}, std::byte{'D'}, std::byte{1}, std::byte{0},
+    };
+    const privilege::Bytes refusal{
+        std::byte{'P'}, std::byte{'I'}, std::byte{'C'}, std::byte{'D'}, std::byte{1}, std::byte{1},
+    };
+    return expect_tokens(encoded_response.has_value(),
+                         encoded_response.value_or(privilege::Bytes{}), "target_response",
+                         "admission_probe", true, "PIFC names an admission probe") &&
+           expect_tokens(encoded_response.has_value() && response_prefix.size() == 182U,
+                         response_prefix, "target_response", "admission_probe", false,
+                         "a cut PIFC names its operation without decoding") &&
+           expect_tokens(true, short_frame, "short", "none", false, "three bytes are short") &&
+           expect_tokens(true, unknown, "unrecognized", "none", false,
+                         "an unknown magic stays unrecognized") &&
+           expect_tokens(encoded_cancel.has_value(), encoded_cancel.value_or(privilege::Bytes{}),
+                         "cancel", "cancel", true, "PIFK names cancel") &&
+           expect_tokens(delivered.has_value(), delivered.value_or(privilege::Bytes{}),
+                         "approval_delivery", "none", true, "PIFD names a delivery") &&
+           expect_tokens(encoded_approval.has_value(),
+                         encoded_approval.value_or(privilege::Bytes{}), "approval_result",
+                         "approve", true, "PIFT names an approval result") &&
+           expect_tokens(true, helper_call, "helper_call", "approval", false,
+                         "SIHA names the helper operation") &&
+           expect_tokens(true, helper_short, "helper_call", "truncated", false,
+                         "a short SIHA does not invent an operation") &&
+           expect_tokens(true, ready, "ready", "none", false, "SIRR names ready") &&
+           expect_tokens(true, discovery, "discovery", "none", false, "PICD tag 0 is discovery") &&
+           expect_tokens(true, refusal, "discovery_refusal", "none", false,
+                         "PICD tag 1 is a discovery refusal");
+}
 } // namespace
 
 auto main() -> int {
     return admission_probe_requires_operation_seven() &&
                    envelope_cancel_and_response_vectors_are_canonical() &&
-                   freshness_requests_bind_the_target_tuple()
+                   freshness_requests_bind_the_target_tuple() &&
+                   pending_inbox_frame_tokens_are_fixed()
                ? 0
                : 1;
 }

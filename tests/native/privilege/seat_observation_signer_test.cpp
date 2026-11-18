@@ -307,12 +307,12 @@ make_service(const privilege::SeatObservationSigningPolicy &signing_policy = pol
     }
     const auto accepted = (*target)->accept(*signed_observation);
     const auto fresh = (*target)->is_fresh(issued->context.request_id);
-    target_clock.current = std::chrono::seconds{2};
+    target_clock.current = privilege::seat_observation_freshness_lifetime;
     const auto expired = (*target)->is_fresh(issued->context.request_id);
     return check(accepted.has_value() && fresh.has_value(),
                  "target accepts a matching signed observation before its own expiry") &&
            check(!expired.has_value() && expired.error() == privilege::Error::expired,
-                 "target expires the observation at its two-second clock boundary") &&
+                 "target expires the observation at its freshness lifetime") &&
            check(observation_verifier.calls == 1U,
                  "target verifies the dedicated seat observation signature once");
 }

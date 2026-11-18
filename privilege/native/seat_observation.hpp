@@ -86,6 +86,13 @@ struct SeatObservationPolicy final {
     std::size_t maximum_tracked_requests{};
 };
 
+// Each challenge expires this long after the target issues it. A late reply does not move that
+// deadline, so the next observation must arrive before the previous one. After the first reply the
+// seat also waits one observation interval. The steady-state gap is two route round trips plus two
+// intervals. The begin window still admits a route of just under five seconds, and the default
+// interval is half a second. One extra second covers local signing.
+inline constexpr auto seat_observation_freshness_lifetime = std::chrono::seconds{12};
+
 // This target-side state machine owns the current one-use nonce for each held request. It has no
 // transport, controller, execution, or approval interface. The target must call is_fresh()
 // immediately before commitment while serializing that check with cancellation. A broker restart

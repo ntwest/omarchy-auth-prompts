@@ -13,6 +13,7 @@
 #include <expected>
 #include <limits>
 #include <optional>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -696,6 +697,201 @@ auto decode_inbox_approval_result(const ByteView frame,
                    std::ranges::equal(*reencoded, frame)
                ? Result<InboxTargetResponse>{std::move(decoded)}
                : Result<InboxTargetResponse>{std::unexpected{Error::invalid_input}};
+}
+
+namespace {
+constexpr std::array<std::byte, 5U> ready_frame{
+    std::byte{'S'}, std::byte{'I'}, std::byte{'R'}, std::byte{'R'}, std::byte{1},
+};
+constexpr std::array<std::byte, 6U> helper_call{
+    std::byte{'S'}, std::byte{'I'}, std::byte{'H'}, std::byte{'A'}, std::byte{1}, std::byte{1},
+};
+constexpr std::array<std::byte, 5U> discovery_frame{
+    std::byte{'P'}, std::byte{'I'}, std::byte{'C'}, std::byte{'D'}, std::byte{1},
+};
+
+[[nodiscard]] auto operation_token(const std::byte value) noexcept -> const char * {
+    switch (std::to_integer<unsigned int>(value)) {
+    case 1U:
+        return "prepare";
+    case 2U:
+        return "approve";
+    case 3U:
+        return "cancel";
+    case 4U:
+        return "active_result";
+    case 5U:
+        return "seat_boot_proof";
+    case 6U:
+        return "seat_observation";
+    case 7U:
+        return "admission_probe";
+    default:
+        return "unknown";
+    }
+}
+
+[[nodiscard]] auto helper_operation_token(const std::byte value) noexcept -> const char * {
+    switch (std::to_integer<unsigned int>(value)) {
+    case 1U:
+        return "seat_boot_proof";
+    case 2U:
+        return "seat_observation";
+    case 3U:
+        return "admission_probe";
+    case 4U:
+        return "approval";
+    case 5U:
+        return "cancel";
+    default:
+        return "unknown";
+    }
+}
+
+[[nodiscard]] auto skip_binding(Reader &reader) -> bool {
+    return reader.fixed<16U>().has_value() && reader.fixed<16U>().has_value() &&
+           reader.fixed<32U>().has_value() && reader.fixed<32U>().has_value() &&
+           reader.fixed<16U>().has_value() && reader.fixed<32U>().has_value() &&
+           reader.fixed<32U>().has_value();
+}
+
+[[nodiscard]] auto target_response_operation(const ByteView frame) -> const char * {
+    Reader reader{frame};
+    if (!reader.fixed<5U>().has_value() || !skip_binding(reader)) {
+        return "truncated";
+    }
+    const auto operation = reader.fixed<1U>();
+    return operation.has_value() ? operation_token((*operation)[0]) : "truncated";
+}
+
+[[nodiscard]] auto known_kind(const std::array<std::byte, 5U> &magic) noexcept -> const char * {
+    if (magic == pifc) {
+        return "target_response";
+    }
+    if (magic == pifb) {
+        return "seat_boot_request";
+    }
+    if (magic == pifo) {
+        return "seat_observation_request";
+    }
+    if (magic == pifa) {
+        return "admission_probe_request";
+    }
+    if (magic == pifd) {
+        return "approval_delivery";
+    }
+    if (magic == pifm) {
+        return "approval_envelope";
+    }
+    if (magic == pifu) {
+        return "approval_reply";
+    }
+    if (magic == pifr) {
+        return "approval_reply_delivery";
+    }
+    if (magic == pifk) {
+        return "cancel";
+    }
+    if (magic == pift) {
+        return "approval_result";
+    }
+    return nullptr;
+}
+
+[[nodiscard]] auto implied_operation(const char *const kind, const ByteView frame) -> const char * {
+    if (std::string_view{kind} == "target_response") {
+        return target_response_operation(frame);
+    }
+    if (std::string_view{kind} == "seat_boot_request") {
+        return "seat_boot_proof";
+    }
+    if (std::string_view{kind} == "seat_observation_request") {
+        return "seat_observation";
+    }
+    if (std::string_view{kind} == "admission_probe_request") {
+        return "admission_probe";
+    }
+    if (std::string_view{kind} == "approval_result") {
+        return "approve";
+    }
+    if (std::string_view{kind} == "cancel") {
+        return "cancel";
+    }
+    return "none";
+}
+
+[[nodiscard]] auto frame_decodes(const char *const kind, const ByteView frame) -> bool {
+    const InboxFreshnessPacketMetadata metadata{};
+    if (std::string_view{kind} == "target_response") {
+        return decode_inbox_target_response(frame, metadata).has_value();
+    }
+    if (std::string_view{kind} == "seat_boot_request" ||
+        std::string_view{kind} == "seat_observation_request" ||
+        std::string_view{kind} == "admission_probe_request") {
+        const auto request = decode_inbox_target_request(frame, metadata);
+        return request.has_value() &&
+               std::string_view{implied_operation(kind, frame)} ==
+                   operation_token(static_cast<std::byte>(request->operation));
+    }
+    if (std::string_view{kind} == "approval_delivery") {
+        return decode_inbox_approval_delivery(frame, metadata).has_value();
+    }
+    if (std::string_view{kind} == "approval_envelope") {
+        return decode_inbox_approval_envelope(frame, metadata).has_value();
+    }
+    if (std::string_view{kind} == "approval_reply") {
+        return decode_inbox_approval_reply(frame, metadata).has_value();
+    }
+    if (std::string_view{kind} == "approval_reply_delivery") {
+        return decode_inbox_approval_reply_delivery(frame, metadata).has_value();
+    }
+    if (std::string_view{kind} == "cancel") {
+        return decode_inbox_cancel_request(frame, metadata).has_value();
+    }
+    if (std::string_view{kind} == "approval_result") {
+        return decode_inbox_approval_result(frame, metadata).has_value();
+    }
+    return false;
+}
+} // namespace
+
+auto describe_pending_inbox_frame(const ByteView frame) -> PendingInboxFrame {
+    PendingInboxFrame described{.kind = "unrecognized", .operation = "none", .decoded = false};
+    if (frame.size() < 5U) {
+        described.kind = "short";
+        return described;
+    }
+    if (frame.size() >= helper_call.size() &&
+        std::ranges::equal(frame.first(helper_call.size()), helper_call)) {
+        described.kind = "helper_call";
+        described.operation = frame.size() < 39U ? "truncated" : helper_operation_token(frame[38U]);
+        return described;
+    }
+    if (std::ranges::equal(frame.first(ready_frame.size()), ready_frame)) {
+        described.kind = "ready";
+        return described;
+    }
+    if (std::ranges::equal(frame.first(discovery_frame.size()), discovery_frame)) {
+        described.kind = "discovery";
+        if (frame.size() < 6U) {
+            described.operation = "truncated";
+        } else if (frame[5U] == std::byte{1}) {
+            described.kind = "discovery_refusal";
+        } else if (frame[5U] != std::byte{0}) {
+            described.operation = "unknown";
+        }
+        return described;
+    }
+    std::array<std::byte, 5U> magic{};
+    std::ranges::copy_n(frame.begin(), 5, magic.begin());
+    const char *const kind = known_kind(magic);
+    if (kind == nullptr) {
+        return described;
+    }
+    described.kind = kind;
+    described.operation = implied_operation(kind, frame);
+    described.decoded = frame_decodes(kind, frame);
+    return described;
 }
 
 } // namespace omarchy::privilege

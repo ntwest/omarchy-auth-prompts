@@ -54,6 +54,28 @@ class Child final {
 [[nodiscard]] auto same_process(ProcessId pid, UserId uid, ProcessStartIdentity start) -> bool;
 [[nodiscard]] auto wait(int fd, short events, std::chrono::milliseconds timeout) -> bool;
 [[nodiscard]] auto events_contain(short events, unsigned int mask) noexcept -> bool;
+// POLLERR and POLLNVAL close immediately. POLLHUP with POLLIN still has one queued frame, which
+// the caller delivers before closing. POLLHUP alone closes.
+enum class PollClose : std::uint8_t { none, deliver_then_close, close };
+[[nodiscard]] auto poll_close(short revents) noexcept -> PollClose;
+// A zero-length read is the peer closing. A frame is bytes the caller still has to accept.
+enum class FrameRead : std::uint8_t { frame, closed, failed };
+struct FrameOutcome {
+    FrameRead kind{FrameRead::failed};
+    Error error{Error::unavailable};
+    Bytes bytes;
+};
+[[nodiscard]] auto read_frame_outcome(int fd) -> FrameOutcome;
+[[nodiscard]] auto read_datagram_outcome(int fd) -> FrameOutcome;
+// not_read means the poll had no queued input. empty is a zero-length read. bytes still belong
+// to the caller. io_error is a failed read.
+enum class CloseRead : std::uint8_t { not_read, empty, bytes, io_error };
+// resume leaves any queued bytes with the caller. finished is exit 0. failed is exit 1.
+enum class ChannelStop : std::uint8_t { resume, finished, failed };
+// A clean hangup finishes the process only after its work is done. A poll error, a failed read,
+// or a hangup before that work fails it.
+[[nodiscard]] auto channel_stop(short revents, CloseRead read, bool work_finished) noexcept
+    -> ChannelStop;
 [[nodiscard]] auto set_nonblocking(int fd) -> bool;
 [[nodiscard]] auto send_packet(int fd, ByteView packet) -> Result<void>;
 [[nodiscard]] auto receive_packet(int fd) -> Result<Bytes>;

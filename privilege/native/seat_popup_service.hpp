@@ -138,7 +138,7 @@ struct SeatPopupAdmissionPolicy final {
     std::size_t maximum_active{};
     std::size_t maximum_tracked_requests{};
     // This local seat-clock lifetime controls only when the fixed verifier may first open the
-    // signed card. It cannot exceed the approved two-second freshness bound.
+    // signed card. It cannot exceed the seat observation freshness lifetime.
     std::chrono::nanoseconds admission_open_lifetime{};
     // This local cap limits the human PIN and touch window. The target's signed remaining
     // lifetime may shorten it, and the target independently enforces its own deadline.

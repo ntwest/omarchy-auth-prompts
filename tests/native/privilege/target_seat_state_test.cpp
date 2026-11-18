@@ -192,9 +192,21 @@ class FixtureChallengeVerifier final : public privilege::TargetChallengeRecordVe
     FixtureNonceSource nonces;
     FixtureVerifier verifier;
     FixtureChallengeVerifier challenge_verifier;
+    auto held = challenge();
+    held.challenge.approval_deadline =
+        privilege::seat_observation_freshness_lifetime + std::chrono::seconds{2};
+    const auto frame = privilege::encode_challenge_v2(held.challenge);
+    if (!frame.has_value()) {
+        return false;
+    }
+    held.frame = *frame;
+    auto held_job = job();
+    const auto absolute =
+        clock.time + privilege::seat_observation_freshness_lifetime + std::chrono::seconds{1};
+    held_job.scope.deadline = absolute;
     auto state = privilege::TargetSeatProofState::create_for_testing(
-        challenge(), enrollment(), job(), challenge().challenge.broker_boot_identity,
-        std::chrono::seconds{6}, challenge_verifier, verifier, verifier, nonces, clock);
+        held, enrollment(), held_job, held.challenge.broker_boot_identity, absolute,
+        challenge_verifier, verifier, verifier, nonces, clock);
     if (!check(state.has_value(), "held target challenge creates seat proof state")) {
         return false;
     }
@@ -221,7 +233,7 @@ class FixtureChallengeVerifier final : public privilege::TargetChallengeRecordVe
     const auto accepted = (*state)->accept_observation(observation);
     const privilege::TargetControllerSeatFreshness &controller_freshness = **state;
     const auto fresh = controller_freshness.is_fresh(job().request_id);
-    clock.time = std::chrono::seconds{4};
+    clock.time += privilege::seat_observation_freshness_lifetime;
     const auto expired = controller_freshness.is_fresh(job().request_id);
     return check(!replay.has_value() && accepted.has_value() && fresh.has_value() &&
                      !expired.has_value(),
@@ -368,7 +380,7 @@ class FixtureChallengeVerifier final : public privilege::TargetChallengeRecordVe
     const auto expired = (*state)->is_fresh(job().request_id);
     return check(observed.has_value() && !expired.has_value() &&
                      expired.error() == privilege::Error::expired,
-                 "approval deadline ends freshness before its two-second nonce expires");
+                 "approval deadline ends freshness before the freshness nonce expires");
 }
 
 } // namespace

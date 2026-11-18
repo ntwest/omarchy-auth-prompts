@@ -69,7 +69,7 @@ struct SeatObservationSigningPolicy final {
 };
 
 // The signer observes the root-maintained lock state before and after signing. It never compares
-// seat and target clocks; the target Session supplies and enforces its own two-second freshness.
+// seat and target clocks; the target Session supplies and enforces its own freshness lifetime.
 class SeatObservationSigningService final {
   private:
     class ConstructionToken final {

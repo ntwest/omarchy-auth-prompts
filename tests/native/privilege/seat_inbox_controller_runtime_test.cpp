@@ -9,13 +9,23 @@
 #include "target_exchange_wire.hpp"
 #include "types.hpp"
 
+#include <algorithm>
 #include <array>
+#include <asm-generic/socket.h>
+#include <bit>
+#include <bits/types/struct_iovec.h>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <expected>
+#include <fcntl.h>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string_view>
+#include <sys/poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <vector>
 
 namespace privilege = omarchy::privilege;
@@ -423,10 +433,145 @@ struct OnwardFixture final {
            check(session.request(approval_call(*v4, *listed)).has_value(),
                  "a PAP 4 record from a listed non-hint key translates");
 }
+[[nodiscard]] auto poll_flags(const int value) -> short {
+    if (value < std::numeric_limits<short>::min() || value > std::numeric_limits<short>::max()) {
+        return 0;
+    }
+    return static_cast<short>(value);
+}
+[[nodiscard]] auto queued_input_survives_hangup_without_an_error() -> bool {
+    return check(runtime::poll_close(poll_flags(POLLIN)) == runtime::PollClose::none,
+                 "readable input stays open") &&
+           check(runtime::poll_close(poll_flags(POLLHUP)) == runtime::PollClose::close,
+                 "hangup with no input closes") &&
+           check(runtime::poll_close(poll_flags(POLLIN | POLLHUP)) ==
+                     runtime::PollClose::deliver_then_close,
+                 "queued input is delivered before hangup") &&
+           check(runtime::poll_close(poll_flags(POLLERR | POLLIN | POLLHUP)) ==
+                     runtime::PollClose::close,
+                 "a poll error closes without delivery") &&
+           check(runtime::poll_close(poll_flags(POLLNVAL | POLLIN)) == runtime::PollClose::close,
+                 "an invalid descriptor closes without delivery") &&
+           check(runtime::poll_close(poll_flags(-1)) == runtime::PollClose::none,
+                 "a negative poll mask is not a close");
+}
+[[nodiscard]] auto clean_hangup_finishes_completed_work() -> bool {
+    const auto bare = poll_flags(POLLHUP);
+    const auto queued = poll_flags(POLLIN | POLLHUP);
+    const auto error = poll_flags(POLLERR | POLLIN | POLLHUP);
+    const auto input = poll_flags(POLLIN);
+    return check(runtime::channel_stop(bare, runtime::CloseRead::not_read, true) ==
+                     runtime::ChannelStop::finished,
+                 "a hangup after finished work exits 0") &&
+           check(runtime::channel_stop(bare, runtime::CloseRead::not_read, false) ==
+                     runtime::ChannelStop::failed,
+                 "a hangup before finished work exits 1") &&
+           check(runtime::channel_stop(queued, runtime::CloseRead::empty, true) ==
+                     runtime::ChannelStop::finished,
+                 "an empty hangup after finished work exits 0") &&
+           check(runtime::channel_stop(queued, runtime::CloseRead::empty, false) ==
+                     runtime::ChannelStop::failed,
+                 "an empty hangup before finished work exits 1") &&
+           check(runtime::channel_stop(input, runtime::CloseRead::empty, true) ==
+                     runtime::ChannelStop::finished,
+                 "a zero-length read after finished work exits 0") &&
+           check(runtime::channel_stop(queued, runtime::CloseRead::io_error, true) ==
+                     runtime::ChannelStop::failed,
+                 "a failed hangup read exits 1") &&
+           check(runtime::channel_stop(queued, runtime::CloseRead::bytes, true) ==
+                     runtime::ChannelStop::resume,
+                 "queued bytes stay with the caller") &&
+           check(runtime::channel_stop(error, runtime::CloseRead::empty, true) ==
+                     runtime::ChannelStop::failed,
+                 "a poll error exits 1 after finished work") &&
+           check(runtime::channel_stop(poll_flags(POLLNVAL), runtime::CloseRead::not_read, true) ==
+                     runtime::ChannelStop::failed,
+                 "an invalid descriptor exits 1") &&
+           check(runtime::channel_stop(poll_flags(-1), runtime::CloseRead::not_read, true) ==
+                     runtime::ChannelStop::resume,
+                 "a negative poll mask is not a finished close");
+}
+[[nodiscard]] auto closed_peer_is_an_empty_read() -> bool {
+    std::array<int, 2U> stream{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, stream.data()) != 0) {
+        return check(false, "stream socket pair opens");
+    }
+    std::array<int, 2U> datagram{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, datagram.data()) != 0) {
+        static_cast<void>(::close(stream[0]));
+        static_cast<void>(::close(stream[1]));
+        return check(false, "datagram socket pair opens");
+    }
+    if (::close(stream[0]) != 0 || ::close(datagram[0]) != 0) {
+        static_cast<void>(::close(stream[1]));
+        static_cast<void>(::close(datagram[1]));
+        return check(false, "peer close");
+    }
+    const auto framed = runtime::read_frame_outcome(stream[1]);
+    const auto packet = runtime::read_datagram_outcome(datagram[1]);
+    const auto frames = ::close(stream[1]) == 0 && ::close(datagram[1]) == 0;
+    return check(frames, "local ends close") &&
+           check(framed.kind == runtime::FrameRead::closed, "a closed stream is an empty read") &&
+           check(packet.kind == runtime::FrameRead::closed, "a closed datagram is an empty read");
+}
+[[nodiscard]] auto rights_on_an_empty_datagram_are_closed() -> bool {
+    std::array<int, 2U> pair{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair.data()) != 0) {
+        return check(false, "rights socket pair opens");
+    }
+    std::array<int, 2U> pipe_ends{-1, -1};
+    if (::pipe2(pipe_ends.data(), O_CLOEXEC) != 0) {
+        static_cast<void>(::close(pair[0]));
+        static_cast<void>(::close(pair[1]));
+        return check(false, "rights pipe opens");
+    }
+    alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(int))> control{};
+    std::array<std::byte, 1U> ignored{};
+    iovec body{.iov_base = ignored.data(), .iov_len = 0U};
+    msghdr message{};
+    message.msg_iov = &body;
+    message.msg_iovlen = 1U;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    const auto header = CMSG_FIRSTHDR(&message);
+    const bool shaped = header != nullptr;
+    if (shaped) {
+        header->cmsg_level = SOL_SOCKET;
+        header->cmsg_type = SCM_RIGHTS;
+        header->cmsg_len = CMSG_LEN(sizeof(int));
+        const auto encoded = std::bit_cast<std::array<unsigned char, sizeof(int)>>(pipe_ends[0]);
+        std::ranges::copy(encoded, CMSG_DATA(header));
+    }
+    const auto sent = shaped ? ::sendmsg(pair[0], &message, MSG_NOSIGNAL) : -1;
+    static_cast<void>(::close(pipe_ends[0]));
+    static_cast<void>(::close(pair[0]));
+    if (sent < 0) {
+        static_cast<void>(::close(pipe_ends[1]));
+        static_cast<void>(::close(pair[1]));
+        return check(false, "rights datagram sends");
+    }
+    const auto outcome = runtime::read_datagram_outcome(pair[1]);
+    constexpr int linux_sigpipe{13};
+    const auto previous = std::signal(linux_sigpipe, SIG_IGN);
+    std::array<std::byte, 1U> probe{std::byte{1}};
+    const auto written = ::write(pipe_ends[1], probe.data(), probe.size());
+    if (previous != SIG_ERR) {
+        static_cast<void>(std::signal(linux_sigpipe, previous));
+    }
+    const auto closed = ::close(pipe_ends[1]) == 0 && ::close(pair[1]) == 0;
+    return check(closed, "rights local ends close") &&
+           check(outcome.kind == runtime::FrameRead::failed,
+                 "a rights datagram is not a clean close") &&
+           check(written < 0, "a passed descriptor is closed");
+}
 } // namespace
 auto main() -> int {
     const bool session = run();
     const bool v4_selector = inbox_runtime_v4_hint_must_equal_selector();
     const bool v4_approval = inbox_runtime_v4_approval_key_must_be_listed();
-    return session && v4_selector && v4_approval ? 0 : 1;
+    const bool hangup = queued_input_survives_hangup_without_an_error();
+    const bool finished = clean_hangup_finishes_completed_work();
+    const bool closed = closed_peer_is_an_empty_read();
+    const bool rights = rights_on_an_empty_datagram_are_closed();
+    return session && v4_selector && v4_approval && hangup && finished && closed && rights ? 0 : 1;
 }

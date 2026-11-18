@@ -1,12 +1,15 @@
 #include "inbox_freshness_wire.hpp"
 #include "interactive_command_wire.hpp"
+#include "seat_inbox_controller_runtime.hpp"
 #include "seat_inbox_management_wire.hpp"
 #include "seat_inbox_runtime.hpp"
 #include "types.hpp"
 
 #include <array>
+#include <cerrno>
 #include <csignal>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <poll.h>
 #include <sys/poll.h>
@@ -30,7 +33,8 @@ auto log_relay_closed(const char *const endpoint, const short revents) -> void {
     ::syslog(LOG_INFO, "event=relay_channel_closed endpoint=%s revents=%d input_pending=%d",
              endpoint, static_cast<int>(revents), input_pending);
 }
-enum class ForwardFailure { none, read_failed, rejected, write_failed };
+enum class ForwardFailure { none, ended, read_failed, rejected, write_failed };
+enum class RelayStep : std::uint8_t { cont, done, fail };
 [[nodiscard]] auto allowed_from_broker(const privilege::ByteView frame) -> bool {
     return privilege::decode_inbox_approval_delivery(frame, {}).has_value() ||
            privilege::decode_inbox_target_response(frame, {}).has_value() ||
@@ -71,19 +75,98 @@ enum class ForwardFailure { none, read_failed, rejected, write_failed };
     }
 }
 [[nodiscard]] auto forward_packet(const int broker, const std::size_t index) -> ForwardFailure {
-    const auto packet =
-        index == 0U ? runtime::read_frame(STDIN_FILENO) : runtime::receive_packet(broker);
-    if (!packet) {
+    const auto outcome = index == 0U ? runtime::read_frame_outcome(STDIN_FILENO)
+                                     : runtime::read_datagram_outcome(broker);
+    if (outcome.kind == runtime::FrameRead::closed) {
+        return ForwardFailure::ended;
+    }
+    if (outcome.kind != runtime::FrameRead::frame) {
         return ForwardFailure::read_failed;
     }
-    if (!(index == 0U ? allowed_from_controller(*packet) : allowed_from_broker(*packet))) {
+    const auto allowed =
+        index == 0U ? allowed_from_controller(outcome.bytes) : allowed_from_broker(outcome.bytes);
+    if (!allowed) {
         return ForwardFailure::rejected;
     }
-    if (!(index == 0U ? runtime::send_packet(broker, *packet)
-                      : runtime::write_frame(STDOUT_FILENO, *packet))) {
+    if (!(index == 0U ? runtime::send_packet(broker, outcome.bytes)
+                      : runtime::write_frame(STDOUT_FILENO, outcome.bytes))) {
         return ForwardFailure::write_failed;
     }
     return ForwardFailure::none;
+}
+[[nodiscard]] auto report_forward(const ForwardFailure failure, const char *const endpoint)
+    -> RelayStep {
+    switch (failure) {
+    case ForwardFailure::none:
+        return RelayStep::cont;
+    case ForwardFailure::ended:
+        return RelayStep::done;
+    case ForwardFailure::read_failed:
+        log_relay_detail("relay_read_failed", endpoint);
+        return RelayStep::fail;
+    case ForwardFailure::rejected:
+        log_relay_detail("relay_frame_rejected", endpoint);
+        return RelayStep::fail;
+    case ForwardFailure::write_failed:
+        log_relay_detail("relay_forward_failed", endpoint);
+        return RelayStep::fail;
+    }
+    return RelayStep::fail;
+}
+// After the frame that shared a poll with hangup, read the rest without blocking. A zero-length
+// read or a poll with nothing queued is the peer closing. An error is not delivered.
+[[nodiscard]] auto drain_after_hangup(const int broker, const std::size_t index, const int fd,
+                                      const char *const endpoint) -> RelayStep {
+    for (;;) {
+        pollfd again{.fd = fd, .events = POLLIN, .revents = 0};
+        const int ready = ::poll(&again, 1, 0);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            log_relay("relay_poll_failed");
+            return RelayStep::fail;
+        }
+        if (runtime::events_contain(again.revents, static_cast<unsigned int>(POLLERR) |
+                                                       static_cast<unsigned int>(POLLNVAL))) {
+            log_relay_closed(endpoint, again.revents);
+            return RelayStep::fail;
+        }
+        if (!runtime::events_contain(again.revents, POLLIN)) {
+            return RelayStep::done;
+        }
+        const auto step = report_forward(forward_packet(broker, index), endpoint);
+        if (step != RelayStep::cont) {
+            return step;
+        }
+    }
+}
+// A hangup can arrive in the same poll as the last frames. Deliver every complete frame already
+// queued on both descriptors, then exit 0. An empty read is the peer closing, not a lost frame.
+// An error, a rejected frame, or a failed write exits 1 after the other descriptor is serviced.
+[[nodiscard]] auto service_ready(const int broker, const std::size_t index,
+                                 const pollfd &descriptor) -> RelayStep {
+    const char *const endpoint = index == 0U ? "controller" : "broker";
+    const auto closed = runtime::poll_close(descriptor.revents);
+    if (closed == runtime::PollClose::close) {
+        log_relay_closed(endpoint, descriptor.revents);
+        if (runtime::events_contain(descriptor.revents, POLLIN)) {
+            privilege::log_pending_channel_close(descriptor.fd, index == 1U,
+                                                 "relay_channel_pending", endpoint);
+        }
+        return runtime::channel_stop(descriptor.revents, runtime::CloseRead::not_read, true) ==
+                       runtime::ChannelStop::finished
+                   ? RelayStep::done
+                   : RelayStep::fail;
+    }
+    if (!runtime::events_contain(descriptor.revents, POLLIN)) {
+        return RelayStep::cont;
+    }
+    const auto forwarded = report_forward(forward_packet(broker, index), endpoint);
+    if (closed != runtime::PollClose::deliver_then_close || forwarded != RelayStep::cont) {
+        return forwarded;
+    }
+    return drain_after_hangup(broker, index, descriptor.fd, endpoint);
 }
 [[nodiscard]] auto relay_loop(const int broker) -> int {
     for (;;) {
@@ -98,28 +181,30 @@ enum class ForwardFailure { none, read_failed, rejected, write_failed };
             log_relay("relay_poll_failed");
             return 1;
         }
+        // Service both descriptors before exiting. A clean close also drains every frame still
+        // readable on either one. Any failure still exits 1.
+        bool finished{false};
+        bool failed{false};
         for (std::size_t index{}; index < descriptors.size(); ++index) {
-            const char *const endpoint = index == 0U ? "controller" : "broker";
-            if (runtime::events_contain(descriptors[index].revents, POLLHUP | POLLERR | POLLNVAL)) {
-                log_relay_closed(endpoint, descriptors[index].revents);
-                return 1;
+            const auto step = service_ready(broker, index, descriptors[index]);
+            if (step == RelayStep::fail) {
+                failed = true;
+            } else if (step == RelayStep::done) {
+                finished = true;
             }
-            if (!runtime::events_contain(descriptors[index].revents, POLLIN)) {
-                continue;
+        }
+        if (failed) {
+            return 1;
+        }
+        if (finished) {
+            for (std::size_t index{}; index < descriptors.size(); ++index) {
+                const auto extra = drain_after_hangup(broker, index, descriptors[index].fd,
+                                                      index == 0U ? "controller" : "broker");
+                if (extra == RelayStep::fail) {
+                    return 1;
+                }
             }
-            switch (forward_packet(broker, index)) {
-            case ForwardFailure::none:
-                break;
-            case ForwardFailure::read_failed:
-                log_relay_detail("relay_read_failed", endpoint);
-                return 1;
-            case ForwardFailure::rejected:
-                log_relay_detail("relay_frame_rejected", endpoint);
-                return 1;
-            case ForwardFailure::write_failed:
-                log_relay_detail("relay_forward_failed", endpoint);
-                return 1;
-            }
+            return 0;
         }
     }
 }

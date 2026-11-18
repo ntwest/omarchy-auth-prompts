@@ -10,11 +10,19 @@
 #include "types.hpp"
 #include <algorithm>
 #include <array>
+#include <asm-generic/socket.h>
+#include <bit>
+#include <bits/types/struct_iovec.h>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <limits>
 #include <optional>
+#include <sys/socket.h>
+#include <sys/syslog.h>
+#include <sys/types.h>
+#include <unistd.h>
 #include <utility>
 #include <variant>
 
@@ -374,4 +382,148 @@ auto SeatInboxHelperSession::update_freshness(const TargetExchangeWireResponse &
     return {};
 }
 auto SeatInboxHelperSession::complete() const noexcept -> bool { return complete_; }
+
+namespace {
+struct PendingChannelRecord final {
+    int queued{-1};
+    int declared{-1};
+    int extra{};
+    int complete{};
+    const char *kind{"unrecognized"};
+    const char *operation{"none"};
+    int decoded{};
+    int read_error{};
+};
+
+[[nodiscard]] auto bounded_count(const std::size_t value) noexcept -> int {
+    return value > static_cast<std::size_t>(std::numeric_limits<int>::max())
+               ? -1
+               : static_cast<int>(value);
+}
+
+[[nodiscard]] auto bounded_count(const ssize_t value) noexcept -> int {
+    if (value < 0 || std::cmp_greater(value, std::numeric_limits<int>::max())) {
+        return -1;
+    }
+    return static_cast<int>(value);
+}
+
+[[nodiscard]] auto bounded_u32(const std::uint32_t value) noexcept -> int {
+    return value > static_cast<std::uint32_t>(std::numeric_limits<int>::max())
+               ? -1
+               : static_cast<int>(value);
+}
+
+[[nodiscard]] auto read_failed(const int error) noexcept -> PendingChannelRecord {
+    return {.kind = "read_failed", .read_error = error};
+}
+
+auto close_received_rights(msghdr &message) -> void {
+    for (cmsghdr *header = CMSG_FIRSTHDR(&message); header != nullptr;
+         header = CMSG_NXTHDR(&message, header)) {
+        if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
+            header->cmsg_len < CMSG_LEN(0U)) {
+            continue;
+        }
+        const std::size_t payload = header->cmsg_len - CMSG_LEN(0U);
+        for (std::size_t offset{}; offset + sizeof(int) <= payload; offset += sizeof(int)) {
+            std::array<unsigned char, sizeof(int)> encoded{};
+            std::ranges::copy_n(CMSG_DATA(header) + offset, sizeof(int), encoded.begin());
+            // INVARIANT: encoded holds one complete int descriptor copied from SCM_RIGHTS.
+            const int descriptor = std::bit_cast<int>(encoded);
+            static_cast<void>(::close(descriptor));
+        }
+    }
+}
+
+auto apply_description(PendingChannelRecord &record, const PendingInboxFrame &described) -> void {
+    record.kind = described.kind == nullptr ? "unrecognized" : described.kind;
+    record.operation = described.operation == nullptr ? "none" : described.operation;
+    record.decoded = described.decoded ? 1 : 0;
+}
+
+[[nodiscard]] auto stream_record(const ByteView queued) -> PendingChannelRecord {
+    PendingChannelRecord record{.queued = bounded_count(queued.size())};
+    if (queued.size() < 4U) {
+        record.kind = "short";
+        return record;
+    }
+    std::uint32_t length{};
+    for (const std::byte byte : queued.first(4U)) {
+        length = (length << 8U) | std::to_integer<std::uint32_t>(byte);
+    }
+    record.declared = bounded_u32(length);
+    if (length == 0U || length > Limits::maximum_frame_bytes) {
+        record.kind = "bad_length";
+        return record;
+    }
+    const std::size_t available = queued.size() - 4U;
+    const std::size_t body = std::min(available, static_cast<std::size_t>(length));
+    record.extra = available > length ? bounded_count(available - length) : 0;
+    record.complete = available >= length ? 1 : 0;
+    apply_description(record, describe_pending_inbox_frame(queued.subspan(4U, body)));
+    return record;
+}
+
+[[nodiscard]] auto read_pending_stream(const int fd) -> PendingChannelRecord {
+    Bytes bytes(Limits::maximum_frame_bytes + 4U);
+    const ssize_t count = ::read(fd, bytes.data(), bytes.size());
+    if (count < 0) {
+        return read_failed(errno);
+    }
+    if (std::cmp_greater(count, bytes.size())) {
+        return {.queued = -1, .kind = "truncated"};
+    }
+    bytes.resize(static_cast<std::size_t>(count));
+    return stream_record(bytes);
+}
+
+[[nodiscard]] auto datagram_record(const int fd) -> PendingChannelRecord {
+    Bytes bytes(Limits::maximum_frame_bytes);
+    alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(int) * 16U)> control{};
+    iovec body{.iov_base = bytes.data(), .iov_len = bytes.size()};
+    msghdr message{};
+    message.msg_iov = &body;
+    message.msg_iovlen = 1U;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    const ssize_t count = ::recvmsg(fd, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    if (count < 0) {
+        return read_failed(errno);
+    }
+    close_received_rights(message);
+    constexpr unsigned int truncated_flags{MSG_TRUNC | MSG_CTRUNC};
+    // INVARIANT: conversion preserves the kernel flag bits; only the unsigned mask is inspected.
+    const auto flags = static_cast<unsigned int>(message.msg_flags);
+    if ((flags & truncated_flags) != 0U || std::cmp_greater_equal(count, bytes.size())) {
+        return {.queued = bounded_count(count), .kind = "truncated"};
+    }
+    if (count == 0) {
+        return {.queued = 0, .declared = 0, .kind = "empty"};
+    }
+    bytes.resize(static_cast<std::size_t>(count));
+    PendingChannelRecord record{
+        .queued = bounded_count(count),
+        .declared = bounded_count(count),
+        .complete = 1,
+    };
+    apply_description(record, describe_pending_inbox_frame(bytes));
+    return record;
+}
+
+auto log_pending_line(const char *const event, const char *const endpoint,
+                      const PendingChannelRecord &record) -> void {
+    ::syslog(LOG_INFO,
+             "event=%s endpoint=%s queued=%d declared=%d extra=%d complete=%d kind=%s "
+             "operation=%s decoded=%d read_error=%d",
+             event == nullptr ? "unknown" : event, endpoint == nullptr ? "unknown" : endpoint,
+             record.queued, record.declared, record.extra, record.complete, record.kind,
+             record.operation, record.decoded, record.read_error);
+}
+} // namespace
+
+auto log_pending_channel_close(const int fd, const bool datagram, const char *const event,
+                               const char *const endpoint) -> void {
+    log_pending_line(event, endpoint, datagram ? datagram_record(fd) : read_pending_stream(fd));
+}
 } // namespace omarchy::privilege
