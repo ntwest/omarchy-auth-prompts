@@ -225,7 +225,7 @@ def _validated(value: object) -> PopupAdmissionCardRecord:
 
 
 def _exact_selected_key(value: object) -> bytes:
-    if not isinstance(value, bytes) or value not in (b"0406", b"0407", b"0408"):
+    if not isinstance(value, bytes) or not valid_key_label(value):
         raise PopupAdmissionCardWireError("popup card selected key is invalid")
     return value
 

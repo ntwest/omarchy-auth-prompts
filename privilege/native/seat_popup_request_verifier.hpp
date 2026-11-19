@@ -184,6 +184,12 @@ class RootSeatPopupRequestVerifier final : public SeatPopupRequestVerifier {
 
     [[nodiscard]] auto verify(const SeatPopupAdmissionRequest &request)
         -> Result<VerifiedSeatPopupAdmission> override;
+    // The seat's own route flag. Touch-first is an unflagged v4 challenge; key choice stays
+    // today's one PIN for the listed handles.
+    [[nodiscard]] auto offers_key_choice() const noexcept -> bool;
+    // Enrollment class of one displayed key. A key with no enrollment is pin.
+    [[nodiscard]] auto approval_factor(const HardwareKeyFingerprint &key) const noexcept
+        -> ApprovalFactor;
 
   private:
     std::shared_ptr<const RootPolicy> policy_;

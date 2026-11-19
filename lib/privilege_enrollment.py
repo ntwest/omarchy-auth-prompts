@@ -270,6 +270,10 @@ class PrivilegeEnrollment:
                 return machine.label
         return None
 
+    def enrolled_key_labels(self) -> tuple[str, ...]:
+        """Return the root-enrolled key labels in label order."""
+        return tuple(sorted({key.label for key in self._keys.values()}))
+
     def key_label(self, fingerprint: bytes) -> str | None:
         """Map only an enrolled wire fingerprint to its safe selected-key label."""
         try:

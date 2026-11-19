@@ -252,12 +252,16 @@ class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
 [[nodiscard]] auto canonical_card_accepts_0408_and_refuses_0409() -> bool {
     auto enrolled = card();
     enrolled.selected_key_label = bytes("0408");
+    auto touch = enrolled;
+    touch.selected_key_label = bytes("0406-touch");
     auto unrecognized = enrolled;
-    unrecognized.selected_key_label = bytes("0409");
+    unrecognized.selected_key_label = bytes("0409 ");
     return check(privilege::encode_popup_admission_card(enrolled).has_value(),
                  "0408 card encodes") &&
+           check(privilege::encode_popup_admission_card(touch).has_value(),
+                 "touch card label encodes") &&
            check(!privilege::encode_popup_admission_card(unrecognized).has_value(),
-                 "unrecognized card key label is refused");
+                 "card key label with a space is refused");
 }
 
 [[nodiscard]] auto canonical_admission_record_matches_cross_language_vector() -> bool {

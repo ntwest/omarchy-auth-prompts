@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 import stat
 import subprocess
@@ -33,12 +34,12 @@ if TYPE_CHECKING:
     from privilege_borrowed_ssh import BorrowedMasterProvider
     from privilege_cli import PrivilegeCLIResponse
     from privilege_cli_runtime import ProductionPrivilegeRuntime
-    from privilege_client import OpenRouteEnrollment
     from privilege_connection import ConnectionStatus
-    from privilege_enrollment import SelectedRoute
+    from privilege_enrollment import PrivilegeEnrollment, SelectedRoute
 
 
 _MAX_COMMAND_BYTES = 4 * 1024
+_KEY_LABEL = re.compile(r"[0-9A-Za-z_-]{1,16}\Z")
 _REMOTE_HELPER = "/home/ntw/.local/bin/privilege-ssh-entry"
 _FORWARD_WATCHER = (
     "import os,subprocess,sys,time\n"
@@ -775,7 +776,7 @@ def resolve_session(command: ParsedSSHCommand) -> ResolvedSession | None:
     ):
         return None
     override = os.environ.get("OMARCHY_PRIVILEGE_SSH_KEY") or None
-    if override is not None and override not in KEY_LABELS:
+    if override is not None and _KEY_LABEL.fullmatch(override) is None:
         raise SSHSessionError("OMARCHY_PRIVILEGE_SSH_KEY must name an enrolled key label")
     try:
         enrollment = load_production_enrollment()
@@ -816,11 +817,10 @@ def resolve_session(command: ParsedSSHCommand) -> ResolvedSession | None:
 
 
 DEFAULT_KEY_LABEL = "0407"
-KEY_LABELS = ("0406", "0407", "0408")
 
 
 def _plugged_key_route(
-    enrollment: OpenRouteEnrollment,
+    enrollment: PrivilegeEnrollment,
     target: str,
     key_label: str,
     selected: SelectedRoute,
@@ -829,7 +829,7 @@ def _plugged_key_route(
     from privilege_enrollment import EnrollmentError
 
     routes: dict[str, SelectedRoute] = {}
-    for label in KEY_LABELS:
+    for label in enrollment.enrolled_key_labels():
         with suppress(EnrollmentError):
             routes[label] = enrollment.select_by_key_label(
                 requester=target,

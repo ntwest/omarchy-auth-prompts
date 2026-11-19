@@ -1,6 +1,7 @@
 #include "seat_context_socket.hpp"
 
 #include "popup_admission.hpp"
+#include "protocol.hpp"
 #include "seat_popup_service.hpp"
 #include "types.hpp"
 
@@ -323,13 +324,8 @@ class Reader final {
 }
 
 [[nodiscard]] auto valid_context(const PopupVerifierContext &value) -> bool {
-    const Bytes expected_0406{std::byte{'0'}, std::byte{'4'}, std::byte{'0'}, std::byte{'6'}};
-    const Bytes expected_0407{std::byte{'0'}, std::byte{'4'}, std::byte{'0'}, std::byte{'7'}};
-    const Bytes expected_0408{std::byte{'0'}, std::byte{'4'}, std::byte{'0'}, std::byte{'8'}};
     const bool keys_valid = value.allowed_key_labels.empty()
-                                ? value.selected_key_label == expected_0406 ||
-                                      value.selected_key_label == expected_0407 ||
-                                      value.selected_key_label == expected_0408
+                                ? valid_key_label(value.selected_key_label)
                                 : value.selected_key_label.empty() &&
                                       valid_allowed_key_labels(value.allowed_key_labels);
     return nonzero(value.request_id.value) && !value.request_key.empty() &&
@@ -713,7 +709,7 @@ auto encode_verifier_context_response(const PopupVerifierContext &context) -> Re
                 return std::unexpected{Error::invalid_input};
             }
         }
-    } else if (!writer.blob(context.selected_key_label, 4U)) {
+    } else if (!writer.blob(context.selected_key_label, maximum_key_label_bytes)) {
         return std::unexpected{Error::invalid_input};
     }
     if (!writer.fixed(context.selected_key_fingerprint.value, fingerprint_bytes) ||
@@ -755,7 +751,7 @@ auto decode_verifier_context_response(const ByteView packet) -> Result<PopupVeri
             labels = read_context_key_labels(reader);
         }
     } else if (seat.has_value()) {
-        label = reader.blob(4U);
+        label = reader.blob(maximum_key_label_bytes);
         labels = std::vector<Bytes>{};
     }
     const auto fingerprint =

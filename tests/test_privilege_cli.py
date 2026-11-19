@@ -131,9 +131,12 @@ def test_open_defaults_to_a_finite_route_and_marks_key_replacement() -> None:
     default_request = _parse(("open", "--on", "laptop", "--key", "0406"))
     replacement = _parse(("open", "--on", "laptop", "--replace", "--key", "0407"))
 
+    touch = _parse(("open", "--on", "laptop", "--key", "0406-touch"))
+
     assert default_request.route_ttl_seconds == 600
     assert replacement.replace_route is True
     assert replacement.selected_key == "0407"
+    assert touch.selected_key == "0406-touch"
 
 
 def test_run_binds_the_requester_destination_command_and_approval_ttl() -> None:
@@ -225,7 +228,7 @@ def test_list_status_and_close_remain_separate_operations() -> None:
             "laptop",
         ),
         ("open", "--on", "main", "--key", "0406", "--replace", "--replace"),
-        ("open", "--on", "main", "--key", "unknown"),
+        ("open", "--on", "main", "--key", "unknown key"),
         ("run", "--on", "main", "--to", "main", "--", "/usr/bin/id"),
         ("launch", "--on", "main", "--to", "basement", "--", "/usr/bin/bash"),
         ("status", "--on", "main", "--request", "g" * 32),

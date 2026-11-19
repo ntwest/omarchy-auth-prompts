@@ -182,6 +182,9 @@ readonly authority_marker_test="${repository_dir}/tests/native/privilege/authori
 readonly scope_outcome_marker_test="${repository_dir}/tests/native/privilege/scope_outcome_marker_test.cpp"
 readonly launcher="${source_dir}/launcher.cpp"
 readonly offline_verifier="${source_dir}/offline_verifier.cpp"
+readonly approval_verification_header="${source_dir}/approval_verification.hpp"
+readonly approval_verification="${source_dir}/approval_verification.cpp"
+readonly approval_verification_test="${repository_dir}/tests/native/privilege/approval_verification_test.cpp"
 readonly launcher_test="${repository_dir}/tests/native/privilege/launcher_test.cpp"
 readonly target_controller_header="${source_dir}/target_controller.hpp"
 readonly target_controller="${source_dir}/target_controller.cpp"
@@ -375,6 +378,7 @@ run_format() {
 		"${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${interactive_scope_suite}" "${scope_test}" \
 		"${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
 		"${source_dir}/launcher.hpp" "${launcher}" "${offline_verifier}" "${launcher_test}" \
+		"${approval_verification_header}" "${approval_verification}" "${approval_verification_test}" \
 		"${repository_dir}/tests/native/privilege/launcher_authentication_settlement_test.cpp" \
 		"${target_controller_header}" "${target_controller}" "${target_controller_test}" \
 		"${target_seat_state_header}" "${target_seat_state}" "${target_seat_state_test}" \
@@ -476,6 +480,7 @@ run_lint() {
 		"${scope_test}" "${authority_suite}" "${callback_suite}" "${authority_marker_test}" \
 		"${scope_outcome_marker_test}" \
 		"${launcher}" "${offline_verifier}" "${launcher_test}" \
+		"${approval_verification_header}" "${approval_verification}" "${approval_verification_test}" \
 		"${repository_dir}/tests/native/privilege/launcher_authentication_settlement_test.cpp" \
 		"${polkit_agent}" "${polkit_agent_test}" \
 		"${target_controller}" "${target_controller_test}" \

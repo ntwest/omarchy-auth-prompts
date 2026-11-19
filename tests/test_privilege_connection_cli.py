@@ -47,8 +47,13 @@ def test_connect_defaults_to_one_hour_and_keeps_the_explicit_key() -> None:
 
     assert request.operation == "connect"
     assert request.on == "laptop"
+    touch = cli.parse_connection_request(
+        ("connect", "--on", "laptop", "--key", "other-key")
+    )
+
     assert request.key_label == "0407"
     assert request.lifetime_seconds == 3600
+    assert touch.key_label == "other-key"
 
 
 @pytest.mark.parametrize("machine", ["basement", "asus"])
@@ -87,7 +92,7 @@ def test_connect_rejects_invalid_lifetimes_before_runtime(duration: str) -> None
         ("connect", "--on", "laptop"),
         ("connect", "--key", "0407"),
         ("connect", "--on", "arbitrary-host", "--key", "0407"),
-        ("connect", "--on", "laptop", "--key", "other-key"),
+        ("connect", "--on", "laptop", "--key", "other key"),
         ("connect", "--on", "laptop", "--key", "0407", "--user", "root"),
         ("status", "--on", "laptop", "--key", "0407", "--ttl", "1h"),
         ("disconnect", "--on", "laptop", "--key", "0407", "--ttl", "1h"),

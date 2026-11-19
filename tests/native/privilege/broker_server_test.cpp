@@ -1,4 +1,5 @@
 #include "admission_handoff_wire.hpp"
+#include "approval_verification.hpp"
 #include "broker.hpp"
 #include "broker_server.hpp"
 #include "broker_wire.hpp"
@@ -3852,13 +3853,47 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                  "a broker built from the lowered policy prepares v2");
 }
 
+[[nodiscard]] auto approval_key_allowed_accepts_touch_without_the_flag() -> bool {
+    const auto unflagged = key_choice_policy({key_0406(), key_0407()}, false);
+    const auto narrowed = key_choice_policy({key_0407()}, false);
+    const auto *const route =
+        unflagged.has_value() ? unflagged->find_route({.value = filled<16U>(1U)}) : nullptr;
+    const auto *const only_0407 =
+        narrowed.has_value() ? narrowed->find_route({.value = filled<16U>(1U)}) : nullptr;
+    if (!check(route != nullptr && only_0407 != nullptr, "touch-mode policies build")) {
+        return false;
+    }
+    const auto listed = retained_challenge({key_0406(), key_0407()}, key_0407());
+    const privilege::HardwareKeyFingerprint outsider{.value = bytes("SHA256:fixture-0408")};
+    const privilege::HardwareKeyFingerprint empty_key{};
+    return check(privilege::approval_key_allowed(*route, listed, key_0406(),
+                                                 privilege::ApprovalVerification::touch),
+                 "touch mode allows a key on the retained challenge and the current route") &&
+           check(privilege::approval_key_allowed(*route, listed, key_0407(),
+                                                 privilege::ApprovalVerification::touch),
+                 "touch mode allows the other listed key") &&
+           check(!privilege::approval_key_allowed(*route, listed, outsider,
+                                                  privilege::ApprovalVerification::touch),
+                 "touch mode refuses a key on neither list") &&
+           check(!privilege::approval_key_allowed(*route, listed, empty_key,
+                                                  privilege::ApprovalVerification::touch),
+                 "touch mode refuses an empty used key") &&
+           check(!privilege::approval_key_allowed(*only_0407, listed, key_0406(),
+                                                  privilege::ApprovalVerification::touch),
+                 "touch mode refuses a key the current route dropped") &&
+           check(!privilege::approval_key_allowed(*route, listed, key_0406(),
+                                                  privilege::ApprovalVerification::pin),
+                 "pin mode still refuses an unflagged v4 receipt");
+}
+
 [[nodiscard]] auto v4_approval_key_checks() -> bool {
     const bool missing = approval_key_allowed_refuses_key_missing_from_current_policy();
     const bool lists = approval_key_allowed_requires_both_lists_and_the_flag();
     const bool v2 = approval_key_allowed_keeps_the_v2_rule();
+    const bool touch = approval_key_allowed_accepts_touch_without_the_flag();
     const bool authority = policy_without_0406_is_unequal_to_the_retained_policy();
     return lowered_flag_policy_is_unequal_and_its_key_choice_is_v2() && missing && lists && v2 &&
-           authority;
+           touch && authority;
 }
 
 } // namespace

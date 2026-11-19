@@ -398,8 +398,7 @@ struct Utf8Sequence final {
     if (!card.allowed_key_labels.empty()) {
         return card.selected_key_label.empty() && valid_allowed_key_labels(card.allowed_key_labels);
     }
-    return bytes_are(card.selected_key_label, "0406") ||
-           bytes_are(card.selected_key_label, "0407") || bytes_are(card.selected_key_label, "0408");
+    return valid_key_label(card.selected_key_label);
 }
 
 [[nodiscard]] auto valid_card(const PopupAdmissionCard &card) noexcept -> bool {

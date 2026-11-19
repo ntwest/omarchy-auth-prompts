@@ -760,6 +760,21 @@ RootSeatPopupRequestVerifier::RootSeatPopupRequestVerifier(
       signature_verifier_{std::move(signature_verifier)},
       account_resolver_{std::move(account_resolver)} {}
 
+auto RootSeatPopupRequestVerifier::offers_key_choice() const noexcept -> bool {
+    const auto *const route = policy_->find_route(target_session_.route_id());
+    return route != nullptr && route->seat_key_choice;
+}
+
+auto RootSeatPopupRequestVerifier::approval_factor(const HardwareKeyFingerprint &key) const noexcept
+    -> ApprovalFactor {
+    for (const DisplayedHardwareKeyEnrollment &displayed : policy_->displayed_keys()) {
+        if (displayed.fingerprint.value == key.value) {
+            return displayed.approval;
+        }
+    }
+    return ApprovalFactor::pin;
+}
+
 auto RootSeatPopupRequestVerifier::create_root_owned(
     const SeatPopupTrustedTargetSession &target_session, SeatPopupClock &clock)
     -> Result<std::unique_ptr<RootSeatPopupRequestVerifier>> {

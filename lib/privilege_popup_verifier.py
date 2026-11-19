@@ -79,7 +79,7 @@ class PopupAdmissionEnvelope:
 def valid_label_choice(selected: bytes, allowed: tuple[bytes, ...]) -> bool:
     """A legacy expectation names an enrolled key; V4 lists choices with none selected."""
     if not allowed:
-        return selected in (b"0406", b"0407", b"0408")
+        return valid_key_label(selected)
     return (
         selected == b""
         and len(allowed) <= 8

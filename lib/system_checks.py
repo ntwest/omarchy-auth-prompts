@@ -11,7 +11,7 @@ import stat as stat_mod
 import subprocess
 import tomllib
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 import busy
 import pam_edit
@@ -148,6 +148,23 @@ def auth_order_setting() -> str:
 def security_key_pin_setting() -> str:
     """[polkit] security-key-pin (spec v2.5): "required", "off", or ""."""
     return _polkit_setting("security-key-pin", ("required", "off"))
+
+
+def approval_verification_setting(path: Path) -> Literal["pin", "touch"]:
+    """[privilege] approval in the target shell file. Only the exact string touch selects touch.
+
+    This is not security_key_pin_setting. A missing file, a bad file, or any other value means
+    the target still requires a PIN plus touch.
+    """
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "pin"
+    privilege = data.get("privilege")
+    if not isinstance(privilege, dict):
+        return "pin"
+    value = cast("dict[str, object]", privilege).get("approval")
+    return "touch" if value == "touch" else "pin"
 
 
 def pam_text() -> str:

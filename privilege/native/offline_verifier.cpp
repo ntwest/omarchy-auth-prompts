@@ -1,5 +1,6 @@
 #include "launcher.hpp"
 
+#include "approval_verification.hpp"
 #include "protocol.hpp"
 #include "types.hpp"
 
@@ -179,7 +180,8 @@ auto verified_output_matches(const ByteView response, const ByteView key, const 
 }
 
 auto call_offline_helper(const ByteView request, const ByteView key, const ByteView frame,
-                         const std::string_view purpose_name) -> Result<void> {
+                         const std::string_view purpose_name,
+                         const ApprovalVerification verification) -> Result<void> {
     const auto expected_purpose = approval_helper_purpose_byte(purpose_name);
     if (!expected_purpose.has_value() || request.size() < 6U || request[5U] != *expected_purpose) {
         report_verification_stage("purpose");
@@ -215,12 +217,20 @@ auto call_offline_helper(const ByteView request, const ByteView key, const ByteV
     char role[] = "approval";
     char purpose_option[] = "--purpose";
     std::string purpose_argument{purpose_name};
-    char *const argv[] = {
-        executable, role_option, role, purpose_option, purpose_argument.data(), nullptr,
+    char verification_option[] = "--verification";
+    char touch_value[] = "touch";
+    // PIN mode ends at the purpose so a helper still sees the five-argument command.
+    std::array<char *, 8> arguments{
+        executable, role_option, role,    purpose_option, purpose_argument.data(),
+        nullptr,    nullptr,     nullptr,
     };
+    if (verification == ApprovalVerification::touch) {
+        arguments[5] = verification_option;
+        arguments[6] = touch_value;
+    }
     char *const environment[] = {nullptr};
     const auto started = actions_ready && ::posix_spawn(&child, helper_path, &actions, nullptr,
-                                                        argv, environment) == 0;
+                                                        arguments.data(), environment) == 0;
     (void)::posix_spawn_file_actions_destroy(&actions);
     if (!started) {
         report_verification_stage("spawn");
@@ -356,7 +366,10 @@ auto OfflineApprovalVerifier::verify(const Challenge &target_challenge, const Ap
         report_verification_stage("request");
         return std::unexpected{Error::denied};
     }
-    if (!call_offline_helper(request, enrolled_public_key, *approval_record, "approval")
+    const auto verification = approval_verification_from_shell_toml(
+        std::filesystem::path{approval_verification_shell_path});
+    if (!call_offline_helper(request, enrolled_public_key, *approval_record, "approval",
+                             verification)
              .has_value()) {
         return std::unexpected{Error::denied};
     }
@@ -468,7 +481,10 @@ auto OfflineApprovalVerifier::verify(const ChallengeV2 &target_challenge, const 
         report_verification_stage(v4 ? "request_v4" : "request_v2");
         return std::unexpected{Error::denied};
     }
-    if (!call_offline_helper(request, enrolled_public_key, *approval_record, purpose_name)
+    const auto verification = approval_verification_from_shell_toml(
+        std::filesystem::path{approval_verification_shell_path});
+    if (!call_offline_helper(request, enrolled_public_key, *approval_record, purpose_name,
+                             verification)
              .has_value()) {
         return std::unexpected{Error::denied};
     }

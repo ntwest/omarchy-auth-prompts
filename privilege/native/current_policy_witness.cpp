@@ -163,7 +163,7 @@ class Descriptor final {
                                  const DisplayedHardwareKeyEnrollment &b) {
                                   return a.label == b.label &&
                                          a.fingerprint.value == b.fingerprint.value &&
-                                         a.public_key == b.public_key;
+                                         a.public_key == b.public_key && a.approval == b.approval;
                               });
 }
 

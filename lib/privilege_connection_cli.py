@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Literal, NoReturn, Protocol, override
@@ -21,6 +22,8 @@ if TYPE_CHECKING:
 
     from privilege_connection import ConnectionStatus
 
+
+_KEY_LABEL = re.compile(r"[0-9A-Za-z_-]{1,16}\Z")
 
 type ConnectionState = Literal["connected", "disconnected", "expired", "unavailable"]
 type ConnectionOperation = Literal["connect", "status", "disconnect"]
@@ -61,6 +64,14 @@ class ConnectionRuntime(Protocol):
     def perform(self, request: ConnectionRequest) -> ConnectionView: ...
 
 
+def _connection_key(value: str) -> str:
+    if _KEY_LABEL.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError(
+            "key must be 1 to 16 characters of letters, digits, underscore, or hyphen"
+        )
+    return value
+
+
 def _duration(value: str) -> int:
     if not 2 <= len(value) <= 8 or value[-1] not in {"s", "m", "h"}:
         raise ConnectionCLIError(
@@ -89,7 +100,7 @@ def parse_connection_request(argv: Sequence[str]) -> ConnectionRequest:
         control.add_argument(
             "--on", choices=("main", "laptop", "basement", "asus"), required=True
         )
-        control.add_argument("--key", choices=("0406", "0407", "0408"), required=True)
+        control.add_argument("--key", type=_connection_key, required=True)
         if operation == "connect":
             control.add_argument(
                 "--ttl",

@@ -76,7 +76,7 @@ def test_legacy_context_card_is_refused_by_signed_envelope_ui_models() -> None:
 @pytest.mark.parametrize(
     ("context", "now"),
     [
-        (replace(_context(), selected_key="unknown"), 20.0),
+        (replace(_context(), selected_key="unknown key"), 20.0),
         (replace(_context(), request_id="short"), 20.0),
         (replace(_context(), argv_bytes=(b"/bin/id",) * 65), 20.0),
         (replace(_context(), argv_bytes=(b"/bin/id", b"x" * 4097)), 20.0),

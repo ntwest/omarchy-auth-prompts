@@ -4,6 +4,7 @@
 
 #include "activation_transaction.hpp"
 #include "admission_handoff_wire.hpp"
+#include "approval_verification.hpp"
 #include "authentication_settlement.hpp"
 #include "authority_instance.hpp"
 #include "broker.hpp"
@@ -577,11 +578,13 @@ struct ReleasedInteractiveControllerCandidate final {
 } // namespace
 
 auto approval_key_allowed(const RouteEnrollment &current, const ChallengeV2 &retained,
-                          const HardwareKeyFingerprint &used) -> bool {
+                          const HardwareKeyFingerprint &used,
+                          const ApprovalVerification verification) -> bool {
     if (!is_challenge_v4(retained)) {
         return key_is_listed(current.allowed_keys, retained.selected_key);
     }
-    return current.seat_key_choice && !used.value.empty() &&
+    const bool touch = verification == ApprovalVerification::touch;
+    return (current.seat_key_choice || touch) && !used.value.empty() &&
            key_is_listed(retained.allowed_keys, used) && key_is_listed(current.allowed_keys, used);
 }
 
@@ -3139,8 +3142,12 @@ struct BrokerStatusServer::Impl final {
         // The verifier holds the receipt to route.selected_key. For v2 that is the challenge's
         // fixed key, which may be a lease key other than the enrolled default. For v4 it is the
         // listed key the approval names as the one that signed. Either way the key must still be
-        // allowed by current policy.
-        if (!approval_key_allowed(*enrollment, challenge->challenge, approval.selected_key)) {
+        // allowed by current policy. Touch mode accepts that listed key while the flag is off.
+        // Pin mode does not. This second shell-file read fails closed if the setting changed
+        // after the challenge was issued.
+        if (!approval_key_allowed(
+                *enrollment, challenge->challenge, approval.selected_key,
+                approval_verification_from_shell_toml(approval_verification_shell_path))) {
             report_target_approve_stage("route_key", Error::denied);
             return std::unexpected{Error::denied};
         }

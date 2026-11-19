@@ -1448,6 +1448,29 @@ target_include_directories(omarchy_privilege_root_seat_signing_controller PUBLIC
 target_compile_features(omarchy_privilege_root_seat_signing_controller PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_root_seat_signing_controller PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(omarchy_privilege_approval_verification
+    "${CMAKE_CURRENT_SOURCE_DIR}/approval_verification.cpp"
+)
+add_library(omarchy::privilege_approval_verification ALIAS omarchy_privilege_approval_verification)
+target_include_directories(omarchy_privilege_approval_verification PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_approval_verification PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_approval_verification PROPERTIES CXX_EXTENSIONS OFF)
+target_link_libraries(omarchy_privilege_broker PUBLIC omarchy::privilege_approval_verification)
+target_link_libraries(omarchy_privilege_broker_server PUBLIC
+    omarchy::privilege_approval_verification)
+if(BUILD_TESTING)
+    target_link_libraries(omarchy_privilege_broker_server_test_harness PUBLIC
+        omarchy::privilege_approval_verification)
+endif()
+
+add_executable(privilege_approval_verification_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/approval_verification_test.cpp"
+)
+target_link_libraries(privilege_approval_verification_test PRIVATE
+    omarchy::privilege_approval_verification)
+set_target_properties(privilege_approval_verification_test PROPERTIES CXX_EXTENSIONS OFF)
+
 add_library(omarchy_privilege_launcher
     "${CMAKE_CURRENT_SOURCE_DIR}/launcher.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/offline_verifier.cpp"
@@ -1456,7 +1479,7 @@ add_library(omarchy_privilege_launcher
 add_library(omarchy::privilege_launcher ALIAS omarchy_privilege_launcher)
 target_link_libraries(omarchy_privilege_launcher PUBLIC omarchy::privilege_types
     omarchy::privilege_policy omarchy::privilege_protocol omarchy::privilege_outcomes
-    omarchy::privilege_scope)
+    omarchy::privilege_scope omarchy::privilege_approval_verification)
 target_link_libraries(omarchy_privilege_launcher PRIVATE PkgConfig::SYSTEMD OpenSSL::Crypto)
 target_include_directories(omarchy_privilege_launcher PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_launcher PUBLIC cxx_std_23)
@@ -1478,6 +1501,7 @@ if(BUILD_TESTING)
     target_link_libraries(omarchy_privilege_launcher_authentication_settlement_test_harness
         PUBLIC omarchy::privilege_types omarchy::privilege_policy omarchy::privilege_protocol
         omarchy::privilege_outcomes omarchy::privilege_scope omarchy::privilege_queued_command
+        omarchy::privilege_approval_verification
         omarchy_privilege_authentication_settlement_test_harness
         PRIVATE PkgConfig::SYSTEMD OpenSSL::Crypto
     )
@@ -2281,6 +2305,7 @@ endif()
 
 if(BUILD_TESTING)
     add_test(NAME privilege_types_test COMMAND privilege_types_test)
+    add_test(NAME privilege_approval_verification_test COMMAND privilege_approval_verification_test)
     add_test(NAME privilege_seat_hardware_signer_test COMMAND privilege_seat_hardware_signer_test)
     add_test(NAME privilege_seat_fido_census_test COMMAND privilege_seat_fido_census_test)
     add_test(NAME privilege_policy_image_test COMMAND privilege_policy_image_test)

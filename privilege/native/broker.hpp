@@ -1,5 +1,6 @@
 #pragma once
 
+#include "approval_verification.hpp"
 #include "launcher.hpp"
 #include "protocol.hpp"
 #include "queued_command.hpp"
@@ -113,6 +114,9 @@ struct RouteEnrollment final {
 [[nodiscard]] auto route_enrollments_equal(const RouteEnrollment &first,
                                            const RouteEnrollment &second) noexcept -> bool;
 
+// Class of one enrolled approval credential. A missing document field means pin.
+enum class ApprovalFactor : std::uint8_t { pin = 0, touch = 1 };
+
 // Root-owned mapping for the short label shown by the privilege panel. The panel may supply a
 // label for lookup, but it never chooses the fingerprint associated with that label.
 struct DisplayedHardwareKeyEnrollment final {
@@ -120,6 +124,7 @@ struct DisplayedHardwareKeyEnrollment final {
     HardwareKeyFingerprint fingerprint;
     // Exact decoded SSH SK public-key wire blob, enrolled by root with this fingerprint.
     Bytes public_key;
+    ApprovalFactor approval{ApprovalFactor::pin};
 };
 
 struct RootPolicyConfiguration final {
@@ -961,16 +966,23 @@ class CommitmentSequencer final {
                                            const HardwareKeyFingerprint &key) noexcept -> bool;
 
 // The keys an onward challenge offers on this route, read only from root policy and the lease.
-// An unflagged route gets a v2 choice fixed to the lease key. A flagged route gets a v4 choice:
-// the route's allowed keys sorted bytewise, or only the lease key when the lease is narrowed.
-// The hint is always the lease key. Refuses a lease key outside the route's set, and a set that
-// valid_allowed_keys rejects, such as more than 8 keys; it never truncates.
+// PIN mode on an unflagged route gets a v2 choice fixed to the lease key. Touch mode on an
+// unflagged route gets a v4 choice of the route's whole allowed set, sorted bytewise, even when
+// the lease is narrowed. A flagged route keeps today's v4 choice in either mode: the route's
+// allowed keys, or only the lease key when the lease is narrowed. The hint is always the lease
+// key. Refuses a lease key outside the route's set, and a set that valid_allowed_keys rejects,
+// such as more than 8 keys; it never truncates.
 [[nodiscard]] auto onward_key_choice(const RouteEnrollment &enrollment,
-                                     const HardwareKeyFingerprint &lease_key, LeaseKeyScope scope)
+                                     const HardwareKeyFingerprint &lease_key, LeaseKeyScope scope,
+                                     ApprovalVerification mode = ApprovalVerification::pin)
     -> Result<OnwardKeyChoice>;
 // True when a v4 challenge's list is the route's whole allowed set in sorted order, or exactly
 // one member of it, and its hint is listed. The target checks this before signing and the seat
-// checks it before showing a card.
+// checks it before showing a card. Touch mode accepts that list while seat_key_choice is off.
+// PIN mode still requires the flag.
+[[nodiscard]] auto
+onward_challenge_keys_match_route(const RouteEnrollment &enrollment, const ChallengeV2 &challenge,
+                                  ApprovalVerification mode = ApprovalVerification::pin) -> bool;
 [[nodiscard]] auto onward_list_matches_route(const RouteEnrollment &enrollment,
                                              const ChallengeV2 &challenge) -> bool;
 // True when a challenge carries exactly the keys of one lease's choice: for v2, the hint as its
