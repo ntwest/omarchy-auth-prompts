@@ -1,19 +1,21 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-11-18"
+kind: archive
+status: retired
 created_at: "2026-11-18T17:18:22Z"
-owner: ntw
-branch: master
-scope: touch-only-root-approval
-worktree: /mnt/work/projects/omarchy-auth-prompts
-base_commit: 22e230972b562990e7aa57ac984a36cbf24dad5e
-supersedes: ""
-handoff_reason: user_requested
-host: grok
+owner: "ntw"
+branch: "master"
+scope: "touch-only-root-approval"
+worktree: "/mnt/work/projects/omarchy-auth-prompts"
+base_commit: "22e230972b562990e7aa57ac984a36cbf24dad5e"
+handoff_reason: "user_requested"
+host: "grok"
+created: "2026-11-18"
+last_verified: "2026-11-19"
 ---
 
 # Remote root approval has no touch-only setting
+
+> **Retired — superseded by `docs/handoff/2026-11-19-030638-touch-approval-proof-cx-yolo.md`.**
 
 ## Goal
 
