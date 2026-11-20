@@ -1,5 +1,6 @@
 #include "root_seat_admission_controller.hpp"
 
+#include "approval_verification.hpp"
 #include "broker.hpp"
 #include "popup_admission.hpp"
 #include "protocol.hpp"
@@ -73,8 +74,11 @@ constexpr std::string_view key_0406{"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 constexpr std::string_view key_0407{"SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"};
 
 // The v2 route allows 0407 only. A key-choice route allows 0406 and 0407, which
-// sort in that order, and enrolls a label for each.
-[[nodiscard]] auto root_policy(const bool key_choice = false)
+// sort in that order, and enrolls a label for each. A touch route lists the same
+// two keys with key choice off. touch_class marks 0406 as the touch class; with
+// it clear, an unflagged v4 route has only PIN-class credentials.
+[[nodiscard]] auto root_policy(const bool key_choice = false, const bool touch_route = false,
+                               const bool touch_class = true)
     -> std::shared_ptr<const privilege::RootPolicy> {
     privilege::RouteEnrollment route{
         .route =
@@ -105,13 +109,16 @@ constexpr std::string_view key_0407{"SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
             .public_key = {},
         },
     };
-    if (key_choice) {
+    if (key_choice || touch_route) {
         route.allowed_keys = {{.value = bytes(key_0406)}, {.value = bytes(key_0407)}};
-        route.seat_key_choice = true;
+        route.seat_key_choice = key_choice;
         displayed.insert(displayed.begin(), {
                                                 .label = bytes("0406"),
                                                 .fingerprint = {.value = bytes(key_0406)},
                                                 .public_key = {},
+                                                .approval = touch_route && touch_class
+                                                                ? privilege::ApprovalFactor::touch
+                                                                : privilege::ApprovalFactor::pin,
                                             });
     }
     auto result = privilege::RootPolicy::create({
@@ -421,10 +428,11 @@ struct Fixture final {
     std::optional<privilege::SeatAdmissionWireSuccess> admitted;
 };
 
-[[nodiscard]] auto fixture(const std::size_t capacity = 2U, const bool key_choice = false)
+[[nodiscard]] auto fixture(const std::size_t capacity = 2U, const bool key_choice = false,
+                           const bool touch_route = false, const bool touch_class = true)
     -> Fixture {
     Fixture result;
-    result.policy = root_policy(key_choice);
+    result.policy = root_policy(key_choice, touch_route, touch_class);
     auto clock = std::make_unique<Clock>();
     result.clock = clock.get();
     auto nonces = std::make_unique<Nonces>();
@@ -701,14 +709,18 @@ class HardwareSigner final : public privilege::SeatHardwareApprovalSigner {
     // beyond the script signs.
     [[nodiscard]] auto sign_listed(const privilege::ChallengeV2 &challenge, privilege::ByteView pin,
                                    const privilege::SeatHardwareApprovalGuard &guard,
-                                   const std::chrono::nanoseconds time_left)
+                                   const std::chrono::nanoseconds time_left,
+                                   const privilege::ApprovalVerification verification,
+                                   bool *const touch_missed,
+                                   const std::span<const privilege::HardwareKeyFingerprint> only)
         -> privilege::Result<privilege::SignedSeatKeyApproval> override {
+        static_cast<void>(verification);
         ++listed_calls;
         received_time_left = time_left;
         auto result = missing_binding
                           ? privilege::Result<privilege::SignedSeatKeyApproval>{std::unexpected{
                                 privilege::Error::denied}}
-                          : run_listed(challenge, pin, guard, time_left);
+                          : run_listed(challenge, pin, guard, time_left, only, touch_missed);
         if (result.has_value()) {
             result->key_label =
                 std::ranges::equal(result->record.selected_key.value, bytes(key_0406))
@@ -749,7 +761,9 @@ class HardwareSigner final : public privilege::SeatHardwareApprovalSigner {
     [[nodiscard]] auto run_listed(const privilege::ChallengeV2 &challenge,
                                   const privilege::ByteView pin,
                                   const privilege::SeatHardwareApprovalGuard &guard,
-                                  const std::chrono::nanoseconds time_left)
+                                  const std::chrono::nanoseconds time_left,
+                                  const std::span<const privilege::HardwareKeyFingerprint> only,
+                                  bool *const touch_missed)
         -> privilege::Result<privilege::SignedSeatKeyApproval> {
         unsigned int census_checks{};
         return privilege::detail::sign_trying_keys(
@@ -773,7 +787,7 @@ class HardwareSigner final : public privilege::SeatHardwareApprovalSigner {
                            ? privilege::Result<void>{std::unexpected{privilege::Error::denied}}
                            : privilege::Result<void>{};
             },
-            guard, [time_left] { return time_left; });
+            guard, [time_left] { return time_left; }, only, touch_missed);
     }
 };
 
@@ -1192,6 +1206,86 @@ enum class ExitPath : std::uint8_t {
     return true;
 }
 
+[[nodiscard]] auto touch_challenge_signs_before_any_pin_claim() -> bool {
+    auto value = fixture(2U, false, true);
+    const auto challenge = admit_for_signing(value, true, std::byte{2}, key_0406);
+    if (!check(challenge.has_value(), "a touch challenge is admitted while key choice is off")) {
+        return false;
+    }
+    const auto cards = value.listener->calls;
+    HardwareSigner signer;
+    const auto result = value.controller->sign_approval(challenge->request_id, signer);
+    const bool touch_signed = result.has_value() &&
+                              signer.tried_keys == std::vector<privilege::Bytes>{bytes(key_0406)} &&
+                              signer.pins_seen.size() == 1U && signer.pins_seen[0].empty();
+    return check(touch_signed, "a touch challenge signs before any PIN claim") &&
+           check(value.listener->calls == cards, "a touch approval does not open a second card");
+}
+
+// A missed touch and a missing touch credential share stage 7, error -4. The same open card
+// then takes one PIN and signs the PIN-class key. It does not open another card.
+[[nodiscard]] auto touch_miss_falls_back_to_one_pin_claim() -> bool {
+    auto value = fixture(2U, false, true);
+    const auto challenge = admit_for_signing(value, true, std::byte{4}, key_0406);
+    if (!check(challenge.has_value(), "a touch challenge for the PIN fallback is admitted")) {
+        return false;
+    }
+    const auto cards = value.listener->calls;
+    HardwareSigner signer;
+    signer.outcomes = {wrong_handle()};
+    const auto result = value.controller->sign_approval(challenge->request_id, signer);
+    const bool fell_back = result.has_value() &&
+                           signer.tried_keys == std::vector{bytes(key_0406), bytes(key_0407)} &&
+                           signer.pins_seen.size() == 2U && signer.pins_seen[0].empty() &&
+                           signer.pins_seen[1] == bytes("123456");
+    return check(fell_back, "a missed touch claims one PIN and signs the PIN class") &&
+           check(value.listener->calls == cards, "the PIN fallback does not open a second card");
+}
+
+// Any other helper failure stays a refusal. It must not ask for the PIN.
+[[nodiscard]] auto other_touch_failure_does_not_claim_a_pin() -> bool {
+    auto value = fixture(2U, false, true);
+    const auto challenge = admit_for_signing(value, true, std::byte{5}, key_0406);
+    if (!check(challenge.has_value(), "a touch challenge for a hard failure is admitted")) {
+        return false;
+    }
+    const auto cards = value.listener->calls;
+    HardwareSigner signer;
+    signer.outcomes = {helper_refusal(privilege::SeatHelperDiagnostic{.stage = 7U, .error = -43})};
+    const auto result = value.controller->sign_approval(challenge->request_id, signer);
+    const bool refused = !result.has_value() && result.error() == privilege::Error::denied &&
+                         signer.tried_keys == std::vector<privilege::Bytes>{bytes(key_0406)} &&
+                         signer.pins_seen.size() == 1U && signer.pins_seen[0].empty();
+    return check(refused, "a touch failure other than stage 7 error -4 does not claim a PIN") &&
+           check(value.listener->calls == cards, "a refused touch try does not open a second card");
+}
+
+// An unflagged v4 challenge whose enrolled keys are all PIN class claims one PIN and never
+// spends a touch try.
+[[nodiscard]] auto pin_only_route_claims_one_pin() -> bool {
+    auto value = fixture(2U, false, true, false);
+    const auto challenge = admit_for_signing(value, true, std::byte{6}, key_0406);
+    if (!check(challenge.has_value(), "a PIN-only v4 challenge is admitted with key choice off")) {
+        return false;
+    }
+    const auto cards = value.listener->calls;
+    HardwareSigner signer;
+    const auto result = value.controller->sign_approval(challenge->request_id, signer);
+    const bool claimed_once = result.has_value() && signer.listed_calls == 1U &&
+                              signer.pins_seen == std::vector<privilege::Bytes>{bytes("123456")} &&
+                              signer.tried_keys == std::vector<privilege::Bytes>{bytes(key_0406)};
+    return check(claimed_once, "a PIN-only touch route claims one PIN and signs the PIN class") &&
+           check(value.listener->calls == cards, "a PIN-only approval does not open a second card");
+}
+
+[[nodiscard]] auto touch_approval_order() -> bool {
+    const bool signed_first = touch_challenge_signs_before_any_pin_claim();
+    const bool fell_back = touch_miss_falls_back_to_one_pin_claim();
+    const bool stayed = other_touch_failure_does_not_claim_a_pin();
+    const bool pin_only = pin_only_route_claims_one_pin();
+    return signed_first && fell_back && stayed && pin_only;
+}
+
 } // namespace
 
 int main() {
@@ -1207,7 +1301,7 @@ int main() {
                    controller_refuses_v4_record_outside_the_list() &&
                    controller_v2_path_unchanged() && pin_reused_across_tries_and_wiped_once() &&
                    pin_wiped_on_every_exit_path() &&
-                   cancellation_logs_origin_without_sensitive_data()
+                   cancellation_logs_origin_without_sensitive_data() && touch_approval_order()
                ? 0
                : 1;
 }

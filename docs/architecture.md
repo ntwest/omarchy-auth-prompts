@@ -8,6 +8,8 @@ last_verified: 2026-11-16
 
 The project has four built layers: local authentication turns, a shared authentication card, delegated SSH signing and remote root approval. Ordinary SSH ties the last one to a plain `ssh` login. Boot unlock is a planned fifth layer with no code yet. The [roadmap](../../plans/README.md) holds delivery order; the [current state](context/current-state.md) holds what is installed today.
 
+The [handoff pictures](diagrams/README.md) draw the SSH and polkit turns, ordinary SSH, seat signing, and one broker command, with a sequence for each. The shared card has no picture in that set.
+
 The [agent context](../CLAUDE.md) records the development and authentication rules.
 
 ## Local prompts share an authentication turn

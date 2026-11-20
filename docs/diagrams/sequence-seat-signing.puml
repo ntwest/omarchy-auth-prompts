@@ -1,0 +1,24 @@
+@startuml
+!include names.puml
+
+title One delegated signing job
+
+participant "$seatSessionLabel" as session
+participant "$seatMasterLabel" as master
+participant "$captureSocketLabel" as capture
+participant "$sshSeatRemoteLabel" as helper
+participant "$seatAgentWireLabel" as relay
+participant "$constrainedAgentLabel" as agent
+participant "$sshdLabel" as sshd
+
+session -> master : Own one private master
+master -> capture : ForwardAgent
+capture --> master : Empty identity list\nDoes not sign
+note over capture : A keyless agent validates the binding before the session is published.
+helper -> helper : Remove the capture socket\nfrom the job environment
+master -> relay : Forward one job socket
+relay -> agent : Replay the verified binding
+agent -> agent : Check the binding again
+helper -> sshd : Run onward SSH\nthrough the job socket
+
+@enduml

@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from privilege_seat import CardContext
     from privilege_seat_v2 import CardContextV2
 
+_KEY_LABEL = re.compile(r"[0-9A-Za-z_-]{1,16}\Z")
 _HEX_ID = re.compile(r"[0-9a-f]{32}\Z")
 _FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}\Z")
 _REPLY_SOCKET = re.compile(r"@omarchy-privilege-[1-9][0-9]*-[1-9][0-9]*-[0-9a-f]{32}\Z")
@@ -74,7 +75,7 @@ def build_open_envelope(
         or not 0 < reply_server_start <= _MAX_SAFE_INTEGER
         or context.requesting_account != "ntw"
         or context.execution_account != "root"
-        or context.selected_key not in {"0406", "0407", "0408"}
+        or _KEY_LABEL.fullmatch(context.selected_key) is None
         or _FINGERPRINT.fullmatch(context.key_fingerprint) is None
         or any(
             not _safe_label(label)

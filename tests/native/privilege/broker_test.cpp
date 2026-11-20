@@ -1,4 +1,6 @@
 #include "broker.hpp"
+
+#include "approval_verification.hpp"
 #include "launcher.hpp"
 #include "origin_preflight.hpp"
 #include "protocol.hpp"
@@ -1103,7 +1105,7 @@ extern "C" long wrapped_syscall(long number, ...) {
     auto duplicate_display_fingerprint = configuration();
     duplicate_display_fingerprint.displayed_keys[1].fingerprint = key("SHA256:fixture-0406");
     auto unsupported_display_label = configuration();
-    unsupported_display_label.displayed_keys[0].label = bytes("0409");
+    unsupported_display_label.displayed_keys[0].label = bytes("0409 ");
     auto route_mismatched_display_key = configuration();
     route_mismatched_display_key.displayed_keys[0].fingerprint = key("SHA256:untrusted");
     auto route_missing_displayed_key = configuration();
@@ -4796,6 +4798,57 @@ class RefusingOnwardPrecommitBinder final : public privilege::OnwardPrecommitBin
            check(!matches(v4_for_v2, *v2) && !matches(v2_for_v4, *whole),
                  "the pre-sign check refuses a version that differs from the choice");
 }
+
+[[nodiscard]] auto touch_mode_names_the_route_while_key_choice_stays_off() -> bool {
+    const auto key_0406 = key("SHA256:fixture-0406");
+    const auto key_0407 = key("SHA256:fixture-0407");
+    auto unflagged = enrollment(std::byte{0x01});
+    unflagged.seat_key_choice = false;
+    unflagged.allowed_keys = {key_0407, key_0406};
+    auto flagged = unflagged;
+    flagged.seat_key_choice = true;
+    const auto expected = sorted_keys({key_0406, key_0407});
+    const auto pin =
+        privilege::onward_key_choice(unflagged, key_0407, privilege::LeaseKeyScope::route_set,
+                                     privilege::ApprovalVerification::pin);
+    const auto touch =
+        privilege::onward_key_choice(unflagged, key_0407, privilege::LeaseKeyScope::route_set,
+                                     privilege::ApprovalVerification::touch);
+    const auto flagged_pin =
+        privilege::onward_key_choice(flagged, key_0406, privilege::LeaseKeyScope::route_set,
+                                     privilege::ApprovalVerification::pin);
+    const auto narrowed_touch =
+        privilege::onward_key_choice(unflagged, key_0407, privilege::LeaseKeyScope::selected_only,
+                                     privilege::ApprovalVerification::touch);
+    auto nine = unflagged;
+    nine.allowed_keys.clear();
+    for (char index = '1'; index <= '9'; ++index) {
+        const std::string label = std::string{"SHA256:fixture-"} + index;
+        nine.allowed_keys.push_back(key(label.c_str()));
+    }
+    const auto ninth = privilege::onward_key_choice(nine, nine.allowed_keys.front(),
+                                                    privilege::LeaseKeyScope::route_set,
+                                                    privilege::ApprovalVerification::touch);
+    privilege::ChallengeV2 challenge{};
+    const bool applied =
+        touch.has_value() && privilege::set_onward_challenge_keys(challenge, *touch).has_value();
+    const bool matched =
+        applied && privilege::onward_challenge_keys_match_route(
+                       unflagged, challenge, privilege::ApprovalVerification::touch);
+    return check(pin.has_value() && pin->allowed.empty(),
+                 "pin mode with key choice off stays a one-key challenge") &&
+           check(touch.has_value() && touch->hint.value == key_0407.value &&
+                     same_keys(touch->allowed, expected),
+                 "touch mode names the route set while key choice is off") &&
+           check(applied && challenge.protocol_version == 4U && matched,
+                 "touch mode's v4 challenge matches the route without key choice") &&
+           check(flagged_pin.has_value() && same_keys(flagged_pin->allowed, expected),
+                 "key choice on and pin mode keeps the v4 list") &&
+           check(narrowed_touch.has_value() && same_keys(narrowed_touch->allowed, expected),
+                 "touch mode names every enrolled key when the lease is narrowed") &&
+           check(!ninth.has_value() && ninth.error() == privilege::Error::denied,
+                 "touch mode refuses a ninth key");
+}
 } // namespace
 
 auto main() -> int {
@@ -4825,6 +4878,7 @@ auto main() -> int {
                    target_challenge_signing_is_policy_bound() &&
                    origin_attestation_signing_is_policy_bound() &&
                    onward_key_choice_follows_policy_and_lease() &&
+                   touch_mode_names_the_route_while_key_choice_stays_off() &&
                    onward_list_matches_route_cases() &&
                    signing_refuses_a_challenge_that_differs_from_the_lease_choice() &&
                    target_challenge_signer_isolated_fixture() &&

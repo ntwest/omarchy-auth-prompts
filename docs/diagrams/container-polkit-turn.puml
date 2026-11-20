@@ -1,0 +1,25 @@
+@startuml
+!include <c4/C4_Container>
+!include names.puml
+
+title Polkit request and the turn list
+
+Person(owner, $ownerLabel)
+System_Ext(pam_u2f, $pamU2fLabel, "Upstream PAM module.")
+
+System_Boundary(auth_prompts, "omarchy-auth-prompts") {
+    Container(polkit_card, $polkitCardLabel, "Quickshell", "Starts one companion for each request. UI")
+    Container(polkit_session, $polkitSessionLabel, "Python", "auth-turn polkit-session for one request")
+    ContainerQueue(turns, $turnsLabel, "JSON files", "One version-2 polkit entry per request")
+    Container(pam_waiter, $pamWaiterLabel, "Python", "Reads companion state before the prompting modules")
+}
+
+Rel(owner, polkit_card, "Uses")
+Rel(polkit_card, polkit_session, "Starts one companion", "process")
+Rel(polkit_session, turns, "Writes a version-2 entry", "turn entry")
+Rel(pam_waiter, turns, "Reads companion state", "turn entry")
+Rel(pam_waiter, pam_u2f, "Continues when the exit is not 0", "pam_exec")
+
+note right of pam_waiter : Exit 0 skips the prompting shape and can only reach a password prompt. The waiter never authenticates.
+
+@enduml

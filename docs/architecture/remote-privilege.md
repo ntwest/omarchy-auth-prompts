@@ -10,6 +10,8 @@ last_verified: 2026-11-16
 
 A root command on one enrolled machine can be approved with a hardware key on another. All four machines are enrolled as targets, and main, Legion and Asus are approval seats. Main approves real root commands on Legion and basement with physical key 0407, both through the `privilege-seat` CLI and from an ordinary SSH session that reuses its existing connection. The [deployment architecture](remote-privilege-deployment.md) records installed versions, successful tests and limits. The [roadmap](../../plans/README.md) records remaining delivery work.
 
+The broker command and the ordinary SSH handoff are drawn in [the handoff pictures](../diagrams/README.md).
+
 ## Agent Index
 
 - Read when: changing direct queued commands, approval ownership, output binding, inbox registration, lifecycle operations, checked transport reuse, or the begin-to-probe age.

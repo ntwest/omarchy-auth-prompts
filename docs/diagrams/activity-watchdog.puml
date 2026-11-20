@@ -1,0 +1,54 @@
+@startuml
+title When does the SSH turn end?
+start
+floating note right
+  Every ending removes the turn entry.
+  That includes release, kill, and the outside-program stop.
+end note
+repeat
+if (ssh is gone?) then (yes)
+  :release;
+  stop
+else (no)
+endif
+if (a helper is running?) then (yes)
+  if (key time since the first helper reaches the kill cap, 180 seconds?) then (yes)
+    :kill;
+    stop
+  else (no)
+  endif
+else (no)
+  if (a prompt is open or ssh is in a blocking connect?) then (yes)
+    :clear idle and pause grace;
+  else (no)
+    if (a helper was seen?) then (yes)
+      if (idle reaches 2 seconds?) then (yes)
+        :release;
+        stop
+      else (no)
+      endif
+    else (no)
+      if (grace reaches 10 seconds?) then (yes)
+        :release;
+        stop
+      else (no)
+      endif
+    endif
+  endif
+endif
+if (the turn has lasted the cap, 600 seconds?) then (yes)
+  :release;
+  stop
+else (no)
+endif
+if (an outside program holds the key lock, or still has it open?) then (yes)
+  :kill the helpers and ssh;
+  stop
+else (no)
+endif
+:wait one poll;
+repeat while (the action is wait?) is (yes)
+->no;
+:already stopped above;
+stop
+@enduml

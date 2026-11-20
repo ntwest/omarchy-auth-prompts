@@ -1,0 +1,29 @@
+@startuml
+!include <c4/C4_Container>
+!include names.puml
+
+title One session, one signer per job
+
+System_Ext(seat_master, $seatMasterLabel, "OpenSSH")
+
+System_Boundary(auth_prompts, "omarchy-auth-prompts") {
+  Container(seat_session, $seatSessionLabel, "Python", "Owns one private master")
+  Container(capture_socket, $captureSocketLabel, "Unix socket", "Offers no identities and never signs")
+  Container(seat_agent_wire, $seatAgentWireLabel, "Python", "One relay for each job")
+  Container(constrained_agent, $constrainedAgentLabel, "Patched OpenSSH", "Checks the binding again")
+  Container(ssh_seat_remote, $sshSeatRemoteLabel, "Python", "Drops the capture socket from the job environment")
+}
+
+System_Ext(sshd, $sshdLabel, "Onward destination")
+
+Rel_U(seat_session, seat_master, "Owns", "SSH")
+Rel_D(seat_master, capture_socket, "ForwardAgent", "no identities")
+Rel_D(seat_master, seat_agent_wire, "Forwards one job socket", "Unix socket")
+Rel_D(seat_agent_wire, constrained_agent, "Replays the binding", "local socket")
+Rel_D(seat_master, ssh_seat_remote, "Carries the session", "SSH")
+Rel_D(ssh_seat_remote, sshd, "Runs onward SSH", "job socket")
+
+Lay_R(capture_socket, seat_agent_wire)
+Lay_R(constrained_agent, ssh_seat_remote)
+
+@enduml

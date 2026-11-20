@@ -890,13 +890,13 @@ def _resolve_basement() -> ResolvedSession | None:
     )
 
 
-def test_override_unknown_label_refuses(
+def test_override_malformed_label_refuses(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     def load() -> PrivilegeEnrollment:
-        raise AssertionError("an unknown label must refuse before any enrollment is read")
+        raise AssertionError("a malformed label must refuse before any enrollment is read")
 
-    monkeypatch.setenv("OMARCHY_PRIVILEGE_SSH_KEY", "0499")
+    monkeypatch.setenv("OMARCHY_PRIVILEGE_SSH_KEY", "bad key")
     monkeypatch.setattr(privilege_enrollment, "load_production_enrollment", load)
     _ssh_g(monkeypatch, tmp_path)
 

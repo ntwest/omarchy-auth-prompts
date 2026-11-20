@@ -1,0 +1,27 @@
+@startuml
+!include names.puml
+
+title One polkit request and the waiter
+
+actor "$ownerLabel" as owner
+participant "$polkitCardLabel" as card
+participant "$polkitSessionLabel" as companion
+collections "$turnsLabel" as turns
+participant "$pamWaiterLabel" as waiter
+participant "$pamU2fLabel" as pam
+
+owner -> card : Starts a request
+card -> companion : Start one companion\nCookie and label on stdin
+companion -> turns : Write one version-2 entry
+waiter -> turns : Read companion state
+alt exit is 0, seen twice
+  waiter --> waiter : Skip the prompting shape
+  note right
+    The skip can only reach a password prompt.
+    The waiter never authenticates.
+  end note
+else exit is not 0
+  waiter -> pam : Let the key module run
+end
+
+@enduml

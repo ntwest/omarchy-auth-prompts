@@ -482,10 +482,15 @@ static int parse_input(const u_char *raw, size_t raw_len, struct input *out) {
 	return take_field(&at, &left, &out->key, &out->key_len) || take_field(&at, &left, &out->record, &out->record_len) || take_field(&at, &left, &out->signature, &out->signature_len) || left != 0 || out->key_len == 0 || out->record_len == 0 || out->signature_len == 0 ? -1 : 0;
 }
 static int put_length(u_char output[4], size_t size) { if (size > UINT32_MAX) return -1; output[0] = size >> 24; output[1] = size >> 16; output[2] = size >> 8; output[3] = size; return 0; }
-static int verify(const char *role, const char *purpose_name) {
+static int approval_flags_reject(const struct sshkey *key, const struct sshkey_sig_details *details, int touch) {
+	uint8_t required = SSH_SK_USER_PRESENCE_REQD;
+	if (!touch) required |= SSH_SK_USER_VERIFICATION_REQD;
+	return !sshkey_is_sk(key) || key->sk_application == NULL || strcmp(key->sk_application, APPROVAL_SK_APPLICATION) || details == NULL || (details->sk_flags & required) != required;
+}
+static int verify(const char *role, const char *purpose_name, int touch) {
 	u_char *raw = NULL, length[4]; size_t raw_len = 0; struct input input; struct sshbuf *sig = NULL, *record = NULL; struct sshkey *expected = NULL, *actual = NULL; struct sshkey_sig_details *details = NULL; const char *space; uint8_t purpose; int result = -1;
  if (purpose_for(purpose_name, &purpose) || read_all(&raw, &raw_len, MAX_VERIFY_REQUEST) || parse_input(raw, raw_len, &input) || input.purpose != purpose || (!strcmp(role, "broker") && purpose == 2 && parse_origin(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 5 && parse_status(input.record, input.record_len)) || (!strcmp(role, "broker") && (purpose == 6 || purpose == 8) && parse_challenge(input.record, input.record_len, purpose)) || (!strcmp(role, "broker") && purpose == 0xb6 && parse_seat_observation(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 0xb7 && parse_popup_admission(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 0xb8 && parse_target_exchange_result(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 0xb9 && parse_seat_boot_proof(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 0xba && parse_target_admission_probe(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 0xbb && parse_seat_inbox_controller(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 0xbc && parse_seat_controller_role(input.record, input.record_len)) || (!strcmp(role, "approval") && ((purpose != 4 && purpose != 7 && purpose != 9) || parse_approval(input.record, input.record_len, purpose))) || (space = namespace_for(purpose)) == NULL || (sig = sshbuf_from(input.signature, input.signature_len)) == NULL || (record = sshbuf_from(input.record, input.record_len)) == NULL || sshkey_from_blob(input.key, input.key_len, &expected) || sshsig_verifyb(sig, record, space, &actual, &details) || !sshkey_equal_public(expected, actual)) goto done;
-	if ((!strcmp(role, "approval") && ((purpose != 4 && purpose != 7 && purpose != 9) || !sshkey_is_sk(expected) || expected->sk_application == NULL || strcmp(expected->sk_application, APPROVAL_SK_APPLICATION) || details == NULL || (details->sk_flags & (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD)) != (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD))) || (!strcmp(role, "broker") && (purpose == 4 || purpose == 7 || purpose == 9 || sshkey_is_sk(expected))) || (strcmp(role, "approval") && strcmp(role, "broker")) || put_length(length, input.key_len) || write_all((const u_char *)"PVFY\001", 5) || write_all(&purpose, 1) || write_all(length, 4) || write_all(input.key, input.key_len) || put_length(length, input.record_len) || write_all(length, 4) || write_all(input.record, input.record_len)) goto done;
+	if ((!strcmp(role, "approval") && ((purpose != 4 && purpose != 7 && purpose != 9) || approval_flags_reject(expected, details, touch))) || (!strcmp(role, "broker") && (purpose == 4 || purpose == 7 || purpose == 9 || sshkey_is_sk(expected))) || (strcmp(role, "approval") && strcmp(role, "broker")) || put_length(length, input.key_len) || write_all((const u_char *)"PVFY\001", 5) || write_all(&purpose, 1) || write_all(length, 4) || write_all(input.key, input.key_len) || put_length(length, input.record_len) || write_all(length, 4) || write_all(input.record, input.record_len)) goto done;
 	result = 0;
 done: sshkey_sig_details_free(details); sshkey_free(actual); sshkey_free(expected); sshbuf_free(record); sshbuf_free(sig); if (raw != NULL) freezero(raw, raw_len); return result;
 }
@@ -514,7 +519,7 @@ static void emit_diagnostic(int fd, uint8_t stage, int error) {
 }
 
 static int sign_message(const char *key_path, const char *provider, const char *pin,
-    const u_char *frame, size_t frame_len, uint8_t purpose, int approval, int diagnostic) {
+    const u_char *frame, size_t frame_len, uint8_t purpose, int approval, int diagnostic, int touch) {
 	struct sshkey *key = NULL; struct sshbuf *message = NULL, *signature = NULL; int error, result = -1;
 	if ((error = sshkey_load_private(key_path, pin, &key, NULL)) != 0) {
 		emit_diagnostic(diagnostic, DIAGNOSTIC_KEY_LOAD, error); goto done;
@@ -523,7 +528,7 @@ static int sign_message(const char *key_path, const char *provider, const char *
 	    strcmp(key->sk_application, APPROVAL_SK_APPLICATION))) || (!approval && sshkey_is_sk(key))) {
 		emit_diagnostic(diagnostic, DIAGNOSTIC_KEY_TYPE, SSH_ERR_INVALID_ARGUMENT); goto done;
 	}
-	if (approval) key->sk_flags = SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD;
+	if (approval) key->sk_flags = touch ? SSH_SK_USER_PRESENCE_REQD : (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD);
 	if ((message = sshbuf_from(frame, frame_len)) == NULL) {
 		emit_diagnostic(diagnostic, DIAGNOSTIC_SIGN, SSH_ERR_ALLOC_FAIL); goto done;
 	}
@@ -546,7 +551,7 @@ static int read_pin(int fd, char **out) { char *pin; ssize_t count; if (fd < 3 |
 #ifdef PRIVILEGE_PROOF_PROVIDER
 static int ends_dummy(const char *value) { const char suffix[] = "/regress/misc/sk-dummy/sk-dummy.so"; size_t len = strlen(value); return len >= sizeof(suffix) - 1 && !strcmp(value + len - (sizeof(suffix) - 1), suffix); }
 #endif
-static int sign_approval(const char *name, const char *key, const char *requested, int admission, int pin_fd, int diagnostic) { u_char *frame = NULL, purpose; size_t frame_len = 0; char *pin = NULL; const char *provider = NULL; int result = -1; if (!strcmp(name, "approval")) purpose = 4; else if (!strcmp(name, "approval-v2")) purpose = 7; else if (!strcmp(name, "approval-v4")) purpose = 9; else { emit_diagnostic(diagnostic, DIAGNOSTIC_PARSE, 0); goto done; } if (read_all(&frame, &frame_len, MAX_WIRE) || parse_approval(frame, frame_len, purpose)) { emit_diagnostic(diagnostic, DIAGNOSTIC_PARSE, 0); goto done; }
+static int sign_approval(const char *name, const char *key, const char *requested, int admission, int pin_fd, int diagnostic, int touch) { u_char *frame = NULL, purpose; size_t frame_len = 0; char *pin = NULL; const char *provider = NULL; int result = -1; if (!strcmp(name, "approval")) purpose = 4; else if (!strcmp(name, "approval-v2")) purpose = 7; else if (!strcmp(name, "approval-v4")) purpose = 9; else { emit_diagnostic(diagnostic, DIAGNOSTIC_PARSE, 0); goto done; } if (read_all(&frame, &frame_len, MAX_WIRE) || parse_approval(frame, frame_len, purpose)) { emit_diagnostic(diagnostic, DIAGNOSTIC_PARSE, 0); goto done; }
 #ifdef PRIVILEGE_PROOF_PROVIDER
 	if (!ends_dummy(requested)) { emit_diagnostic(diagnostic, DIAGNOSTIC_PROVIDER, 0); goto done; }
 	provider = requested;
@@ -555,12 +560,21 @@ static int sign_approval(const char *name, const char *key, const char *requeste
 	provider = "internal";
 #endif
 	if (consume_admission(admission)) { emit_diagnostic(diagnostic, DIAGNOSTIC_ADMISSION, 0); goto done; }
-	if (read_pin(pin_fd, &pin)) { emit_diagnostic(diagnostic, DIAGNOSTIC_PIN, 0); goto done; }
-	result = sign_message(key, provider, pin, frame, frame_len, purpose, 1, diagnostic);
+	if (touch) { if ((pin = calloc(1, 1)) == NULL) { emit_diagnostic(diagnostic, DIAGNOSTIC_PIN, SSH_ERR_ALLOC_FAIL); goto done; } }
+	else if (read_pin(pin_fd, &pin)) { emit_diagnostic(diagnostic, DIAGNOSTIC_PIN, 0); goto done; }
+	result = sign_message(key, provider, pin, frame, frame_len, purpose, 1, diagnostic, touch);
 done: if (pin != NULL) freezero(pin, strlen(pin)); if (frame != NULL) freezero(frame, frame_len); return result; }
 #endif
 #ifdef PRIVILEGE_BINARY_BROKER
-static int sign_broker(const char *name, const char *key) { u_char *frame = NULL, purpose; size_t frame_len = 0; int result = -1; if (purpose_for(name, &purpose) || purpose == 4 || purpose == 7 || purpose == 9 || read_all(&frame, &frame_len, MAX_WIRE) || (purpose == 2 ? parse_origin(frame, frame_len) : purpose == 5 ? parse_status(frame, frame_len) : purpose == 0xb6 ? parse_seat_observation(frame, frame_len) : purpose == 0xb7 ? parse_popup_admission(frame, frame_len) : purpose == 0xb8 ? parse_target_exchange_result(frame, frame_len) : purpose == 0xb9 ? parse_seat_boot_proof(frame, frame_len) : purpose == 0xba ? parse_target_admission_probe(frame, frame_len) : purpose == 0xbb ? parse_seat_inbox_controller(frame, frame_len) : purpose == 0xbc ? parse_seat_controller_role(frame, frame_len) : parse_challenge(frame, frame_len, purpose))) goto done; result = sign_message(key, NULL, NULL, frame, frame_len, purpose, 0, -1); done: if (frame != NULL) freezero(frame, frame_len); return result; }
+static int sign_broker(const char *name, const char *key) { u_char *frame = NULL, purpose; size_t frame_len = 0; int result = -1; if (purpose_for(name, &purpose) || purpose == 4 || purpose == 7 || purpose == 9 || read_all(&frame, &frame_len, MAX_WIRE) || (purpose == 2 ? parse_origin(frame, frame_len) : purpose == 5 ? parse_status(frame, frame_len) : purpose == 0xb6 ? parse_seat_observation(frame, frame_len) : purpose == 0xb7 ? parse_popup_admission(frame, frame_len) : purpose == 0xb8 ? parse_target_exchange_result(frame, frame_len) : purpose == 0xb9 ? parse_seat_boot_proof(frame, frame_len) : purpose == 0xba ? parse_target_admission_probe(frame, frame_len) : purpose == 0xbb ? parse_seat_inbox_controller(frame, frame_len) : purpose == 0xbc ? parse_seat_controller_role(frame, frame_len) : parse_challenge(frame, frame_len, purpose))) goto done; result = sign_message(key, NULL, NULL, frame, frame_len, purpose, 0, -1, 0); done: if (frame != NULL) freezero(frame, frame_len); return result; }
+#endif
+
+#if defined(PRIVILEGE_BINARY_VERIFY) || defined(PRIVILEGE_BINARY_SIGN)
+static int verification_mode(const char *text, int *touch) {
+	if (!strcmp(text, "touch")) { *touch = 1; return 0; }
+	if (!strcmp(text, "pin")) { *touch = 0; return 0; }
+	return -1;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -572,14 +586,21 @@ int main(int argc, char **argv) {
 #endif
 	}
 #ifdef PRIVILEGE_BINARY_VERIFY
-	if (argc == 5 && !strcmp(argv[1], "--role") && !strcmp(argv[3], "--purpose")) return verify(argv[2], argv[4]) ? 1 : 0;
+	if (argc == 5 && !strcmp(argv[1], "--role") && !strcmp(argv[3], "--purpose")) return verify(argv[2], argv[4], 0) ? 1 : 0;
+	if (argc == 7 && !strcmp(argv[1], "--role") && !strcmp(argv[3], "--purpose") && !strcmp(argv[5], "--verification")) { int touch; if (verification_mode(argv[6], &touch)) return 64; return verify(argv[2], argv[4], touch) ? 1 : 0; }
 #endif
 #ifdef PRIVILEGE_BINARY_BROKER
 	if (argc == 5 && !strcmp(argv[1], "--purpose") && !strcmp(argv[3], "--key")) return sign_broker(argv[2], argv[4]) ? 1 : 0;
 #endif
 #ifdef PRIVILEGE_BINARY_SIGN
-	if (argc == 11 && !strcmp(argv[1], "--purpose") && !strcmp(argv[3], "--handle") && !strcmp(argv[5], "--provider") && !strcmp(argv[7], "--admission-fd") && !strcmp(argv[9], "--pin-fd")) { int admission, pin; if (parse_fd(argv[8], &admission) || parse_fd(argv[10], &pin)) return 64; return sign_approval(argv[2], argv[4], argv[6], admission, pin, -1) ? 1 : 0; }
-	if (argc == 13 && !strcmp(argv[1], "--purpose") && !strcmp(argv[3], "--handle") && !strcmp(argv[5], "--provider") && !strcmp(argv[7], "--admission-fd") && !strcmp(argv[9], "--pin-fd") && !strcmp(argv[11], "--diagnostic-fd")) { int admission, pin, diagnostic; if (parse_fd(argv[8], &admission) || parse_fd(argv[10], &pin) || parse_diagnostic_fd(argv[12], &diagnostic)) return 64; return sign_approval(argv[2], argv[4], argv[6], admission, pin, diagnostic) ? 1 : 0; }
+	if ((argc == 11 || argc == 13 || argc == 15) && !strcmp(argv[1], "--purpose") && !strcmp(argv[3], "--handle") && !strcmp(argv[5], "--provider") && !strcmp(argv[7], "--admission-fd") && !strcmp(argv[9], "--pin-fd")) {
+		int admission, pin, diagnostic = -1, touch = 0;
+		if (parse_fd(argv[8], &admission) || parse_fd(argv[10], &pin)) return 64;
+		if (argc == 11) return sign_approval(argv[2], argv[4], argv[6], admission, pin, -1, 0) ? 1 : 0;
+		if (argc == 13 && !strcmp(argv[11], "--diagnostic-fd")) { if (parse_diagnostic_fd(argv[12], &diagnostic)) return 64; return sign_approval(argv[2], argv[4], argv[6], admission, pin, diagnostic, 0) ? 1 : 0; }
+		if (argc == 13 && !strcmp(argv[11], "--verification")) { if (verification_mode(argv[12], &touch)) return 64; return sign_approval(argv[2], argv[4], argv[6], admission, pin, -1, touch) ? 1 : 0; }
+		if (argc == 15 && !strcmp(argv[11], "--diagnostic-fd") && !strcmp(argv[13], "--verification")) { if (parse_diagnostic_fd(argv[12], &diagnostic) || verification_mode(argv[14], &touch)) return 64; return sign_approval(argv[2], argv[4], argv[6], admission, pin, diagnostic, touch) ? 1 : 0; }
+	}
 #endif
 	return 64;
 }

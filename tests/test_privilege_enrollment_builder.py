@@ -472,3 +472,100 @@ def test_renderer_imports_without_the_ui_or_private_master_runtime(
     assert result.returncode == 0, result.stderr
     assert result.stdout == b"loaded\n"
     assert result.stderr == b""
+
+
+def test_renderer_records_a_touch_label_outside_the_old_serials() -> None:
+    public_touch, fingerprint_touch = _security_key(46)
+    request = replace(
+        enrollment_request(),
+        owner_keys=(
+            *enrollment_request().owner_keys,
+            OwnerSecurityKey(
+                "0406-touch",
+                public_touch,
+                fingerprint_touch,
+                approval="touch",
+            ),
+        ),
+        routes=(
+            replace(
+                enrollment_request().routes[0],
+                identity_files=(
+                    (
+                        "0406-touch",
+                        "/home/ntw/.ssh/id_ed25519_sk_ntw_approval_touch_0406",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    displayed = json.loads(render_enrollment(request).root_policy.contents)[
+        "displayed_keys"
+    ]
+
+    by_label = {item["label"]: item for item in displayed}
+    assert set(by_label) == {"0406", "0406-touch", "0407"}
+    assert "approval" not in by_label["0406"]
+    assert "approval" not in by_label["0407"]
+    assert by_label["0406-touch"]["approval"] == "touch"
+    assert by_label["0406-touch"]["fingerprint"] == fingerprint_touch
+
+
+def test_renderer_accepts_two_labels_without_the_old_required_pair() -> None:
+    public_one, fingerprint_one = _security_key(61)
+    public_two, fingerprint_two = _security_key(62)
+    request = replace(
+        enrollment_request(),
+        owner_keys=(
+            OwnerSecurityKey("desk-a", public_one, fingerprint_one),
+            OwnerSecurityKey("desk-b", public_two, fingerprint_two, approval="pin"),
+        ),
+        routes=(
+            replace(
+                enrollment_request().routes[0],
+                identity_files=(
+                    ("desk-a", "/home/ntw/.ssh/id_ed25519_sk_ntw_desk_a"),
+                    ("desk-b", "/home/ntw/.ssh/id_ed25519_sk_ntw_desk_b"),
+                ),
+            ),
+        ),
+    )
+
+    root = json.loads(render_enrollment(request).root_policy.contents)
+
+    assert [item["label"] for item in root["displayed_keys"]] == ["desk-a", "desk-b"]
+    assert root["routes"][0]["selected_key"] == fingerprint_one
+    assert "approval" not in root["displayed_keys"][0]
+
+
+def test_renderer_refuses_a_bad_label_approval_or_ninth_key() -> None:
+    public_key, fingerprint = _security_key(63)
+    bad_label = replace(
+        enrollment_request(),
+        owner_keys=(
+            OwnerSecurityKey("bad key", public_key, fingerprint),
+            enrollment_request().owner_keys[1],
+        ),
+    )
+    ninth = replace(
+        enrollment_request(),
+        owner_keys=tuple(
+            OwnerSecurityKey(f"k{index}", *_security_key(70 + index))
+            for index in range(9)
+        ),
+        routes=(
+            replace(
+                enrollment_request().routes[0],
+                identity_files=tuple(
+                    (f"k{index}", f"/home/ntw/.ssh/id_ed25519_sk_ntw_k{index}")
+                    for index in range(9)
+                ),
+            ),
+        ),
+    )
+
+    with pytest.raises(EnrollmentRenderError, match="label or approval"):
+        render_enrollment(bad_label)
+    with pytest.raises(EnrollmentRenderError, match="two to eight"):
+        render_enrollment(ninth)

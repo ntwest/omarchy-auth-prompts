@@ -8,7 +8,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
-from typing import cast
+from typing import NamedTuple, cast
 
 import pytest
 from privilege_protocol import (
@@ -1778,6 +1778,261 @@ def test_fake_provider_cryptographically_checks_each_approval_flag_combination(
         check=False,
     )
     assert wrong_namespace.returncode != 0
+
+
+_APPROVAL_PURPOSE_FIELDS: dict[str, tuple[int, str]] = {
+    "approval": (4, "omarchy-privilege-approval-v1"),
+    "approval-v2": (7, "omarchy-privilege-approval-v2"),
+    "approval-v4": (9, "omarchy-privilege-approval-v4"),
+}
+
+
+def _approval_message(purpose: str) -> bytes:
+    if purpose == "approval":
+        return _approval_record()
+    if purpose == "approval-v2":
+        return _approval_v2_record(_challenge_v2_frame())
+    if purpose == "approval-v4":
+        return _v4_golden_approval()
+    raise AssertionError(purpose)
+
+
+def _approval_proof_env(proof: Path, askpass: Path) -> dict[str, str]:
+    dummy = proof / "source/regress/misc/sk-dummy/sk-dummy.so"
+    return {
+        **os.environ,
+        "DISPLAY": ":proof",
+        "SSH_ASKPASS": str(askpass),
+        "SSH_ASKPASS_REQUIRE": "force",
+        "SSH_SK_HELPER": str(proof / "source/ssh-sk-helper"),
+        "SSH_SK_PROVIDER": str(dummy),
+    }
+
+
+def _write_askpass(path: Path) -> None:
+    path.write_text("#!/usr/bin/python3\nprint('1234')\n", encoding="utf-8")
+    path.chmod(0o700)
+
+
+def _make_approval_key(
+    proof: Path, path: Path, options: tuple[str, ...], env: dict[str, str]
+) -> None:
+    dummy = proof / "source/regress/misc/sk-dummy/sk-dummy.so"
+    option_args = [value for option in options for value in ("-O", option)]
+    generated = subprocess.run(
+        [
+            str(proof / "source/ssh-keygen"),
+            "-q",
+            "-t",
+            "ed25519-sk",
+            "-w",
+            str(dummy),
+            *option_args,
+            "-O",
+            "application=ssh:ntw",
+            "-N",
+            "",
+            "-f",
+            str(path),
+        ],
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+    assert generated.returncode == 0, generated.stderr.decode("utf-8", errors="replace")
+
+
+def _verify_approval_flags(
+    tmp_path: Path, purpose: str, options: tuple[str, ...], mode: str | None
+) -> int:
+    """Sign one dummy key and return the approval verifier's status for that mode."""
+    proof = _require_crypto_proof()
+    askpass = tmp_path / "askpass"
+    _write_askpass(askpass)
+    env = _approval_proof_env(proof, askpass)
+    label = "argc5" if mode is None else mode
+    option_label = "-".join(options) if options else "presence"
+    key = tmp_path / f"approval-{purpose}-{label}-{option_label}"
+    _make_approval_key(proof, key, options, env)
+    record = _approval_message(purpose)
+    message = tmp_path / f"message-{purpose}-{label}-{option_label}"
+    message.write_bytes(record)
+    purpose_code, namespace = _APPROVAL_PURPOSE_FIELDS[purpose]
+    signed = subprocess.run(
+        [
+            str(proof / "source/ssh-keygen"),
+            "-Y",
+            "sign",
+            "-f",
+            str(key),
+            "-n",
+            namespace,
+            str(message),
+        ],
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+    assert signed.returncode == 0, signed.stderr.decode("utf-8", errors="replace")
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1], validate=True)
+    request = b"PVRQ\x01" + bytes((purpose_code,)) + b"".join(
+        len(value).to_bytes(4, "big") + value
+        for value in (public_key, record, _sshsig_raw(message.with_suffix(".sig")))
+    )
+    command = [str(proof / "privilege-verify"), "--role", "approval", "--purpose", purpose]
+    if mode is not None:
+        command.extend(["--verification", mode])
+    verified = subprocess.run(command, input=request, capture_output=True, check=False)
+    return verified.returncode
+
+
+class _TouchSignature(NamedTuple):
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+    pin_left: bytes
+    diagnostic: bytes
+
+
+def _sign_approval_mode(
+    proof: Path,
+    key: Path,
+    record: bytes,
+    purpose: str,
+    mode: str,
+    env: dict[str, str],
+    *,
+    diagnostic: bool,
+) -> _TouchSignature:
+    """Sign with the helper. Touch mode must leave the PIN pipe unread."""
+    admission_fd, _closed_admission = _pipe(b"A")
+    pin_fd, _closed_pin = _pipe(b"1234")
+    diagnostic_read, diagnostic_write = os.pipe()
+    dummy = proof / "source/regress/misc/sk-dummy/sk-dummy.so"
+    command = [
+        str(proof / "privilege-sign"),
+        "--purpose",
+        purpose,
+        "--handle",
+        str(key),
+        "--provider",
+        str(dummy),
+        "--admission-fd",
+        str(admission_fd),
+        "--pin-fd",
+        str(pin_fd),
+    ]
+    if diagnostic:
+        command.extend(["--diagnostic-fd", "5", "--verification", mode])
+    else:
+        command.extend(["--verification", mode])
+
+    def move_diagnostic() -> None:
+        os.dup2(diagnostic_write, 5)
+        if diagnostic_write != 5:
+            os.close(diagnostic_write)
+
+    passed = (admission_fd, pin_fd, diagnostic_write) if diagnostic else (admission_fd, pin_fd)
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        pass_fds=passed,
+        preexec_fn=move_diagnostic if diagnostic else None,
+    )
+    os.close(diagnostic_write)
+    try:
+        stdout, stderr = process.communicate(input=record, timeout=15)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        raise
+    code = process.returncode
+    assert code is not None
+    pin_left = os.read(pin_fd, 4)
+    os.close(admission_fd)
+    os.close(pin_fd)
+    reported = os.read(diagnostic_read, 9) if diagnostic else b""
+    os.close(diagnostic_read)
+    return _TouchSignature(code, stdout, stderr, pin_left, reported)
+
+
+@pytest.mark.parametrize("purpose", ["approval", "approval-v2", "approval-v4"])
+def test_touch_mode_accepts_presence_without_verification(tmp_path: Path, purpose: str) -> None:
+    """A touch target accepts a presence-only ssh:ntw signature for every approval purpose."""
+    assert _verify_approval_flags(tmp_path, purpose, (), "touch") == 0
+
+
+@pytest.mark.parametrize("purpose", ["approval", "approval-v2", "approval-v4"])
+def test_touch_mode_accepts_presence_and_verification(tmp_path: Path, purpose: str) -> None:
+    """A PIN signature still counts when the target asked for touch."""
+    assert _verify_approval_flags(tmp_path, purpose, ("verify-required",), "touch") == 0
+
+
+@pytest.mark.parametrize("purpose", ["approval", "approval-v2", "approval-v4"])
+def test_touch_mode_rejects_no_presence(tmp_path: Path, purpose: str) -> None:
+    """Touch mode still requires the user to touch the key."""
+    assert _verify_approval_flags(tmp_path, purpose, ("no-touch-required",), "touch") == 1
+
+
+@pytest.mark.parametrize("purpose", ["approval", "approval-v2", "approval-v4"])
+def test_pin_mode_rejects_presence_without_verification(tmp_path: Path, purpose: str) -> None:
+    """PIN mode, including the original five-argument command, refuses a touch-only signature."""
+    assert _verify_approval_flags(tmp_path, purpose, (), "pin") == 1
+    assert _verify_approval_flags(tmp_path, purpose, (), None) == 1
+    assert _verify_approval_flags(tmp_path, purpose, ("verify-required",), "pin") == 0
+    assert _verify_approval_flags(tmp_path, purpose, ("verify-required",), None) == 0
+
+
+@pytest.mark.parametrize("purpose", ["approval", "approval-v2", "approval-v4"])
+def test_touch_mode_signing_skips_the_pin(tmp_path: Path, purpose: str) -> None:
+    """Touch signing leaves the PIN unread and produces a signature PIN mode refuses."""
+    proof = _require_crypto_proof()
+    askpass = tmp_path / "askpass"
+    _write_askpass(askpass)
+    env = _approval_proof_env(proof, askpass)
+    key = tmp_path / "approval"
+    _make_approval_key(proof, key, (), env)
+    record = _approval_message(purpose)
+    for diagnostic in (False, True):
+        signed = _sign_approval_mode(
+            proof, key, record, purpose, "touch", env, diagnostic=diagnostic
+        )
+        assert signed.returncode == 0, signed.stderr.decode("utf-8", errors="replace")
+        assert signed.pin_left == b"1234"
+        assert signed.diagnostic == b""
+        public_key = base64.b64decode(
+            key.with_suffix(".pub").read_text().split()[1], validate=True
+        )
+        purpose_code, _namespace = _APPROVAL_PURPOSE_FIELDS[purpose]
+        request = b"PVRQ\x01" + bytes((purpose_code,)) + b"".join(
+            len(value).to_bytes(4, "big") + value
+            for value in (public_key, record, signed.stdout)
+        )
+        accepted = subprocess.run(
+            [
+                str(proof / "privilege-verify"),
+                "--role",
+                "approval",
+                "--purpose",
+                purpose,
+                "--verification",
+                "touch",
+            ],
+            input=request,
+            capture_output=True,
+            check=False,
+        )
+        refused = subprocess.run(
+            [str(proof / "privilege-verify"), "--role", "approval", "--purpose", purpose],
+            input=request,
+            capture_output=True,
+            check=False,
+        )
+        assert accepted.returncode == 0, accepted.stderr.decode("utf-8", errors="replace")
+        assert refused.returncode == 1
 
 
 def test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_signature(

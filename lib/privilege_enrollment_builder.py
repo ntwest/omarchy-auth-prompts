@@ -16,14 +16,14 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Final, Literal, TypedDict
+from typing import Final, Literal, NotRequired, TypedDict
 
 from privilege_protocol import PublicKey
 from privilege_ssh import HostEnrollment, PrivilegeSshError
 from privilege_transport import PrivateRoutePlan, connection_record_key
 from seat_policy import public_identity
 
-type KeyLabel = Literal["0406", "0407", "0408"]
+type KeyLabel = str
 
 _BROKER_WIRE_PREFIX: Final = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
 _OWNER_KEY_PREFIX: Final = b"\x00\x00\x00\x1ask-ssh-ed25519@openssh.com\x00\x00\x00\x20"
@@ -42,11 +42,9 @@ _APPROVED_ROUTE_TOPOLOGY: Final = frozenset(
           for seat in ("main", "laptop", "asus")),
     }
 )
-_REQUIRED_OWNER_KEY_LABELS: Final[tuple[KeyLabel, ...]] = ("0406", "0407")
-_SUPPORTED_OWNER_KEY_LABELS: Final[tuple[KeyLabel, ...]] = (
-    *_REQUIRED_OWNER_KEY_LABELS,
-    "0408",
-)
+_KEY_LABEL: Final = re.compile(r"[0-9A-Za-z_-]{1,16}\Z")
+_MIN_OWNER_KEYS: Final = 2
+_MAX_OWNER_KEYS: Final = 8
 _OWNER_SSH_DIRECTORY: Final = PurePosixPath("/home/ntw/.ssh")
 _LIMITS: Final = {
     "maximum_route_seconds": 600,
@@ -76,6 +74,7 @@ class OwnerSecurityKey:
     label: KeyLabel
     public_key: str
     fingerprint: str
+    approval: Literal["pin", "touch"] = "pin"
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +91,7 @@ class RouteDefinition:
     identity_file_0407: str
     route_id: bytes | None = None
     identity_file_0408: str | None = None
+    identity_files: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +214,7 @@ class _DisplayedKey(TypedDict):
     label: KeyLabel
     fingerprint: str
     public_key: str
+    approval: NotRequired[Literal["pin", "touch"]]
 
 
 class _RootPolicy(TypedDict):
@@ -288,11 +289,15 @@ def _owner_keys_by_label(
             )
         except ValueError as error:
             raise EnrollmentRenderError("owner security key is invalid") from error
+        if _KEY_LABEL.fullmatch(key.label) is None or key.approval not in {
+            "pin",
+            "touch",
+        }:
+            raise EnrollmentRenderError("owner security key label or approval is invalid")
         if (
             len(raw) != len(_OWNER_KEY_PREFIX) + 32 + len(_OWNER_KEY_APPLICATION)
             or not raw.startswith(_OWNER_KEY_PREFIX)
             or not raw.endswith(_OWNER_KEY_APPLICATION)
-            or key.label not in _SUPPORTED_OWNER_KEY_LABELS
             or key.label in result
             or key.public_key in public_keys
             or key.fingerprint != derived_fingerprint
@@ -302,22 +307,51 @@ def _owner_keys_by_label(
             )
         result[key.label] = key
         public_keys.add(key.public_key)
-    if not set(_REQUIRED_OWNER_KEY_LABELS) <= set(result):
-        raise EnrollmentRenderError("both reviewed owner security keys are required")
+    if not _MIN_OWNER_KEYS <= len(result) <= _MAX_OWNER_KEYS:
+        raise EnrollmentRenderError(
+            "owner security keys must be two to eight distinct labels"
+        )
     return result
+
+
+def _preferred_label(labels: tuple[KeyLabel, ...]) -> KeyLabel:
+    """Keep the historical 0407 selection when that key is enrolled."""
+    if "0407" in labels:
+        return "0407"
+    return min(labels)
 
 
 def _identity_files(
     route: RouteDefinition, labels: tuple[KeyLabel, ...]
 ) -> dict[KeyLabel, str]:
-    result: dict[KeyLabel, str] = {
+    named: dict[str, str | None] = {
         "0406": route.identity_file_0406,
         "0407": route.identity_file_0407,
+        "0408": route.identity_file_0408,
     }
-    if "0408" in labels:
-        if route.identity_file_0408 is None:
-            raise EnrollmentRenderError("0408 requires an explicit route identity path")
-        result["0408"] = route.identity_file_0408
+    extra = dict(route.identity_files)
+    result: dict[KeyLabel, str] = {}
+    for label in labels:
+        named_path = named.get(label)
+        extra_path = extra.get(label)
+        if (
+            named_path is not None
+            and extra_path is not None
+            and named_path != extra_path
+        ):
+            raise EnrollmentRenderError(
+                "route identity paths must select distinct owner keys"
+            )
+        path = extra_path if extra_path is not None else named_path
+        if path is None:
+            if label == "0408":
+                raise EnrollmentRenderError(
+                    "0408 requires an explicit route identity path"
+                )
+            raise EnrollmentRenderError(
+                f"{label} requires an explicit route identity path"
+            )
+        result[label] = path
     if set(result) != set(labels) or len(set(result.values())) != len(result):
         raise EnrollmentRenderError(
             "route identity paths must select distinct owner keys"
@@ -370,15 +404,16 @@ def _validate_route(
     if isinstance(route.port, bool):
         raise EnrollmentRenderError("route SSH host pin is invalid")
     identity_files = _identity_files(route, tuple(keys))
+    chosen = _preferred_label(tuple(keys))
     try:
         HostEnrollment(
             host_id=route.target,
             address=route.address,
             port=route.port,
             public_key=route.server_host_public_key,
-            identity_file=Path(identity_files["0407"]),
-            identity_public_key=keys["0407"].public_key,
-            identity_fingerprint=keys["0407"].fingerprint,
+            identity_file=Path(identity_files[chosen]),
+            identity_public_key=keys[chosen].public_key,
+            identity_fingerprint=keys[chosen].fingerprint,
         )
     except PrivilegeSshError as error:
         raise EnrollmentRenderError("route SSH host pin is invalid") from error
@@ -415,9 +450,8 @@ def render_enrollment(request: EnrollmentRenderRequest) -> EnrollmentBundle:
         raise EnrollmentRenderError("at least one explicit route is required")
     rendered_routes.sort(key=lambda item: item[1])
     ordered_machines = [machines[machine_id] for machine_id in sorted(machines)]
-    key_labels: tuple[KeyLabel, ...] = tuple(
-        label for label in _SUPPORTED_OWNER_KEY_LABELS if label in keys
-    )
+    key_labels: tuple[KeyLabel, ...] = tuple(sorted(keys))
+    chosen = _preferred_label(key_labels)
     selected_keys: list[str] = [keys[label].fingerprint for label in key_labels]
     public_routes: list[_PublicRoute] = []
     root_routes: list[_RootRoute] = []
@@ -510,7 +544,7 @@ def render_enrollment(request: EnrollmentRenderRequest) -> EnrollmentBundle:
                 "requester_broker": _printable_broker(machines[route.requester]),
                 "target_broker": _printable_broker(machines[route.target]),
                 "seat_broker": _printable_broker(machines[route.seat]),
-                "selected_key": keys["0407"].fingerprint,
+                "selected_key": keys[chosen].fingerprint,
                 "allowed_keys": selected_keys,
                 "caller_uids": [1000],
                 "administrator_uids": [1000],
@@ -525,14 +559,16 @@ def render_enrollment(request: EnrollmentRenderRequest) -> EnrollmentBundle:
         }
         for label in key_labels
     ]
-    displayed_keys: list[_DisplayedKey] = [
-        {
+    displayed_keys: list[_DisplayedKey] = []
+    for label in key_labels:
+        displayed: _DisplayedKey = {
             "label": label,
             "fingerprint": keys[label].fingerprint,
             "public_key": keys[label].public_key,
         }
-        for label in key_labels
-    ]
+        if keys[label].approval == "touch":
+            displayed["approval"] = "touch"
+        displayed_keys.append(displayed)
     public_enrollment: _PublicEnrollment = {
         "version": 3,
         "local_machine": request.local_machine,

@@ -1,5 +1,6 @@
 #include "seat_hardware_signer.hpp"
 
+#include "approval_verification.hpp"
 #include "broker.hpp"
 #include "protocol.hpp"
 #include "root_seat_admission_controller.hpp"
@@ -58,7 +59,9 @@ class Guard final : public privilege::SeatHardwareApprovalGuard {
 // protocol and the sterile environment before returning a recognisable response.
 [[nodiscard]] auto child(const int count, char *const *arguments) -> int {
     const char *const ssh_sk_helper = ::getenv("SSH_SK_HELPER");
-    if (count != 13 || std::string_view{arguments[1]} != "--purpose" ||
+    const bool touch = count == 15 && std::string_view{arguments[13]} == "--verification" &&
+                       std::string_view{arguments[14]} == "touch";
+    if ((count != 13 && !touch) || std::string_view{arguments[1]} != "--purpose" ||
         std::string_view{arguments[2]} != "approval-v2" ||
         std::string_view{arguments[3]} != "--handle" ||
         std::string_view{arguments[5]} != "--provider" ||
@@ -75,8 +78,10 @@ class Guard final : public privilege::SeatHardwareApprovalGuard {
     char admission{};
     std::array<char, 32U> pin{};
     std::array<char, 64U> record{};
-    if (::read(3, &admission, 1U) != 1 || admission != 'A' ||
-        ::read(4, pin.data(), pin.size()) != 6 || std::string_view{pin.data(), 6U} != "123456" ||
+    const bool pin_matches = touch ? ::read(4, pin.data(), 1U) == 0
+                                   : ::read(4, pin.data(), pin.size()) == 6 &&
+                                         std::string_view{pin.data(), 6U} == "123456";
+    if (::read(3, &admission, 1U) != 1 || admission != 'A' || !pin_matches ||
         ::read(STDIN_FILENO, record.data(), record.size()) != 4 ||
         std::string_view{record.data(), 4U} != "PAP2") {
         return 65;
@@ -141,8 +146,15 @@ class Guard final : public privilege::SeatHardwareApprovalGuard {
     cancelled.allow_checks = 2U;
     const auto result = privilege::detail::run_seat_hardware_helper_for_testing(
         executable, "stall", bytes("PAP2"), bytes("123456"), cancelled, std::chrono::seconds{5});
-    return check(!result.has_value() && result.error() == privilege::Error::cancelled,
-                 "live cancellation stops pending hardware before its normal deadline");
+    if (!check(!result.has_value() && result.error() == privilege::Error::cancelled,
+               "live cancellation stops pending hardware before its normal deadline")) {
+        return false;
+    }
+    const auto touch = privilege::detail::run_seat_hardware_helper_for_testing(
+        executable, "fixture", bytes("PAP2"), {}, guard, std::chrono::seconds{1},
+        privilege::ApprovalVerification::touch);
+    return check(touch.has_value() && *touch == bytes("fixture-signature"),
+                 "touch signing appends --verification touch and sends no PIN");
 }
 
 [[nodiscard]] auto closed_stdin_keeps_stderr_private(const std::filesystem::path &executable)
@@ -557,12 +569,15 @@ struct LoopScript final {
     const std::ostringstream captured;
     auto *const previous = std::cerr.rdbuf(captured.rdbuf());
     const auto first =
-        signer.sign_listed(challenge, bytes("123456"), guard, std::chrono::seconds{60});
+        signer.sign_listed(challenge, bytes("123456"), guard, std::chrono::seconds{60},
+                           privilege::ApprovalVerification::pin, nullptr, {});
     const auto second =
-        signer.sign_listed(challenge, bytes("123456"), guard, std::chrono::seconds{60});
+        signer.sign_listed(challenge, bytes("123456"), guard, std::chrono::seconds{60},
+                           privilege::ApprovalVerification::pin, nullptr, {});
     const auto fixed = signer.sign(*record, bytes("123456"), guard);
     const auto third =
-        signer.sign_listed(challenge, bytes("123456"), guard, std::chrono::seconds{60});
+        signer.sign_listed(challenge, bytes("123456"), guard, std::chrono::seconds{60},
+                           privilege::ApprovalVerification::pin, nullptr, {});
     std::cerr.rdbuf(previous);
     const std::string precheck{"omarchy-privilege seat-hardware stage=9 error=2 exit=0\n"};
     return check(!first.has_value() && !second.has_value() && !fixed.has_value() &&

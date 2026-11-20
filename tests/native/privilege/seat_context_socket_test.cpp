@@ -146,8 +146,10 @@ class Lookup final : public privilege::detail::VerifierContextLookup {
         return check(false, "response encodes");
     }
     const auto decoded = privilege::decode_verifier_context_response(*encoded);
+    auto touch = expected;
+    touch.selected_key_label = bytes("0406-touch");
     auto unrecognized = expected;
-    unrecognized.selected_key_label = bytes("0409");
+    unrecognized.selected_key_label = bytes("0409 ");
     return check(decoded.has_value(), "response decodes") &&
            check(decoded->request_id.value == expected.request_id.value, "response request ID") &&
            check(decoded->request_key == expected.request_key, "response request key") &&
@@ -171,8 +173,10 @@ class Lookup final : public privilege::detail::VerifierContextLookup {
                      decoded->reply_receiver.start_identity ==
                          expected.reply_receiver.start_identity,
                  "response reply identity") &&
+           check(privilege::encode_verifier_context_response(touch).has_value(),
+                 "touch response key label encodes") &&
            check(!privilege::encode_verifier_context_response(unrecognized).has_value(),
-                 "unrecognized response key label is refused");
+                 "response key label with a space is refused");
 }
 
 [[nodiscard]] auto pvcr1_unchanged() -> bool {

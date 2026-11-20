@@ -1,5 +1,6 @@
 #include "seat_hardware_signer.hpp"
 
+#include "approval_verification.hpp"
 #include "broker.hpp"
 #include "protocol.hpp"
 #include "root_seat_admission_controller.hpp"
@@ -23,6 +24,7 @@
 #include <linux/sched.h>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <sys/poll.h>
 #include <sys/stat.h>
@@ -120,6 +122,17 @@ struct Pipe final {
         ::write(pipe->output.get(), contents.data(), contents.size()) !=
             static_cast<ssize_t>(contents.size())) {
         return std::unexpected{Error::unavailable};
+    }
+    pipe->output.reset();
+    return pipe;
+}
+
+// Touch signing sends no PIN. The helper does not read the pin descriptor, and an empty write
+// is not a record, so the descriptor is closed at once and the helper sees EOF.
+[[nodiscard]] auto eof_pipe() -> Result<Pipe> {
+    auto pipe = make_pipe();
+    if (!pipe.has_value()) {
+        return std::unexpected{pipe.error()};
     }
     pipe->output.reset();
     return pipe;
@@ -313,23 +326,25 @@ auto log_signer_failure(const unsigned int stage, const Error error) -> void {
     }
 }
 
-[[nodiscard]] auto run_helper(const std::filesystem::path &helper,
-                              const std::filesystem::path &handle, const ByteView record,
-                              const ByteView pin, const SeatHardwareApprovalGuard &guard,
-                              const std::chrono::milliseconds timeout,
-                              const char *const purpose_name) -> SeatHelperOutcome {
+[[nodiscard]] auto
+run_helper(const std::filesystem::path &helper, const std::filesystem::path &handle,
+           const ByteView record, const ByteView pin, const SeatHardwareApprovalGuard &guard,
+           const std::chrono::milliseconds timeout, const char *const purpose_name,
+           const ApprovalVerification verification = ApprovalVerification::pin)
+    -> SeatHelperOutcome {
     const auto live = guard.check();
     if (!live.has_value()) {
         return failed_run(live.error());
     }
-    if (pin.empty() || pin.size() > maximum_pin_bytes ||
+    const bool touch = verification == ApprovalVerification::touch;
+    if ((!touch && pin.empty()) || pin.size() > maximum_pin_bytes ||
         std::ranges::find(pin, std::byte{}) != pin.end() ||
         timeout <= std::chrono::milliseconds::zero() || timeout > maximum_signing_time) {
         return failed_run(Error::invalid_input);
     }
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     auto input = input_pipe(record);
-    auto pin_input = input_pipe(pin);
+    auto pin_input = pin.empty() ? eof_pipe() : input_pipe(pin);
     constexpr std::array admission_byte{std::byte{'A'}};
     auto admission = input_pipe(admission_byte);
     auto output = make_pipe();
@@ -359,7 +374,11 @@ auto log_signer_failure(const unsigned int stage, const Error error) -> void {
     char pin_fd[]{"4"};
     char diagnostic_option[]{"--diagnostic-fd"};
     char diagnostic_fd[]{"5"};
+    char verification_option[]{"--verification"};
+    char verification_touch[]{"touch"};
     // Strings and argv are prepared before clone; the child performs only syscalls until exec.
+    // Touch fills the pair after the diagnostic descriptor. Pin mode puts a null there, so exec
+    // stops at the command an older helper already accepts.
     char *const arguments[]{
         executable.data(),
         purpose_option,
@@ -374,6 +393,8 @@ auto log_signer_failure(const unsigned int stage, const Error error) -> void {
         pin_fd,
         diagnostic_option,
         diagnostic_fd,
+        touch ? verification_option : nullptr,
+        touch ? verification_touch : nullptr,
         nullptr,
     };
     char ssh_sk_helper[] = "SSH_SK_HELPER=/usr/lib/ssh/ssh-sk-helper";
@@ -489,14 +510,29 @@ struct BoundHandle final {
                                });
 }
 
-[[nodiscard]] auto key_try_order(const ChallengeV2 &challenge, const std::size_t device_count)
+[[nodiscard]] auto key_is_selected(const std::span<const HardwareKeyFingerprint> only,
+                                   const HardwareKeyFingerprint &key) -> bool {
+    if (only.empty()) {
+        return true;
+    }
+    return std::ranges::any_of(
+        only, [&key](const HardwareKeyFingerprint &wanted) { return wanted.value == key.value; });
+}
+
+[[nodiscard]] auto key_try_order(const ChallengeV2 &challenge, const std::size_t device_count,
+                                 const std::span<const HardwareKeyFingerprint> only)
     -> std::vector<const HardwareKeyFingerprint *> {
-    std::vector<const HardwareKeyFingerprint *> order{&challenge.hint_key};
-    if (device_count != 1U) {
+    std::vector<const HardwareKeyFingerprint *> order;
+    if (key_is_selected(only, challenge.hint_key)) {
+        order.push_back(&challenge.hint_key);
+    }
+    // A filter names the class to try and ignores the device count. Without one, several devices
+    // still try only the hint.
+    if (only.empty() && device_count != 1U) {
         return order;
     }
     for (const HardwareKeyFingerprint &key : challenge.allowed_keys) {
-        if (!same_key(key, challenge.hint_key)) {
+        if (key_is_selected(only, key) && !same_key(key, challenge.hint_key)) {
             order.push_back(&key);
         }
     }
@@ -509,9 +545,11 @@ auto detail::run_seat_hardware_helper_for_testing(const std::filesystem::path &h
                                                   const std::filesystem::path &handle,
                                                   const ByteView record, const ByteView pin,
                                                   const SeatHardwareApprovalGuard &guard,
-                                                  const std::chrono::milliseconds timeout)
+                                                  const std::chrono::milliseconds timeout,
+                                                  const ApprovalVerification verification)
     -> Result<Bytes> {
-    return run_helper(helper, handle, record, pin, guard, timeout, "approval-v2").signature;
+    return run_helper(helper, handle, record, pin, guard, timeout, "approval-v2", verification)
+        .signature;
 }
 
 auto detail::sign_trying_keys(
@@ -519,12 +557,17 @@ auto detail::sign_trying_keys(
     const std::function<SeatHelperOutcome(const ApprovalRecordV2 &, std::chrono::milliseconds)>
         &run_one,
     const std::function<Result<void>()> &device_unchanged, const SeatHardwareApprovalGuard &guard,
-    const std::function<std::chrono::nanoseconds()> &time_left) -> Result<SignedSeatKeyApproval> {
+    const std::function<std::chrono::nanoseconds()> &time_left,
+    const std::span<const HardwareKeyFingerprint> only, bool *const touch_missed)
+    -> Result<SignedSeatKeyApproval> {
+    if (touch_missed != nullptr) {
+        *touch_missed = false;
+    }
     if (!valid_signing_input(challenge, run_one, device_unchanged, time_left)) {
         return std::unexpected{Error::invalid_input};
     }
     // Pointers into the challenge, which outlives this call and is not modified during it.
-    const auto order = key_try_order(challenge, device_count);
+    const auto order = key_try_order(challenge, device_count, only);
     std::size_t tries{};
     for (const HardwareKeyFingerprint *const key : order) {
         const std::chrono::nanoseconds left = time_left();
@@ -566,6 +609,9 @@ auto detail::sign_trying_keys(
             return std::unexpected{Error::denied};
         }
     }
+    if (touch_missed != nullptr && tries > 0U) {
+        *touch_missed = true;
+    }
     return std::unexpected{Error::denied};
 }
 
@@ -599,7 +645,10 @@ auto RootSeatHardwareSigner::sign(const ApprovalRecordV2 &record, const ByteView
 
 auto RootSeatHardwareSigner::sign_listed(const ChallengeV2 &challenge, const ByteView pin,
                                          const SeatHardwareApprovalGuard &guard,
-                                         const std::chrono::nanoseconds time_left)
+                                         const std::chrono::nanoseconds time_left,
+                                         const ApprovalVerification verification,
+                                         bool *const touch_missed,
+                                         const std::span<const HardwareKeyFingerprint> only)
     -> Result<SignedSeatKeyApproval> {
     const auto started = std::chrono::steady_clock::now();
     const std::unique_lock lock{hardware_mutex_, std::try_to_lock};
@@ -616,9 +665,18 @@ auto RootSeatHardwareSigner::sign_listed(const ChallengeV2 &challenge, const Byt
         log_signer_failure(signer_census_stage, pinned.error());
         return std::unexpected{Error::denied};
     }
+    const auto selected = [&only](const HardwareKeyFingerprint &key) {
+        return only.empty() ||
+               std::ranges::any_of(only, [&key](const HardwareKeyFingerprint &wanted) {
+                   return wanted.value == key.value;
+               });
+    };
     std::vector<BoundHandle> handles;
     handles.reserve(challenge.allowed_keys.size());
     for (const HardwareKeyFingerprint &key : challenge.allowed_keys) {
+        if (!selected(key)) {
+            continue;
+        }
         auto handle = bound_handle(policy_, key, guard);
         if (!handle.has_value()) {
             return std::unexpected{handle.error()};
@@ -632,8 +690,9 @@ auto RootSeatHardwareSigner::sign_listed(const ChallengeV2 &challenge, const Byt
     };
     // Every closure below runs synchronously inside sign_trying_keys and captures only locals
     // and parameters of this call.
-    const auto run_one = [&handle_for, &pin, &guard](const ApprovalRecordV2 &record,
-                                                     const std::chrono::milliseconds timeout) {
+    const auto run_one = [&handle_for, &pin, &guard,
+                          verification](const ApprovalRecordV2 &record,
+                                        const std::chrono::milliseconds timeout) {
         const BoundHandle *const handle = handle_for(record.selected_key);
         if (handle == nullptr) {
             return failed_run(Error::denied);
@@ -643,7 +702,7 @@ auto RootSeatHardwareSigner::sign_listed(const ChallengeV2 &challenge, const Byt
             return failed_run(canonical.error());
         }
         return run_helper(helper_path, handle->path, *canonical, pin, guard, timeout,
-                          onward_approval_helper_purpose(record));
+                          onward_approval_helper_purpose(record), verification);
     };
     const auto device_unchanged = [&pinned] -> Result<void> {
         const auto now = take_fido_census(hidraw_class_path, boot_id_path);
@@ -655,7 +714,7 @@ auto RootSeatHardwareSigner::sign_listed(const ChallengeV2 &challenge, const Byt
         return time_left - (std::chrono::steady_clock::now() - started);
     };
     auto result = detail::sign_trying_keys(challenge, pinned->devices.size(), run_one,
-                                           device_unchanged, guard, remaining);
+                                           device_unchanged, guard, remaining, only, touch_missed);
     if (!result.has_value()) {
         log_signer_failure(signer_helper_stage, result.error());
         return result;

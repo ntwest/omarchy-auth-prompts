@@ -27,6 +27,7 @@ _SSH = "/usr/bin/ssh"
 _MAGIC = b"PERE\x01"
 _MACHINE_ID = re.compile(r"[a-z][a-z0-9-]{0,62}\Z")
 _FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}\Z")
+_KEY_LABEL = re.compile(r"[0-9A-Za-z_-]{1,16}\Z")
 _MAX_APPROVAL_TTL_SECONDS = 600
 _MAX_ARGUMENTS = 128
 _MAX_ARGUMENT_BYTES = 4_096
@@ -167,7 +168,7 @@ def _validate_request(request: RemoteEntryRequest) -> None:
         or not _valid_machine(request.target_machine)
         or not _valid_machine(request.seat_machine)
         or _FINGERPRINT.fullmatch(request.selected_key_fingerprint) is None
-        or request.selected_key_label not in {"0406", "0407", "0408"}
+        or _KEY_LABEL.fullmatch(request.selected_key_label) is None
         or len(request.route_id) != 16
         or not any(request.route_id)
         or not 0 < request.approval_ttl_seconds <= _MAX_APPROVAL_TTL_SECONDS

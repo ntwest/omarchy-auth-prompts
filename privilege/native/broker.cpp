@@ -1,4 +1,6 @@
 #include "broker.hpp"
+
+#include "approval_verification.hpp"
 #include "authority_instance.hpp"
 #include "interactive_exit.hpp"
 #include "interactive_launch_wire.hpp"
@@ -263,29 +265,6 @@ template <std::size_t Size>
            matches(*application, "ssh:ntw") && offset == wire.size();
 }
 
-[[nodiscard]] auto valid_displayed_key_label(const ByteView label) noexcept -> bool {
-    constexpr std::array<std::byte, 4> key_0406{
-        std::byte{'0'},
-        std::byte{'4'},
-        std::byte{'0'},
-        std::byte{'6'},
-    };
-    constexpr std::array<std::byte, 4> key_0407{
-        std::byte{'0'},
-        std::byte{'4'},
-        std::byte{'0'},
-        std::byte{'7'},
-    };
-    constexpr std::array<std::byte, 4> key_0408{
-        std::byte{'0'},
-        std::byte{'4'},
-        std::byte{'0'},
-        std::byte{'8'},
-    };
-    return std::ranges::equal(label, key_0406) || std::ranges::equal(label, key_0407) ||
-           std::ranges::equal(label, key_0408);
-}
-
 [[nodiscard]] auto valid_fingerprint_text(const ByteView fingerprint) noexcept -> bool {
     constexpr std::array<std::byte, 7> prefix{
         std::byte{'S'}, std::byte{'H'}, std::byte{'A'}, std::byte{'2'},
@@ -357,12 +336,12 @@ displayed_keys_are_valid(const std::vector<DisplayedHardwareKeyEnrollment> &disp
     if (displayed.empty()) {
         return true;
     }
-    if (displayed.size() > 3U) {
+    if (displayed.size() > Limits::maximum_allowed_keys) {
         return false;
     }
     const bool entries_valid = std::ranges::all_of(
         displayed, [&displayed, &routes](const DisplayedHardwareKeyEnrollment &entry) {
-            return valid_displayed_key_label(entry.label) && valid_key(entry.fingerprint) &&
+            return valid_key_label(entry.label) && valid_key(entry.fingerprint) &&
                    (entry.public_key.empty() ||
                     (valid_hardware_public_key(entry.public_key) &&
                      public_key_matches_fingerprint(entry.public_key, entry.fingerprint))) &&
@@ -831,9 +810,25 @@ auto only_fields(const JsonObject &object, const std::initializer_list<std::stri
     return result;
 }
 
+// A missing field is pin. Only the exact strings pin and touch are accepted.
+[[nodiscard]] auto optional_approval_factor(const JsonObject &object) -> Result<ApprovalFactor> {
+    const JsonValue *const value = member(object, "approval");
+    if (value == nullptr) {
+        return ApprovalFactor::pin;
+    }
+    const std::string *const text = as_string(*value);
+    if (text != nullptr && *text == "pin") {
+        return ApprovalFactor::pin;
+    }
+    if (text != nullptr && *text == "touch") {
+        return ApprovalFactor::touch;
+    }
+    return std::unexpected{Error::invalid_input};
+}
+
 [[nodiscard]] auto parse_displayed_keys(const JsonArray &values)
     -> Result<std::vector<DisplayedHardwareKeyEnrollment>> {
-    if (values.size() < 2U || values.size() > 3U) {
+    if (values.size() < 2U || values.size() > Limits::maximum_allowed_keys) {
         return std::unexpected{Error::invalid_input};
     }
     std::vector<DisplayedHardwareKeyEnrollment> result;
@@ -841,19 +836,25 @@ auto only_fields(const JsonObject &object, const std::initializer_list<std::stri
     for (const JsonValue &value : values) {
         const JsonObject *const displayed_key = as_object(value);
         if (displayed_key == nullptr ||
-            !only_fields(*displayed_key, {"label", "fingerprint", "public_key"})) {
+            !only_fields(*displayed_key, {"label", "fingerprint", "public_key", "approval"})) {
             return std::unexpected{Error::invalid_input};
         }
         const auto label = required_string(*displayed_key, "label");
         const auto fingerprint = required_string(*displayed_key, "fingerprint");
         const auto public_key = required_hardware_public_key(*displayed_key, "public_key");
+        const auto approval = optional_approval_factor(*displayed_key);
         if (!label.has_value() || !fingerprint.has_value() || !public_key.has_value() ||
+            !approval.has_value() || !valid_key_label(*label) ||
             !valid_fingerprint_text(*fingerprint) ||
             !public_key_matches_fingerprint(*public_key, {.value = *fingerprint})) {
             return std::unexpected{Error::invalid_input};
         }
-        result.push_back(
-            {.label = *label, .fingerprint = {.value = *fingerprint}, .public_key = *public_key});
+        result.push_back({
+            .label = *label,
+            .fingerprint = {.value = *fingerprint},
+            .public_key = *public_key,
+            .approval = *approval,
+        });
     }
     return result;
 }
@@ -1220,21 +1221,6 @@ template <std::size_t Size>
     return result;
 }
 
-// A v2 challenge fixes one of the route's keys. A v4 challenge is allowed only on a route flagged
-// for key choice; it fixes no key and lists the route's set, or one member of it.
-[[nodiscard]] auto onward_challenge_keys_match_route(const RouteEnrollment &enrollment,
-                                                     const ChallengeV2 &challenge) -> bool {
-    if (challenge.protocol_version == 4U) {
-        return challenge.purpose == SignedPurpose::challenge_v4 && enrollment.seat_key_choice &&
-               challenge.selected_key.value.empty() &&
-               onward_list_matches_route(enrollment, challenge);
-    }
-    return challenge.protocol_version == 2U && challenge.purpose == SignedPurpose::challenge_v2 &&
-           std::ranges::any_of(enrollment.allowed_keys, [&challenge](const auto &key) {
-               return key.value == challenge.selected_key.value;
-           });
-}
-
 [[nodiscard]] auto challenge_v2_matches_claim(const RootPolicy &policy,
                                               const ChallengeV2 &challenge,
                                               const VerifiedOriginPreflight &claim)
@@ -1253,7 +1239,10 @@ template <std::size_t Size>
     const Bytes administrators =
         enrollment == nullptr ? Bytes{} : administrator_policy_for(*enrollment);
     if (enrollment == nullptr || !invocation.has_value() || !origin_record.has_value() ||
-        !origin_binding.has_value() || !onward_challenge_keys_match_route(*enrollment, challenge) ||
+        !origin_binding.has_value() ||
+        !onward_challenge_keys_match_route(
+            *enrollment, challenge,
+            approval_verification_from_shell_toml(approval_verification_shell_path)) ||
         challenge.execution_uid != 0U || challenge.attested_original_caller.uid == 0U ||
         challenge.attested_original_caller.pid <= 0 ||
         challenge.attested_original_caller.start_identity == 0U ||
@@ -1476,6 +1465,24 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
 }
 } // namespace
 
+// A v2 challenge fixes one of the route's keys. A v4 challenge lists the route's set, or one
+// member of it. PIN mode allows that list only on a route flagged for key choice. Touch mode
+// allows it while the flag stays off.
+auto onward_challenge_keys_match_route(const RouteEnrollment &enrollment,
+                                       const ChallengeV2 &challenge,
+                                       const ApprovalVerification mode) -> bool {
+    if (challenge.protocol_version == 4U) {
+        const bool listed = enrollment.seat_key_choice || mode == ApprovalVerification::touch;
+        return challenge.purpose == SignedPurpose::challenge_v4 && listed &&
+               challenge.selected_key.value.empty() &&
+               onward_list_matches_route(enrollment, challenge);
+    }
+    return challenge.protocol_version == 2U && challenge.purpose == SignedPurpose::challenge_v2 &&
+           std::ranges::any_of(enrollment.allowed_keys, [&challenge](const auto &key) {
+               return key.value == challenge.selected_key.value;
+           });
+}
+
 RootPolicy::RootPolicy(BootIdentity boot_identity, ProfileId profile,
                        const PolicyGeneration policy_generation, BrokerLimits limits,
                        std::vector<RouteEnrollment> routes,
@@ -1557,7 +1564,8 @@ auto root_policies_equal(const RootPolicy &left, const RootPolicy &right) noexce
                                  const DisplayedHardwareKeyEnrollment &second) {
                                   return first.label == second.label &&
                                          first.fingerprint.value == second.fingerprint.value &&
-                                         first.public_key == second.public_key;
+                                         first.public_key == second.public_key &&
+                                         first.approval == second.approval;
                               });
 }
 
@@ -1630,7 +1638,8 @@ auto route_enrollment_allows(const RouteEnrollment &route, const UserId caller_u
 }
 
 auto onward_key_choice(const RouteEnrollment &enrollment, const HardwareKeyFingerprint &lease_key,
-                       const LeaseKeyScope scope) -> Result<OnwardKeyChoice> {
+                       const LeaseKeyScope scope, const ApprovalVerification mode)
+    -> Result<OnwardKeyChoice> {
     if (lease_key.value.empty() ||
         std::ranges::none_of(enrollment.allowed_keys,
                              [&lease_key](const HardwareKeyFingerprint &candidate) {
@@ -1638,7 +1647,7 @@ auto onward_key_choice(const RouteEnrollment &enrollment, const HardwareKeyFinge
                              })) {
         return std::unexpected{Error::denied};
     }
-    if (!enrollment.seat_key_choice) {
+    if (!enrollment.seat_key_choice && mode != ApprovalVerification::touch) {
         return OnwardKeyChoice{.hint = lease_key, .allowed = {}};
     }
     // The whole set is checked even for a narrowed lease, so a route enrolled with more keys than
@@ -1651,7 +1660,9 @@ auto onward_key_choice(const RouteEnrollment &enrollment, const HardwareKeyFinge
     if (!valid_allowed_keys(allowed)) {
         return std::unexpected{Error::denied};
     }
-    if (scope == LeaseKeyScope::selected_only) {
+    // A narrowed lease lists one key only when key choice is on. Touch mode with the flag off
+    // names every enrolled key so both classes are on the challenge.
+    if (enrollment.seat_key_choice && scope == LeaseKeyScope::selected_only) {
         allowed = {lease_key};
     }
     return OnwardKeyChoice{.hint = lease_key, .allowed = std::move(allowed)};
@@ -2618,7 +2629,9 @@ auto Broker::prepare_and_sign_onward_internal(
         }
         lease = *found;
     }
-    const auto keys = onward_key_choice(*enrollment, lease.key, lease.scope);
+    const auto verification =
+        approval_verification_from_shell_toml(approval_verification_shell_path);
+    const auto keys = onward_key_choice(*enrollment, lease.key, lease.scope, verification);
     if (!keys.has_value()) {
         return std::unexpected{keys.error()};
     }

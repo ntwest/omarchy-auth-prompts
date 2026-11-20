@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -24,7 +25,7 @@ Operation = Literal["open", "enter", "run", "launch", "list", "status", "close"]
 _MACHINE_NAMES = frozenset(("main", "laptop", "basement", "asus"))
 _REQUESTER_NAMES = _MACHINE_NAMES
 _SEAT_NAMES = frozenset(("main", "laptop", "asus"))
-_KEY_LABELS = frozenset(("0406", "0407", "0408"))
+_KEY_LABEL = re.compile(r"[0-9A-Za-z_-]{1,16}\Z")
 _DEFAULT_ROUTE_TTL_SECONDS = 600
 _MAX_ROUTE_TTL_SECONDS = 86_400
 _DEFAULT_APPROVAL_TTL_SECONDS = 120
@@ -135,9 +136,9 @@ def _seat(value: str, option: str) -> str:
 
 
 def _key(value: str) -> str:
-    if value not in _KEY_LABELS:
+    if _KEY_LABEL.fullmatch(value) is None:
         raise CLIError(
-            "--key must name exactly one enrolled security key: 0406, 0407, or 0408"
+            "--key must be 1 to 16 characters of letters, digits, underscore, or hyphen"
         )
     return value
 

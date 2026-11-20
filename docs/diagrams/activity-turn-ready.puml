@@ -1,0 +1,41 @@
+@startuml
+title Whose turn is it?
+start
+if (another entry holds the turn, other than a locked pkexec while a polkit request is live?) then (yes)
+  :wait;
+  stop
+else (no)
+endif
+if (this entry is already active, locked, or turn?) then (yes)
+  :ready;
+  stop
+else (no)
+endif
+if (any polkit request is live and this entry is pkexec?) then (yes)
+  :wait for the head;
+  stop
+else (no)
+endif
+if (a polkit request is live, a pkexec entry is waiting, and this ssh or pkexec is behind it in place order?) then (yes)
+  :wait for the head;
+  stop
+else (no)
+endif
+if (not the first eligible entry, once place_key or the single locked heir gives a polkit request its pkexec's place?) then (yes)
+  :wait for that head;
+  stop
+else (no)
+endif
+if (an outside key user is busy?) then (yes)
+  :wait;
+  stop
+else (no)
+endif
+if (this entry is not polkit and an unlisted polkit helper is busy?) then (yes)
+  :wait;
+  stop
+else (no)
+endif
+:ready;
+stop
+@enduml

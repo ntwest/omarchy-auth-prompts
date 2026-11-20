@@ -1,5 +1,6 @@
 #pragma once
 
+#include "approval_verification.hpp"
 #include "popup_admission_issuer.hpp"
 #include "seat_admission_wire.hpp"
 #include "seat_lock_source.hpp"
@@ -12,6 +13,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
+#include <vector>
 
 namespace omarchy::privilege {
 
@@ -40,14 +44,24 @@ class SeatHardwareApprovalSigner {
                                     const SeatHardwareApprovalGuard &guard) -> Result<Bytes> = 0;
     // Signs a v4 challenge with one of its listed keys, trying them in turn on the one plugged
     // key within time_left. The caller owns the PIN buffer and wipes it once afterwards.
-    [[nodiscard]] virtual auto sign_listed(const ChallengeV2 &challenge, ByteView pin,
-                                           const SeatHardwareApprovalGuard &guard,
-                                           std::chrono::nanoseconds time_left)
+    // verification touch sends no PIN and asks the helper for presence only. only, when
+    // non-empty, limits the tries to those keys; the challenge itself stays whole so the
+    // approval record still digests it. touch_missed is set only when every try that ran was
+    // the helper's stage 7, error -4. Any other failure leaves it false and still returns denied.
+    // Callers pass pin mode, a null touch_missed and an empty span for the unfiltered PIN path.
+    // Those are not default arguments: this method is virtual.
+    [[nodiscard]] virtual auto
+    sign_listed(const ChallengeV2 &challenge, ByteView pin, const SeatHardwareApprovalGuard &guard,
+                std::chrono::nanoseconds time_left, ApprovalVerification verification,
+                bool *touch_missed, std::span<const HardwareKeyFingerprint> only)
         -> Result<SignedSeatKeyApproval> {
         static_cast<void>(challenge);
         static_cast<void>(pin);
         static_cast<void>(guard);
         static_cast<void>(time_left);
+        static_cast<void>(verification);
+        static_cast<void>(touch_missed);
+        static_cast<void>(only);
         return std::unexpected{Error::unsupported_operation};
     }
 };
@@ -127,8 +141,9 @@ class RootSeatAdmissionController final {
     [[nodiscard]] auto popup_service() noexcept -> SeatPopupAdmissionService &;
 
     // Produces PAP2 from the retained verified challenge, or PAP4 naming the listed key that
-    // signed, consumes one PIN and returns no PIN to the client. Cancellation, lock, expiry or
-    // helper failure consumes the attempt too.
+    // signed. A touch success closes the card without a PIN. A missed touch, and every other
+    // approval, consumes one PIN and returns no PIN to the client. Cancellation, lock, expiry
+    // or helper failure consumes the attempt too.
     [[nodiscard]] auto sign_approval(const RequestId &request_id,
                                      SeatHardwareApprovalSigner &signer)
         -> Result<SignedSeatHardwareApproval>;
@@ -153,6 +168,32 @@ class RootSeatAdmissionController final {
         -> Result<SeatAdmissionCancelWireSuccess>;
     auto retire_locked(const RequestId &request_id, std::chrono::nanoseconds deadline) -> void;
     auto prune_locked(std::chrono::nanoseconds now) -> void;
+
+    // Taken under the controller lock at the start of an approval. touch_first is an unflagged
+    // v4 challenge. The key vectors are the enrolled classes on that challenge.
+    struct PreparedSigning final {
+        ChallengeV2 challenge;
+        std::optional<ApprovalRecordV2> fixed_record;
+        std::chrono::nanoseconds deadline{};
+        Nonce nonce;
+        bool touch_first{false};
+        std::vector<HardwareKeyFingerprint> touch_keys;
+        std::vector<HardwareKeyFingerprint> pin_keys;
+    };
+
+    // stopped is set when the caller must return that error without the shared signature check.
+    // A touch failure that is not a miss, and a PIN-path signing failure, leave it empty so the
+    // shared check can log approval_signing_failed.
+    struct SigningAttempt final {
+        Result<SignedSeatKeyApproval> signed_approval{std::unexpected{Error::cancelled}};
+        std::optional<Error> stopped;
+    };
+
+    [[nodiscard]] auto prepare_signing(const RequestId &request_id) -> Result<PreparedSigning>;
+    [[nodiscard]] auto sign_touch_or_pin(const RequestId &request_id,
+                                         SeatHardwareApprovalSigner &signer,
+                                         const PreparedSigning &prepared,
+                                         const ApprovalGuard &guard) -> SigningAttempt;
 
     SeatPopupAdmissionPolicy policy_;
     SeatAdmissionControllerDependencies dependencies_;

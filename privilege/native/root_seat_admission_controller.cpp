@@ -1,5 +1,6 @@
 #include "root_seat_admission_controller.hpp"
 
+#include "approval_verification.hpp"
 #include "broker.hpp"
 #include "popup_admission.hpp"
 #include "popup_admission_issuer.hpp"
@@ -23,11 +24,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string.h> // NOLINT(modernize-deprecated-headers): explicit_bzero has no C++ header.
 #include <string>
 #include <unistd.h>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace omarchy::privilege {
 namespace {
@@ -128,7 +131,8 @@ class WipePin final {
                               const SeatPopupClock &clock, const std::chrono::nanoseconds deadline)
     -> Result<SignedSeatKeyApproval> {
     if (!fixed_record.has_value()) {
-        return signer.sign_listed(challenge, pin, guard, deadline - clock.now());
+        return signer.sign_listed(challenge, pin, guard, deadline - clock.now(),
+                                  ApprovalVerification::pin, nullptr, {});
     }
     auto signature = signer.sign(*fixed_record, pin, guard);
     if (!signature.has_value()) {
@@ -322,6 +326,21 @@ class RootSeatAdmissionController::DispatchVerifier final : public SeatPopupRequ
                    : found->second->verify(request);
     }
 
+    [[nodiscard]] auto offers_key_choice(const RequestId &request_id) const -> std::optional<bool> {
+        const auto found = verifiers_.find(request_id.value);
+        if (found == verifiers_.end()) {
+            return std::nullopt;
+        }
+        return found->second->offers_key_choice();
+    }
+
+    [[nodiscard]] auto approval_factor(const RequestId &request_id,
+                                       const HardwareKeyFingerprint &key) const -> ApprovalFactor {
+        const auto found = verifiers_.find(request_id.value);
+        return found == verifiers_.end() ? ApprovalFactor::pin
+                                         : found->second->approval_factor(key);
+    }
+
   private:
     std::map<std::array<std::byte, 16>, std::unique_ptr<RootSeatPopupRequestVerifier>> verifiers_;
 };
@@ -434,41 +453,136 @@ auto RootSeatAdmissionController::prune_locked(const std::chrono::nanoseconds no
     }
 }
 
+auto RootSeatAdmissionController::prepare_signing(const RequestId &request_id)
+    -> Result<PreparedSigning> {
+    // A v2 challenge fixes its record before signing; a v4 record names the key that signs.
+    // An unflagged v4 challenge tries the touch class before any PIN. The class is the enrolled
+    // field, not the label text. Key choice keeps one PIN for every listed handle.
+    PreparedSigning prepared;
+    const std::scoped_lock lock{mutex_};
+    const auto found = pending_.find(request_id.value);
+    if (found == pending_.end() || !found->second.admitted || found->second.signing) {
+        log_admission_event("approval_start_refused", Error::denied);
+        return std::unexpected{Error::denied};
+    }
+    auto decoded = decode_challenge_v2(found->second.begin.target_challenge_record);
+    if (!decoded.has_value()) {
+        log_admission_event("approval_start_refused", Error::denied);
+        return std::unexpected{Error::denied};
+    }
+    if (!is_challenge_v4(*decoded)) {
+        const auto derived = approval_record_v2_for_challenge(*decoded);
+        if (!derived.has_value()) {
+            log_admission_event("approval_start_refused", derived.error());
+            return std::unexpected{derived.error()};
+        }
+        prepared.fixed_record = *derived;
+    }
+    prepared.challenge = std::move(*decoded);
+    if (!prepared.fixed_record.has_value() && is_challenge_v4(prepared.challenge)) {
+        const auto choice = dispatch_verifier_->offers_key_choice(request_id);
+        if (choice.has_value() && !*choice) {
+            prepared.touch_first = true;
+            for (const HardwareKeyFingerprint &key : prepared.challenge.allowed_keys) {
+                if (dispatch_verifier_->approval_factor(request_id, key) == ApprovalFactor::touch) {
+                    prepared.touch_keys.push_back(key);
+                } else {
+                    prepared.pin_keys.push_back(key);
+                }
+            }
+        }
+    }
+    prepared.deadline = found->second.deadline;
+    prepared.nonce = found->second.begin.seat_nonce;
+    found->second.signing = true;
+    log_admission_event("approval_started");
+    return prepared;
+}
+
+auto RootSeatAdmissionController::sign_touch_or_pin(const RequestId &request_id,
+                                                    SeatHardwareApprovalSigner &signer,
+                                                    const PreparedSigning &prepared,
+                                                    const ApprovalGuard &guard) -> SigningAttempt {
+    SigningAttempt attempt;
+    bool needs_pin = true;
+    if (prepared.touch_first && !prepared.touch_keys.empty()) {
+        bool touch_missed = false;
+        log_admission_event("approval_signing_started");
+        auto touch = signer.sign_listed(
+            prepared.challenge, ByteView{}, guard, prepared.deadline - dependencies_.clock->now(),
+            ApprovalVerification::touch, &touch_missed, prepared.touch_keys);
+        if (touch.has_value() || !touch_missed) {
+            // The touch try is finished. Close the card without reading a PIN.
+            const auto closed = popup_service_->cancel(request_id);
+            static_cast<void>(closed);
+            attempt.signed_approval = std::move(touch);
+            needs_pin = false;
+            const auto after_touch = guard.check();
+            if (!after_touch.has_value()) {
+                log_admission_event("approval_stopped_after_signing", after_touch.error());
+                attempt.stopped = after_touch.error();
+                return attempt;
+            }
+        }
+    }
+    if (needs_pin && prepared.touch_first && prepared.pin_keys.empty()) {
+        const auto closed = popup_service_->cancel(request_id);
+        static_cast<void>(closed);
+        log_admission_event("approval_signing_failed", Error::denied);
+        attempt.stopped = Error::denied;
+        return attempt;
+    }
+    if (!needs_pin) {
+        return attempt;
+    }
+    auto claimed_pin = popup_service_->claim_pin(request_id, &guard);
+    if (!claimed_pin.has_value()) {
+        log_admission_failure(claim_pin_stage, claimed_pin.error());
+        log_admission_event("approval_pin_unavailable", claimed_pin.error());
+        attempt.stopped = claimed_pin.error();
+        return attempt;
+    }
+    log_admission_event("approval_pin_claimed");
+    const PostPinCancellationGuard cancellation_guard{guard, *claimed_pin};
+    {
+        const WipePin wipe{claimed_pin->pin};
+        // The root endpoint bounds and validates the PIN. Always erase its only returned
+        // buffer, including when cancellation arrives between receiving the PIN and starting
+        // the helper. For v4 every handle try reuses this one buffer, and it is erased once,
+        // here. A touch fallback signs only the PIN-class keys.
+        const auto before_signing = cancellation_guard.check();
+        if (!before_signing.has_value()) {
+            log_admission_failure(before_signing_stage, before_signing.error());
+            log_admission_event("approval_stopped_before_signing", before_signing.error());
+            attempt.signed_approval = std::unexpected{before_signing.error()};
+        } else {
+            log_admission_event("approval_signing_started");
+            attempt.signed_approval =
+                prepared.touch_first
+                    ? signer.sign_listed(prepared.challenge, claimed_pin->pin, cancellation_guard,
+                                         prepared.deadline - dependencies_.clock->now(),
+                                         ApprovalVerification::pin, nullptr, prepared.pin_keys)
+                    : run_signer(signer, prepared.challenge, prepared.fixed_record,
+                                 claimed_pin->pin, cancellation_guard, *dependencies_.clock,
+                                 prepared.deadline);
+        }
+    }
+    const auto after_signing = cancellation_guard.check();
+    if (!after_signing.has_value()) {
+        log_admission_event("approval_stopped_after_signing", after_signing.error());
+        attempt.stopped = after_signing.error();
+    }
+    return attempt;
+}
+
 auto RootSeatAdmissionController::sign_approval(const RequestId &request_id,
                                                 SeatHardwareApprovalSigner &signer)
     -> Result<SignedSeatHardwareApproval> {
-    ChallengeV2 challenge;
-    // A v2 challenge fixes its record before signing; a v4 record names the key that signs.
-    std::optional<ApprovalRecordV2> fixed_record;
-    std::chrono::nanoseconds deadline{};
-    Nonce nonce;
-    {
-        const std::scoped_lock lock{mutex_};
-        const auto found = pending_.find(request_id.value);
-        if (found == pending_.end() || !found->second.admitted || found->second.signing) {
-            log_admission_event("approval_start_refused", Error::denied);
-            return std::unexpected{Error::denied};
-        }
-        auto decoded = decode_challenge_v2(found->second.begin.target_challenge_record);
-        if (!decoded.has_value()) {
-            log_admission_event("approval_start_refused", Error::denied);
-            return std::unexpected{Error::denied};
-        }
-        if (!is_challenge_v4(*decoded)) {
-            const auto derived = approval_record_v2_for_challenge(*decoded);
-            if (!derived.has_value()) {
-                log_admission_event("approval_start_refused", derived.error());
-                return std::unexpected{derived.error()};
-            }
-            fixed_record = *derived;
-        }
-        challenge = std::move(*decoded);
-        deadline = found->second.deadline;
-        nonce = found->second.begin.seat_nonce;
-        found->second.signing = true;
-        log_admission_event("approval_started");
+    auto prepared = prepare_signing(request_id);
+    if (!prepared.has_value()) {
+        return std::unexpected{prepared.error()};
     }
-    const ApprovalGuard guard{*this, request_id, deadline, nonce};
+    const ApprovalGuard guard{*this, request_id, prepared->deadline, prepared->nonce};
     const auto live = guard.check();
     if (!live.has_value()) {
         log_admission_event("approval_stopped_before_pin", live.error());
@@ -476,45 +590,20 @@ auto RootSeatAdmissionController::sign_approval(const RequestId &request_id,
         static_cast<void>(cancelled);
         return std::unexpected{live.error()};
     }
-    auto claimed_pin = popup_service_->claim_pin(request_id, &guard);
-    if (!claimed_pin.has_value()) {
-        log_admission_failure(claim_pin_stage, claimed_pin.error());
-        log_admission_event("approval_pin_unavailable", claimed_pin.error());
-        return std::unexpected{claimed_pin.error()};
+    auto attempt = sign_touch_or_pin(request_id, signer, *prepared, guard);
+    if (attempt.stopped.has_value()) {
+        return std::unexpected{*attempt.stopped};
     }
-    log_admission_event("approval_pin_claimed");
-    const PostPinCancellationGuard cancellation_guard{guard, *claimed_pin};
-    Result<SignedSeatKeyApproval> signed_approval{std::unexpected{Error::cancelled}};
-    {
-        const WipePin wipe{claimed_pin->pin};
-        // The root endpoint bounds and validates the PIN. Always erase its only returned buffer,
-        // including when cancellation arrives between receiving the PIN and starting the helper.
-        // For v4 every handle try reuses this one buffer, and it is erased once, here.
-        const auto before_signing = cancellation_guard.check();
-        if (!before_signing.has_value()) {
-            log_admission_failure(before_signing_stage, before_signing.error());
-            log_admission_event("approval_stopped_before_signing", before_signing.error());
-            signed_approval = std::unexpected{before_signing.error()};
-        } else {
-            log_admission_event("approval_signing_started");
-            signed_approval = run_signer(signer, challenge, fixed_record, claimed_pin->pin,
-                                         cancellation_guard, *dependencies_.clock, deadline);
-        }
-    }
-    const auto after_signing = cancellation_guard.check();
-    if (!after_signing.has_value()) {
-        log_admission_event("approval_stopped_after_signing", after_signing.error());
-        return std::unexpected{after_signing.error()};
-    }
+    auto signed_approval = std::move(attempt.signed_approval);
     if (!signed_approval.has_value() || signed_approval->signature.empty() ||
         signed_approval->signature.size() > Limits::maximum_frame_bytes) {
         const Error error = signed_approval.has_value() ? Error::denied : signed_approval.error();
         log_admission_event("approval_signing_failed", error);
         return std::unexpected{error};
     }
-    const auto encoded = fixed_record.has_value()
-                             ? encode_approval_record_v2(*fixed_record)
-                             : checked_listed_record(challenge, *signed_approval);
+    const auto encoded = prepared->fixed_record.has_value()
+                             ? encode_approval_record_v2(*prepared->fixed_record)
+                             : checked_listed_record(prepared->challenge, *signed_approval);
     if (!encoded.has_value()) {
         log_admission_event("approval_record_refused", encoded.error());
         return std::unexpected{encoded.error()};

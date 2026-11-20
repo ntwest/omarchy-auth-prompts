@@ -1,0 +1,24 @@
+@startuml
+!include <c4/C4_Container>
+!include names.puml
+
+title SSH login and the turn list
+
+Person(owner, $ownerLabel)
+System_Ext(ssh, $sshLabel, "The client binary.")
+
+System_Boundary(auth_prompts, "omarchy-auth-prompts") {
+    Container(gate, $gateLabel, "Python", "Runs from Match exec before any key access")
+    ContainerQueue(turns, $turnsLabel, "JSON files", "One ssh entry for this login")
+    Container(watchdog, $watchdogLabel, "Python", "Holds that ssh turn, then removes it")
+    Container(askpass, $askpassLabel, "Quickshell", "Shows the parent ssh entry and does not take the turn. UI")
+}
+
+Rel(ssh, gate, "Runs the gate", "Match exec")
+Rel(gate, turns, "Registers an ssh entry", "turn entry")
+Rel(gate, watchdog, "Starts once the turn is held", "process")
+Rel(askpass, turns, "Reads label and PIN facts", "card read")
+Rel(watchdog, turns, "Releases the turn", "turn entry")
+Rel(owner, askpass, "Uses")
+
+@enduml

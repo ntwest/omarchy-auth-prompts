@@ -10,6 +10,8 @@ last_verified: 2026-11-14
 
 The queue, SSH gate, Polkit companion and root PAM waiter coordinate participating authentication requests. They reduce overlapping prompts and key use. Arbitrary FIDO clients still need separate coordination.
 
+The turn pictures are in [the handoff pictures](../diagrams/README.md).
+
 ## Overlapping key access is the failure this prevents
 
 Two programs talking to a security key at once can wedge its FIDO applet. A wedged applet answers "Key not found in authenticator" and clears itself in about 30 seconds. Sequential access is harmless; overlap is the problem, not volume.
