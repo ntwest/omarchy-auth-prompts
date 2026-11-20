@@ -1,0 +1,78 @@
+@startuml
+title Does this ssh take a turn?
+start
+if (no ssh parent?) then (yes)
+  :return;
+  stop
+else (no)
+endif
+if (short-circuit argv -G, -O, -V, or -Q?) then (yes)
+  :return;
+  stop
+else (no)
+endif
+if (explicit BatchMode=yes?) then (yes)
+  if (live ControlMaster?) then (yes)
+    :return;
+    stop
+  else (no)
+  endif
+  if (tty and SSH_ASKPASS_REQUIRE is not force?) then (yes)
+    :refuse and stop ssh;
+    stop
+  else (no)
+  endif
+else (no)
+endif
+if (this ssh already has an entry, or an ancestor ssh holds a turn?) then (yes)
+  :return;
+  stop
+else (no)
+endif
+if (resolved BatchMode=yes?) then (yes)
+  if (live ControlMaster?) then (yes)
+    :return;
+    stop
+  else (no)
+  endif
+  if (tty and SSH_ASKPASS_REQUIRE is not force?) then (yes)
+    :refuse and stop ssh;
+    stop
+  else (no)
+  endif
+else (no)
+endif
+if (live ControlMaster, or the server is unreachable?) then (yes)
+  :return;
+  stop
+else (no)
+endif
+:register a turn and wait;
+if (an error was raised?) then (yes)
+  :remove the entry and leave ssh unchanged;
+  stop
+else (no)
+endif
+if (gone?) then (yes)
+  :return;
+  stop
+else (no)
+endif
+if (cancelled?) then (yes)
+  :remove the entry and stop ssh;
+  stop
+else (no)
+endif
+if (turn, and a ControlMaster is now alive?) then (yes)
+  :remove the entry;
+  stop
+else (no)
+endif
+if (timeout?) then (yes)
+  :remove the entry and stop ssh;
+  stop
+else (no)
+endif
+:spawn the watchdog;
+stop
+@enduml

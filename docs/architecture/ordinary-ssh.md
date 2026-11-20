@@ -12,6 +12,8 @@ A plain `ssh ntw@target` session can ask for root on the target, and the owner a
 
 The ordinary login shell keeps its normal lifetime. Each root request still needs existing broker policy and a fresh hardware approval. A successful SSH login grants no root permission.
 
+That handoff is drawn in [the handoff pictures](../diagrams/README.md).
+
 ## The launcher supplies routing context without granting authority
 
 The release-installed `ssh` launcher handles ordinary `ntw` calls to enrolled hosts. It supports `ssh HOST`, `ssh ntw@HOST`, command operands, `-t`, `-tt`, `-T`, `-l ntw` and `-p PORT`. Unknown options, repeated user or port options, other users and unrelated hosts pass unchanged to `/usr/bin/ssh`.

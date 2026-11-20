@@ -1,0 +1,25 @@
+@startuml
+!include <c4/C4_Component>
+!include <eip/EIP-PlantUML>
+!include names.puml
+
+title One command inside the broker
+
+Container(privilege_queued_runtime, $privilegeQueuedRuntimeLabel, "Python", "Keeps command output")
+Container(privilege_direct_queued_controller, $privilegeDirectQueuedControllerLabel, "Python", "Owns checked preparation")
+
+rectangle "output bound\nbefore approval" as output_binding
+rectangle "<$dead_letter_queue>\nunknown outcome" as unknown_outcome
+
+Container_Boundary(broker, $brokerLabel, $link="container-ordinary-ssh.svg") {
+  Component(launcher, $launcherLabel, "C++", "Prepares and commits one command. API")
+  Component(outcomes, $outcomesLabel, "C++", "Store of terminal command records")
+}
+
+Rel(privilege_direct_queued_controller, output_binding, "Binds output before approval")
+Rel(output_binding, launcher, "Then the approval exchange")
+Rel(launcher, outcomes, "Writes a terminal result")
+Rel(privilege_queued_runtime, outcomes, "Reads a verified result")
+Rel(privilege_queued_runtime, unknown_outcome, "Does not replay an unknown result")
+
+@enduml

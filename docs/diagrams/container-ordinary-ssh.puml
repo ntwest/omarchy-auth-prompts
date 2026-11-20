@@ -1,0 +1,36 @@
+@startuml
+!include <c4/C4_Container>
+!include names.puml
+
+title Ordinary SSH carries a root request
+System_Ext(openssh_master, $opensshMasterLabel, "Reused login connection", $type="OpenSSH ControlMaster")
+
+System_Boundary(seat, "Seat") {
+  Container(privilege_ssh_client, $privilegeSshClientLabel, "Python", "Ordinary login and its later borrowed route")
+  Container(approval_card, $approvalCardLabel, "Quickshell", "Shown at the seat UI")
+  Container(seat_root, $seatRootLabel, "C++", "Signs one root approval")
+}
+
+System_Boundary(target, "Target") {
+  Container(pkexec_queued, $pkexecQueuedLabel, "Python", "Hinted root request")
+  Container(privilege_ssh_entry, $privilegeSshEntryLabel, "Python", "Login helper and hinted root entry")
+  Container(broker, $brokerLabel, "C++", "Command approval API", $link="component-broker.svg")
+}
+
+System_Ext(sshd, $sshdLabel, "Accepts the ordinary login")
+System_Ext(login_shell, $loginShellLabel, "Outside root approval")
+
+Rel(privilege_ssh_client, openssh_master, "Forwards or starts", "ssh -O forward or ControlMaster=auto", "One reverse socket carries acquisition and completion records, not commands, credentials, or program output")
+Rel(privilege_ssh_client, openssh_master, "Borrows", "ssh -O check", "Does not start SSH authentication")
+Rel(privilege_ssh_entry, privilege_ssh_client, "Acquires and finishes", "reverse Unix socket")
+Rel(openssh_master, sshd, "Connects", "SSH")
+Rel(sshd, privilege_ssh_entry, "Runs", "login")
+Rel(privilege_ssh_entry, login_shell, "Execs", "execvpe")
+Rel(login_shell, pkexec_queued, "Runs", "exec")
+Rel(pkexec_queued, privilege_ssh_entry, "Enters", "OMARCHY_PRIVILEGE_SSH_SESSION")
+Rel(privilege_ssh_entry, broker, "Lists the route, then enters the inbox", "PRPC, then inbox")
+Rel(seat_root, approval_card, "Opens", "PUC")
+Rel(approval_card, seat_root, "Approves", "PIN")
+Rel(seat_root, broker, "Signs", "approval-v2, or approval-v4 for touch mode or when key choice is enabled")
+
+@enduml

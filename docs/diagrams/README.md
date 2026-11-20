@@ -1,0 +1,170 @@
+---
+kind: architecture
+status: active
+owner: ntw
+created: 2026-11-17
+last_verified: 2026-11-18
+---
+
+# Pictures of the authentication handoffs
+
+Eight of the thirteen pictures that sit beside this page show a runtime or a decision.
+
+Five show the message order of one successful handoff.
+
+Four are container views, one runtime each.
+
+Three are activity pictures for the SSH gate, whose turn is ready, and when the SSH turn ends.
+
+One opens the broker.
+
+The five sequences are not C4 pictures.
+
+Each source file has a PNG and an SVG next to it.
+
+A linked box opens the related picture.
+
+The broker picture links back.
+
+The includes are the bundled C4 and EIP libraries plus a local `names.puml`.
+
+None of the includes use a web address.
+
+EIP appears only on the broker component picture.
+
+These pictures were checked against the named source on 18 November 2026.
+
+## Agent Index
+
+- Read when: looking up a handoff picture or sequence for a local turn, ordinary SSH, seat signing, or one broker command.
+- Evidence: the sources named under each picture, [local authentication](../architecture/local-authentication.md), [ordinary SSH](../architecture/ordinary-ssh.md), [seat signing](../architecture/seat-signing.md), and [remote privilege](../architecture/remote-privilege.md).
+- Remaining work: none in these pictures. Ordinary SSH approval stays the blocking delivery work in the roadmap.
+- Boundary: these pictures follow the code. They do not enroll a key, edit PAM, install, or reboot.
+
+## SSH login and the turn list
+
+[container-ssh-turn.svg](container-ssh-turn.svg) is a container picture.
+
+This picture has no further zoom.
+
+[sequence-ssh-turn.svg](sequence-ssh-turn.svg) is the order when a login does take a turn.
+
+The askpass card reads the parent ssh entry.
+
+The askpass card does not register a turn.
+
+[activity-ssh-gate.svg](activity-ssh-gate.svg) is the decision.
+
+An error after registration removes the entry and leaves ssh unchanged.
+
+They follow [lib/gate.py](../../lib/gate.py), [lib/watchdog.py](../../lib/watchdog.py), [lib/askpass.py](../../lib/askpass.py), and [lib/turns.py](../../lib/turns.py).
+
+## Polkit request and the turn list
+
+[container-polkit-turn.svg](container-polkit-turn.svg) is a container picture.
+
+This picture has no further zoom.
+
+The companion writes one version-2 entry.
+
+Exit 0 from the waiter skips the prompting shape.
+
+Exit 0 from the waiter can only reach a password prompt.
+
+Any other exit lets the prompting shape continue.
+
+The waiter never authenticates.
+
+[sequence-polkit-turn.svg](sequence-polkit-turn.svg) is that order.
+
+They follow [lib/polkit_session.py](../../lib/polkit_session.py), [lib/pam_waiter.py](../../lib/pam_waiter.py), and [polkit-dialog/PolkitAgent.qml](../../polkit-dialog/PolkitAgent.qml).
+
+## Ordinary SSH carries a root request
+
+[container-ordinary-ssh.svg](container-ordinary-ssh.svg) is a container picture.
+
+The broker box links to [component-broker.svg](component-broker.svg).
+
+[sequence-ordinary-ssh.svg](sequence-ordinary-ssh.svg) is one root request on that connection.
+
+The entry lists the current route with PRPC.
+
+The entry then enters the inbox path.
+
+The seat signs `approval-v2`, or `approval-v4` for touch mode or when key choice is enabled.
+
+[Remote privilege](../architecture/remote-privilege.md) says that flag is off and v4 is not installed.
+
+The reverse socket carries acquisition and completion records, not commands, credentials, or program output.
+
+A borrowed route checks the master with `ssh -O check`.
+
+A borrowed route does not start SSH authentication.
+
+They follow [lib/privilege_ssh_client.py](../../lib/privilege_ssh_client.py), [lib/privilege_borrowed_ssh.py](../../lib/privilege_borrowed_ssh.py), [lib/privilege_ssh_entry.py](../../lib/privilege_ssh_entry.py), [lib/privilege_interactive_runtime.py](../../lib/privilege_interactive_runtime.py), and [bin/pkexec-queued](../../bin/pkexec-queued).
+
+## One session, one signer per job
+
+[container-seat-signing.svg](container-seat-signing.svg) is a container picture.
+
+This picture has no further zoom.
+
+[sequence-seat-signing.svg](sequence-seat-signing.svg) is one job on that session.
+
+The capture socket returns an empty identity list.
+
+The capture socket does not sign.
+
+The remote helper removes that socket from the job environment.
+
+The remote helper does not remove a message.
+
+The job relay replays the binding.
+
+The constrained agent checks the binding again.
+
+The PIN handoff is not drawn.
+
+The PIN handoff lives in [lib/seat_pin.py](../../lib/seat_pin.py).
+
+They follow [lib/seat_session.py](../../lib/seat_session.py), [lib/seat_session_runtime.py](../../lib/seat_session_runtime.py), [lib/seat_job_runtime.py](../../lib/seat_job_runtime.py), [lib/seat_agent_wire.py](../../lib/seat_agent_wire.py), and [lib/seat_remote.py](../../lib/seat_remote.py).
+
+## Whose turn is it?
+
+[activity-turn-ready.svg](activity-turn-ready.svg) is an activity picture.
+
+It follows `ready` in [lib/turns.py](../../lib/turns.py).
+
+## When does the SSH turn end?
+
+[activity-watchdog.svg](activity-watchdog.svg) is one poll of [lib/watchdog.py](../../lib/watchdog.py) `decide` and the taken check in `run`.
+
+While the action is wait, the poll repeats.
+
+Release, kill, and an outside program taking the key are the endings.
+
+Each ending removes the turn entry.
+
+The lower "no" under the loop is not another ending.
+
+The limits drawn here are the defaults in that file: 180 seconds, 2 seconds, 10 seconds, and 600 seconds.
+
+## One command inside the broker
+
+[component-broker.svg](component-broker.svg) is a component picture.
+
+This picture links back to [container-ordinary-ssh.svg](container-ordinary-ssh.svg).
+
+[sequence-broker-command.svg](sequence-broker-command.svg) is the same order as messages.
+
+The frontend binds output before approval.
+
+That binding is not a request-reply channel.
+
+The unknown-outcome icon is the dead-letter sprite.
+
+The code has no dead-letter queue.
+
+An unknown result is not submitted again.
+
+They follow [lib/privilege_queued_runtime.py](../../lib/privilege_queued_runtime.py), [lib/privilege_direct_queued_controller.py](../../lib/privilege_direct_queued_controller.py), [privilege/native/launcher.cpp](../../privilege/native/launcher.cpp), and [privilege/native/outcomes.cpp](../../privilege/native/outcomes.cpp).

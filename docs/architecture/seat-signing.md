@@ -10,6 +10,8 @@ last_verified: 2026-11-14
 
 Delegated SSH signing has implemented job and session runtimes, reviewed source, and simulated acceptance. The complete physical seat/key/target matrix remains open in the [live-validation runbook](../../plans/ssh-seat-signing-live-validation.md).
 
+The session and one job are drawn in [the handoff pictures](../diagrams/README.md).
+
 ## Each job owns a constrained signer
 
 A local supervisor owns a separate destination-constrained signing agent, pinned requester and destinations, immutable key snapshot, finite expiry, signature budget, prompt context, and authentication turn. The remote helper runs its own onward SSH through the job's explicitly forwarded socket. General forwarding remains disabled.

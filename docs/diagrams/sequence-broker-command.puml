@@ -1,0 +1,19 @@
+@startuml
+!include names.puml
+
+title One broker command
+
+participant "$privilegeDirectQueuedControllerLabel" as frontend
+participant "$launcherLabel" as launcher
+participant "$outcomesLabel" as outcomes
+participant "$privilegeQueuedRuntimeLabel" as requester
+
+frontend -> launcher : Bind output before approval
+launcher -> launcher : Prepare and commit one command
+launcher -> outcomes : Write a terminal record
+requester -> outcomes : Read the verified result
+alt the result is unknown
+  requester -> requester : Do not submit the command again
+end
+
+@enduml

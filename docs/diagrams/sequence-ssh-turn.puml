@@ -1,0 +1,28 @@
+@startuml
+!include names.puml
+
+title One SSH login that takes a turn
+
+participant "$sshLabel" as ssh
+participant "$gateLabel" as gate
+collections "$turnsLabel" as turns
+participant "$watchdogLabel" as watchdog
+participant "$askpassLabel" as askpass
+actor "$ownerLabel" as owner
+
+ssh -> gate : Match exec, before any key access
+gate -> turns : Register one ssh entry
+gate -> turns : Wait until this entry is ready
+gate -> watchdog : Start once the turn is held
+gate --> ssh : Return, and ssh continues
+ssh -> askpass : Ask for the prompt
+askpass -> turns : Read the parent ssh entry
+askpass --> owner : Show that entry
+note right of askpass
+  The card does not register a turn.
+  The activity pictures show the cases
+  that return without one, and when the turn ends.
+end note
+watchdog -> turns : Remove the entry when the turn ends
+
+@enduml
