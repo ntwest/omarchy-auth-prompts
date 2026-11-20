@@ -14,6 +14,10 @@ The session and one job are drawn in [the handoff pictures](../diagrams/README.m
 
 ## Each job owns a constrained signer
 
+Find the shared session, then follow one job to its own signer. The job carries its own destinations, key snapshot, and signing budget.
+
+![Reusable seat session and a constrained signer for each job](../diagrams/container/container-seat-signing.svg)
+
 A local supervisor owns a separate destination-constrained signing agent, pinned requester and destinations, immutable key snapshot, finite expiry, signature budget, prompt context, and authentication turn. The remote helper runs its own onward SSH through the job's explicitly forwarded socket. General forwarding remains disabled.
 
 The outer connection uses a separate keyless authentication-agent path. Its direct identity file authenticates that login, while a different socket forwards the constrained signer. Missing verified requester or destination context refuses signing. Version one supports `ntw` destinations and refuses delegated root.
@@ -29,6 +33,10 @@ Every card shows the requester machine, destination user and host, seat, key, jo
 The requester label names a machine, not a process. Any process running as the same user on that machine, or root there, can reach the job's forwarded socket while it lives. Short lifetimes, the signature budget and per-request approval limit that exposure; they do not isolate programs that share an account.
 
 ## Each job gets its own forwarded signer over the shared session
+
+Read from job creation to the helper’s SSH call through the forwarded socket. The job owns that socket while the session stays available for later jobs.
+
+![One signing job over a reusable seat session](../diagrams/sequence/sequence-seat-signing.svg)
 
 Stock SSH multiplexing cannot give each command channel a different agent. The session therefore captures the master's requester binding once. The master's `ForwardAgent` points at a private capture socket that offers no identities and never signs. A temporary keyless agent validates that binding before the session is published.
 

@@ -1,6 +1,6 @@
 @startuml
 !include <c4/C4_Container>
-!include names.puml
+!include ../names.puml
 
 title SSH login and the turn list
 

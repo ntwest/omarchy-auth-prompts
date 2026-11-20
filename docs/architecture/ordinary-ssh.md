@@ -30,6 +30,14 @@ The normal shell remains outside that scope. Only the individual hinted `pkexec-
 
 ## Root approval borrows the ordinary SSH connection
 
+Start at the launcher and follow the OpenSSH master to the login shell. Then follow the command path from `pkexec` through the entry point to the broker and approval seat.
+
+![Ordinary SSH components and the separate root approval path](../diagrams/container/container-ordinary-ssh.svg)
+
+The first part shows how the login starts or reuses a master. Below it, the root command enters the inbox and the seat approves that command. The reverse socket carries acquisition and completion records. Output uses its own attachment.
+
+![Ordinary SSH login followed by one root request](../diagrams/sequence/sequence-ordinary-ssh.svg)
+
 The source opens the root route through a borrowed connection instead of its own private master. The borrowed provider never starts SSH authentication. It checks the ordinary master with `ssh -O check` through a fixed client that disables every authentication method, agent and proxy, with a five-second limit. It then records the master's process, the user, and the control socket's device and inode. A missing, replaced or foreign master refuses the request; nothing reconnects.
 
 A borrowed lease lasts at most 600 seconds, the native limit. The source opens each route with a 300-second lifetime. Every managed runtime directory is created and checked at mode 0700, one level at a time, so the caller's umask cannot leak in.

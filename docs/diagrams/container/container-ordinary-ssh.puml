@@ -1,6 +1,6 @@
 @startuml
 !include <c4/C4_Container>
-!include names.puml
+!include ../names.puml
 
 title Ordinary SSH carries a root request
 System_Ext(openssh_master, $opensshMasterLabel, "Reused login connection", $type="OpenSSH ControlMaster")
@@ -14,7 +14,7 @@ System_Boundary(seat, "Seat") {
 System_Boundary(target, "Target") {
   Container(pkexec_queued, $pkexecQueuedLabel, "Python", "Hinted root request")
   Container(privilege_ssh_entry, $privilegeSshEntryLabel, "Python", "Login helper and hinted root entry")
-  Container(broker, $brokerLabel, "C++", "Command approval API", $link="component-broker.svg")
+  Container(broker, $brokerLabel, "C++", "Command approval API", $link="../component/component-broker.svg")
 }
 
 System_Ext(sshd, $sshdLabel, "Accepts the ordinary login")

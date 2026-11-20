@@ -1,5 +1,5 @@
 @startuml
-!include names.puml
+!include ../names.puml
 
 title One broker command
 

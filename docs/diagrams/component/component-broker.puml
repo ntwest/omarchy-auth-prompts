@@ -1,7 +1,7 @@
 @startuml
 !include <c4/C4_Component>
 !include <eip/EIP-PlantUML>
-!include names.puml
+!include ../names.puml
 
 title One command inside the broker
 
@@ -11,7 +11,7 @@ Container(privilege_direct_queued_controller, $privilegeDirectQueuedControllerLa
 rectangle "output bound\nbefore approval" as output_binding
 rectangle "<$dead_letter_queue>\nunknown outcome" as unknown_outcome
 
-Container_Boundary(broker, $brokerLabel, $link="container-ordinary-ssh.svg") {
+Container_Boundary(broker, $brokerLabel, $link="../container/container-ordinary-ssh.svg") {
   Component(launcher, $launcherLabel, "C++", "Prepares and commits one command. API")
   Component(outcomes, $outcomesLabel, "C++", "Store of terminal command records")
 }

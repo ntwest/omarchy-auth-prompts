@@ -86,15 +86,15 @@ The [current state](../context/current-state.md) keeps the timings, including th
 
 ## Protocol v4 lets the seat choose among the route's keys
 
-Protocol v4 lets the approval seat pick which enrolled key signs, so the requester no longer has to guess which key is plugged in. It is built and tested, but nothing is installed and `seat_key_choice` is off on every host. v2 behavior is unchanged: a route without the flag issues, approves and signs only v2 records, with one `selected_key` that must match exactly.
+Protocol v4 lets the approval seat pick which enrolled key signs, so the requester no longer has to guess which key is plugged in. The source has two ways to issue v4. A route can enable `seat_key_choice`, or the target can select touch approval. With PIN approval and key choice off, v2 uses one `selected_key` that must match exactly. See the [approval verification design](../superpowers/specs/2026-11-18-approval-verification-design.md) for the touch mode proof and the [deployment record](remote-privilege-deployment.md) for installed state.
 
 **The v4 challenge carries a list.** From v4 onward the challenge holds `allowed_keys`, a sorted list of one to eight keys of one to 512 bytes each, and `hint_key`, which must be a member. The seat's card shows the whole list. `key_set_fingerprint` hashes the list into one `SHA256:` fingerprint of 50 bytes that the card and context records use in place of a single key ([Python](../../lib/privilege_protocol_v2.py), [native](../../privilege/native/protocol.hpp)). The helper purposes are `challenge-v4` (8) and `approval-v4` (9), so a v4 signature cannot be replayed as v2.
 
 **The approval record names the key that signed.** The hardware-signed approval record is `PAP` version 0x04 and carries `used_key`. The target's signed result, `StatusOutcome`, has no key field, so status replies do not name the key. Tests check the signed record instead (the [spec](../specs/2026-11-14-vendor-neutral-key-identification-design.md) records this deviation). The root seat log reports `used=<label> tries=<n>` at stage 21 ([controller](../../privilege/native/root_seat_admission_controller.cpp)).
 
-**Each route turns v4 on with a root policy flag.** The route policy field `seat_key_choice` defaults to false and is read by a strict parser. Targets issue v4 only on flagged routes. Before signing, the target checks that the challenge it holds matches the lease's key choice ([`onward_challenge_matches_key_choice`](../../privilege/native/broker.cpp)). It accepts a receipt when the signing key is any listed key and the current policy still allows it, rather than by equality with one key. The seat checks the list against its own route policy: the sorted route set, or one member of it, with the hint listed.
+**The route flag controls key choice.** The route policy field `seat_key_choice` defaults to false and uses a strict parser. In PIN mode, flagged routes issue v4. In touch mode with the flag off, the target issues v4 with all enrolled route keys and the seat tries touch credentials first. Before signing, the target checks that the challenge it holds matches the lease's key choice ([`onward_challenge_matches_key_choice`](../../privilege/native/broker.cpp)). It accepts a receipt when the signing key is any listed key and the current policy still allows it, rather than by equality with one key. The seat checks the list against its own route policy: the sorted route set, or one member of it, with the hint listed.
 
-**An explicit key can only narrow the lease.** `OMARCHY_PRIVILEGE_SSH_KEY` sets the lease key scope, `route_set` or `selected_only` ([`LeaseKeyScope`](../../privilege/native/broker.hpp)). `selected_only` makes `allowed_keys` just the chosen key. The override narrows and never widens. An unknown label refuses, and the launcher exits 2 ([ssh client](../../lib/privilege_ssh_client.py)).
+**An explicit key can only narrow the lease.** `OMARCHY_PRIVILEGE_SSH_KEY` sets the lease key scope, `route_set` or `selected_only` ([`LeaseKeyScope`](../../privilege/native/broker.hpp)). In PIN mode, `selected_only` makes `allowed_keys` just the chosen key. Touch mode still lists all enrolled route keys. The override narrows and never widens. An unknown label refuses, and the launcher exits 2 ([ssh client](../../lib/privilege_ssh_client.py)).
 
 **The seat tries each listed handle on the one plugged key.** The seat tries the hint first, then the other handles in list order, through the existing OpenSSH signing path. A sysfs-only FIDO census counts the plugged FIDO devices and is repeated between tries ([census](../../privilege/native/seat_fido_census.hpp)). The seat tries the other handles only when the census finds exactly one device. One PIN serves every try and is wiped once when signing ends, on every exit path. The [spec](../specs/2026-11-14-vendor-neutral-key-identification-design.md) says to wipe after each try. Phase 1 holds the PIN in root memory up to the approval deadline instead, so a wrong guess costs a touch but no second PIN entry. A census that cannot be taken, or that changes between tries, ends signing at stage 22.
 
@@ -168,6 +168,14 @@ Before commitment, the controller and Launcher check both frontend and original-
 Direct-command cleanup closes request-owned resources. It preserves the borrowed interactive scope, shell, parent, and route. The separate scoped-relay controller keeps its existing ownership and revocation rules.
 
 ## Output attaches before approval
+
+Read from the frontend to the broker. The frontend binds the output before approval. The broker retains the command and the launcher runs it after approval.
+
+![Components that admit, approve, run, and report one broker command](../diagrams/component/component-broker.svg)
+
+Follow the output attachment before the approval exchange, then the launch and result. If the result is unknown, the requester leaves the command unreplayed.
+
+![Broker command sequence from preparation to terminal outcome](../diagrams/sequence/sequence-broker-command.svg)
 
 The Python preparation observer runs after independent target-challenge verification and before seat opening. It records the expected request, route, nonce, invocation digest, canonical challenge, and native correlation. It binds output and starts bounded concurrent draining before approval can proceed.
 

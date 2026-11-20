@@ -26,6 +26,10 @@ Evidence: [fido_locks](../../polkit-dialog/fido_locks.py), [security-key-status.
 
 ## The turn list orders requests in arrival order
 
+Follow the readiness decision to see when the next request can proceed.
+
+![Decision flow for which authentication request is ready](../diagrams/activity/activity-turn-ready.svg)
+
 Entries are small JSON files in `/run/user/<uid>/omarchy-auth-prompts/turns/`, one per request. A counter taken under an `flock` on `turns/.lock` orders them. The lock is tried without blocking for up to 2 seconds and never held while sleeping. If it stays busy, callers fail open and run without a turn.
 
 SSH and `pkexec` entries are version 1. Polkit entries are version 2, one per request, written by that request's companion. An SSH or `pkexec` entry lives while its process lives, checked by PID, start time and not being a zombie. A locked `pkexec` entry lives while a process holds `pkexec.lock`.
@@ -41,6 +45,18 @@ Readers refuse unsafe entries. Each file is opened without following links and m
 Evidence: [turns](../../lib/turns.py), [settings](../../lib/settings.py) and [text hygiene](../../lib/textutil.py). Tests: [test_turns_v2.py](../../tests/test_turns_v2.py), including `test_first_in_line_with_a_free_key_is_ready` and `test_turn_is_never_written_over_a_cancelled_or_ended_entry`. Verified 2026-11-14 by source inspection.
 
 ## The SSH gate runs from ssh's own configuration
+
+Start with SSH. The gate records the login in the turn list. The watchdog owns cleanup, and askpass reads the existing entry.
+
+![SSH gate, turn list, watchdog, and askpass](../diagrams/container/container-ssh-turn.svg)
+
+Read down the sequence to see how the gate and askpass use the same entry.
+
+![Message order for an SSH login taking a turn](../diagrams/sequence/sequence-ssh-turn.svg)
+
+The gate can exit before registering. If an error occurs after registration, the gate removes the entry.
+
+![Gate decisions before and after registration](../diagrams/activity/activity-ssh-gate.svg)
 
 The installer's `--ssh-config` step adds one `Include ~/.ssh/omarchy-auth-prompts.conf` line near the top of `~/.ssh/config`. The included file holds one `Match exec` block that never matches, so it applies no settings. ssh runs it while reading its configuration, before any key access, for every ssh-based tool. `/bin/sh` runs the gate whatever the login shell is. Without an executable `auth-turn`, the block does nothing.
 
@@ -86,6 +102,10 @@ Evidence: [gate](../../lib/gate.py), [waiting](../../lib/waiting.py), [notices](
 
 ## The watchdog holds an SSH turn while the key is in use
 
+Follow the wait loop until the watchdog reaches a terminal action. Each terminal path removes the entry.
+
+![Watchdog polling and turn cleanup](../diagrams/activity/activity-watchdog.svg)
+
 ssh signs each request in a separate `ssh-sk-helper`. It asks for a PIN with no helper running, between a first helper without a PIN and a second that signs. So a turn ends only after a helper was seen and then none runs, with no prompt open, for 2 seconds.
 
 A prompt is open when ssh reads its terminal, or when it waits on a pipe from an askpass child. A login that never uses the key is released after 10 seconds without a prompt. Timers stop while a prompt is open or ssh is still in a blocking connect, such as a slow tailnet wake-up. A ProxyJump's inner ssh counts as part of the same login.
@@ -117,6 +137,14 @@ The Polkit companion owns its request's queue entry. Readiness considers partici
 The card waits up to one second for companion confirmation. A PAM conversation shows it immediately. Once visible, it remains until completion. Locked requests cancel and produce an after-unlock notice. An already-running orphan helper may continue blinking until timeout.
 
 ## The polkit companion claims helpers and decides visibility
+
+Find the companion and PAM waiter on either side of the turn list. The companion owns the visible prompt. The waiter coordinates when PAM can proceed.
+
+![Polkit agent, companion, and PAM waiter sharing the turn list](../diagrams/container/container-polkit-turn.svg)
+
+Follow the companion’s registration and the waiter’s reply. Exit zero skips the hardware-prompt path and can lead to a password prompt.
+
+![Message order for a local polkit approval](../diagrams/sequence/sequence-polkit-turn.svg)
 
 The card starts one companion, `auth-turn polkit-session`, per request cookie. It passes the cookie and label on stdin, not in the arguments. The companion claims its request's root helpers by systemd unit instance name. The name must list this Quickshell as the peer and this user's uid, and be newer than a high-water mark and than the agent's last tombstone.
 
