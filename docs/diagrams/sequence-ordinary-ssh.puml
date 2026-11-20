@@ -36,10 +36,30 @@ entry -> broker : List the current route\nPRPC
 entry -> broker : Enter the inbox path
 note over broker : The frontend binds output before the seat opens.
 seat -> card : Open the card\nPUC
-card -> owner : Ask for touch or PIN
-owner --> card : Approve
-card --> seat : PIN if requested
-seat -> broker : Sign approval-v2\nor approval-v4 for touch mode or when key choice is enabled
+opt Touch mode with a listed touch credential and key choice off
+  seat -> owner : Try signing with touch
+  alt Touch signs successfully
+    seat -> card : Close the card
+  else Touch failure eligible for PIN fallback
+    note over seat, card : Keep the same card open.
+  else Other touch failure
+    seat -> card : Close the card
+    break Approval fails
+    end
+  end
+end
+break Touch-first approval still needs PIN and no PIN credential is listed
+  seat -> card : Close the card
+end
+opt PIN required and eligible PIN credential available
+  seat -> card : Request PIN
+  card -> owner : Ask for PIN
+  owner --> card : Enter PIN
+  card --> seat : Return PIN
+  seat -> owner : Sign with PIN and touch
+end
+note over seat : Approval uses v4 for touch mode or key choice.\nOtherwise it uses v2.
+seat -> broker : Return signed approval
 broker --> entry : Terminal outcome
 entry -> launcher : Completion record
 note over broker

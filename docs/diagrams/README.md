@@ -91,9 +91,11 @@ The entry lists the current route with PRPC.
 
 The entry then enters the inbox path.
 
-The seat signs `approval-v2`, or `approval-v4` for touch mode or when key choice is enabled.
+The target uses a v4 challenge for touch mode or when key choice is enabled. The default PIN mode uses v2 with key choice off.
 
-[Remote privilege](../architecture/remote-privilege.md) says that flag is off and v4 is not installed.
+For v4 with key choice off, the seat tries enrolled touch credentials first. A successful touch closes the approval card. If the touch attempt allows fallback and a PIN credential is available, the seat asks for PIN on the same card. Other touch failures close the card and end approval.
+
+The [seat admission controller](../../privilege/native/root_seat_admission_controller.cpp) implements the signing flow.
 
 The reverse socket carries acquisition and completion records, not commands, credentials, or program output.
 

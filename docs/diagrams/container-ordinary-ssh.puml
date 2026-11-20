@@ -30,7 +30,7 @@ Rel(login_shell, pkexec_queued, "Runs", "exec")
 Rel(pkexec_queued, privilege_ssh_entry, "Enters", "OMARCHY_PRIVILEGE_SSH_SESSION")
 Rel(privilege_ssh_entry, broker, "Lists the route, then enters the inbox", "PRPC, then inbox")
 Rel(seat_root, approval_card, "Opens", "PUC")
-Rel(approval_card, seat_root, "Approves", "PIN")
+Rel(approval_card, seat_root, "Returns the PIN when requested", "PUC")
 Rel(seat_root, broker, "Signs", "approval-v2, or approval-v4 for touch mode or when key choice is enabled")
 
 @enduml
