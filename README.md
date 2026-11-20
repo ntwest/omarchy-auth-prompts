@@ -96,25 +96,13 @@ clients received 0408 alongside 0406 and 0407. Main
 refuses root SSH. The separate Legion and basement root paths keep their existing
 PIN-required credentials. Asus also retains PIN verification for root SSH.
 
-The public user configuration is saved in `ssh/touch-only/<hostname>/`.
-The original `ssh/authorized_keys` is the PIN-required list and must not replace
-these current user snapshots. Each client keeps three private key handles at
+The main machine-configuration repository owns the public SSH snapshots and restore workflow.
+See its [SSH runbook](https://github.com/ntwest/machine-configuration-omarchy-main/blob/master/ssh/README.md).
+Each client keeps three private key handles at
 `~/.ssh/id_ed25519_sk_ntw_touch_0406`, `_0407` and `_0408`, mode `600`. Handles are not in Git.
 
 The [0408 enrollment record](docs/proof/2026-11-14-yubikey-0408-enrollment.md) records the four-machine
 installation, physical results and remaining checks.
-
-Run these commands from this checkout on the target machine:
-
-```bash
-/usr/bin/python3 -I ssh/install_touch_ssh.py --check
-/usr/bin/python3 -I ssh/install_touch_ssh.py --apply
-```
-
-The installer checks the current hostname, handle files and public key fingerprints
-before restoring user files. It does not change root files or restart `sshd`. The
-handles cannot be recovered from these non-resident credentials if their files are
-lost. The target needs the checkout's snapshot files as well as the installer.
 
 `desktop-ssh laptop`, `desktop-ssh main` and `desktop-ssh basement` use ordinary
 SSH aliases with the desktop prompt environment. That wrapper and its installer
