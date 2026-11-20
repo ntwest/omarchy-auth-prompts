@@ -11,7 +11,7 @@ Container(privilege_direct_queued_controller, $privilegeDirectQueuedControllerLa
 rectangle "output bound\nbefore approval" as output_binding
 rectangle "<$dead_letter_queue>\nunknown outcome" as unknown_outcome
 
-Container_Boundary(broker, $brokerLabel, $link="../container/container-ordinary-ssh.svg") {
+Container_Boundary(broker, $brokerLabel, $link="../ordinary-ssh/container-ordinary-ssh.svg") {
   Component(launcher, $launcherLabel, "C++", "Prepares and commits one command. API")
   Component(outcomes, $outcomesLabel, "C++", "Store of terminal command records")
 }

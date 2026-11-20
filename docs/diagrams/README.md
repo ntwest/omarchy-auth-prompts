@@ -20,7 +20,7 @@ One opens the broker.
 
 The five sequences are not C4 pictures.
 
-The `activity`, `component`, `container`, and `sequence` folders each keep the PlantUML source, PNG, and SVG together.
+Each folder covers one process and keeps its PlantUML sources, PNGs, and SVGs together. File names identify the diagram type.
 
 Read the diagrams in context in [local authentication](../architecture/local-authentication.md), [ordinary SSH](../architecture/ordinary-ssh.md), [remote privilege](../architecture/remote-privilege.md), and [delegated seat signing](../architecture/seat-signing.md).
 
@@ -45,17 +45,17 @@ These pictures were checked against the named source on 18 November 2026.
 
 ## SSH login and the turn list
 
-[container-ssh-turn.svg](container/container-ssh-turn.svg) is a container picture.
+[container-ssh-turn.svg](ssh-login/container-ssh-turn.svg) is a container picture.
 
 This picture has no further zoom.
 
-[sequence-ssh-turn.svg](sequence/sequence-ssh-turn.svg) is the order when a login does take a turn.
+[sequence-ssh-turn.svg](ssh-login/sequence-ssh-turn.svg) is the order when a login does take a turn.
 
 The askpass card reads the parent ssh entry.
 
 The askpass card does not register a turn.
 
-[activity-ssh-gate.svg](activity/activity-ssh-gate.svg) is the decision.
+[activity-ssh-gate.svg](ssh-login/activity-ssh-gate.svg) is the decision.
 
 An error after registration removes the entry and leaves ssh unchanged.
 
@@ -63,7 +63,7 @@ They follow [lib/gate.py](../../lib/gate.py), [lib/watchdog.py](../../lib/watchd
 
 ## Polkit request and the turn list
 
-[container-polkit-turn.svg](container/container-polkit-turn.svg) is a container picture.
+[container-polkit-turn.svg](polkit/container-polkit-turn.svg) is a container picture.
 
 This picture has no further zoom.
 
@@ -77,17 +77,17 @@ Any other exit lets the prompting shape continue.
 
 The waiter never authenticates.
 
-[sequence-polkit-turn.svg](sequence/sequence-polkit-turn.svg) is that order.
+[sequence-polkit-turn.svg](polkit/sequence-polkit-turn.svg) is that order.
 
 They follow [lib/polkit_session.py](../../lib/polkit_session.py), [lib/pam_waiter.py](../../lib/pam_waiter.py), and [polkit-dialog/PolkitAgent.qml](../../polkit-dialog/PolkitAgent.qml).
 
 ## Ordinary SSH carries a root request
 
-[container-ordinary-ssh.svg](container/container-ordinary-ssh.svg) is a container picture.
+[container-ordinary-ssh.svg](ordinary-ssh/container-ordinary-ssh.svg) is a container picture.
 
-The broker box links to [component-broker.svg](component/component-broker.svg).
+The broker box links to [component-broker.svg](remote-privilege/component-broker.svg).
 
-[sequence-ordinary-ssh.svg](sequence/sequence-ordinary-ssh.svg) is one root request on that connection.
+[sequence-ordinary-ssh.svg](ordinary-ssh/sequence-ordinary-ssh.svg) is one root request on that connection.
 
 The entry lists the current route with PRPC.
 
@@ -109,11 +109,11 @@ They follow [lib/privilege_ssh_client.py](../../lib/privilege_ssh_client.py), [l
 
 ## One session, one signer per job
 
-[container-seat-signing.svg](container/container-seat-signing.svg) is a container picture.
+[container-seat-signing.svg](seat-signing/container-seat-signing.svg) is a container picture.
 
 This picture has no further zoom.
 
-[sequence-seat-signing.svg](sequence/sequence-seat-signing.svg) is one job on that session.
+[sequence-seat-signing.svg](seat-signing/sequence-seat-signing.svg) is one job on that session.
 
 The capture socket returns an empty identity list.
 
@@ -135,13 +135,13 @@ They follow [lib/seat_session.py](../../lib/seat_session.py), [lib/seat_session_
 
 ## Whose turn is it?
 
-[activity-turn-ready.svg](activity/activity-turn-ready.svg) is an activity picture.
+[activity-turn-ready.svg](authentication-turns/activity-turn-ready.svg) is an activity picture.
 
 It follows `ready` in [lib/turns.py](../../lib/turns.py).
 
 ## When does the SSH turn end?
 
-[activity-watchdog.svg](activity/activity-watchdog.svg) is one poll of [lib/watchdog.py](../../lib/watchdog.py) `decide` and the taken check in `run`.
+[activity-watchdog.svg](ssh-login/activity-watchdog.svg) is one poll of [lib/watchdog.py](../../lib/watchdog.py) `decide` and the taken check in `run`.
 
 While the action is wait, the poll repeats.
 
@@ -155,11 +155,11 @@ The limits drawn here are the defaults in that file: 180 seconds, 2 seconds, 10 
 
 ## One command inside the broker
 
-[component-broker.svg](component/component-broker.svg) is a component picture.
+[component-broker.svg](remote-privilege/component-broker.svg) is a component picture.
 
-This picture links back to [container-ordinary-ssh.svg](container/container-ordinary-ssh.svg).
+This picture links back to [container-ordinary-ssh.svg](ordinary-ssh/container-ordinary-ssh.svg).
 
-[sequence-broker-command.svg](sequence/sequence-broker-command.svg) is the same order as messages.
+[sequence-broker-command.svg](remote-privilege/sequence-broker-command.svg) is the same order as messages.
 
 The frontend binds output before approval.
 

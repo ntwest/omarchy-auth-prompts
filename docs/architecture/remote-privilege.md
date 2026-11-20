@@ -171,11 +171,11 @@ Direct-command cleanup closes request-owned resources. It preserves the borrowed
 
 Read from the frontend to the broker. The frontend binds the output before approval. The broker retains the command and the launcher runs it after approval.
 
-![Components that admit, approve, run, and report one broker command](../diagrams/component/component-broker.svg)
+![Components that admit, approve, run, and report one broker command](../diagrams/remote-privilege/component-broker.svg)
 
 Follow the output attachment before the approval exchange, then the launch and result. If the result is unknown, the requester leaves the command unreplayed.
 
-![Broker command sequence from preparation to terminal outcome](../diagrams/sequence/sequence-broker-command.svg)
+![Broker command sequence from preparation to terminal outcome](../diagrams/remote-privilege/sequence-broker-command.svg)
 
 The Python preparation observer runs after independent target-challenge verification and before seat opening. It records the expected request, route, nonce, invocation digest, canonical challenge, and native correlation. It binds output and starts bounded concurrent draining before approval can proceed.
 
