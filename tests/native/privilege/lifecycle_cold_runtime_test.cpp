@@ -1003,6 +1003,32 @@ using Binding = privilege::LifecycleRecordedBindingForTest;
     return all_match;
 }
 
+[[nodiscard]] auto idle_cgroup_allows_only_selected_leader() -> bool {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("omarchy-idle-cgroup-" + std::to_string(::getpid()));
+    const auto nested = path / "nested";
+    std::error_code error;
+    if (!std::filesystem::create_directories(nested, error)) {
+        return false;
+    }
+    {
+        std::ofstream root{path / "cgroup.procs"};
+        root << "42\n";
+        const std::ofstream child{nested / "cgroup.procs"};
+    }
+    const bool exactly_one = Access::cgroup_tree_contains_only(path, 42);
+    const bool wrong_leader = Access::cgroup_tree_contains_only(path, 43);
+    const bool supposedly_empty = Access::cgroup_tree_contains_only(path, 0);
+    {
+        std::ofstream child{nested / "cgroup.procs"};
+        child << "51\n";
+    }
+    const bool nested_process = Access::cgroup_tree_contains_only(path, 42);
+    std::filesystem::remove_all(path, error);
+    return check(exactly_one && !wrong_leader && !supposedly_empty && !nested_process && !error,
+                 "recovery allows only the exact service leader in the root cgroup");
+}
+
 [[nodiscard]] auto pending_publication_binds_one_ledger() -> bool {
     const auto path = std::filesystem::temp_directory_path() /
                       ("omarchy-pending-recovery-" + std::to_string(::getpid()));
@@ -1183,7 +1209,7 @@ using Binding = privilege::LifecycleRecordedBindingForTest;
 } // namespace
 
 auto main() -> int {
-    return pending_publication_binds_one_ledger() &&
+    return idle_cgroup_allows_only_selected_leader() && pending_publication_binds_one_ledger() &&
                    interrupted_archive_keeps_the_first_complete_record() &&
                    interrupted_outcome_requires_exact_binding() &&
                    completed_maintenance_retires_the_old_runtime_without_authority_reuse() &&

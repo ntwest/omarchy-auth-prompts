@@ -277,18 +277,27 @@ class Descriptor final {
     return current_service_matches(broker, broker_executable_path);
 }
 
-[[nodiscard]] auto cgroup_tree_empty(const std::filesystem::path &root) -> bool {
+[[nodiscard]] auto cgroup_tree_contains_only(const std::filesystem::path &root,
+                                             const ProcessId leader = 0) -> bool {
     std::error_code error;
     if (!std::filesystem::exists(root, error) || error) {
-        return !error;
+        return !error && leader == 0;
     }
-    const auto cgroup_procs_is_empty = [](const std::filesystem::path &path) -> bool {
+    const auto cgroup_procs_matches = [](const std::filesystem::path &path,
+                                         const ProcessId expected) -> bool {
         std::ifstream processes{path / "cgroup.procs"};
         std::string process;
         (void)std::getline(processes, process);
-        return processes.eof() && process.empty();
+        if (expected == 0) {
+            return processes.eof() && process.empty();
+        }
+        if (!processes || process != std::to_string(expected)) {
+            return false;
+        }
+        std::string extra;
+        return !std::getline(processes, extra) && processes.eof();
     };
-    if (!cgroup_procs_is_empty(root)) {
+    if (!cgroup_procs_matches(root, leader)) {
         return false;
     }
     for (std::filesystem::recursive_directory_iterator entry{root, error};
@@ -297,7 +306,7 @@ class Descriptor final {
         if (!entry->is_directory(error) || error) {
             continue;
         }
-        if (!cgroup_procs_is_empty(entry->path())) {
+        if (!cgroup_procs_matches(entry->path(), 0)) {
             return false;
         }
     }
@@ -305,9 +314,11 @@ class Descriptor final {
 }
 
 [[nodiscard]] auto managed_cgroups_are_empty() -> bool {
-    return cgroup_tree_empty("/sys/fs/cgroup/system.slice/omarchy-privilege-broker.service") &&
-           cgroup_tree_empty("/sys/fs/cgroup/system.slice/omarchy-privilege-seat.service") &&
-           cgroup_tree_empty("/sys/fs/cgroup/omarchy-privilege");
+    return cgroup_tree_contains_only(
+               "/sys/fs/cgroup/system.slice/omarchy-privilege-broker.service") &&
+           cgroup_tree_contains_only(
+               "/sys/fs/cgroup/system.slice/omarchy-privilege-seat.service") &&
+           cgroup_tree_contains_only("/sys/fs/cgroup/omarchy-privilege");
 }
 
 [[nodiscard]] auto runtime_mask_path_for(const std::string_view unit)
@@ -890,7 +901,8 @@ struct PinnedModernServices final {
         return std::unexpected{Error::denied};
     }
     if (*seat_pid == 0) {
-        if (!cgroup_tree_empty("/sys/fs/cgroup/system.slice/omarchy-privilege-seat.service")) {
+        if (!cgroup_tree_contains_only(
+                "/sys/fs/cgroup/system.slice/omarchy-privilege-seat.service")) {
             return std::unexpected{Error::denied};
         }
         return PinnedModernServices{
@@ -947,6 +959,34 @@ struct PinnedModernServices final {
                                 systemctl_main_pid(broker_unit) == status.broker.pid;
     return broker_matches &&
            (services.seat_pid == 0 || systemctl_main_pid(seat_unit) == services.seat_pid);
+}
+
+[[nodiscard]] auto process_has_no_children(const ProcessId pid) -> bool {
+    if (pid == 0) {
+        return true;
+    }
+    const auto task = std::filesystem::path{"/proc"} / std::to_string(pid) / "task";
+    std::error_code error;
+    bool saw_thread{};
+    for (std::filesystem::directory_iterator entry{task, error};
+         !error && entry != std::filesystem::directory_iterator{}; entry.increment(error)) {
+        std::ifstream list{entry->path() / "children"};
+        if (!list || list.peek() != std::ifstream::traits_type::eof() || !list.eof()) {
+            return false;
+        }
+        saw_thread = true;
+    }
+    return !error && saw_thread;
+}
+
+[[nodiscard]] auto recovery_service_trees_are_idle(const ProcessId broker, const ProcessId seat)
+    -> bool {
+    return broker > 0 && process_has_no_children(broker) && process_has_no_children(seat) &&
+           cgroup_tree_contains_only("/sys/fs/cgroup/system.slice/omarchy-privilege-broker.service",
+                                     broker) &&
+           cgroup_tree_contains_only("/sys/fs/cgroup/system.slice/omarchy-privilege-seat.service",
+                                     seat) &&
+           cgroup_tree_contains_only("/sys/fs/cgroup/omarchy-privilege");
 }
 
 [[nodiscard]] auto retire_pinned_modern_services(const PinnedModernServices &services)
@@ -2065,6 +2105,19 @@ constexpr char interrupted_archive_directory[]{"interrupted-authentication-archi
 
 } // namespace
 
+auto verify_idle_interrupted_recovery_services(const ProcessIdentity &broker) -> Result<void> {
+    if (::getuid() != 0U || ::geteuid() != 0U || !current_broker_matches(broker) ||
+        systemctl_main_pid(broker_unit) != broker.pid) {
+        return std::unexpected{Error::denied};
+    }
+    const auto seat = systemctl_main_pid(seat_unit);
+    if (!seat.has_value() || !recovery_service_trees_are_idle(broker.pid, *seat) ||
+        !current_broker_matches(broker) || systemctl_main_pid(seat_unit) != *seat) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
 auto publish_pending_interrupted_authentication(const LifecycleWriteLock &lock, const RequestId &id)
     -> Result<void> {
     if (::getuid() != 0U || ::geteuid() != 0U || !lock.valid()) {
@@ -2300,6 +2353,11 @@ auto reconcile_interrupted_authentication(const RequestId &id) -> Result<void> {
 }
 
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_COLD_RUNTIME_TEST_HARNESS
+auto LifecycleColdRuntimeTestAccess::cgroup_tree_contains_only(const std::filesystem::path &root,
+                                                               const ProcessId leader) -> bool {
+    return ::omarchy::privilege::cgroup_tree_contains_only(root, leader);
+}
+
 auto LifecycleColdRuntimeTestAccess::publish_pending_interrupted_authentication(
     const int directory, const InterruptedAuthenticationAudit &ledger,
     const ClosingManagedAuthorityObservation &authority) -> Result<void> {

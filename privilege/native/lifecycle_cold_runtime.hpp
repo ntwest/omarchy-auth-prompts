@@ -3,6 +3,7 @@
 #include "broker_server.hpp"
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -20,6 +21,11 @@ class PinnedClosingManagedAuthority;
 // Checks immutable evidence only. A match does not establish retirement of the old authority.
 [[nodiscard]] auto verify_interrupted_outcome_binding(const AuthenticationSettlementEvidence &entry,
                                                       const FinishedOutcomeAudit &outcome)
+    -> Result<void>;
+
+// A recovery caller must already hold authenticated closure evidence for this broker. Check
+// independently that only service leaders remain and no managed scope has any process.
+[[nodiscard]] auto verify_idle_interrupted_recovery_services(const ProcessIdentity &broker)
     -> Result<void>;
 
 // Publishes the exact unresolved request before its recovery changes runtime state.
@@ -267,6 +273,8 @@ struct LifecycleColdRuntimeTestBackend final {
 
 class LifecycleColdRuntimeTestAccess final {
   public:
+    [[nodiscard]] static auto cgroup_tree_contains_only(const std::filesystem::path &root,
+                                                        ProcessId leader) -> bool;
     [[nodiscard]] static auto publish_pending_interrupted_authentication(
         int directory, const InterruptedAuthenticationAudit &ledger,
         const ClosingManagedAuthorityObservation &authority) -> Result<void>;
