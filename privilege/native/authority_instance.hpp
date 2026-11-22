@@ -3,6 +3,7 @@
 #include "policy_image.hpp"
 
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -35,6 +36,27 @@ struct ClosingManagedAuthorityObservation final {
     BootIdentity boot;
     PolicyGeneration generation{};
     Bytes record_digest;
+};
+
+// Holds a kernel reference to the verified authority. It exposes no process-signaling API.
+class PinnedClosingManagedAuthority final {
+  public:
+    PinnedClosingManagedAuthority(const PinnedClosingManagedAuthority &) = delete;
+    auto operator=(const PinnedClosingManagedAuthority &)
+        -> PinnedClosingManagedAuthority & = delete;
+    PinnedClosingManagedAuthority(PinnedClosingManagedAuthority &&) noexcept;
+    auto operator=(PinnedClosingManagedAuthority &&) noexcept -> PinnedClosingManagedAuthority &;
+    ~PinnedClosingManagedAuthority();
+
+    [[nodiscard]] auto observation() const noexcept -> const ClosingManagedAuthorityObservation &;
+    [[nodiscard]] auto exited() const -> Result<bool>;
+    [[nodiscard]] static auto capture() -> Result<PinnedClosingManagedAuthority>;
+
+  private:
+    struct State;
+    explicit PinnedClosingManagedAuthority(std::unique_ptr<State> state) noexcept;
+
+    std::unique_ptr<State> state_;
 };
 
 struct MaintenanceAuthorityObservation final {

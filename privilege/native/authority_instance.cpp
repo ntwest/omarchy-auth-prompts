@@ -16,9 +16,11 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/poll.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1342,6 +1344,68 @@ auto observe_closing_managed_authority() -> Result<ClosingManagedAuthorityObserv
         .generation = record->generation,
         .record_digest = record->serialized_digest,
     };
+}
+
+struct PinnedClosingManagedAuthority::State final {
+    ClosingManagedAuthorityObservation observation;
+    int pidfd;
+
+    State(ClosingManagedAuthorityObservation observed, const int descriptor)
+        : observation{std::move(observed)}, pidfd{descriptor} {}
+    State(const State &) = delete;
+    auto operator=(const State &) -> State & = delete;
+    State(State &&) = delete;
+    auto operator=(State &&) -> State & = delete;
+    ~State() { static_cast<void>(::close(pidfd)); }
+};
+
+PinnedClosingManagedAuthority::PinnedClosingManagedAuthority(std::unique_ptr<State> state) noexcept
+    : state_{std::move(state)} {}
+PinnedClosingManagedAuthority::PinnedClosingManagedAuthority(
+    PinnedClosingManagedAuthority &&) noexcept = default;
+auto PinnedClosingManagedAuthority::operator=(PinnedClosingManagedAuthority &&) noexcept
+    -> PinnedClosingManagedAuthority & = default;
+PinnedClosingManagedAuthority::~PinnedClosingManagedAuthority() = default;
+
+auto PinnedClosingManagedAuthority::observation() const noexcept
+    -> const ClosingManagedAuthorityObservation & {
+    return state_->observation;
+}
+
+auto PinnedClosingManagedAuthority::exited() const -> Result<bool> {
+    if (state_ == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    pollfd pending{.fd = state_->pidfd, .events = POLLIN, .revents = 0};
+    const int ready = ::poll(&pending, 1U, 0);
+    if (ready == 0) {
+        return false;
+    }
+    if (ready == 1 &&
+        (static_cast<unsigned int>(pending.revents) & static_cast<unsigned int>(POLLIN)) != 0U) {
+        return true;
+    }
+    return std::unexpected{Error::unavailable};
+}
+
+auto PinnedClosingManagedAuthority::capture() -> Result<PinnedClosingManagedAuthority> {
+    auto old = observe_closing_managed_authority();
+    if (!old.has_value()) {
+        return std::unexpected{old.error()};
+    }
+    const long descriptor = ::syscall(SYS_pidfd_open, old->process.pid, 0U);
+    if (descriptor < 0 || descriptor > std::numeric_limits<int>::max()) {
+        return std::unexpected{Error::unavailable};
+    }
+    PinnedClosingManagedAuthority pin{
+        std::make_unique<State>(std::move(*old), static_cast<int>(descriptor))};
+    const auto rebound = observe_closing_managed_authority();
+    const auto dead = pin.exited();
+    if (!rebound.has_value() || rebound->record_digest != pin.observation().record_digest ||
+        !dead.has_value() || *dead) {
+        return std::unexpected{Error::denied};
+    }
+    return pin;
 }
 
 auto active_authority_record_digest_matches_published(const Bytes &current_digest,

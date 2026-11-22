@@ -2054,11 +2054,11 @@ auto publish_pending_interrupted_authentication(const LifecycleWriteLock &lock, 
     }
     const Descriptor parent{
         ::open("/var/lib/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
-    const auto authority = observe_closing_managed_authority();
+    const auto authority = PinnedClosingManagedAuthority::capture();
     if (!authority.has_value()) {
         return std::unexpected{authority.error()};
     }
-    return publish_pending_recovery(parent.get(), *ledger, *authority);
+    return publish_pending_recovery(parent.get(), *ledger, authority->observation());
 }
 
 auto archive_interrupted_authentication(const RequestId &id) -> Result<void> {
@@ -2091,11 +2091,11 @@ auto archive_interrupted_authentication(const RequestId &id) -> Result<void> {
         (metadata.st_mode & 0022U) != 0U) {
         return std::unexpected{Error::denied};
     }
-    const auto authority = observe_closing_managed_authority();
+    const auto authority = PinnedClosingManagedAuthority::capture();
     if (!authority.has_value()) {
         return std::unexpected{authority.error()};
     }
-    const auto pending = verify_pending_recovery(parent.get(), *ledger, *authority);
+    const auto pending = verify_pending_recovery(parent.get(), *ledger, authority->observation());
     if (!pending.has_value()) {
         return std::unexpected{pending.error()};
     }
