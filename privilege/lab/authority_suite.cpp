@@ -6,6 +6,8 @@
 #include "broker_server.hpp"
 #include "broker_wire.hpp"
 #include "launcher.hpp"
+#include "lifecycle_cold_runtime.hpp"
+#include "lifecycle_lock.hpp"
 #include "origin_preflight.hpp"
 #include "outcomes.hpp"
 #include "policy_image.hpp"
@@ -7526,6 +7528,51 @@ class PreparedJobCleanup final {
            audited->owner.original_caller.start_identity == scope.launcher.start_identity;
 }
 
+// This suite runs only in the disposable guest. Restore the captured pre-retirement bytes
+// after testing modern cleanup to model a legacy guest with the same real terminal outcome.
+[[nodiscard]] auto guest_archives_legacy_snapshot(ActiveLedgerContext &context,
+                                                  const privilege::RequestId &id,
+                                                  const std::string &snapshot) -> bool {
+    context.launcher.reset();
+    context.scope.reset();
+    context.replacement_host.reset();
+    context.outcomes.reset();
+    const auto directory = active_ledger_directory();
+    if (!directory.has_value()) {
+        return false;
+    }
+    const std::string name = hex(id);
+    const Descriptor record{
+        ::openat(directory->get(), name.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW)};
+    if (!record.valid() ||
+        !std::cmp_equal(::write(record.get(), snapshot.data(), snapshot.size()), snapshot.size()) ||
+        ::fsync(record.get()) != 0) {
+        return false;
+    }
+    {
+        const auto lock = privilege::acquire_lifecycle_write_lock();
+        if (!lock.has_value() ||
+            !privilege::publish_pending_interrupted_authentication(*lock, id).has_value()) {
+            return false;
+        }
+    }
+    if (privilege::acquire_lifecycle_write_lock().has_value() ||
+        !privilege::archive_interrupted_authentication(id).has_value() ||
+        !privilege::archive_interrupted_authentication(id).has_value()) {
+        return false;
+    }
+    const auto ledger =
+        privilege::AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
+    std::ifstream archived{
+        std::filesystem::path{"/var/lib/omarchy-privilege/interrupted-authentication-archive-v1"} /
+            name,
+        std::ios::binary};
+    const std::string bytes{std::istreambuf_iterator<char>{archived}, {}};
+    return ledger.has_value() && ledger->bytes == snapshot &&
+           bytes.starts_with("OMARCHY-INTERRUPTED-AUTHENTICATION-ARCHIVE-V1\n") &&
+           bytes.contains(snapshot);
+}
+
 [[nodiscard]] auto active_launcher_retires_interrupted_agent(ActiveLedgerContext &context) -> bool {
     const auto invocation = active_true_invocation();
     if (!invocation.has_value()) {
@@ -7543,11 +7590,11 @@ class PreparedJobCleanup final {
     }
     const auto committed = context.launcher->begin_commit(*job, *receipt);
     cleanup.disarm_after_commit();
+    const auto legacy_snapshot = read_active_ledger_snapshot(
+        context.instance, context.route, context.scope->get(), job->request_id, "authenticating");
     if (!committed.has_value() ||
         !std::holds_alternative<privilege::Committed>(committed->outcome) ||
-        !read_active_ledger_snapshot(context.instance, context.route, context.scope->get(),
-                                     job->request_id, "authenticating")
-             .has_value()) {
+        !legacy_snapshot.has_value()) {
         return false;
     }
     if (context.outcomes->audit_finished_for_lifecycle(job->request_id).has_value()) {
@@ -7574,7 +7621,8 @@ class PreparedJobCleanup final {
            audits_interrupted_outcome(context, job->request_id) &&
            read_active_ledger_snapshot(context.instance, context.route, context.scope->get(),
                                        job->request_id, "settled")
-               .has_value();
+               .has_value() &&
+           guest_archives_legacy_snapshot(context, job->request_id, *legacy_snapshot);
 }
 
 auto run_active_launcher_ledger() -> int {

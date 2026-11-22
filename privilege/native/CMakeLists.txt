@@ -1871,6 +1871,7 @@ set_target_properties(privilege_interactive_scope_suite PROPERTIES CXX_EXTENSION
 
 add_executable(privilege_authority_suite "${CMAKE_CURRENT_SOURCE_DIR}/../lab/authority_suite.cpp")
 target_link_libraries(privilege_authority_suite PRIVATE omarchy::privilege_broker_server
+    omarchy::privilege_lifecycle_cold_runtime
     omarchy::privilege_requester_origin_proof omarchy::privilege_requester_status_proof
     omarchy::privilege_seat_challenge_verifier)
 target_link_options(privilege_authority_suite PRIVATE "-Wl,--wrap=fsync")
