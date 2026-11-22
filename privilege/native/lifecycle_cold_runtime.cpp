@@ -1038,9 +1038,64 @@ struct PinnedModernServices final {
     return !error && saw_thread;
 }
 
+[[nodiscard]] auto child_is_exited_zombie(const ProcessId parent_pid, const ProcessId child_pid)
+    -> bool {
+    std::ifstream status{std::filesystem::path{"/proc"} / std::to_string(child_pid) / "status"};
+    std::string line;
+    bool zombie{};
+    bool parent_matches{};
+    while (std::getline(status, line)) {
+        if (line.starts_with("State:")) {
+            zombie = line.contains("Z (zombie)");
+        } else if (line.starts_with("PPid:")) {
+            const std::string_view value{line.data() + 5, line.size() - 5U};
+            const auto first = value.find_first_not_of(" \t");
+            if (first == std::string_view::npos) {
+                return false;
+            }
+            const auto digits = value.substr(first);
+            ProcessId recorded_parent{};
+            const auto parsed =
+                std::from_chars(digits.data(), digits.data() + digits.size(), recorded_parent);
+            parent_matches = parsed.ec == std::errc{} &&
+                             parsed.ptr == digits.data() + digits.size() &&
+                             recorded_parent == parent_pid;
+        }
+    }
+    return status.eof() && zombie && parent_matches;
+}
+
+[[nodiscard]] auto process_has_no_live_children(const ProcessId pid) -> bool {
+    if (pid == 0) {
+        return true;
+    }
+    const auto task = std::filesystem::path{"/proc"} / std::to_string(pid) / "task";
+    std::error_code error;
+    bool saw_thread{};
+    for (std::filesystem::directory_iterator entry{task, error};
+         !error && entry != std::filesystem::directory_iterator{}; entry.increment(error)) {
+        std::ifstream children{entry->path() / "children"};
+        if (!children) {
+            return false;
+        }
+        ProcessId child{};
+        while (children >> child) {
+            if (!child_is_exited_zombie(pid, child)) {
+                return false;
+            }
+        }
+        if (!children.eof()) {
+            return false;
+        }
+        saw_thread = true;
+    }
+    return !error && saw_thread;
+}
+
 [[nodiscard]] auto recovery_service_trees_are_idle(const ProcessId broker, const ProcessId seat)
     -> bool {
-    return broker > 0 && process_has_no_children(broker) && process_has_no_children(seat) &&
+    return broker > 0 && process_has_no_live_children(broker) &&
+           process_has_no_live_children(seat) &&
            cgroup_tree_contains_only("/sys/fs/cgroup/system.slice/omarchy-privilege-broker.service",
                                      broker) &&
            cgroup_tree_contains_only("/sys/fs/cgroup/system.slice/omarchy-privilege-seat.service",
