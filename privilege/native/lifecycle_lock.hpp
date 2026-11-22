@@ -14,6 +14,25 @@ inline constexpr char interrupted_recovery_name[]{"interrupted-authentication-re
 // narrower durable-record lock, but durable record code never acquires this lock in reverse.
 class PinnedClosingManagedAuthority;
 
+class LifecycleReadLock final {
+  public:
+    LifecycleReadLock(const LifecycleReadLock &) = delete;
+    auto operator=(const LifecycleReadLock &) -> LifecycleReadLock & = delete;
+    LifecycleReadLock(LifecycleReadLock &&other) noexcept;
+    auto operator=(LifecycleReadLock &&) -> LifecycleReadLock & = delete;
+    ~LifecycleReadLock();
+
+    [[nodiscard]] auto valid() const noexcept -> bool;
+
+  private:
+    explicit LifecycleReadLock(int descriptor) noexcept;
+    int descriptor_{-1};
+    friend auto try_acquire_lifecycle_read_lock() -> Result<LifecycleReadLock>;
+};
+
+// Active request checks may share the launcher's lease, but must refuse while a writer owns it.
+[[nodiscard]] auto try_acquire_lifecycle_read_lock() -> Result<LifecycleReadLock>;
+
 class LifecycleWriteLock final {
   public:
     LifecycleWriteLock(const LifecycleWriteLock &) = delete;

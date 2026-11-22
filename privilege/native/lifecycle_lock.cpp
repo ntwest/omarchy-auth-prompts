@@ -142,6 +142,31 @@ class Descriptor final {
 
 } // namespace
 
+LifecycleReadLock::LifecycleReadLock(const int descriptor) noexcept : descriptor_{descriptor} {}
+
+LifecycleReadLock::LifecycleReadLock(LifecycleReadLock &&other) noexcept
+    : descriptor_{std::exchange(other.descriptor_, -1)} {}
+
+LifecycleReadLock::~LifecycleReadLock() {
+    if (descriptor_ >= 0) {
+        static_cast<void>(::close(descriptor_));
+    }
+}
+
+auto LifecycleReadLock::valid() const noexcept -> bool { return descriptor_ >= 0; }
+
+auto try_acquire_lifecycle_read_lock() -> Result<LifecycleReadLock> {
+    auto lock = lock_lifecycle_file(LOCK_SH | LOCK_NB);
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    const auto recovery = no_pending_recovery();
+    if (!recovery.has_value()) {
+        return std::unexpected{recovery.error()};
+    }
+    return LifecycleReadLock{lock->release()};
+}
+
 LifecycleWriteLock::LifecycleWriteLock(const int descriptor) noexcept : descriptor_{descriptor} {}
 
 LifecycleWriteLock::LifecycleWriteLock(LifecycleWriteLock &&other) noexcept

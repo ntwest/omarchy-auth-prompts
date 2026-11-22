@@ -1595,11 +1595,11 @@ struct BrokerStatusServer::Impl final {
         if (!durable_admission_ack_required) {
             return true;
         }
-        const auto lock = acquire_lifecycle_write_lock();
+        const auto lock = try_acquire_lifecycle_read_lock();
         if (!lock.has_value()) {
             return false;
         }
-        const auto witness = verify_published_witness_for_active_handoff_with_lock(*lock);
+        const auto witness = verify_published_active_witness_with_lock(*lock);
         const auto transaction = read_activation_transaction();
         return witness.has_value() && transaction.has_value() &&
                transaction->state == ActivationTransactionState::acknowledged &&

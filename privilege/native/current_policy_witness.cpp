@@ -525,11 +525,9 @@ auto capture_current_policy_witness_with_lock(const LifecycleWriteLock &lock)
     return capture_current_policy_witness_locked();
 }
 
-auto read_published_current_policy_witness_with_lock(const LifecycleWriteLock &lock)
-    -> Result<CurrentPolicyWitness> {
-    if (!lock.valid()) {
-        return std::unexpected{Error::denied};
-    }
+namespace {
+
+auto read_published_witness_locked() -> Result<CurrentPolicyWitness> {
     const auto directory = root_owned_directory(std::filesystem::path{witness_directory}, false);
     if (!directory.has_value()) {
         return std::unexpected{directory.error()};
@@ -540,12 +538,8 @@ auto read_published_current_policy_witness_with_lock(const LifecycleWriteLock &l
                                 : Result<CurrentPolicyWitness>{std::unexpected{contents.error()}};
 }
 
-auto verify_published_witness_for_active_handoff_with_lock(const LifecycleWriteLock &lock)
-    -> Result<CurrentPolicyWitness> {
-    if (!lock.valid()) {
-        return std::unexpected{Error::denied};
-    }
-    const auto published = read_published_current_policy_witness_with_lock(lock);
+auto verify_published_active_witness_locked() -> Result<CurrentPolicyWitness> {
+    const auto published = read_published_witness_locked();
     const auto active = load_active_instance();
     const auto raw_policy =
         read_root_owned_file(std::filesystem::path{root_policy_path}, maximum_policy_input_bytes);
@@ -581,6 +575,32 @@ auto verify_published_witness_for_active_handoff_with_lock(const LifecycleWriteL
         return std::unexpected{Error::denied};
     }
     return published;
+}
+
+} // namespace
+
+auto read_published_current_policy_witness_with_lock(const LifecycleWriteLock &lock)
+    -> Result<CurrentPolicyWitness> {
+    if (!lock.valid()) {
+        return std::unexpected{Error::denied};
+    }
+    return read_published_witness_locked();
+}
+
+auto verify_published_witness_for_active_handoff_with_lock(const LifecycleWriteLock &lock)
+    -> Result<CurrentPolicyWitness> {
+    if (!lock.valid()) {
+        return std::unexpected{Error::denied};
+    }
+    return verify_published_active_witness_locked();
+}
+
+auto verify_published_active_witness_with_lock(const LifecycleReadLock &lock)
+    -> Result<CurrentPolicyWitness> {
+    if (!lock.valid()) {
+        return std::unexpected{Error::denied};
+    }
+    return verify_published_active_witness_locked();
 }
 
 auto current_policy_witnesses_match(const CurrentPolicyWitness &left,
