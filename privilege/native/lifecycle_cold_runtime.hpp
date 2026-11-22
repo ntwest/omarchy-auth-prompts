@@ -11,6 +11,7 @@
 namespace omarchy::privilege {
 
 struct AuthenticationSettlementEvidence;
+struct ClosingManagedAuthorityObservation;
 struct InterruptedAuthenticationAudit;
 struct FinishedOutcomeAudit;
 class LifecycleWriteLock;
@@ -258,9 +259,11 @@ struct LifecycleColdRuntimeTestBackend final {
 class LifecycleColdRuntimeTestAccess final {
   public:
     [[nodiscard]] static auto publish_pending_interrupted_authentication(
-        int directory, const InterruptedAuthenticationAudit &ledger) -> Result<void>;
+        int directory, const InterruptedAuthenticationAudit &ledger,
+        const ClosingManagedAuthorityObservation &authority) -> Result<void>;
     [[nodiscard]] static auto verify_pending_interrupted_authentication(
-        int directory, const InterruptedAuthenticationAudit &ledger) -> Result<void>;
+        int directory, const InterruptedAuthenticationAudit &ledger,
+        const ClosingManagedAuthorityObservation &authority) -> Result<void>;
     [[nodiscard]] static auto publish_interrupted_archive(int directory, const RequestId &id,
                                                           std::string_view contents)
         -> Result<void>;

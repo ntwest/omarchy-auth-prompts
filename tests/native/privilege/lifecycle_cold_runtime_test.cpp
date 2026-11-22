@@ -1,6 +1,7 @@
 #include <sys/wait.h>
 
 #include "authentication_settlement.hpp"
+#include "authority_instance.hpp"
 #include "broker_server.hpp"
 #include "lifecycle_cold_runtime.hpp"
 #include "lifecycle_lock.hpp"
@@ -1015,13 +1016,43 @@ using Binding = privilege::LifecycleRecordedBindingForTest;
         .evidence = evidence,
         .bytes = "authenticating",
     };
-    const auto missing = Access::verify_pending_interrupted_authentication(directory, ledger);
-    const auto first = Access::publish_pending_interrupted_authentication(directory, ledger);
-    const auto retry = Access::publish_pending_interrupted_authentication(directory, ledger);
-    const auto matching = Access::verify_pending_interrupted_authentication(directory, ledger);
+    ledger.evidence.boot.value = privilege::Bytes(32U, std::byte{2});
+    ledger.evidence.profile_epoch = 4U;
+    ledger.evidence.policy_generation = 4U;
+    privilege::ClosingManagedAuthorityObservation authority{
+        .process =
+            {
+                .uid = 0U,
+                .pid = 353,
+                .start_identity = 981U,
+            },
+        .mount_namespace = 441U,
+        .system_bus_owner = privilege::Bytes(4U, std::byte{3}),
+        .boot = ledger.evidence.boot,
+        .generation = 4U,
+        .record_digest = privilege::Bytes(32U, std::byte{5}),
+    };
+    const auto missing =
+        Access::verify_pending_interrupted_authentication(directory, ledger, authority);
+    const auto first =
+        Access::publish_pending_interrupted_authentication(directory, ledger, authority);
+    const auto retry =
+        Access::publish_pending_interrupted_authentication(directory, ledger, authority);
+    const auto matching =
+        Access::verify_pending_interrupted_authentication(directory, ledger, authority);
+    ++authority.process.start_identity;
+    const auto replacement =
+        Access::verify_pending_interrupted_authentication(directory, ledger, authority);
+    --authority.process.start_identity;
+    ++authority.generation;
+    const auto wrong_generation =
+        Access::verify_pending_interrupted_authentication(directory, ledger, authority);
+    --authority.generation;
     ledger.bytes = "changed";
-    const auto mismatched = Access::verify_pending_interrupted_authentication(directory, ledger);
-    const auto conflict = Access::publish_pending_interrupted_authentication(directory, ledger);
+    const auto mismatched =
+        Access::verify_pending_interrupted_authentication(directory, ledger, authority);
+    const auto conflict =
+        Access::publish_pending_interrupted_authentication(directory, ledger, authority);
     const auto record = path / privilege::interrupted_recovery_name;
     std::ifstream file{record, std::ios::binary};
     const std::string persisted{std::istreambuf_iterator<char>{file}, {}};
@@ -1032,11 +1063,13 @@ using Binding = privilege::LifecycleRecordedBindingForTest;
         "OMARCHY-INTERRUPTED-AUTHENTICATION-RECOVERY-V1\nstate=pending\n"
         "request_id=01010101010101010101010101010101\nledger_sha256="};
     return check(!missing.has_value() && first.has_value() && retry.has_value() &&
-                     matching.has_value() && !mismatched.has_value() &&
+                     matching.has_value() && !mismatched.has_value() && !replacement.has_value() &&
+                     !wrong_generation.has_value() &&
                      conflict == std::unexpected{privilege::Error::denied} &&
-                     persisted.starts_with(header) && persisted.size() == header.size() + 65U &&
+                     persisted.starts_with(header) &&
+                     persisted.contains("\nauthority_pid=353\nauthority_start=981\n") &&
                      persisted.ends_with('\n') && !cleanup,
-                 "pending recovery durably fences the exact original ledger");
+                 "pending recovery binds the original ledger and the exact authority");
 }
 
 [[nodiscard]] auto interrupted_archive_keeps_the_first_complete_record() -> bool {

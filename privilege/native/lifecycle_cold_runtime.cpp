@@ -1960,34 +1960,54 @@ namespace {
     return publish_recovery_record(directory, name, contents);
 }
 
-[[nodiscard]] auto pending_recovery_contents(const InterruptedAuthenticationAudit &ledger)
+[[nodiscard]] auto pending_recovery_contents(const InterruptedAuthenticationAudit &ledger,
+                                             const ClosingManagedAuthorityObservation &authority)
     -> Result<std::string> {
+    const auto &entry = ledger.evidence;
+    if (authority.boot.value.size() != 32U || authority.boot.value != entry.boot.value ||
+        authority.generation == 0U || authority.generation != entry.profile_epoch ||
+        authority.generation != entry.policy_generation || authority.process.pid <= 0 ||
+        authority.process.uid != 0U || authority.process.start_identity == 0U ||
+        authority.mount_namespace == 0U || authority.system_bus_owner.empty() ||
+        authority.record_digest.size() != 32U) {
+        return std::unexpected{Error::denied};
+    }
     const auto digest = authority_record_digest(ledger.bytes);
     if (!digest.has_value()) {
         return std::unexpected{digest.error()};
     }
-    const auto &id = ledger.evidence.request_id;
+    const auto &id = entry.request_id;
     return std::string{
         "OMARCHY-INTERRUPTED-AUTHENTICATION-RECOVERY-V1\nstate=pending\nrequest_id=" +
-            hex(Bytes{id.value.begin(), id.value.end()}) + "\nledger_sha256=" + hex(*digest) + "\n",
+            hex(Bytes{id.value.begin(), id.value.end()}) + "\nledger_sha256=" + hex(*digest) +
+            "\nboot_sha256=" + hex(authority.boot.value) +
+            "\ngeneration=" + std::to_string(authority.generation) +
+            "\nauthority_uid=" + std::to_string(authority.process.uid) +
+            "\nauthority_pid=" + std::to_string(authority.process.pid) +
+            "\nauthority_start=" + std::to_string(authority.process.start_identity) +
+            "\nauthority_mount_namespace=" + std::to_string(authority.mount_namespace) +
+            "\nauthority_bus_owner_hex=" + hex(authority.system_bus_owner) +
+            "\nauthority_record_sha256=" + hex(authority.record_digest) + '\n',
     };
 }
 
-[[nodiscard]] auto checked_pending_recovery_contents(const int directory,
-                                                     const InterruptedAuthenticationAudit &ledger)
+[[nodiscard]] auto
+checked_pending_recovery_contents(const int directory, const InterruptedAuthenticationAudit &ledger,
+                                  const ClosingManagedAuthorityObservation &authority)
     -> Result<std::string> {
     struct stat metadata{};
     if (::fstat(directory, &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
         metadata.st_uid != ::geteuid() || (metadata.st_mode & 0022U) != 0U) {
         return std::unexpected{Error::denied};
     }
-    return pending_recovery_contents(ledger);
+    return pending_recovery_contents(ledger, authority);
 }
 
 [[nodiscard]] auto publish_pending_recovery(const int directory,
-                                            const InterruptedAuthenticationAudit &ledger)
+                                            const InterruptedAuthenticationAudit &ledger,
+                                            const ClosingManagedAuthorityObservation &authority)
     -> Result<void> {
-    const auto contents = checked_pending_recovery_contents(directory, ledger);
+    const auto contents = checked_pending_recovery_contents(directory, ledger, authority);
     if (!contents.has_value()) {
         return std::unexpected{contents.error()};
     }
@@ -1995,9 +2015,10 @@ namespace {
 }
 
 [[nodiscard]] auto verify_pending_recovery(const int directory,
-                                           const InterruptedAuthenticationAudit &ledger)
+                                           const InterruptedAuthenticationAudit &ledger,
+                                           const ClosingManagedAuthorityObservation &authority)
     -> Result<void> {
-    const auto contents = checked_pending_recovery_contents(directory, ledger);
+    const auto contents = checked_pending_recovery_contents(directory, ledger, authority);
     if (!contents.has_value()) {
         return std::unexpected{contents.error()};
     }
@@ -2033,7 +2054,11 @@ auto publish_pending_interrupted_authentication(const LifecycleWriteLock &lock, 
     }
     const Descriptor parent{
         ::open("/var/lib/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
-    return publish_pending_recovery(parent.get(), *ledger);
+    const auto authority = observe_closing_managed_authority();
+    if (!authority.has_value()) {
+        return std::unexpected{authority.error()};
+    }
+    return publish_pending_recovery(parent.get(), *ledger, *authority);
 }
 
 auto archive_interrupted_authentication(const RequestId &id) -> Result<void> {
@@ -2066,7 +2091,11 @@ auto archive_interrupted_authentication(const RequestId &id) -> Result<void> {
         (metadata.st_mode & 0022U) != 0U) {
         return std::unexpected{Error::denied};
     }
-    const auto pending = verify_pending_recovery(parent.get(), *ledger);
+    const auto authority = observe_closing_managed_authority();
+    if (!authority.has_value()) {
+        return std::unexpected{authority.error()};
+    }
+    const auto pending = verify_pending_recovery(parent.get(), *ledger, *authority);
     if (!pending.has_value()) {
         return std::unexpected{pending.error()};
     }
@@ -2081,13 +2110,15 @@ auto archive_interrupted_authentication(const RequestId &id) -> Result<void> {
 
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_COLD_RUNTIME_TEST_HARNESS
 auto LifecycleColdRuntimeTestAccess::publish_pending_interrupted_authentication(
-    const int directory, const InterruptedAuthenticationAudit &ledger) -> Result<void> {
-    return publish_pending_recovery(directory, ledger);
+    const int directory, const InterruptedAuthenticationAudit &ledger,
+    const ClosingManagedAuthorityObservation &authority) -> Result<void> {
+    return publish_pending_recovery(directory, ledger, authority);
 }
 
 auto LifecycleColdRuntimeTestAccess::verify_pending_interrupted_authentication(
-    const int directory, const InterruptedAuthenticationAudit &ledger) -> Result<void> {
-    return verify_pending_recovery(directory, ledger);
+    const int directory, const InterruptedAuthenticationAudit &ledger,
+    const ClosingManagedAuthorityObservation &authority) -> Result<void> {
+    return verify_pending_recovery(directory, ledger, authority);
 }
 
 auto LifecycleColdRuntimeTestAccess::publish_interrupted_archive(const int directory,
