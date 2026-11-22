@@ -7501,6 +7501,31 @@ class PreparedJobCleanup final {
     bool armed_{true};
 };
 
+[[nodiscard]] auto audits_interrupted_outcome(ActiveLedgerContext &context,
+                                              const privilege::RequestId &id) -> bool {
+    const auto audited = context.outcomes->audit_finished_for_lifecycle(id);
+    const auto boot = privilege::OutcomeStore::capture_boot_identity();
+    if (!audited.has_value() || !boot.has_value()) {
+        return false;
+    }
+    const auto *const signal = std::get_if<privilege::Signaled>(&audited->terminal.termination());
+    const auto &scope = context.scope->get();
+    std::ifstream file{std::filesystem::path{active_outcomes_path} / ("o-" + hex(id)),
+                       std::ios::binary};
+    const std::string persisted{std::istreambuf_iterator<char>{file}, {}};
+    const bool bytes_match = std::ranges::equal(
+        persisted, audited->bytes, [](const char value, const std::uint8_t byte) {
+            return static_cast<unsigned char>(value) == byte;
+        });
+    return signal != nullptr && signal->signal == 15 && bytes_match &&
+           audited->boot_identity == boot->bytes() &&
+           audited->owner.route_id.value == context.route.id.value &&
+           audited->owner.scope_id.value == scope.request_id.value &&
+           audited->owner.scope_cgroup == scope.cgroup_identity &&
+           audited->owner.original_caller.pid == scope.launcher.pid &&
+           audited->owner.original_caller.start_identity == scope.launcher.start_identity;
+}
+
 [[nodiscard]] auto active_launcher_retires_interrupted_agent(ActiveLedgerContext &context) -> bool {
     const auto invocation = active_true_invocation();
     if (!invocation.has_value()) {
@@ -7525,6 +7550,9 @@ class PreparedJobCleanup final {
              .has_value()) {
         return false;
     }
+    if (context.outcomes->audit_finished_for_lifecycle(job->request_id).has_value()) {
+        return false;
+    }
     constexpr int termination_signal{15};
     const Descriptor pidfd{static_cast<int>(::syscall(SYS_pidfd_open, job->child.pid, 0U))};
     if (!pidfd.valid() || process_start_identity(job->child.pid) != job->child.start_identity ||
@@ -7543,6 +7571,7 @@ class PreparedJobCleanup final {
     };
     return terminal.has_value() && signaled(*terminal) && persisted.has_value() &&
            signaled(*persisted) && authenticated.has_value() && !*authenticated &&
+           audits_interrupted_outcome(context, job->request_id) &&
            read_active_ledger_snapshot(context.instance, context.route, context.scope->get(),
                                        job->request_id, "settled")
                .has_value();
