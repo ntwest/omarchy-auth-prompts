@@ -953,6 +953,65 @@ struct PinnedModernServices final {
     return record_runtime_mask(seat_unit, status, policy_sha256);
 }
 
+[[nodiscard]] auto recovery_mask_already_owned(const std::string_view unit,
+                                               const std::string_view role,
+                                               const LifecycleSettlementStatus &status,
+                                               const std::string_view policy_sha256)
+    -> Result<bool> {
+    const Descriptor directory{
+        ::open(runtime_mask_ownership_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (directory.get() < 0) {
+        return errno == ENOENT && runtime_mask_is_absent(unit)
+                   ? Result<bool>{false}
+                   : Result<bool>{std::unexpected{Error::denied}};
+    }
+    struct stat metadata{};
+    if (::fstat(directory.get(), &metadata) != 0 || metadata.st_uid != 0U ||
+        (metadata.st_mode & 07777U) != 0700U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto ownership = read_runtime_mask_ownership(directory.get(), role);
+    if (!ownership.has_value()) {
+        return std::unexpected{ownership.error()};
+    }
+    if (!ownership->has_value()) {
+        return runtime_mask_is_absent(unit) ? Result<bool>{false}
+                                            : Result<bool>{std::unexpected{Error::denied}};
+    }
+    const auto mask = exact_runtime_mask(unit);
+    const auto &record = **ownership;
+    if (!mask.has_value() || record.unit != unit || record.device != mask->device ||
+        record.inode != mask->inode || record.boot_sha256 != hex(status.boot.value) ||
+        record.epoch != status.profile_epoch ||
+        record.policy_generation != status.policy_generation ||
+        record.policy_sha256 != policy_sha256) {
+        return std::unexpected{Error::denied};
+    }
+    return true;
+}
+
+[[nodiscard]] auto establish_or_resume_recovery_masks(const LifecycleSettlementStatus &status,
+                                                      const std::string_view policy_sha256)
+    -> Result<void> {
+    const auto broker =
+        recovery_mask_already_owned(broker_unit, "broker.ownership", status, policy_sha256);
+    const auto seat =
+        recovery_mask_already_owned(seat_unit, "seat.ownership", status, policy_sha256);
+    if (!broker.has_value() || !seat.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    if (!*broker && (!runs_systemctl({"mask", "--runtime", broker_unit}) ||
+                     !record_runtime_mask(broker_unit, status, policy_sha256).has_value())) {
+        return std::unexpected{Error::denied};
+    }
+    if (!*seat && (!runs_systemctl({"mask", "--runtime", seat_unit}) ||
+                   !record_runtime_mask(seat_unit, status, policy_sha256).has_value())) {
+        return std::unexpected{Error::denied};
+    }
+    return verify_owned_runtime_masks(status.boot, status.profile_epoch, status.policy_generation,
+                                      policy_sha256);
+}
+
 [[nodiscard]] auto services_remain_pinned(const LifecycleSettlementStatus &status,
                                           const PinnedModernServices &services) -> bool {
     const bool broker_matches = current_broker_matches(status.broker) &&
@@ -2180,7 +2239,7 @@ auto retire_interrupted_recovery_services(const RequestId &id) -> Result<void> {
         return std::unexpected{Error::denied};
     }
     if (!persist_maintenance_for_upgrade_closure().has_value() ||
-        !establish_paired_runtime_masks(*status, *digest).has_value() ||
+        !establish_or_resume_recovery_masks(*status, *digest).has_value() ||
         !services_remain_pinned(*status, *services) ||
         !recovery_service_trees_are_idle(status->broker.pid, services->seat_pid)) {
         emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=service-masks\n");

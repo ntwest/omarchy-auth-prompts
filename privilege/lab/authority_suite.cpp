@@ -129,11 +129,37 @@ auto interrupt_after_polkit_teardown() -> bool & {
     return enabled;
 }
 
+auto interrupt_after_broker_mask_record() -> bool & {
+    static bool enabled{};
+    return enabled;
+}
+
+constexpr int mask_interrupted_exit{78};
+
+[[nodiscard]] auto sync_is_first_recovery_mask(const int descriptor) -> bool {
+    if (!interrupt_after_broker_mask_record()) {
+        return false;
+    }
+    constexpr char ownership_root[]{"/run/omarchy-privilege/runtime-masks"};
+    struct stat actual{};
+    struct stat directory{};
+    struct stat broker{};
+    struct stat seat{};
+    return ::fstat(descriptor, &actual) == 0 && ::stat(ownership_root, &directory) == 0 &&
+           actual.st_dev == directory.st_dev && actual.st_ino == directory.st_ino &&
+           ::lstat("/run/omarchy-privilege/runtime-masks/broker.ownership", &broker) == 0 &&
+           ::lstat("/run/omarchy-privilege/runtime-masks/seat.ownership", &seat) != 0 &&
+           errno == ENOENT;
+}
+
 constexpr int teardown_interrupted_exit{79};
 
 extern "C" int real_fsync(int descriptor) asm("__real_fsync");
 extern "C" int wrapped_fsync(int descriptor) asm("__wrap_fsync");
 extern "C" int wrapped_fsync(const int descriptor) {
+    if (sync_is_first_recovery_mask(descriptor) && real_fsync(descriptor) == 0) {
+        ::_exit(mask_interrupted_exit);
+    }
     if (interrupt_after_polkit_teardown()) {
         struct stat record{};
         if (::lstat("/run/omarchy-privilege/authority-instance-v1", &record) != 0 &&
@@ -7791,6 +7817,21 @@ auto run_active_launcher_ledger() -> int {
            ::fsync(record.get()) == 0;
 }
 
+[[nodiscard]] auto guest_interrupt_mask_publication(const privilege::RequestId &id) -> bool {
+    const int worker = ::fork();
+    if (worker == 0) {
+        interrupt_after_broker_mask_record() = true;
+        const auto result = privilege::recover_interrupted_authentication(id);
+        ::_exit(result.has_value() ? 0 : 1);
+    }
+    int status{};
+    // Linux wait status stores a normal exit code in bits 8 through 15.
+    constexpr int mask_interrupted_status{mask_interrupted_exit * 256};
+    return worker > 0 && ::waitpid(worker, &status, 0) == worker &&
+           status == mask_interrupted_status &&
+           !privilege::acquire_lifecycle_write_lock().has_value();
+}
+
 [[nodiscard]] auto guest_interrupt_teardown(const privilege::RequestId &id,
                                             const std::filesystem::path &directory) -> bool {
     const auto pin = privilege::PinnedClosingManagedAuthority::capture();
@@ -7828,7 +7869,8 @@ auto verify_guest_stock_replacement(const privilege::ProcessId broker) -> int {
     }
     const auto receipt = directory / ("retired-" + hex(*id));
     const auto pending = directory.parent_path() / privilege::interrupted_recovery_name;
-    if (!guest_interrupt_teardown(*id, directory) || process_start_identity(broker).has_value()) {
+    if (!guest_interrupt_mask_publication(*id) || !guest_interrupt_teardown(*id, directory) ||
+        process_start_identity(broker).has_value()) {
         std::cerr << "authority replacement stage=retire_running_broker\n";
         return 1;
     }
