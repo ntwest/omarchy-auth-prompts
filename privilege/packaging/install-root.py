@@ -2254,11 +2254,24 @@ def _upgrade_lock(state: Path, required_uid: int) -> Iterator[None]:
         os.close(descriptor)
 
 
+def _require_no_interrupted_recovery(state: Path) -> None:
+    """Refuse every pending journal entry without opening or interpreting it."""
+    try:
+        (state / "interrupted-authentication-recovery-v1").lstat()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise RootPreparationError("offline recovery journal is unavailable") from error
+    raise RootPreparationError("offline authentication recovery is pending")
+
+
 @contextmanager
 def _exclusive(destination_root: Path, required_uid: int) -> Iterator[None]:
     """Take the refresh lock, then the upgrade lock; both without waiting."""
     _, state, lock = _local_state(destination_root)
+    _require_no_interrupted_recovery(state)
     with _refresh_lock(lock), _upgrade_lock(state, required_uid):
+        _require_no_interrupted_recovery(state)
         yield
 
 
@@ -2464,6 +2477,8 @@ def refresh(
     policy = state / "policy"
     runner = _SystemRefreshTools(staging_root, required_uid) if tools is None else tools
     with nullcontext() if locked else _exclusive(destination_root, required_uid):
+        if locked:
+            _require_no_interrupted_recovery(state)
         plan = _document_object(
             _read_path_regular(
                 state / "enrollment-plan.json",
@@ -3176,7 +3191,9 @@ def _answer_locked(
             )
 
     try:
+        _require_no_interrupted_recovery(state)
         with _refresh_lock(lock):
+            _require_no_interrupted_recovery(state)
             return handle_refresh_request(
                 request,
                 authorize=rate_limited(

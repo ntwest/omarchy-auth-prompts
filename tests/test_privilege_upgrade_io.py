@@ -471,6 +471,26 @@ class _Fixture:
         )
 
 
+@pytest.mark.parametrize("operation", ["upgrade", "resume", "rollback"])
+def test_pending_offline_recovery_blocks_upgrade_before_journal_creation(
+    tmp_path: Path, operation: str
+) -> None:
+    fixture = _Fixture(tmp_path)
+    journal = (
+        fixture.files.upgrade_root.parent / "interrupted-authentication-recovery-v1"
+    )
+    journal.symlink_to("missing")
+
+    with pytest.raises(
+        UpgradeError, match="offline authentication recovery is pending"
+    ):
+        fixture.coordinator().run(
+            operation, fixture.plan.candidate_sha256, fixture.plan_sha256, "main"
+        )
+
+    assert not fixture.files.upgrade_root.exists()
+
+
 def test_resume_records_written_candidate_bytes_after_crash_before_event(
     tmp_path: Path,
 ) -> None:
