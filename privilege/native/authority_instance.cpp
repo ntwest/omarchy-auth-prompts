@@ -1111,23 +1111,31 @@ auto prepare_profile_for_reactivation(const ProfileManifest &manifest)
     return prepare_profile_impl(manifest, true);
 }
 
+namespace {
+
+[[nodiscard]] auto instance_from_record(const RecordedInstance &record) -> AuthorityInstance {
+    return AuthorityInstance{
+        .profile = record.profile,
+        .broker_boot_identity = record.boot,
+        .policy_generation = record.generation,
+        .authority_process = record.process,
+        .mount_namespace = record.mount_namespace,
+        .system_bus_owner = record.bus_owner,
+        .policy_snapshot_digest = record.snapshot_digest,
+        .policy_snapshot_verity_digest = record.snapshot_verity_digest,
+        .policy_snapshot_device = record.snapshot_device,
+        .policy_snapshot_inode = record.snapshot_inode,
+    };
+}
+
+} // namespace
+
 auto load_active_instance() -> Result<AuthorityInstance> {
     auto record = current_record();
     if (!record.has_value()) {
         return std::unexpected{record.error()};
     }
-    AuthorityInstance instance{
-        .profile = record->profile,
-        .broker_boot_identity = record->boot,
-        .policy_generation = record->generation,
-        .authority_process = record->process,
-        .mount_namespace = record->mount_namespace,
-        .system_bus_owner = record->bus_owner,
-        .policy_snapshot_digest = record->snapshot_digest,
-        .policy_snapshot_verity_digest = record->snapshot_verity_digest,
-        .policy_snapshot_device = record->snapshot_device,
-        .policy_snapshot_inode = record->snapshot_inode,
-    };
+    auto instance = instance_from_record(*record);
     auto verified = verify_instance(instance);
     if (!verified.has_value()) {
         return std::unexpected{verified.error()};
@@ -1140,18 +1148,7 @@ auto load_prepared_instance() -> Result<PreparedAuthorityInstance> {
     if (!record.has_value()) {
         return std::unexpected{record.error()};
     }
-    AuthorityInstance instance{
-        .profile = record->profile,
-        .broker_boot_identity = record->boot,
-        .policy_generation = record->generation,
-        .authority_process = record->process,
-        .mount_namespace = record->mount_namespace,
-        .system_bus_owner = record->bus_owner,
-        .policy_snapshot_digest = record->snapshot_digest,
-        .policy_snapshot_verity_digest = record->snapshot_verity_digest,
-        .policy_snapshot_device = record->snapshot_device,
-        .policy_snapshot_inode = record->snapshot_inode,
-    };
+    auto instance = instance_from_record(*record);
     PreparedAuthorityInstance prepared{std::move(instance), std::move(record->serialized_digest)};
     auto verified = verify_prepared_instance(prepared);
     if (!verified.has_value()) {
@@ -1316,6 +1313,35 @@ auto verify_closing_instance(const AuthorityInstance &instance) -> Result<void> 
                ? enabled
                : verify_instance_for_mode(instance, "maintenance\n",
                                           ProfileSourceVerification::closure);
+}
+
+auto observe_closing_managed_authority() -> Result<ClosingManagedAuthorityObservation> {
+    const auto mode = read_root_file(std::filesystem::path{mode_path});
+    if (!mode.has_value() || (*mode != "enabled\n" && *mode != "maintenance\n")) {
+        return std::unexpected{Error::denied};
+    }
+    const auto record = current_record(*mode);
+    if (!record.has_value()) {
+        return std::unexpected{record.error()};
+    }
+    const auto instance = instance_from_record(*record);
+    const auto verified =
+        verify_instance_for_mode(instance, *mode, ProfileSourceVerification::closure);
+    if (!verified.has_value()) {
+        return std::unexpected{verified.error()};
+    }
+    const auto current = current_record(*mode);
+    if (!current.has_value() || current->serialized_digest != record->serialized_digest) {
+        return std::unexpected{Error::denied};
+    }
+    return ClosingManagedAuthorityObservation{
+        .process = record->process,
+        .mount_namespace = record->mount_namespace,
+        .system_bus_owner = record->bus_owner,
+        .boot = record->boot,
+        .generation = record->generation,
+        .record_digest = record->serialized_digest,
+    };
 }
 
 auto active_authority_record_digest_matches_published(const Bytes &current_digest,

@@ -7556,6 +7556,19 @@ class PreparedJobCleanup final {
             return false;
         }
     }
+    const auto old_authority = privilege::observe_closing_managed_authority();
+    if (!old_authority.has_value() ||
+        old_authority->process.pid != context.instance.authority_process.pid ||
+        old_authority->process.start_identity !=
+            context.instance.authority_process.start_identity ||
+        old_authority->mount_namespace != context.instance.mount_namespace ||
+        old_authority->system_bus_owner != context.instance.system_bus_owner ||
+        old_authority->boot.value != context.instance.broker_boot_identity.value ||
+        old_authority->generation != context.instance.policy_generation ||
+        old_authority->record_digest.size() != 32U) {
+        std::cerr << "authority active_ledger stage=closing_managed_authority\n";
+        return false;
+    }
     if (privilege::acquire_lifecycle_write_lock().has_value() ||
         !privilege::archive_interrupted_authentication(id).has_value() ||
         !privilege::archive_interrupted_authentication(id).has_value()) {

@@ -28,6 +28,15 @@ struct StockPolkitPackage final {
     std::filesystem::path package_description;
 };
 
+struct ClosingManagedAuthorityObservation final {
+    ProcessIdentity process;
+    NamespaceIdentity mount_namespace{};
+    Bytes system_bus_owner;
+    BootIdentity boot;
+    PolicyGeneration generation{};
+    Bytes record_digest;
+};
+
 struct MaintenanceAuthorityObservation final {
     ProcessIdentity process;
     NamespaceIdentity mount_namespace{};
@@ -108,6 +117,9 @@ class PreparedAuthorityInstance final {
 [[nodiscard]] auto load_prepared_instance() -> Result<PreparedAuthorityInstance>;
 [[nodiscard]] auto verify_prepared_instance(const PreparedAuthorityInstance &instance)
     -> Result<void>;
+// Reads the exact durable authority record and verifies its live managed authority for closure.
+[[nodiscard]] auto observe_closing_managed_authority()
+    -> Result<ClosingManagedAuthorityObservation>;
 [[nodiscard]] auto observe_maintenance_authority() -> Result<MaintenanceAuthorityObservation>;
 // Closes only the durable lifecycle marker after a post-acknowledgement handoff failure. It does
 // not run a policy transition or change the profile epoch.
