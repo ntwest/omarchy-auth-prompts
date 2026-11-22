@@ -2090,6 +2090,25 @@ checked_pending_recovery_contents(const int directory, const InterruptedAuthenti
            "\n\n" + ledger.bytes + outcome_bytes;
 }
 
+[[nodiscard]] auto verify_pending_service_retirement(const RequestId &id)
+    -> Result<InterruptedAuthenticationAudit> {
+    auto ledger = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
+    if (!ledger.has_value()) {
+        return std::unexpected{ledger.error()};
+    }
+    const auto authority = PinnedClosingManagedAuthority::capture();
+    if (!authority.has_value()) {
+        return std::unexpected{authority.error()};
+    }
+    const Descriptor state{
+        ::open("/var/lib/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    const auto pending = verify_pending_recovery(state.get(), *ledger, authority->observation());
+    if (!pending.has_value()) {
+        return std::unexpected{pending.error()};
+    }
+    return ledger;
+}
+
 constexpr char interrupted_archive_directory[]{"interrupted-authentication-archive-v1"};
 
 [[nodiscard]] auto audit_interrupted_archive_bytes(OutcomeStore &outcomes, const RequestId &id,
@@ -2116,6 +2135,62 @@ auto verify_idle_interrupted_recovery_services(const ProcessIdentity &broker) ->
         return std::unexpected{Error::denied};
     }
     return {};
+}
+
+auto retire_interrupted_recovery_services(const RequestId &id) -> Result<void> {
+    if (::getuid() != 0U || ::geteuid() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    {
+        const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+        if (!lock.has_value() || !verify_pending_service_retirement(id).has_value()) {
+            emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=pending-binding\n");
+            return std::unexpected{Error::denied};
+        }
+    }
+    // The broker may need the lifecycle lock to close its scopes. Take the authenticated
+    // closure response outside that lock, then revalidate the durable binding before any stops.
+    const auto closure = request_root_maintenance_status();
+    if (!closure.has_value() || closure->second.active_committed_jobs != 0U) {
+        emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=broker-closure\n");
+        return std::unexpected{Error::denied};
+    }
+    const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    const auto ledger = verify_pending_service_retirement(id);
+    auto status = load_current_fence_status();
+    const auto digest = root_policy_sha256();
+    if (!ledger.has_value() || !status.has_value() || !digest.has_value() ||
+        status->boot.value != ledger->evidence.boot.value ||
+        status->profile_epoch != ledger->evidence.profile_epoch ||
+        status->policy_generation != ledger->evidence.policy_generation ||
+        closure->first.pid != ledger->evidence.broker_pid ||
+        closure->first.start_identity != ledger->evidence.broker_start_identity) {
+        emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=broker-binding\n");
+        return std::unexpected{Error::denied};
+    }
+    status->broker = closure->first;
+    const auto services = pin_modern_services(*status);
+    if (!services.has_value() ||
+        !recovery_service_trees_are_idle(status->broker.pid, services->seat_pid) ||
+        !services_remain_pinned(*status, *services)) {
+        emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=service-idleness\n");
+        return std::unexpected{Error::denied};
+    }
+    if (!persist_maintenance_for_upgrade_closure().has_value() ||
+        !establish_paired_runtime_masks(*status, *digest).has_value() ||
+        !services_remain_pinned(*status, *services) ||
+        !recovery_service_trees_are_idle(status->broker.pid, services->seat_pid)) {
+        emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=service-masks\n");
+        return std::unexpected{Error::denied};
+    }
+    const auto retired = retire_pinned_modern_services(*services);
+    if (!retired.has_value()) {
+        emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=service-retirement\n");
+    }
+    return retired;
 }
 
 auto publish_pending_interrupted_authentication(const LifecycleWriteLock &lock, const RequestId &id)

@@ -28,6 +28,9 @@ class PinnedClosingManagedAuthority;
 [[nodiscard]] auto verify_idle_interrupted_recovery_services(const ProcessIdentity &broker)
     -> Result<void>;
 
+// Closes admission through the authenticated broker and retires idle pinned services only.
+[[nodiscard]] auto retire_interrupted_recovery_services(const RequestId &id) -> Result<void>;
+
 // Publishes the exact unresolved request before its recovery changes runtime state.
 [[nodiscard]] auto publish_pending_interrupted_authentication(const LifecycleWriteLock &lock,
                                                               const RequestId &id) -> Result<void>;

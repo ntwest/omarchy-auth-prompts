@@ -31,6 +31,7 @@ class LifecycleWriteLock final {
 
     int descriptor_{-1};
 
+    friend auto retire_interrupted_recovery_services(const RequestId &id) -> Result<void>;
     friend auto archive_interrupted_authentication(const RequestId &id) -> Result<void>;
     friend auto publish_interrupted_authority_retirement(
         const RequestId &id, const PinnedClosingManagedAuthority &authority) -> Result<void>;
