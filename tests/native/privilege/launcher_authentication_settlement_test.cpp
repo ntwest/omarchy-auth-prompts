@@ -1,5 +1,6 @@
 #include "authentication_settlement.hpp"
 #include "launcher.hpp"
+#include "types.hpp"
 
 #include <array>
 #include <cstddef>
@@ -286,6 +287,8 @@ namespace {
         receipt_paths, receipt.request_id, privilege::AuthenticationSettlementState::settled);
     const auto refusal_duplicate = privilege::AuthenticationSettlementTestAccess::transition(
         refusal_paths, refusal.request_id, privilege::AuthenticationSettlementState::settled);
+    const auto refused_settlement = privilege::AuthenticationSettlementTestAccess::scan(
+        ambiguous_paths, ambiguous.boot, ambiguous.profile_epoch, ambiguous.policy_generation);
     const auto ambiguous_settled = privilege::AuthenticationSettlementTestAccess::transition(
         ambiguous_paths, ambiguous.request_id, privilege::AuthenticationSettlementState::settled);
     std::error_code error;
@@ -308,6 +311,10 @@ namespace {
                      !receipt_duplicate.has_value() && !refusal_duplicate.has_value() &&
                      ambiguous_settled.has_value(),
                  "terminal ambiguity remains unresolved without inferring a receipt") &&
+           check(
+               !refused_settlement.has_value() &&
+                   refused_settlement.error() == privilege::Error::denied,
+               "lifecycle settlement refuses a ledger left authenticating after a terminal poll") &&
            check(!error, "remove terminal-poll fixtures");
 }
 
