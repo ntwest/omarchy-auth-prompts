@@ -1850,6 +1850,37 @@ class ScriptedRerecordOperations final : public RerecordOperations {
 
 } // namespace
 
+auto verify_interrupted_outcome_binding(const AuthenticationSettlementEvidence &entry,
+                                        const FinishedOutcomeAudit &outcome) -> Result<void> {
+    const auto &owner = outcome.owner;
+    if (entry.request_id.value != outcome.request_id.value ||
+        entry.route_id.value != owner.route_id.value ||
+        entry.scope_id.value != owner.scope_id.value || entry.caller_uid != owner.caller_uid ||
+        entry.caller_uid != owner.original_caller.uid ||
+        entry.caller_pid != owner.original_caller.pid ||
+        entry.caller_start_identity != owner.original_caller.start_identity ||
+        entry.caller_cgroup != owner.scope_cgroup) {
+        return std::unexpected{Error::denied};
+    }
+    // OAPR stores the UUID as bytes. The ledger hashes the kernel's lowercase UUID plus newline.
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::string boot_text;
+    for (std::size_t index = 0; index < outcome.boot_identity.size(); ++index) {
+        if (index == 4U || index == 6U || index == 8U || index == 10U) {
+            boot_text.push_back('-');
+        }
+        const auto value = std::to_integer<unsigned int>(outcome.boot_identity[index]);
+        boot_text.push_back(digits[value >> 4U]);
+        boot_text.push_back(digits[value & 0x0fU]);
+    }
+    boot_text.push_back('\n');
+    const auto digest = authority_record_digest(boot_text);
+    if (!digest.has_value() || *digest != entry.boot.value) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
 HistoricalRuntimeMaskTransitionLock::HistoricalRuntimeMaskTransitionLock(
     const int descriptor) noexcept
     : descriptor_{descriptor} {}

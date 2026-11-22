@@ -1,9 +1,13 @@
 #include <sys/wait.h>
 
+#include "authentication_settlement.hpp"
 #include "broker_server.hpp"
 #include "lifecycle_cold_runtime.hpp"
+#include "outcomes.hpp"
+#include "policy_image.hpp"
 #include "types.hpp"
 
+#include <array>
 #include <csignal>
 #include <cstddef>
 #include <expected>
@@ -997,10 +1001,90 @@ using Binding = privilege::LifecycleRecordedBindingForTest;
     return all_match;
 }
 
+[[nodiscard]] auto interrupted_outcome_requires_exact_binding() -> bool {
+    auto boot = privilege::authority_record_digest("01234567-89ab-cdef-1020-304050607080\n");
+    if (!boot.has_value()) {
+        return false;
+    }
+    privilege::AuthenticationSettlementEvidence entry{};
+    entry.request_id.value.fill(std::byte{1});
+    entry.route_id.value.fill(std::byte{2});
+    entry.scope_id.value.fill(std::byte{3});
+    entry.caller_uid = 1000U;
+    entry.caller_pid = 41;
+    entry.caller_start_identity = 42U;
+    entry.caller_cgroup = 43U;
+    entry.boot.value = *boot;
+    const privilege::MachineIdentity requester{};
+    const privilege::FinishedOutcomeAudit outcome{
+        .request_id = entry.request_id,
+        .bytes = {},
+        .boot_identity =
+            {
+                std::byte{0x01},
+                std::byte{0x23},
+                std::byte{0x45},
+                std::byte{0x67},
+                std::byte{0x89},
+                std::byte{0xab},
+                std::byte{0xcd},
+                std::byte{0xef},
+                std::byte{0x10},
+                std::byte{0x20},
+                std::byte{0x30},
+                std::byte{0x40},
+                std::byte{0x50},
+                std::byte{0x60},
+                std::byte{0x70},
+                std::byte{0x80},
+            },
+        .owner =
+            {
+                .route_id = entry.route_id,
+                .scope_id = entry.scope_id,
+                .scope_cgroup = entry.caller_cgroup,
+                .requester_broker = requester,
+                .caller_uid = entry.caller_uid,
+                .original_caller =
+                    {
+                        .uid = entry.caller_uid,
+                        .pid = entry.caller_pid,
+                        .start_identity = entry.caller_start_identity,
+                    },
+            },
+        .terminal = privilege::Finished{privilege::Signaled{.signal = 15}},
+    };
+    using Audit = privilege::FinishedOutcomeAudit;
+    using Mutation = void (*)(Audit &);
+    constexpr std::array<Mutation, 9> mutations{
+        [](Audit &item) { item.request_id.value.front() = std::byte{}; },
+        [](Audit &item) { item.owner.route_id.value.front() = std::byte{}; },
+        [](Audit &item) { item.owner.scope_id.value.front() = std::byte{}; },
+        [](Audit &item) { ++item.owner.caller_uid; },
+        [](Audit &item) { ++item.owner.original_caller.uid; },
+        [](Audit &item) { ++item.owner.original_caller.pid; },
+        [](Audit &item) { ++item.owner.original_caller.start_identity; },
+        [](Audit &item) { ++item.owner.scope_cgroup; },
+        [](Audit &item) { item.boot_identity.front() = std::byte{}; },
+    };
+    bool passed = check(privilege::verify_interrupted_outcome_binding(entry, outcome).has_value(),
+                        "matching request, boot, scope and caller bind");
+    for (const auto mutate : mutations) {
+        auto changed = outcome;
+        mutate(changed);
+        const auto result = privilege::verify_interrupted_outcome_binding(entry, changed);
+        passed = check(result == std::unexpected{privilege::Error::denied},
+                       "each changed evidence field independently refuses") &&
+                 passed;
+    }
+    return passed;
+}
+
 } // namespace
 
 auto main() -> int {
-    return completed_maintenance_retires_the_old_runtime_without_authority_reuse() &&
+    return interrupted_outcome_requires_exact_binding() &&
+                   completed_maintenance_retires_the_old_runtime_without_authority_reuse() &&
                    incomplete_maintenance_never_retires_a_runtime() &&
                    positive_work_is_never_stopped() &&
                    complete_idle_retirement_requires_every_proof() &&

@@ -43,6 +43,7 @@ struct DurableOwnedOutcome final {
 };
 
 struct FinishedOutcomeAudit final {
+    RequestId request_id;
     std::vector<std::uint8_t> bytes;
     std::array<std::byte, 16> boot_identity;
     RequestOwner owner;

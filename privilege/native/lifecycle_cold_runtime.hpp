@@ -10,6 +10,14 @@
 
 namespace omarchy::privilege {
 
+struct AuthenticationSettlementEvidence;
+struct FinishedOutcomeAudit;
+
+// Checks immutable evidence only. A match does not establish retirement of the old authority.
+[[nodiscard]] auto verify_interrupted_outcome_binding(const AuthenticationSettlementEvidence &entry,
+                                                      const FinishedOutcomeAudit &outcome)
+    -> Result<void>;
+
 // Retires only the exact idle Broker captured by request_lifecycle_settlement(). A positive
 // committed count always refuses before any unit, pidfd, cgroup, listener, or outcome action.
 [[nodiscard]] auto retire_idle_lifecycle_broker(const LifecycleSettlementStatus &status)

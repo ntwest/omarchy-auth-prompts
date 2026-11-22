@@ -1487,6 +1487,7 @@ auto OutcomeStore::audit_finished_for_lifecycle(const RequestId &id)
         return std::unexpected{Error::denied};
     }
     return FinishedOutcomeAudit{
+        .request_id = record->id,
         .bytes = std::move(**data),
         .boot_identity = record->boot_identity,
         .owner = std::move(*record->owner),
