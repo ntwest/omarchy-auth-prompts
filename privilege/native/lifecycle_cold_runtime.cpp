@@ -2122,8 +2122,11 @@ namespace {
 
 struct InterruptedRetirementEvidence final {
     std::unique_ptr<OutcomeStore> outcome_lock;
+    Descriptor state;
     Descriptor directory;
     InterruptedAuthenticationAudit ledger;
+    MaintenanceAuthorityObservation replacement;
+    std::string journal;
     std::string name;
     std::string contents;
 };
@@ -2132,16 +2135,15 @@ struct InterruptedRetirementEvidence final {
 capture_interrupted_retirement_evidence(const RequestId &id,
                                         const PinnedClosingManagedAuthority &authority)
     -> Result<InterruptedRetirementEvidence> {
-    const auto replacement = authority.observe_stock_replacement();
+    auto replacement = authority.observe_stock_replacement();
     auto outcomes = audited_terminal_outcomes();
     auto ledger = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
     if (!replacement.has_value() || !outcomes.has_value() || !ledger.has_value()) {
         return std::unexpected{Error::denied};
     }
-    const Descriptor state{
+    Descriptor state{
         ::open("/var/lib/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
-    const auto journal =
-        checked_pending_recovery_contents(state.get(), *ledger, authority.observation());
+    auto journal = checked_pending_recovery_contents(state.get(), *ledger, authority.observation());
     const auto archive = audit_interrupted_archive_bytes(**outcomes, id, *ledger);
     if (!journal.has_value() || !archive.has_value() ||
         !verify_existing_recovery_record(state.get(), interrupted_recovery_name, *journal)
@@ -2172,8 +2174,11 @@ capture_interrupted_retirement_evidence(const RequestId &id,
         "\nreplacement_bus_owner_hex=" + hex(replacement->system_bus_owner) + '\n';
     return InterruptedRetirementEvidence{
         .outcome_lock = std::move(*outcomes),
+        .state = std::move(state),
         .directory = std::move(directory),
         .ledger = std::move(*ledger),
+        .replacement = std::move(*replacement),
+        .journal = std::move(*journal),
         .name = "retired-" + name,
         .contents = std::move(contents),
     };
@@ -2217,7 +2222,38 @@ auto reconcile_interrupted_authentication(const RequestId &id,
     if (!receipt.has_value()) {
         return std::unexpected{receipt.error()};
     }
-    return AuthenticationSettlementLedger::retire_verified_interrupted(*lock, proof->ledger);
+    const std::string name = "journal-" + hex(Bytes{id.value.begin(), id.value.end()});
+    const auto archived_journal =
+        publish_recovery_record(proof->directory.get(), name, proof->journal);
+    if (!archived_journal.has_value()) {
+        return std::unexpected{archived_journal.error()};
+    }
+    const auto retired =
+        AuthenticationSettlementLedger::retire_verified_interrupted(*lock, proof->ledger);
+    if (!retired.has_value()) {
+        return std::unexpected{retired.error()};
+    }
+    const auto &entry = proof->ledger.evidence;
+    const auto settled = AuthenticationSettlementLedger::verify_settled(
+        entry.boot, entry.profile_epoch, entry.policy_generation);
+    const auto current = authority.observe_stock_replacement();
+    const auto &replacement = proof->replacement;
+    if (!settled.has_value() || !current.has_value() ||
+        current->process.uid != replacement.process.uid ||
+        current->process.pid != replacement.process.pid ||
+        current->process.start_identity != replacement.process.start_identity ||
+        current->mount_namespace != replacement.mount_namespace ||
+        current->system_bus_owner != replacement.system_bus_owner ||
+        !verify_existing_recovery_record(proof->state.get(), interrupted_recovery_name,
+                                         proof->journal)
+             .has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    if (::unlinkat(proof->state.get(), interrupted_recovery_name, 0) != 0 ||
+        ::fsync(proof->state.get()) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return {};
 }
 
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_COLD_RUNTIME_TEST_HARNESS

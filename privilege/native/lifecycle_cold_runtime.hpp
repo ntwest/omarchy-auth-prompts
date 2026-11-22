@@ -35,6 +35,7 @@ class PinnedClosingManagedAuthority;
     const RequestId &id, const PinnedClosingManagedAuthority &authority) -> Result<void>;
 
 // Removes the exact unresolved entry only after revalidating its durable retirement proof.
+// Preserves the journal in the archive before clearing the pending fence.
 [[nodiscard]] auto reconcile_interrupted_authentication(
     const RequestId &id, const PinnedClosingManagedAuthority &authority) -> Result<void>;
 

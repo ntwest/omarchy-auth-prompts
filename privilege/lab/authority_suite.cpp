@@ -7739,6 +7739,9 @@ auto verify_guest_stock_replacement() -> int {
         return 1;
     }
     const auto receipt = directory / ("retired-" + hex(*id));
+    const auto pending = directory.parent_path() / privilege::interrupted_recovery_name;
+    std::ifstream pending_file{pending, std::ios::binary};
+    const std::string original_journal{std::istreambuf_iterator<char>{pending_file}, {}};
     const auto pin = privilege::PinnedClosingManagedAuthority::capture();
     if (!pin.has_value() || pin->observe_stock_replacement().has_value()) {
         std::cerr << "authority replacement stage=pin_old\n";
@@ -7776,8 +7779,14 @@ auto verify_guest_stock_replacement() -> int {
     const std::string bytes{std::istreambuf_iterator<char>{proof}, {}};
     if (!bytes.starts_with("OMARCHY-INTERRUPTED-AUTHORITY-RETIREMENT-V1\n") ||
         !privilege::reconcile_interrupted_authentication(*id, *pin).has_value() ||
-        privilege::acquire_lifecycle_write_lock().has_value()) {
+        !privilege::acquire_lifecycle_write_lock().has_value()) {
         std::cerr << "authority replacement stage=reconcile_retired_ledger\n";
+        return 1;
+    }
+    std::ifstream journal{directory / ("journal-" + hex(*id)), std::ios::binary};
+    const std::string preserved{std::istreambuf_iterator<char>{journal}, {}};
+    if (original_journal.empty() || preserved != original_journal ||
+        std::filesystem::exists(pending)) {
         return 1;
     }
     const auto unsettled = privilege::AuthenticationSettlementLedger::has_unsettled_records();
