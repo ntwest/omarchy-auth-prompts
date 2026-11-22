@@ -24,8 +24,8 @@ class LifecycleWriteLock;
 [[nodiscard]] auto publish_pending_interrupted_authentication(const LifecycleWriteLock &lock,
                                                               const RequestId &id) -> Result<void>;
 
-// Preserves the audited pair under the lifecycle and outcome locks. This grants no authority
-// retirement or ledger mutation.
+// Preserves the audited pair after verifying its pending journal under the lifecycle and outcome
+// locks. This grants no authority retirement or ledger mutation.
 [[nodiscard]] auto archive_interrupted_authentication(const LifecycleWriteLock &lock,
                                                       const RequestId &id) -> Result<void>;
 
@@ -259,6 +259,8 @@ struct LifecycleColdRuntimeTestBackend final {
 class LifecycleColdRuntimeTestAccess final {
   public:
     [[nodiscard]] static auto publish_pending_interrupted_authentication(
+        int directory, const InterruptedAuthenticationAudit &ledger) -> Result<void>;
+    [[nodiscard]] static auto verify_pending_interrupted_authentication(
         int directory, const InterruptedAuthenticationAudit &ledger) -> Result<void>;
     [[nodiscard]] static auto publish_interrupted_archive(int directory, const RequestId &id,
                                                           std::string_view contents)

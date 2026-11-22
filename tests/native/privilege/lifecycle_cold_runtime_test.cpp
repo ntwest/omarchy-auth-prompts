@@ -1015,9 +1015,12 @@ using Binding = privilege::LifecycleRecordedBindingForTest;
         .evidence = evidence,
         .bytes = "authenticating",
     };
+    const auto missing = Access::verify_pending_interrupted_authentication(directory, ledger);
     const auto first = Access::publish_pending_interrupted_authentication(directory, ledger);
     const auto retry = Access::publish_pending_interrupted_authentication(directory, ledger);
+    const auto matching = Access::verify_pending_interrupted_authentication(directory, ledger);
     ledger.bytes = "changed";
+    const auto mismatched = Access::verify_pending_interrupted_authentication(directory, ledger);
     const auto conflict = Access::publish_pending_interrupted_authentication(directory, ledger);
     const auto record = path / privilege::interrupted_recovery_name;
     std::ifstream file{record, std::ios::binary};
@@ -1028,7 +1031,8 @@ using Binding = privilege::LifecycleRecordedBindingForTest;
     constexpr std::string_view header{
         "OMARCHY-INTERRUPTED-AUTHENTICATION-RECOVERY-V1\nstate=pending\n"
         "request_id=01010101010101010101010101010101\nledger_sha256="};
-    return check(first.has_value() && retry.has_value() &&
+    return check(!missing.has_value() && first.has_value() && retry.has_value() &&
+                     matching.has_value() && !mismatched.has_value() &&
                      conflict == std::unexpected{privilege::Error::denied} &&
                      persisted.starts_with(header) && persisted.size() == header.size() + 65U &&
                      persisted.ends_with('\n') && !cleanup,

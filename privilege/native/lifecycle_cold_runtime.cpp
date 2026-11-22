@@ -1960,24 +1960,48 @@ namespace {
     return publish_recovery_record(directory, name, contents);
 }
 
-[[nodiscard]] auto publish_pending_recovery(const int directory,
-                                            const InterruptedAuthenticationAudit &ledger)
-    -> Result<void> {
-    struct stat metadata{};
-    if (::fstat(directory, &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
-        metadata.st_uid != ::geteuid() || (metadata.st_mode & 0022U) != 0U) {
-        return std::unexpected{Error::denied};
-    }
+[[nodiscard]] auto pending_recovery_contents(const InterruptedAuthenticationAudit &ledger)
+    -> Result<std::string> {
     const auto digest = authority_record_digest(ledger.bytes);
     if (!digest.has_value()) {
         return std::unexpected{digest.error()};
     }
     const auto &id = ledger.evidence.request_id;
-    const std::string contents{
+    return std::string{
         "OMARCHY-INTERRUPTED-AUTHENTICATION-RECOVERY-V1\nstate=pending\nrequest_id=" +
             hex(Bytes{id.value.begin(), id.value.end()}) + "\nledger_sha256=" + hex(*digest) + "\n",
     };
-    return publish_recovery_record(directory, interrupted_recovery_name, contents);
+}
+
+[[nodiscard]] auto checked_pending_recovery_contents(const int directory,
+                                                     const InterruptedAuthenticationAudit &ledger)
+    -> Result<std::string> {
+    struct stat metadata{};
+    if (::fstat(directory, &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
+        metadata.st_uid != ::geteuid() || (metadata.st_mode & 0022U) != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    return pending_recovery_contents(ledger);
+}
+
+[[nodiscard]] auto publish_pending_recovery(const int directory,
+                                            const InterruptedAuthenticationAudit &ledger)
+    -> Result<void> {
+    const auto contents = checked_pending_recovery_contents(directory, ledger);
+    if (!contents.has_value()) {
+        return std::unexpected{contents.error()};
+    }
+    return publish_recovery_record(directory, interrupted_recovery_name, *contents);
+}
+
+[[nodiscard]] auto verify_pending_recovery(const int directory,
+                                           const InterruptedAuthenticationAudit &ledger)
+    -> Result<void> {
+    const auto contents = checked_pending_recovery_contents(directory, ledger);
+    if (!contents.has_value()) {
+        return std::unexpected{contents.error()};
+    }
+    return verify_existing_recovery_record(directory, interrupted_recovery_name, *contents);
 }
 
 [[nodiscard]] auto interrupted_archive_contents(const InterruptedAuthenticationAudit &ledger,
@@ -2039,6 +2063,10 @@ auto archive_interrupted_authentication(const LifecycleWriteLock &lock, const Re
         (metadata.st_mode & 0022U) != 0U) {
         return std::unexpected{Error::denied};
     }
+    const auto pending = verify_pending_recovery(parent.get(), *ledger);
+    if (!pending.has_value()) {
+        return std::unexpected{pending.error()};
+    }
     if ((::mkdirat(parent.get(), archive_directory, 0700U) != 0 && errno != EEXIST) ||
         ::fsync(parent.get()) != 0) {
         return std::unexpected{Error::unavailable};
@@ -2052,6 +2080,11 @@ auto archive_interrupted_authentication(const LifecycleWriteLock &lock, const Re
 auto LifecycleColdRuntimeTestAccess::publish_pending_interrupted_authentication(
     const int directory, const InterruptedAuthenticationAudit &ledger) -> Result<void> {
     return publish_pending_recovery(directory, ledger);
+}
+
+auto LifecycleColdRuntimeTestAccess::verify_pending_interrupted_authentication(
+    const int directory, const InterruptedAuthenticationAudit &ledger) -> Result<void> {
+    return verify_pending_recovery(directory, ledger);
 }
 
 auto LifecycleColdRuntimeTestAccess::publish_interrupted_archive(const int directory,
