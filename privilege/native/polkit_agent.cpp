@@ -335,6 +335,8 @@ struct PolkitAgent::Impl final {
     Bus bus;
     Slot slot;
     Slot pending_response;
+    Slot pending_retirement;
+    std::optional<bool> retirement_confirmed;
     Message pending_begin;
     std::string object_path;
     bool did_authenticate{};
@@ -370,6 +372,18 @@ struct PolkitAgent::Impl final {
         self.did_authenticate = true;
         self.response_time = std::chrono::steady_clock::now();
         report_lab_agent_stage("response2_accepted");
+        return 1;
+    }
+
+    static auto finish_retirement(sd_bus_message *reply, void *data, sd_bus_error *) -> int {
+        auto &self = *static_cast<Impl *>(data);
+        const char *const sender = sd_bus_message_get_sender(reply);
+        self.retirement_confirmed = sender != nullptr &&
+                                    self.binding.authority_bus_owner == sender &&
+                                    sd_bus_message_is_method_error(reply, nullptr) == 0;
+        if (self.retirement_confirmed == true) {
+            report_lab_agent_stage("retirement_confirmed");
+        }
         return 1;
     }
 
@@ -569,6 +583,44 @@ auto PolkitAgent::poll(const std::chrono::milliseconds timeout) -> Result<bool> 
         return std::unexpected{Error::unavailable};
     }
     return impl_->did_authenticate;
+}
+
+auto PolkitAgent::poll_retirement() -> Result<bool> {
+    if (!impl_->pending_retirement) {
+        impl_->binding.stop_authentication->store(true);
+        impl_->pending_response.reset();
+        const Message begin = std::move(impl_->pending_begin);
+        if (begin && sd_bus_reply_method_errno(begin.get(), EPERM, nullptr) < 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        sd_bus_message *raw_request = nullptr;
+        const int created = sd_bus_message_new_method_call(
+            impl_->bus.get(), &raw_request, impl_->binding.authority_bus_owner.c_str(),
+            authority_path, authority_interface, "UnregisterAuthenticationAgent");
+        const Message request{raw_request};
+        if (created < 0 ||
+            sd_bus_message_append(request.get(), "(sa{sv})s", "unix-process", 3, "pid", "u",
+                                  static_cast<std::uint32_t>(impl_->binding.parent_pid),
+                                  "start-time", "t", impl_->binding.parent_start, "uid", "i",
+                                  static_cast<std::int32_t>(impl_->binding.subject_uid),
+                                  impl_->object_path.c_str()) < 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        constexpr std::uint64_t retirement_timeout_us{250'000};
+        sd_bus_slot *raw_pending = nullptr;
+        if (sd_bus_call_async(impl_->bus.get(), &raw_pending, request.get(),
+                              Impl::finish_retirement, impl_.get(), retirement_timeout_us) < 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        impl_->pending_retirement.reset(raw_pending);
+    }
+    if (!impl_->retirement_confirmed.has_value() && sd_bus_process(impl_->bus.get(), nullptr) < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    if (impl_->retirement_confirmed == false) {
+        return std::unexpected{Error::denied};
+    }
+    return impl_->retirement_confirmed.value_or(false);
 }
 
 auto PolkitAgent::authenticated() const noexcept -> bool { return impl_->did_authenticate; }

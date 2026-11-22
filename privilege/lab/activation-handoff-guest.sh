@@ -658,6 +658,11 @@ run_launcher_probe() {
 		sed -n '1,64p' "$native_log" >&2
 		return 1
 	fi
+	if ! grep -Fxq 'privilege_agent stage=retirement_confirmed' "$native_log"; then
+		printf 'activation launcher agent retirement was not confirmed\n' >&2
+		sed -n '1,64p' "$native_log" >&2
+		return 1
+	fi
 	publish_launcher_evidence "$native_markers" || return 1
 	launcher_capture_immutable "$immutable_after_probe" || return 1
 	launcher_require_immutable_equal "$immutable_before" "$immutable_after_probe" || return 1

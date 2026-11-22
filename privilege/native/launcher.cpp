@@ -128,6 +128,7 @@ struct JobRecord final {
     std::atomic<bool> command_started;
     bool authentication_started{};
     bool authentication_settled{};
+    bool parent_released{};
     bool committed{};
 };
 
@@ -614,6 +615,11 @@ auto run_owned_parent(const int status_channel, const int barrier, const int tur
         !write_exact(status_channel, &status, sizeof(status))) {
         _exit(127);
     }
+    // Keep the authorization subject available while the broker closes the agent.
+    // EOF releases it if the broker drops the status channel.
+    constexpr int terminal_hold_ms{1000};
+    pollfd release{.fd = status_channel, .events = POLLIN, .revents = 0};
+    (void)::poll(&release, 1U, terminal_hold_ms);
     _exit(0);
 }
 
@@ -659,8 +665,8 @@ struct HeldPairDescriptors final {
     }
     Descriptor barrier_read{barrier[0]};
     Descriptor barrier_write{barrier[1]};
-    if (::pipe2(status.data(), O_CLOEXEC) != 0) {
-        report_launcher_start_stage("status_pipe", errno);
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, status.data()) != 0) {
+        report_launcher_start_stage("status_socket", errno);
         return std::nullopt;
     }
     Descriptor status_read{status[0]};
@@ -1227,6 +1233,27 @@ auto dispatch_authentication_poll(const Result<bool> &authentication, const bool
     return std::optional{*outcome};
 }
 
+[[nodiscard]] auto release_terminal_parent(JobRecord &record) -> bool {
+    if (terminal_status_from_channel(record).has_value() && record.agent != nullptr) {
+        const auto retired = record.agent->poll_retirement();
+        if (retired.has_value() && !*retired && pidfd_alive(record.parent_pidfd.get())) {
+            return false;
+        }
+        if (retired.has_value() && *retired) {
+            const auto settled = settle_authenticated_record(record);
+            if (!settled.has_value()) {
+                report_launcher_commit_stage("agent_retirement_ledger", settled.error());
+            }
+        } else {
+            report_launcher_commit_stage("agent_retirement",
+                                         retired.has_value() ? Error::expired : retired.error());
+        }
+    }
+    (void)::shutdown(record.status_channel.get(), SHUT_WR);
+    record.parent_released = true;
+    return true;
+}
+
 [[nodiscard]] auto resolve_stopped_committed_job(JobRecord &record, OutcomeStore &outcomes,
                                                  const RequestId &request_id)
     -> Result<std::optional<ExecutionResult>> {
@@ -1235,6 +1262,10 @@ auto dispatch_authentication_poll(const Result<bool> &authentication, const bool
         return std::unexpected{channel.error()};
     }
     if (*channel == StatusChannelState::pending) {
+        return std::nullopt;
+    }
+    if (*channel == StatusChannelState::complete && !record.parent_released &&
+        !release_terminal_parent(record)) {
         return std::nullopt;
     }
     const auto parent_reaped = reap_parent_nonblocking(record);

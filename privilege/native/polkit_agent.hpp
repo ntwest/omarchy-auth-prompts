@@ -67,6 +67,8 @@ class PolkitAgent final {
     explicit PolkitAgent(std::unique_ptr<Impl> impl);
 
     [[nodiscard]] auto poll(std::chrono::milliseconds timeout) -> Result<bool>;
+    // True only after the same authority acknowledges removal of this agent.
+    [[nodiscard]] auto poll_retirement() -> Result<bool>;
     [[nodiscard]] auto authenticated() const noexcept -> bool;
     [[nodiscard]] auto callback_observed() const noexcept -> bool;
     [[nodiscard]] auto authenticated_at() const noexcept -> std::chrono::steady_clock::time_point;
