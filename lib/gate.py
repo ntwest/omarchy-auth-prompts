@@ -170,11 +170,10 @@ def _log(seq: int, ssh: procs.Proc, label: str) -> None:
             fh.write(f"register {seq} {ssh.pid} {label}\n")
 
 
-def _wait(tl: TurnList, seq: int, ssh: procs.Proc, label: str, token: str,
+def _wait(tl: TurnList, seq: int, label: str,
           turn_timeout: float) -> tuple[str, Verdict | None]:
     """Wait for the turn (the shared loop); the outcome and the last verdict for the limit."""
-    click = [str(ENTRY), "cancel", "--seq", str(seq), "--start", str(ssh.start)]
-    return waiting.wait_for_turn(tl, seq, token=token, click=click, timeout=turn_timeout,
+    return waiting.wait_for_turn(tl, seq, timeout=turn_timeout,
                                  line=lambda v: notices.gate_line(label, v), ready=ready, wait_turn=wait_turn)
 
 
@@ -199,7 +198,7 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
     if ssh is None:
         return
     argv = procs.cmdline(ssh.pid)
-    if ssh_args.short_circuit(argv):
+    if ssh_args.short_circuit(argv) or ssh_args.excludes_security_keys(argv):
         return
     if ssh_args.explicit_batch_mode_yes(argv):
         resolved = resolve(argv)
@@ -227,7 +226,7 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
         me = procs.stat(os.getpid())
         token = notices.new_token()
         tl.update(seq, token=token, add_owner=(me.pid, me.start) if me is not None else None)
-        outcome, last = _wait(tl, seq, ssh, label, token, turn_timeout)
+        outcome, last = _wait(tl, seq, label, turn_timeout)
         if outcome == "gone":
             return
         if outcome == "cancelled":

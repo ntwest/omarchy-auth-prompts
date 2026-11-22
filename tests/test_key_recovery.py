@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def test_notice_threshold_cue_reset_and_replug(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_fallback_logs_without_posting_a_notice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     plug = ('/fake/key', 'boot:1:10')
     sent: list[dict[str, object]] = []
     monkeypatch.setattr(recovery.settings, 'state_dir', lambda: tmp_path)
@@ -28,35 +28,14 @@ def test_notice_threshold_cue_reset_and_replug(monkeypatch: pytest.MonkeyPatch, 
     recovery.fallback(plug)
     assert not sent
     recovery.fallback(plug)
-    assert len(sent) == 1
-    assert sent[0]['click'] == []
+    assert not sent
+    assert "key-silent-fallback" in (tmp_path / "events.log").read_text()
     recovery.fallback(plug)
-    assert len(sent) == 1
+    assert len((tmp_path / "events.log").read_text().splitlines()) == 1
     recovery.fallback(plug, cue=True)
     assert json.loads((tmp_path / 'key-fallback.json').read_text())['count'] == 0
     recovery.fallback(('/fake/key', 'boot:1:11'))
     assert json.loads((tmp_path / 'key-fallback.json').read_text())['count'] == 0
-
-
-def test_supported_notice_captures_exact_plug(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    plug = ('/fake/key', 'boot:1:10')
-    sent: list[dict[str, object]] = []
-    monkeypatch.setattr(recovery.settings, 'state_dir', lambda: tmp_path)
-    monkeypatch.setattr(recovery, 'identity', lambda: plug)
-    def supported(usb: str) -> bool:
-        return True
-
-    monkeypatch.setattr(recovery, 'supported', supported)
-    def send(summary: str, body: str, *, urgency: str = 'normal', click: Sequence[str] = ()) -> None:
-        sent.append({'body': body, 'click': list(click)})
-
-    monkeypatch.setattr(recovery.events, 'send', send)
-    recovery.fallback(plug)
-    recovery.fallback(plug)
-    assert sent[0]['click'] == [str(recovery.ENTRY), 'reset-key-port', '--usb', plug[0], '--plug', plug[1]]
-    # Omarchy's card shows 3 body lines: the click hint must not be cut off.
-    assert len(str(sent[0]['body'])) <= 100
-    assert 'click to reset' in str(sent[0]['body'])
 
 
 def test_supported_requires_key_hub_and_empty_peer(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

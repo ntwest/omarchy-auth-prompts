@@ -79,6 +79,7 @@ def run_gate(tl: turns.TurnList, timeout: float = 5) -> int:
 @pytest.mark.parametrize("argv", [
     ["ssh", "-G", "old-tower"], ["ssh", "old-tower", "-G"], ["ssh", "-O", "check", "old-tower"],
     ["ssh", "-p", "22", "old-tower", "-Oexit"], ["ssh", "-V"],
+    ["ssh", "-o", "PubkeyAcceptedAlgorithms=-sk-*", "-o", "SecurityKeyProvider=none", "old-tower"],
 ])
 def test_short_circuit_flags(fake: FakeSystem, calls: Calls, argv: list[str]) -> None:
     chain(fake, argv)
@@ -513,7 +514,7 @@ def test_a_notification_click_cancels_a_waiting_login(fake: FakeSystem, calls: C
 
 
 @pytest.mark.usefixtures("fast")
-def test_waiting_notification_is_critical_with_a_token_and_a_click(fake: FakeSystem, calls: Calls, tmp_path: Path,
+def test_blocked_ssh_without_verified_visibility_posts_no_toast(fake: FakeSystem, calls: Calls, tmp_path: Path,
                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
     chain(fake, ["ssh", "old-tower"])
     key_user(fake, tmp_path, 4120, "brave")
@@ -529,17 +530,7 @@ def test_waiting_notification_is_critical_with_a_token_and_a_click(fake: FakeSys
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SHELL", str(tmp_path / "shell"))
     monkeypatch.setenv("OMARCHY_AUTH_TURN_NOTICE_GRACE", "0.1")
     run_gate(turns.TurnList(), timeout=0.5)
-    # the waiting toast is the one posted with -p and a click (sent synchronously, before the gate returns)
-    [args] = [lines for f in calls_dir.iterdir() if "--exec" in (lines := f.read_text().splitlines())]
-    assert args[:5] == ["--app-name", "omarchy-action", "-p", "-u", "critical"]
-    summary = args[5]
-    assert summary.startswith("SSH login waiting · next in line · auth-")
-    token = summary.rsplit(" · ", 1)[1]
-    # the stub logs one line per line, so the body's line break shows as two entries
-    assert args[6:8] == ["Security key in use by Brave. Click to cancel.", "SSH login to root@office-tower-omarchy"]
-    assert args[8:10] == ["--exec", str(gate.ENTRY)]
-    assert args[10:] == ["cancel", "--seq", args[12], "--start", "777"]
-    assert f"notifications dismiss {token}" in shell.read_text()       # taken down at the limit
+    assert list(calls_dir.iterdir()) == []
 
 
 def test_records_the_fingerprint_facts_of_the_reading(fake: FakeSystem, calls: Calls,

@@ -168,6 +168,7 @@ def test_waiting_notice_grace_replace_and_close(tmp_path: Path) -> None:
     assert (tmp_path / "rt/notices/auth-7f3a").read_text().split()[0] == str(os.getpid())   # a marker
     n.update(1.9, "s1", "b1")                                     # unchanged: not re-sent
     n.update(2.5, "s2", "b1")                                     # place changed: taken down, posted again
+    assert (tmp_path / "rt/notices/auth-7f3a").exists()
     assert [(s, u) for s, _, u, _ in t.sent] == [("s1", "critical"), ("s2", "critical")]
     assert t.sent[0][3] == ["auth-turn", "cancel", "--seq", "4", "--start", "1"]
     assert t.dismissed == ["auth-7f3a"]
@@ -275,12 +276,6 @@ def test_hostile_markup_is_escaped_in_every_body_but_not_the_summary(tmp_path: P
     escaped = "&lt;img src=x&gt; &amp; &lt;b&gt;hi&lt;/b&gt;"
     assert events.send(evil, evil, urgency="critical") == 5
     assert log.read_text().splitlines()[5:7] == [raw, escaped]
-    log.unlink()
-    events.event("polkit-limit", evil, evil, evil, wait=True)
-    lines = log.read_text().splitlines()
-    assert lines[4] == raw
-    assert "<" not in lines[5]
-    assert escaped in lines[5]
 
 
 def test_send_keeps_a_line_break_and_escapes_each_line() -> None:
@@ -353,9 +348,10 @@ def test_cancel_command_only_while_waiting(tmp_path: Path) -> None:
 def test_a_result_without_a_requester_reads_cleanly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     log = stub(tmp_path, "notify", "")
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_NOTIFY", str(tmp_path / "notify"))
-    events.event("polkit-limit", "Authorization cancelled: Brave had your security key for 60 s",
+    events.event("polkit-limit", "Authorization cancelled",
                  "Authentication is needed to restart 'x.service'", "", wait=True)
-    assert log.read_text().splitlines()[-1] == "Authentication is needed to restart 'x.service'."
+    assert not log.exists()
+    assert "Authorization cancelled" in (tmp_path / "state/events.log").read_text()
 
 
 def test_a_send_that_timed_out_is_still_dismissed(tmp_path: Path) -> None:

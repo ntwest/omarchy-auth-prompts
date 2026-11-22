@@ -44,7 +44,7 @@ import wrong_pin
 from keywatch import KeyWatch
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable
     from types import FrameType
 
     from turns import KeyBusy, TurnList
@@ -227,8 +227,6 @@ def run(tl: TurnList, seq: int, ssh_pid: int, ssh_start: int, t: Timings,
     waiter between polls (default: the inotify KeyWatch, which sleeps when it cannot watch)."""
     previous = _exit_on_signals()
     waiter = watch
-    connection_notice: notices.ConnectionNotice | None = None
-    connection_active = False
     try:
         waiter = waiter or KeyWatch()
         me = procs.stat(os.getpid())
@@ -237,19 +235,6 @@ def run(tl: TurnList, seq: int, ssh_pid: int, ssh_start: int, t: Timings,
         entry = next((e for e in tl.snapshot() if e["seq"] == seq), None)
         label = entry["label"] if entry else "ssh"
         requester = entry["requester"] if entry else "unknown"
-        connection_entry = entry if entry is not None and entry["kind"] == "ssh" and entry.get("token") else None
-        token = connection_entry.get("token") if connection_entry is not None else None
-        if connection_entry is not None and token is not None:
-            def bounded_send(summary: str, body: str, *, urgency: str = "normal",
-                             click: Sequence[str] = (), body_max: int = 400) -> int | None:
-                return events.send(summary, body, urgency=urgency, click=click, body_max=body_max, timeout=0.1)
-
-            def bounded_dismiss(token: str) -> bool:
-                return events.dismiss(token, timeout=0.1)
-
-            connection_notice = notices.ConnectionNotice(token, send=bounded_send,
-                                                          dismiss=bounded_dismiss,
-                                                          sleep=lambda interval: time.sleep(min(0.02, interval)))
         state = WatchState(started=clock())
         debounce = keyuse.Debounce()
         scan_taken = taken or (lambda: _key_taken(tl, debounce))
@@ -261,14 +246,6 @@ def run(tl: TurnList, seq: int, ssh_pid: int, ssh_start: int, t: Timings,
             table = procs.scan()
             obs = observe(table, ssh_pid, ssh_start)
             action = decide(state, obs, clock(), t)
-            if connection_notice is not None and connection_entry is not None:
-                if obs.connecting:
-                    connection_notice.update(clock() - state.started, notices.connection_summary(connection_entry),
-                                             notices.connection_body(connection_entry))
-                    connection_active = True
-                elif connection_active:
-                    connection_notice.close(wait=False)
-                    connection_active = False
             if state.asked_after_helper and not checking:
                 # The PIN was asked: from now the entry outlives the ssh (with this watchdog in its
                 # owners), so the check after it ends still holds the turn whoever reads the list.
@@ -303,8 +280,6 @@ def run(tl: TurnList, seq: int, ssh_pid: int, ssh_start: int, t: Timings,
                                   f"wrong-PIN check failed: {type(exc).__name__}: {exc}")
             return action
     finally:
-        if connection_notice is not None and connection_active:
-            connection_notice.close(wait=False)
         if waiter is not None:
             with contextlib.suppress(Exception):
                 waiter.close()

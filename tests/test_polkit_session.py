@@ -270,7 +270,7 @@ def test_never_hides_without_the_waiter(tmp_path: Path) -> None:
     assert h.states() == [("turn", "the PAM waiter is not installed")]
 
 
-def test_waiting_then_notification_then_turn(tmp_path: Path) -> None:
+def test_waiting_card_then_turn_without_toast(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.tick(helpers=[MINE], busy=[BRAVE])
     assert h.out == [{"state": "waiting", "place": 1, "blockedBy": "Brave (brave, pid 4120)", "waitedMs": 0,
@@ -280,14 +280,9 @@ def test_waiting_then_notification_then_turn(tmp_path: Path) -> None:
     assert h.toasts.sent == []                                # within the 1.5 s grace
     assert len(h.out) == 1                                    # nothing changed: nothing said
     h.tick(0.6, helpers=[MINE], busy=[BRAVE])
-    [(summary, body, click)] = h.toasts.sent
-    assert summary == "Authorization waiting · next in line · auth-0b1c"
-    assert body.startswith("Security key in use by Brave. Click to cancel.\n" + LABEL)
-    assert click == ["auth-turn", "cancel"]
-    h.tick(1.0, helpers=[MINE])                               # Brave closed its window
+    assert h.toasts.sent == []
+    h.tick(1.0, helpers=[MINE])
     assert h.states()[-1] == ("turn", "ready")
-    h.session.notice.join()                                   # the dismiss runs in the background
-    assert h.toasts.dismissed == ["auth-0b1c"]
 
 
 def test_a_pam_message_while_waiting_is_the_turn(tmp_path: Path) -> None:
@@ -309,14 +304,14 @@ def test_the_limit_cancels_the_card_first_then_marks_the_entry(tmp_path: Path) -
     h = Harness(tmp_path)
     h.tick(helpers=[MINE], busy=[BRAVE])
     h.tick(2.0, helpers=[MINE], busy=[BRAVE])
-    assert len(h.toasts.sent) == 1
+    assert not h.toasts.sent
     h.tick(58.0, helpers=[MINE], busy=[BRAVE])
     assert h.states()[-1] == ("cancelled", "limit")
     assert h.entry()["cancelled"] is False                    # the card cancels the flow first
     log = [json.loads(x) for x in (tmp_path / "state/events.log").read_text().splitlines()]
     assert (log[-1]["kind"], log[-1]["action"]) == ("polkit-limit", LABEL)
     h.session.notice.join()                                   # the dismiss runs in the background
-    assert h.toasts.dismissed == ["auth-0b1c"]
+    assert not h.toasts.dismissed
     h.tick(0.5, helpers=[MINE], busy=[BRAVE])
     assert h.entry()["cancelled"] is False
     h.tick(0.6, helpers=[MINE], busy=[BRAVE])                 # cancel_ack: the card never ended it
@@ -373,10 +368,10 @@ def test_a_client_giving_up_while_waiting_ends_silently(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.tick(helpers=[MINE], busy=[BRAVE])
     h.tick(25.0, helpers=[MINE], busy=[BRAVE])
-    assert len(h.toasts.sent) == 1
+    assert not h.toasts.sent
     h.session.end()
     h.session.notice.join()                                   # the dismiss runs in the background
-    assert h.toasts.dismissed == ["auth-0b1c"]
+    assert not h.toasts.dismissed
     assert (h.entry()["state"], h.entry()["cancelled"]) == ("done", False)
     assert not (tmp_path / "state/events.log").exists()
     assert [m["state"] for m in h.out] == ["waiting", "done"]  # F20: the flow really ended: done
@@ -974,17 +969,17 @@ def test_every_state_line_carries_the_notice_token(tmp_path: Path) -> None:
     assert all(m["token"] == "auth-0b1c" for m in h.out)
 
 
-def test_after_shown_a_wait_past_the_grace_posts_nothing_and_the_posted_toast_goes(tmp_path: Path) -> None:
+def test_waiting_card_updates_without_toasts_after_showing(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.tick(helpers=[MINE], busy=[BRAVE])
-    h.tick(2.0, helpers=[MINE], busy=[BRAVE])                 # past the grace: the toast is up
-    assert len(h.toasts.sent) == 1
+    h.tick(2.0, helpers=[MINE], busy=[BRAVE])                 # past the grace
+    assert not h.toasts.sent
     h.session.line("shown\n")
     h.session.notice.join()
-    assert h.toasts.dismissed == ["auth-0b1c"]                # taken down now
+    assert not h.toasts.dismissed
     h.tick(2.0, helpers=[MINE], busy=[BRAVE, OTHER])     # the blocker changed: no re-post
     h.tick(5.0, helpers=[MINE], busy=[BRAVE])
-    assert len(h.toasts.sent) == 1
+    assert not h.toasts.sent
     assert h.out[-1]["state"] == "waiting"                    # the queue logic goes on
     h.tick(1.0, helpers=[MINE])
     assert h.states()[-1] == ("turn", "ready")
@@ -998,7 +993,7 @@ def test_shown_before_the_grace_means_no_toast_at_all(tmp_path: Path) -> None:
     assert (h.toasts.sent, h.toasts.dismissed) == ([], [])
 
 
-def test_the_limit_still_cancels_and_notifies_after_shown(tmp_path: Path) -> None:
+def test_the_limit_still_cancels_after_shown(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.tick(helpers=[MINE], busy=[BRAVE])
     h.session.line("shown\n")

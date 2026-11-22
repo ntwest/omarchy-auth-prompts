@@ -80,8 +80,9 @@ These do not block the work above.
 - **Delegated SSH signing:** complete the [live runbook](ssh-seat-signing-live-validation.md), including lock, expiry, cancellation and rollback.
 - **SSH key mesh:** finish steps 3 and 5 of the [mesh plan](ssh-mesh-design.md).
 - **Profiles and key management:** decide retry gating and key-only polkit stacks in the [key-only investigation](key-only-failures.md). Settle the [key-manager](key-manager.md) questions and the [PAM profile proposal](../docs/proposals/omarchy-pam-profiles.md).
-- **Lock screen:** the [lock-screen request](lock-screen.md) is a proposal with no design.
-- **Boot unlock (M4):** only phase 0 is done and no boot code exists. See the [LUKS overview](luks.md), the [M4 design](../docs/superpowers/specs/2026-10-09-m4-boot-unlock-design.md) and the [M4 plan](../docs/superpowers/plans/2026-10-10-m4-boot-unlock.md).
+- **Lock screen:** the [lock-screen request](lock-screen.md) is a proposal with no design. The [18 November replan](2026-11-18-leftover-tracks.md) holds the later screen and USB-first proposal until this track opens.
+- **Boot unlock (M4):** only phase 0 is done and no boot code exists. See the [LUKS overview](luks.md), the [M4 design](../docs/superpowers/specs/2026-10-09-m4-boot-unlock-design.md) and the [M4 plan](../docs/superpowers/plans/2026-10-10-m4-boot-unlock.md). The same replan says when to fold the 25 October proposal into these documents.
+- **Handoff pictures and companion packaging:** the [handoff pictures](../docs/diagrams/README.md) are on master. The [18 November replan](2026-11-18-leftover-tracks.md) still rewrites the companion spec before any import.
 - **Upstream reports:** the [Quickshell report](../handoffs/quickshell-polkit-queue-upstream-report.md), the [lock-asymmetry draft](upstream-lock-asymmetry.md), the [pam-u2f ideas](pam-u2f.md) and the [locked and remote report](security-locked-and-remote.md) are all unsent.
 - **Onward root execution:** deferred. The output relay for a requester distinct from the target is not built.
 - **Caller behavior:** reconnect and retry policy belongs to callers such as herdr. Herdr's pause after three failed reconnects belongs to the herdr project.

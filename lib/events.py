@@ -1,4 +1,4 @@
-"""The one notifier: events.log lines, result notifications naming who asked, and the waiting
+"""The one notifier: events.log lines and the waiting
 notifications' low-level send and dismiss (lib/notices.py words and times them).
 
 Omarchy's notifications draw no buttons: a left click runs the `--exec` command, a right click
@@ -71,19 +71,8 @@ def body_text(action: str, requester: str, detail: str = "") -> str:
 
 def event(kind: str, summary: str, action: str, requester: str, detail: str = "",
           urgency: str = "normal", *, wait: bool = False, context_max: int = 120) -> None:
-    """Log and notify. `wait` waits for the notifier (tests); normally it runs detached."""
-    line = record(kind, action, requester, detail, action_max=context_max)
-    notify = settings.tool("notify")
-    if notify is None or not Path(notify).exists():
-        return
-    body = body_text(line["action"], line["requester"], line["detail"])
-    try:
-        proc = subprocess.Popen(notify_argv(notify, summary, body, urgency, sum_max=80, body_max=400 if context_max <= 120 else min(2400, context_max + 500)), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, start_new_session=True, env=_session_env())
-        if wait:
-            proc.wait(timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    """Record a result whose request has ended."""
+    record(kind, action, requester, f"{summary}. {detail}".rstrip(), action_max=context_max)
 
 
 def send(summary: str, body: str, *, urgency: str = "normal", click: Sequence[str] = (), body_max: int = 400, timeout: float = 5.0) -> int | None:

@@ -48,18 +48,26 @@ def explicit_batch_mode_yes(argv: Sequence[str]) -> bool:
     SSH accepts options before and after the destination, until the first remote-command word.
     As with OpenSSH config options, the first BatchMode setting wins.
     """
-    if short_circuit(argv):
-        return False
+    return not short_circuit(argv) and _command_option(argv, "batchmode") == "yes"
+
+
+def excludes_security_keys(argv: Sequence[str]) -> bool:
+    """Whether SSH explicitly disables the local provider and all FIDO signature algorithms."""
+    return (_command_option(argv, "securitykeyprovider") == "none"
+            and _command_option(argv, "pubkeyacceptedalgorithms") == "-sk-*")
+
+
+def _command_option(argv: Sequence[str], wanted: str) -> str | None:
     args = argv[1:]
     i = 0
     destination_seen = False
     while i < len(args):
         arg = args[i]
         if arg == "--":
-            return False
+            return None
         if not arg.startswith("-") or arg == "-":
             if destination_seen:
-                return False
+                return None
             destination_seen = True
             i += 1
             continue
@@ -72,8 +80,8 @@ def explicit_batch_mode_yes(argv: Sequence[str]) -> bool:
                     else (args[i + 1] if i + 1 < len(args) else "")
                 )
                 key, separator, setting = value.partition("=")
-                if separator and key.lower() == "batchmode":
-                    return setting.lower() == "yes"
+                if separator and key.lower() == wanted:
+                    return setting.lower()
                 if j == len(letters) - 1:
                     i += 1
                 break
@@ -82,7 +90,7 @@ def explicit_batch_mode_yes(argv: Sequence[str]) -> bool:
                     i += 1
                 break
         i += 1
-    return False
+    return None
 
 
 def destination(argv: list[str]) -> str | None:

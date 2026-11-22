@@ -10,7 +10,7 @@ import notices
 
 def reread(retries: int, plug: str, event: str, action: str, requester: str) -> keys.Reading | None:
     """Read the tries again (keys.single_device_reading: one key only). For the same plug-in, a drop
-    below `retries` posts `Wrong PIN for your security key: N tries left`, with the replug reminder
+    below `retries` logs `Wrong PIN for your security key: N tries left`, with the replug reminder
     at REPLUG_AT tries or fewer. The new reading, or None (no single key, no answer, or another
     plug-in: then nothing is said)."""
     reading = keys.single_device_reading()

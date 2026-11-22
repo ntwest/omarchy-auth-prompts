@@ -194,7 +194,7 @@ def test_a_connect_is_not_a_prompt_but_pauses_the_grace(fake: FakeSystem) -> Non
     assert (action, at) == ("release", pytest.approx(600.0))            # within the cap
 
 
-def test_connecting_ssh_posts_status_then_clears_when_the_prompt_opens(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_connecting_ssh_never_posts_status(monkeypatch: pytest.MonkeyPatch) -> None:
     tl = turns.TurnList()
     entry = tl.register("ssh", os.getpid(), "ntw@omarchy-basement", "herdr (pid 67883) in foot")
     assert tl.update(entry["seq"], token="auth-1234")
@@ -225,10 +225,8 @@ def test_connecting_ssh_posts_status_then_clears_when_the_prompt_opens(monkeypat
     assert watchdog.run(tl, entry["seq"], os.getpid(), 1, Timings(grace=1.0),
                         clock=lambda: next(times), sleep=lambda _: None, taken=no_takers,
                         watch=FakeWatch()) == "release"
-    assert posted == [(2.1, "SSH connection pending · auth-1234",
-                       "SSH login to ntw@omarchy-basement (herdr (pid 67883) in foot) is waiting for SSH to respond. "
-                       "No authentication prompt is open.")]
-    assert closed == [False]
+    assert posted == []
+    assert closed == []
 
 
 def test_terminal_read_with_an_established_socket_is_a_prompt(fake: FakeSystem) -> None:
@@ -429,13 +427,10 @@ def test_wrong_pin_check_inside_the_turn(fake: FakeSystem, tmp_path: Path, monke
 
     monkeypatch.setattr(keys, "single_device_reading", reading)
     watchdog.wrong_pin_check(tl, entry["seq"], "root@h", "claude (pid 1)")
-    deadline = time.monotonic() + 5
-    while not sent.exists() and time.monotonic() < deadline:            # the notifier runs detached
-        time.sleep(0.02)
-    assert "Wrong PIN for your security key: 7 tries left" in sent.read_text()
+    assert not sent.exists()
     logged = json.loads((tmp_path / "state/events.log").read_text().splitlines()[-1])
     assert (logged["kind"], logged["action"]) == ("ssh-wrong-pin", "SSH login to root@h")
-    sent.unlink()
+    assert "7 tries left" in logged["detail"]
     retries[0], plugs[0] = 6, "boot:1:9"                                 # another key, or replugged
     watchdog.wrong_pin_check(tl, entry["seq"], "root@h", "claude (pid 1)")
     retries[0], plugs[0] = 8, "boot:1:7"                                 # no drop
@@ -541,16 +536,11 @@ def test_replug_reminder_at_three_tries_left(fake: FakeSystem, tmp_path: Path, m
     for left in (4, 3):
         seen[0] = left
         watchdog.wrong_pin_check(tl, entry["seq"], "root@h", "x")
-        deadline = time.monotonic() + 5
-        while not sent.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        text = sent.read_text()
+        assert not sent.exists()
+        text = json.loads((tmp_path / "state/events.log").read_text().splitlines()[-1])["detail"]
         assert f"{left} tries left" in text
         assert ("replug" in text.lower()) == (left <= 3)
-        if left <= 3:
-            assert f"Only {left} tries left: after three wrong PINs in a row" in text
-            assert "Three wrong PINs in a row:" not in text
-        sent.unlink()
+
 
 
 def test_tell_survives_a_non_utf8_name(fake: FakeSystem, tmp_path: Path) -> None:

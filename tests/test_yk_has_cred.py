@@ -101,9 +101,12 @@ def test_live_control_socket_skips(fake: FakeSystem, tmp_path: Path, monkeypatch
     assert not calls.exists()
 
 
-@pytest.mark.parametrize("option", ["-G", "-Ocheck", "-V", "-Qcipher"])
+@pytest.mark.parametrize("options", [
+    ["-G"], ["-Ocheck"], ["-V"], ["-Qcipher"],
+    ["-o", "PubkeyAcceptedAlgorithms=-sk-*", "-o", "SecurityKeyProvider=none"],
+])
 def test_short_circuits_for_non_authentication_ssh(fake: FakeSystem, tmp_path: Path,
-                                                    monkeypatch: pytest.MonkeyPatch, option: str) -> None:
+                                                    monkeypatch: pytest.MonkeyPatch, options: list[str]) -> None:
     calls = setup(fake, tmp_path, monkeypatch, YK2)
     yk_has_cred.map_path().write_text(f"{YK2} ~/.ssh/id_ed25519_sk_yk2 REDACTED-NFC-A\n")
 
@@ -112,7 +115,7 @@ def test_short_circuits_for_non_authentication_ssh(fake: FakeSystem, tmp_path: P
 
     monkeypatch.setattr(yk_has_cred.yk_serial, "serial", never_called)
     fake.process(os.getpid(), "sh", ppid=4000)
-    fake.process(4000, "ssh", argv=["ssh", "old-tower", option], ppid=1)
+    fake.process(4000, "ssh", argv=["ssh", "old-tower", *options], ppid=1)
     assert yk_has_cred.main([key("id_ed25519_sk_yk2")]) == 1
     assert not calls.exists()
 

@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import cast
@@ -44,7 +45,7 @@ def supported(usb: str) -> bool:
 
 
 def fallback(plugged: tuple[str, str] | None, *, cue: bool = False) -> None:
-    """Once per ended request; two failures per plug, at most one toast per 5 minutes."""
+    """Once per ended request; two failures per plug, at most one record per 5 minutes."""
     if plugged is None or identity() != plugged:
         return
     directory = settings.state_dir()
@@ -64,14 +65,7 @@ def fallback(plugged: tuple[str, str] | None, *, cue: bool = False) -> None:
         show = not cue and count >= 2 and now - notified >= 300
         path.write_text(json.dumps({'plug': plug, 'count': count, 'notified': now if show else notified}))
     if show:
-        can_reset = supported(plugged[0])
-        # At most 3 lines in Omarchy's 380 px card: keep the action short and last.
-        body = "Key didn't respond twice. Replug it."
-        click = [str(ENTRY), 'reset-key-port', '--usb', plugged[0], '--plug', plug] if can_reset else []
-        if can_reset:
-            body = "Key didn't respond twice. Replug it, or click to reset its USB port (asks for your password)."
         events.record('key-silent-fallback', 'Security key authentication', '', 'Repeated fallback on the same plug-in')
-        events.send('Security key authentication failed', body, click=click)
 
 
 def idle() -> bool:
@@ -137,18 +131,18 @@ def reset(usb: str, plug: str) -> int:
     if settings.test_flag():
         raise RuntimeError('Port recovery is disabled in test mode')
     if identity() != (usb, plug) or not supported(usb):
-        events.send('Security key reset unavailable', 'The key changed or its port is unsupported. Replug it manually.')
+        print('The security key changed or its port is unsupported. Replug it manually.', file=sys.stderr)
         return 1
-    events.send('Resetting security key USB port', 'A password dialog is about to appear. Finish or cancel other authentication requests first.')
     queued = Path.home() / '.local/bin/pkexec-queued'
     command = [str(queued) if queued.exists() else '/usr/bin/pkexec', str(ENTRY),
                'reset-key-port-root', '--usb', usb, '--plug', plug]
     try:
         done = subprocess.run(command, check=False, timeout=660)
     except (OSError, subprocess.TimeoutExpired) as error:
-        events.send('Security key reset failed', str(error))
+        print(f'Security key reset failed: {error}', file=sys.stderr)
         return 1
-    events.send('Security key USB port reset' if done.returncode == 0 else 'Security key reset failed',
-                'Key reconnected. Try authentication again.' if done.returncode == 0 else
-                'The port could not be cycled safely. Replug the key manually.')
+    if done.returncode == 0:
+        print('Security key reconnected.')
+    else:
+        print('The port could not be cycled safely. Replug the key manually.', file=sys.stderr)
     return done.returncode

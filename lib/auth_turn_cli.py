@@ -36,7 +36,7 @@ import system_apply
 import system_checks
 import waiting
 import watchdog
-from gate import ENTRY, ssh_gate
+from gate import ssh_gate
 from requester import describe
 from turns import TurnList, places, ready, wait_turn
 
@@ -99,12 +99,9 @@ def self_test() -> int:
 
 def _wait(tl: TurnList, seq: int, timeout: float) -> int:
     """pkexec-queued's turn, by the shared wait (never while a polkit request is live, nor while an
-    outside program has the key). A click on the notification cancels: 130, pkexec never runs."""
+    outside program has the key). A cancelled turn returns 130 without launching pkexec."""
     entry = tl.get(seq)
-    token = notices.new_token()
-    tl.update(seq, token=token)
-    click = [str(ENTRY), "cancel", "--seq", str(seq), "--start", str(entry["pid_start"] if entry else 0)]
-    outcome, _last = waiting.wait_for_turn(tl, seq, token=token, click=click, timeout=timeout,
+    outcome, _last = waiting.wait_for_turn(tl, seq, timeout=timeout,
                                            line=notices.pkexec_line, ready=ready, wait_turn=wait_turn)
     if outcome == "turn":
         return 0

@@ -58,7 +58,7 @@ def make_notifier(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return out
 
 
-def test_event_logs_and_notifies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_event_logs_without_notifying(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     out = make_notifier(tmp_path, monkeypatch)
     events.event("ssh-turn-timeout", "SSH login stopped", "SSH root@h <b>", "claude (pid 1)",
                  detail="waited 120 s", wait=True)
@@ -66,10 +66,7 @@ def test_event_logs_and_notifies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert line["kind"] == "ssh-turn-timeout"
     assert line["action"] == "SSH root@h <b>"
     assert line["requester"] == "claude (pid 1)"
-    sent = out.read_text()
-    assert "SSH login stopped" in sent
-    assert "&lt;b&gt;" in sent
-    assert "claude (pid 1)" in sent
+    assert not out.exists()
 
 
 def test_event_in_test_mode_without_a_stub_only_logs(tmp_path: Path) -> None:

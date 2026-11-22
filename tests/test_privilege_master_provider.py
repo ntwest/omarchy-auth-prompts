@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import events as auth_events
 import privilege_master_provider
 import pytest
 from privilege_enrollment import KeyEnrollment, MachineEnrollment, SelectedRoute
@@ -70,14 +71,6 @@ def _selected_route() -> SelectedRoute:
         host=host,
         route_id=bytes(range(1, 17)),
     )
-
-
-@dataclass
-class _Announcement:
-    events: list[str]
-
-    def announce(self, context: object) -> None:
-        self.events.append("announce")
 
 
 @dataclass
@@ -274,7 +267,6 @@ def _provider(
         askpass="/usr/bin/askpass",
         clock=clock,
         uid=1000,
-        announcement=_Announcement(events),
         opener=opener,
         inspector=inspector,
         runner=runner,
@@ -429,14 +421,14 @@ def test_public_runner_uses_exact_environment_and_devnull_streams(
     assert calls[0]["stderr"] is privilege_master_provider.subprocess.DEVNULL
 
 
-def test_ensure_announces_before_start_and_releases_after_readiness(
+def test_ensure_releases_turn_after_readiness(
     tmp_path: Path,
 ) -> None:
     events: list[str] = []
     opener = _Opener(events)
     provider, plan = _provider(tmp_path, events, opener, _inspector(), _Runner())
     provider.ensure(plan=plan, lifetime_seconds=30)
-    assert events == ["announce", "open", "start", "ready", "release"]
+    assert events == ["open", "start", "ready", "release"]
     assert opener.environment == {
         "PATH": "/usr/bin:/bin",
         "SSH_ASKPASS": "/usr/bin/askpass",
@@ -463,6 +455,32 @@ def test_ensure_retains_requested_lifetime_after_bounded_cold_start(
     assert lease.deadline_monotonic == 280.0
 
 
+def test_checked_ssh_does_not_post_an_advance_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected_notice(*args: object, **kwargs: object) -> None:
+        pytest.fail(f"unexpected advance notification: {args!r} {kwargs!r}")
+
+    monkeypatch.setattr(auth_events, "event", unexpected_notice)
+    steps: list[str] = []
+    opener = _Opener(steps)
+    selected = _selected_route()
+    provider = privilege_master_provider.PrivateMasterProvider(
+        selected_route=selected,
+        askpass="/usr/bin/askpass",
+        opener=opener,
+        inspector=_inspector(),
+        starter_factory=lambda context: _Starter(steps),
+        paths_factory=lambda: PrivilegeSshPaths.for_runtime(tmp_path / "runtime"),
+    )
+    provider.open_connection(
+        plan=PrivateRoutePlan.from_selected_route(selected), lifetime_seconds=900
+    )
+
+    assert steps == ["open", "start", "ready", "release"]
+    assert (opener.environment or {})["SSH_ASKPASS"] == "/usr/bin/askpass"
+
+
 def test_open_connection_keeps_its_exact_requested_lifetime(tmp_path: Path) -> None:
     """A retained connection must not inherit the one-shot cold-start allowance."""
     events: list[str] = []
@@ -473,7 +491,7 @@ def test_open_connection_keeps_its_exact_requested_lifetime(tmp_path: Path) -> N
     lease = provider.open_connection(plan=plan, lifetime_seconds=3_600)
 
     assert lease.deadline_monotonic == 3_610.0
-    assert events == ["announce", "open", "start", "ready", "release"]
+    assert events == ["open", "start", "ready", "release"]
 
 
 def test_ensure_opener_failure_releases_turn_without_retry(tmp_path: Path) -> None:
@@ -483,10 +501,10 @@ def test_ensure_opener_failure_releases_turn_without_retry(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="open failed"):
         provider.ensure(plan=plan, lifetime_seconds=30)
     assert opener.starts == 1
-    assert events == ["announce", "open", "start", "release"]
+    assert events == ["open", "start", "release"]
 
 
-def test_ensure_mismatched_plan_refuses_before_announcement_or_start(
+def test_ensure_mismatched_plan_refuses_before_start(
     tmp_path: Path,
 ) -> None:
     events: list[str] = []

@@ -337,15 +337,6 @@ class SeatHooks:
             outcome, _ = waiting.wait_for_turn(
                 self.turns,
                 self.seq,
-                token=token,
-                click=[
-                    str(Path(__file__).resolve().parent.parent / "bin/auth-turn"),
-                    "cancel",
-                    "--seq",
-                    str(self.seq),
-                    "--start",
-                    str(context.agent_start),
-                ],
                 timeout=min(
                     120.0,
                     settings.seconds("turn_timeout"),
@@ -465,15 +456,6 @@ class OuterTurn:
             outcome, _ = waiting.wait_for_turn(
                 self.turns,
                 self.seq,
-                token=notices.new_token(),
-                click=[
-                    str(Path(__file__).resolve().parent.parent / "bin/auth-turn"),
-                    "cancel",
-                    "--seq",
-                    str(self.seq),
-                    "--start",
-                    str(ctx.start),
-                ],
                 timeout=min(120.0, max(0.0, ctx.deadline - time.monotonic())),
                 line=lambda verdict: notices.gate_line(ctx.label(), verdict),
                 ready=ready,

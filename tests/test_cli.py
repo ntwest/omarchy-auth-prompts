@@ -6,7 +6,6 @@ import json
 import os
 import shutil
 import subprocess
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -119,7 +118,7 @@ def test_wait_names_the_polkit_request_it_waits_for(tmp_path: Path) -> None:
     )
 
 
-def test_wait_notifies_and_a_click_cancels(
+def test_wait_can_be_cancelled_without_a_notification(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sent = tmp_path / "notify.log"
@@ -137,18 +136,11 @@ def test_wait_notifies_and_a_click_cancels(
     waiter = subprocess.Popen(
         [str(BIN), "wait", seq, "--timeout", "30"], stderr=subprocess.PIPE, text=True
     )
-    deadline = time.monotonic() + 10
-    args: list[str] = []
-    while time.monotonic() < deadline:  # `>>` creates the file before printf fills it
-        args = sent.read_text().splitlines() if sent.exists() else []
-        if "--start" in args and len(args) > args.index("--start") + 1:
-            break
-        time.sleep(0.05)
-    assert args[:5] == ["--app-name", "omarchy-action", "-p", "-u", "critical"]
-    assert args[5].startswith("Authorization waiting · 2nd in line · auth-")
-    start = args[args.index("--start") + 1]
+    entry = next(entry for entry in tl.snapshot() if entry["seq"] == int(seq))
+    start = str(entry["pid_start"])
     assert run("cancel", "--seq", seq, "--start", start).returncode == 0
     assert waiter.wait(timeout=10) == 130
+    assert not sent.exists()
     assert waiter.stderr is not None
     assert "pkexec-queued: cancelled" in waiter.stderr.read()  # the cancel path ran
     log = tmp_path / "state/events.log"

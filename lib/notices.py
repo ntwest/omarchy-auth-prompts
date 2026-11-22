@@ -1,4 +1,4 @@
-"""Waiting notifications: their wording, and one toast per waiting request.
+"""Waiting notification wording and token-scoped cleanup.
 
 A toast appears after `notice_grace` seconds of waiting, is critical (it never expires; the app
 name `omarchy-action` is what shows it in Do Not Disturb), carries the entry's fixed token in its
@@ -6,7 +6,7 @@ summary (so `omarchy-shell notifications dismiss <token>` finds it whatever the 
 also after a shell restart), is replaced when the place or the blocker changes, and is dismissed at
 the turn, at the end and at a cancel. A left click runs
 `auth-turn cancel --seq N --start <pid_start>`, which cancels only while the entry still waits.
-Results (limit, mid-request, wrong PIN) go through events.event at normal urgency.
+Live queue status is in the terminal or authentication card. Result events are logged.
 """
 
 from __future__ import annotations
@@ -259,8 +259,7 @@ class WaitingNotice:
         if self.attempted:
             self._take_down(attempts=1)
         self.shown = (summary, body)
-        if not self.attempted:
-            self._mark()
+        self._mark()
         self.attempted = True
         limits = {} if body_max == 400 else {"body_max": body_max}
         if self.send(summary, body, urgency=self.urgency, click=self.click, **limits) is None:

@@ -668,15 +668,6 @@ Item {
     keyCatcher.forceActiveFocus()
   }
 
-  // Optional notice when a cancelled request leaves pam_u2f waiting on a key (setting
-  // security-key-orphan-notify = on). Checked shortly after the cancel, only for cancels that were
-  // not already reported as blocked while locked.
-  function checkOrphanAfterCancel() {
-    if (!securityKeyConfigured || !PolkitModel.securityKeyOrphanNotify(Color.shellValues["polkit.security-key-orphan-notify"])) return
-    if (!(securityKeyCueSeen || securityKeyDeviceCount > 0)) return
-    orphanCheckTimer.restart()
-  }
-
   function blockWhileLocked() {
     if (previewing || closing || !polkitAgent.isActive) return
     var label = authorizationLabel(currentMessage)
@@ -694,14 +685,6 @@ Item {
     onTriggered: root.cancelledLabel = ""
   }
 
-  // The card now explains a held key itself, so take the notification down when one shows.
-  onSecurityKeyOrphanSeenChanged: {
-    if (!securityKeyOrphanSeen || !orphanNoticeActive) return
-    orphanNoticeActive = false
-    dismissOrphanNoticeProc.running = true
-    console.log("omarchy polkit: card explains the held key, dismissing notice")
-  }
-
   function cancelRequest(lockedCancel) {
     if (previewing) {
       endPreview()
@@ -710,7 +693,6 @@ Item {
     if (!lockedCancel) {
       cancelledLabel = authorizationLabel(currentMessage)
       cancelledLabelTimer.restart()
-      checkOrphanAfterCancel()
     }
     var flow = polkitAgent.flow
     passwordInput.text = ""
@@ -810,11 +792,11 @@ Item {
     id: unlockCheckProc
     command: ["omarchy-hyprland-session-locked"]
     onExited: function(exitCode) {
-      if (PolkitModel.sessionLockState(exitCode) === "locked") return
-      if (root.blockedWhileLocked.length === 0 || blockedKeyCheckProc.running) return
-      root.blockedLabels = root.blockedWhileLocked
+      if (PolkitModel.sessionLockState(exitCode) !== "unlocked") return
+      if (root.blockedWhileLocked.length === 0 || blockedNoticeProc.running) return
+      blockedNoticeProc.command = PolkitModel.notifyCommand("normal", "Privileged request blocked", PolkitModel.blockedWhileLockedText(root.blockedWhileLocked))
       root.blockedWhileLocked = []
-      blockedKeyCheckProc.running = true
+      blockedNoticeProc.running = true
     }
   }
 
@@ -825,99 +807,8 @@ Item {
     onTriggered: if (!unlockCheckProc.running) unlockCheckProc.running = true
   }
 
-  // At unlock: one notice for what was blocked (it stays), and, if the cancelled request is still
-  // waiting on a key, the separate "Security key still waiting" notice that goes away on release.
-  property var blockedLabels: []
-
-  Process {
-    id: blockedKeyCheckProc
-    command: ["/usr/bin/python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
-    stdout: StdioCollector { id: blockedKeyCheckOut; waitForEnd: true }
-    onExited: {
-      blockedNoticeProc.command = PolkitModel.notifyCommand("normal", "Privileged request blocked", PolkitModel.blockedWhileLockedText(root.blockedLabels))
-      blockedNoticeProc.running = true
-      if (PolkitModel.securityKeyOrphanAfterCancel(PolkitModel.securityKeyStatusFromJson(blockedKeyCheckOut.text)) && !orphanNoticeProc.running)
-        orphanNoticeProc.running = true
-    }
-  }
-
   Process {
     id: blockedNoticeProc
-  }
-
-  Timer {
-    id: orphanCheckTimer
-    interval: 600
-    repeat: false
-    onTriggered: if (!orphanCheckProc.running) orphanCheckProc.running = true
-  }
-
-  Process {
-    id: orphanCheckProc
-    command: ["/usr/bin/python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
-    stdout: StdioCollector { id: orphanCheckOut; waitForEnd: true }
-    onExited: {
-      if (!PolkitModel.securityKeyOrphanAfterCancel(PolkitModel.securityKeyStatusFromJson(orphanCheckOut.text))) return
-      // A dialog on screen says the same thing on its card; notify only when nothing explains the
-      // blinking key.
-      if (root.dialogVisible && !root.closing) {
-        console.log("omarchy polkit: cancelled request left a security key waiting; the open dialog explains it")
-        return
-      }
-      console.log("omarchy polkit: cancelled request left a security key waiting")
-      orphanNoticeProc.running = true
-    }
-  }
-
-  // The notice is taken off the screen once the key is released (a press or the key's timeout).
-  // Omarchy's notification service keeps a toast on screen when the sender calls the freedesktop
-  // CloseNotification (it only drops its reference), so the notice is dismissed through the
-  // service's own IPC, by its summary.
-  readonly property string orphanNoticeSummary: "Security key still waiting"
-  property bool orphanNoticeActive: false
-  property real orphanNoticeAt: 0
-  function watchOrphanNotice() {
-    orphanNoticeAt = Date.now()
-    orphanNoticeActive = true
-  }
-
-  Process {
-    id: orphanNoticeProc
-    command: PolkitModel.notifyCommand("low", root.orphanNoticeSummary, "Clear the key with a press if you need it right away. Nothing will be approved; it stops on its own within about 30 s per key.", ["-t", "30000"])
-    onExited: root.watchOrphanNotice()
-  }
-
-  Timer {
-    interval: 500
-    repeat: true
-    running: root.orphanNoticeActive
-    onTriggered: {
-      // pam_u2f moves on to the next registered key after each ~29 s timeout, so with several keys
-      // plugged in the wait can pass a minute; stop watching after two.
-      if (Date.now() - root.orphanNoticeAt > 120000) {
-        root.orphanNoticeActive = false
-        return
-      }
-      if (!orphanWatchProc.running) orphanWatchProc.running = true
-    }
-  }
-
-  Process {
-    id: orphanWatchProc
-    command: ["/usr/bin/python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
-    stdout: StdioCollector { id: orphanWatchOut; waitForEnd: true }
-    onExited: {
-      if (!root.orphanNoticeActive) return
-      if (PolkitModel.securityKeyOrphanAfterCancel(PolkitModel.securityKeyStatusFromJson(orphanWatchOut.text))) return
-      root.orphanNoticeActive = false
-      dismissOrphanNoticeProc.running = true
-      console.log("omarchy polkit: security key released, dismissing notice")
-    }
-  }
-
-  Process {
-    id: dismissOrphanNoticeProc
-    command: ["omarchy-shell", "notifications", "dismiss", root.orphanNoticeSummary]
   }
 
   Process {
@@ -1010,7 +901,7 @@ Item {
   // theme's: Color.userShellValues), applied by a root helper. Checked shortly after the plugin
   // loads, when a setting changes and when a request ends: one probe (`auth-turn pam-settings`, as
   // the user), then the next step (PolkitModel.nextAuthStep), then a new probe, until nothing is
-  // left. Never while a polkit request is active; each value once; results are notifications.
+  // left. Never while a polkit request is active; each value once; results are logged.
   readonly property string authOrderSetting: PolkitModel.authOrderSetting(Color.userShellValues["polkit.auth-order"])
   readonly property string authPinSetting: PolkitModel.pinSetting(Color.userShellValues["polkit.security-key-pin"])
   property var authApplied: ({})
@@ -1035,8 +926,8 @@ Item {
     authProbe.running = true
   }
 
-  function postAuthNotice(n) {
-    Quickshell.execDetached(PolkitModel.notifyCommand(n.urgency, n.summary, n.body))
+  function logAuthNotice(n) {
+    console.log("omarchy polkit: " + n.summary + " — " + n.body)
   }
 
   function runAuthStep(step) {
@@ -1046,7 +937,7 @@ Item {
     authAttempted = done
     authStep = step
     if (step.kind === "notify") {
-      postAuthNotice(step.notice)
+      logAuthNotice(step.notice)
       Qt.callLater(checkAuthSettings)
       return
     }
@@ -1092,12 +983,12 @@ Item {
         ok[root.authStep.key] = root.authStep.value
         root.authApplied = ok
       }
-      root.postAuthNotice(PolkitModel.authStepNotice(root.authStep, exitCode))
+      root.logAuthNotice(PolkitModel.authStepNotice(root.authStep, exitCode))
       Qt.callLater(root.checkAuthSettings)
     }
     // A program that cannot be started emits no exited: say so, and go on with the next step.
     onRunningChanged: if (!running && !root.authStepStarted) {
-      root.postAuthNotice(PolkitModel.authStepNotice(root.authStep, -1))
+      root.logAuthNotice(PolkitModel.authStepNotice(root.authStep, -1))
       Qt.callLater(root.checkAuthSettings)
     }
   }
@@ -1162,7 +1053,6 @@ Item {
     // polkit cancelled the request (its client gave up, e.g. systemctl after 25 s): an end, not a
     // limit; the companion's toast goes when its stdin closes.
     function onAuthenticationRequestCancelled() {
-      root.checkOrphanAfterCancel()
       root.startClosing()
     }
   }

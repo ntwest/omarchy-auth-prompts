@@ -402,9 +402,6 @@ class Session:
     def _wait(self, v: Verdict) -> None:
         self.state = "waiting"
         self._say("waiting", place=v.place, blocked_by=notices.blocker(v))
-        if not self.muted:
-            self.notice.update(self._waited(), notices.waiting_summary(self.entry, v.place),
-                               notices.waiting_body(self.entry, v))
 
     def _read_tries(self) -> None:
         """Spec v2.5: the one plugged-in key's tries, read at the turn before pam_u2f runs (never

@@ -11,7 +11,6 @@ import time
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Protocol, final
 
-import events
 import procs
 import settings
 from privilege_ssh import (
@@ -70,11 +69,6 @@ class TurnAdmission(Protocol):
     def admit(self, context: OuterContext) -> TurnHandle:
         """Register and admit exactly the barrier child represented by ``context``."""
         ...
-
-
-class ColdAnnouncement(Protocol):
-    def announce(self, context: OuterContext) -> None:
-        """Tell the seat user that this distinct cold login may request PIN or touch."""
 
 
 class GatedStarter(Protocol):
@@ -237,21 +231,6 @@ class LocalOuterTurnAdmission:
         return _OuterTurnHandle(turns=turns, seq=seq, context=context)
 
 
-@final
-class EventColdAnnouncement:
-    """Production cold-login announcement, separate from any privilege approval card."""
-
-    def announce(self, context: OuterContext) -> None:
-        events.event(
-            "privilege-ssh-cold",
-            "SSH authentication may require PIN or touch",
-            context.label(),
-            context.requester,
-            detail="Open the private privilege connection before approval.",
-            context_max=1800,
-        )
-
-
 @dataclass(slots=True)
 class GatedBarrierStarter:
     inspector: RuntimeInspector
@@ -356,7 +335,6 @@ class PrivateMasterProvider:
         clock: Callable[[], float] = time.monotonic,
         uid: int | None = None,
         admission: TurnAdmission | None = None,
-        announcement: ColdAnnouncement | None = None,
         inspector: RuntimeInspector | None = None,
         opener: MasterOpener | None = None,
         runner: SshRunner | None = None,
@@ -377,9 +355,6 @@ class PrivateMasterProvider:
         self._clock = clock
         self._uid = os.getuid() if uid is None else uid
         self._admission = LocalOuterTurnAdmission() if admission is None else admission
-        self._announcement = (
-            EventColdAnnouncement() if announcement is None else announcement
-        )
         self._inspector = LocalRuntimeInspector() if inspector is None else inspector
         self._opener = _OpenMaster() if opener is None else opener
         self._runner = SubprocessPrivilegeSshRunner() if runner is None else runner
@@ -469,7 +444,6 @@ class PrivateMasterProvider:
             admission_deadline,
             f"Open private privilege connection to {self._selected_route.target.label}",
         )
-        self._announcement.announce(context)
         starter = self._new_starter(context)
         try:
             bound = self._opener.open(

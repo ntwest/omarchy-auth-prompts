@@ -5,7 +5,7 @@ Authenticators are told apart by FIDO AAGUID and optional YubiKey serial
 (~/.ssh/yubikey-aaguids: "<aaguid> <keyfile> [serial]"). AAGUID is read with one locking
 `fido2-token -I` per device; a requested serial is read through locked FIDO CTAPHID. Devices are listed from sysfs, never with
 `fido2-token -L` (it opens devices without the libfido2 lock). Opens nothing when the calling ssh
-never authenticates (-G, -O, -V, -Q) or a live ControlMaster socket serves the connection.
+never authenticates (-G, -O, -V, -Q), explicitly excludes security keys, or has a live ControlMaster.
 """
 
 from __future__ import annotations
@@ -26,10 +26,11 @@ def map_path() -> Path:
     return Path.home() / ".ssh/yubikey-aaguids"
 
 
-def _calling_ssh_short_circuits() -> bool:
+def _calling_ssh_skips_key() -> bool:
     for p in procs.ancestors(os.getpid())[1:]:
         if p.comm == "ssh":
-            return ssh_args.short_circuit(procs.cmdline(p.pid))
+            argv = procs.cmdline(p.pid)
+            return ssh_args.short_circuit(argv) or ssh_args.excludes_security_keys(argv)
     return False
 
 
@@ -85,7 +86,7 @@ def main(argv: list[str]) -> int:
         return 1
     keyfile = argv[0]
     control = argv[1] if len(argv) > 1 else ""
-    if _calling_ssh_short_circuits():
+    if _calling_ssh_skips_key():
         return 1
     if control and Path(control).is_socket() and _socket_alive(control):
         return 1
