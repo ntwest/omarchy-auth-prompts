@@ -10,7 +10,6 @@
 namespace omarchy::privilege {
 
 class LifecycleWriteLock;
-class PinnedClosingManagedAuthority;
 
 enum class AuthenticationSettlementState {
     prepared,
@@ -84,9 +83,7 @@ class AuthenticationSettlementLedger final {
     [[nodiscard]] static auto
     retire_verified_interrupted(const LifecycleWriteLock &lock,
                                 const InterruptedAuthenticationAudit &audit) -> Result<void>;
-    friend auto reconcile_interrupted_authentication(const RequestId &id,
-                                                     const PinnedClosingManagedAuthority &authority)
-        -> Result<void>;
+    friend auto reconcile_interrupted_authentication(const RequestId &id) -> Result<void>;
 };
 
 #ifdef OMARCHY_PRIVILEGE_AUTHENTICATION_SETTLEMENT_TEST_HARNESS

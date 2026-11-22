@@ -2142,15 +2142,21 @@ struct InterruptedRetirementEvidence final {
 
 [[nodiscard]] auto
 capture_interrupted_retirement_evidence(const RequestId &id,
-                                        const PinnedClosingManagedAuthority &authority)
+                                        const PinnedClosingManagedAuthority *const authority)
     -> Result<InterruptedRetirementEvidence> {
-    auto replacement = authority.observe_stock_replacement();
+    auto replacement = authority == nullptr ? observe_maintenance_authority()
+                                            : authority->observe_stock_replacement();
     auto outcomes = audited_terminal_outcomes();
     if (!replacement.has_value() || !outcomes.has_value()) {
         return std::unexpected{Error::denied};
     }
     Descriptor state{
         ::open("/var/lib/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat state_metadata{};
+    if (state.get() < 0 || ::fstat(state.get(), &state_metadata) != 0 ||
+        state_metadata.st_uid != 0U || (state_metadata.st_mode & 0022U) != 0U) {
+        return std::unexpected{Error::denied};
+    }
     Descriptor directory{::openat(state.get(), interrupted_archive_directory,
                                   O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
     struct stat metadata{};
@@ -2178,10 +2184,20 @@ capture_interrupted_retirement_evidence(const RequestId &id,
         interrupted_archive_contents(*ledger, *outcome) != *archive) {
         return std::unexpected{Error::denied};
     }
-    auto journal = checked_pending_recovery_contents(state.get(), *ledger, authority.observation());
-    if (!journal.has_value() ||
-        !verify_existing_recovery_record(state.get(), interrupted_recovery_name, *journal)
-             .has_value()) {
+    const auto boot = current_boot_identity();
+    const auto epoch = current_profile_epoch();
+    if (!boot.has_value() || boot->value != ledger->evidence.boot.value || !epoch.has_value() ||
+        *epoch != ledger->evidence.profile_epoch || *epoch != ledger->evidence.policy_generation) {
+        return std::unexpected{Error::denied};
+    }
+    constexpr std::size_t maximum_pending_bytes{4'096U};
+    auto journal = read_existing_recovery_record(state.get(), interrupted_recovery_name,
+                                                 maximum_pending_bytes);
+    if (!journal.has_value()) {
+        return std::unexpected{journal.error()};
+    }
+    if (authority != nullptr && checked_pending_recovery_contents(
+                                    state.get(), *ledger, authority->observation()) != *journal) {
         return std::unexpected{Error::denied};
     }
     const auto journal_digest = authority_record_digest(*journal);
@@ -2221,7 +2237,7 @@ auto publish_interrupted_authority_retirement(const RequestId &id,
     if (!lock.has_value()) {
         return std::unexpected{lock.error()};
     }
-    auto proof = capture_interrupted_retirement_evidence(id, authority);
+    auto proof = capture_interrupted_retirement_evidence(id, &authority);
     if (!proof.has_value()) {
         return std::unexpected{proof.error()};
     }
@@ -2232,9 +2248,7 @@ auto publish_interrupted_authority_retirement(const RequestId &id,
     return publish_recovery_record(proof->directory.get(), proof->name, proof->contents);
 }
 
-auto reconcile_interrupted_authentication(const RequestId &id,
-                                          const PinnedClosingManagedAuthority &authority)
-    -> Result<void> {
+auto reconcile_interrupted_authentication(const RequestId &id) -> Result<void> {
     if (::getuid() != 0U || ::geteuid() != 0U) {
         return std::unexpected{Error::denied};
     }
@@ -2242,7 +2256,7 @@ auto reconcile_interrupted_authentication(const RequestId &id,
     if (!lock.has_value()) {
         return std::unexpected{lock.error()};
     }
-    const auto proof = capture_interrupted_retirement_evidence(id, authority);
+    const auto proof = capture_interrupted_retirement_evidence(id, nullptr);
     if (!proof.has_value() || !listener_is_absent().has_value() || !managed_cgroups_are_empty()) {
         return std::unexpected{Error::denied};
     }
@@ -2265,7 +2279,7 @@ auto reconcile_interrupted_authentication(const RequestId &id,
     const auto &entry = proof->ledger.evidence;
     const auto settled = AuthenticationSettlementLedger::verify_settled(
         entry.boot, entry.profile_epoch, entry.policy_generation);
-    const auto current = authority.observe_stock_replacement();
+    const auto current = observe_maintenance_authority();
     const auto &replacement = proof->replacement;
     if (!settled.has_value() || !current.has_value() ||
         current->process.uid != replacement.process.uid ||

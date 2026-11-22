@@ -36,8 +36,7 @@ class PinnedClosingManagedAuthority;
 
 // Removes the exact unresolved entry only after revalidating its durable retirement proof.
 // Preserves the journal in the archive before clearing the pending fence.
-[[nodiscard]] auto reconcile_interrupted_authentication(
-    const RequestId &id, const PinnedClosingManagedAuthority &authority) -> Result<void>;
+[[nodiscard]] auto reconcile_interrupted_authentication(const RequestId &id) -> Result<void>;
 
 // Retires only the exact idle Broker captured by request_lifecycle_settlement(). A positive
 // committed count always refuses before any unit, pidfd, cgroup, listener, or outcome action.
