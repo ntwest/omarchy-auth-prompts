@@ -123,9 +123,23 @@ auto ledger_sync_to_interrupt() -> std::optional<struct stat> & {
     return true;
 }
 
+auto interrupt_after_polkit_teardown() -> bool & {
+    static bool enabled{};
+    return enabled;
+}
+
+constexpr int teardown_interrupted_exit{79};
+
 extern "C" int real_fsync(int descriptor) asm("__real_fsync");
 extern "C" int wrapped_fsync(int descriptor) asm("__wrap_fsync");
 extern "C" int wrapped_fsync(const int descriptor) {
+    if (interrupt_after_polkit_teardown()) {
+        struct stat record{};
+        if (::lstat("/run/omarchy-privilege/authority-instance-v1", &record) != 0 &&
+            errno == ENOENT) {
+            ::_exit(teardown_interrupted_exit);
+        }
+    }
     if (fail_next_outcome_fsync() || interrupts_ledger_sync(descriptor)) {
         fail_next_outcome_fsync() = false;
         errno = EIO;
@@ -7752,7 +7766,7 @@ auto run_active_launcher_ledger() -> int {
         return false;
     }
     ledger_sync_to_interrupt() = ledger;
-    const auto first = privilege::reconcile_interrupted_authentication(id);
+    const auto first = privilege::recover_interrupted_authentication(id);
     if (first != std::unexpected{privilege::Error::unavailable} ||
         ledger_sync_to_interrupt().has_value() ||
         privilege::AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id)
@@ -7771,42 +7785,55 @@ auto run_active_launcher_ledger() -> int {
            ::waitpid(child, &status, 0) == child && status == 0;
 }
 
-[[nodiscard]] auto guest_publish_retirement_receipt(const privilege::RequestId &id,
-                                                    const std::filesystem::path &receipt) -> bool {
-    const auto pin = privilege::PinnedClosingManagedAuthority::capture();
-    if (!pin.has_value() || pin->observe_stock_replacement().has_value()) {
-        std::cerr << "authority replacement stage=pin_old\n";
+[[nodiscard]] auto
+guest_record_recovery_masks(const privilege::ClosingManagedAuthorityObservation &old) -> bool {
+    std::ifstream policy{active_root_policy_path, std::ios::binary};
+    const std::string text{std::istreambuf_iterator<char>{policy}, {}};
+    const auto digest = sha256_text(text);
+    if (!digest.has_value()) {
         return false;
     }
-    if (privilege::publish_interrupted_authority_retirement(id, *pin).has_value() ||
-        std::filesystem::exists(receipt)) {
-        return false;
-    }
-    char executable[] = "/usr/lib/omarchy-privilege/policy-transition";
-    char operation[] = "teardown";
-    char *const arguments[]{executable, operation, nullptr};
-    char *const environment[]{nullptr};
-    int child{};
-    int status{};
-    if (::posix_spawn(&child, executable, nullptr, nullptr, arguments, environment) != 0 ||
-        ::waitpid(child, &status, 0) != child || status != 0) {
-        std::cerr << "authority replacement stage=guest_teardown\n";
-        return false;
-    }
-    if (pin->exited() != privilege::Result<bool>{true} ||
-        !pin->observe_stock_replacement().has_value()) {
-        std::cerr << "authority replacement stage=verify_stock\n";
-        return false;
-    }
-    if (privilege::reconcile_interrupted_authentication(id).has_value() ||
-        !privilege::publish_interrupted_authority_retirement(id, *pin).has_value() ||
-        !privilege::publish_interrupted_authority_retirement(id, *pin).has_value() ||
-        !privilege::AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id)
-             .has_value()) {
-        std::cerr << "authority replacement stage=retirement_receipt\n";
-        return false;
+    for (const std::string_view unit :
+         {"omarchy-privilege-broker.service", "omarchy-privilege-seat.service"}) {
+        const auto path = std::filesystem::path{"/run/systemd/system"} / unit;
+        struct stat identity{};
+        if (::lstat(path.c_str(), &identity) != 0 || !S_ISLNK(identity.st_mode) ||
+            !privilege::record_runtime_mask_ownership(
+                 unit, static_cast<std::uint64_t>(identity.st_dev),
+                 static_cast<std::uint64_t>(identity.st_ino), old.boot, old.generation,
+                 old.generation, *digest)
+                 .has_value()) {
+            return false;
+        }
     }
     return true;
+}
+
+[[nodiscard]] auto guest_interrupt_teardown(const privilege::RequestId &id,
+                                            const std::filesystem::path &directory) -> bool {
+    const auto pin = privilege::PinnedClosingManagedAuthority::capture();
+    if (!pin.has_value() || !guest_record_recovery_masks(pin->observation()) ||
+        privilege::publish_interrupted_authority_retirement(id, *pin).has_value()) {
+        return false;
+    }
+    const int worker = ::fork();
+    if (worker == 0) {
+        interrupt_after_polkit_teardown() = true;
+        const auto result = privilege::recover_interrupted_authentication(id);
+        ::_exit(result.has_value() ? 0 : 1);
+    }
+    int status{};
+    // Linux wait status stores a normal exit code in bits 8 through 15.
+    constexpr int teardown_interrupted_status{teardown_interrupted_exit * 256};
+    if (worker < 0 || ::waitpid(worker, &status, 0) != worker ||
+        status != teardown_interrupted_status) {
+        return false;
+    }
+    const std::string name = hex(id);
+    return pin->observe_stock_replacement().has_value() &&
+           std::filesystem::exists(directory / ("teardown-" + name)) &&
+           !std::filesystem::exists(directory / ("retired-" + name)) &&
+           !privilege::acquire_lifecycle_write_lock().has_value();
 }
 
 auto verify_guest_stock_replacement() -> int {
@@ -7821,21 +7848,14 @@ auto verify_guest_stock_replacement() -> int {
     const auto pending = directory.parent_path() / privilege::interrupted_recovery_name;
     std::ifstream pending_file{pending, std::ios::binary};
     const std::string original_journal{std::istreambuf_iterator<char>{pending_file}, {}};
-    const int publisher = ::fork();
-    if (publisher == 0) {
-        ::_exit(guest_publish_retirement_receipt(*id, receipt) ? 0 : 1);
-    }
-    int published_status{};
-    if (publisher < 0 || ::waitpid(publisher, &published_status, 0) != publisher ||
-        published_status != 0) {
+    if (!guest_interrupt_teardown(*id, directory) || !guest_reconcile_after_failed_sync(*id) ||
+        !privilege::acquire_lifecycle_write_lock().has_value()) {
+        std::cerr << "authority replacement stage=reconcile_retired_ledger\n";
         return 1;
     }
     std::ifstream proof{receipt, std::ios::binary};
     const std::string bytes{std::istreambuf_iterator<char>{proof}, {}};
-    if (!bytes.starts_with("OMARCHY-INTERRUPTED-AUTHORITY-RETIREMENT-V1\n") ||
-        !guest_reconcile_after_failed_sync(*id) ||
-        !privilege::acquire_lifecycle_write_lock().has_value()) {
-        std::cerr << "authority replacement stage=reconcile_retired_ledger\n";
+    if (!bytes.starts_with("OMARCHY-INTERRUPTED-AUTHORITY-RETIREMENT-V1\n")) {
         return 1;
     }
     std::ifstream journal{directory / ("journal-" + hex(*id)), std::ios::binary};
