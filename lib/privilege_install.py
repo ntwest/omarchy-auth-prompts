@@ -50,7 +50,7 @@ _REVIEWED_LOCK_SHA256: Final = (
 )
 _TRUSTED_ROSTER: Final = "ssh/authorized_keys"
 _TRUSTED_ROSTER_SHA256: Final = (
-    "20ebe222dcebb89e38f6ee71463ba01f1d117b90fc4549f592f7da25f2fa0bf7"
+    "9af0dce971867e1c7a8cd224194aa2f13eef0990f7b1ee89df3374ed69d7a097"
 )
 _TRUSTED_KEY_FINGERPRINTS: Final = {
     "0406": "SHA256:v+/v9gjS6ojgZdvD/fMO6HsSeo0zeiCJMvLKPseVetA",

@@ -239,17 +239,55 @@ class LocalOuterTurnAdmission:
 
 @final
 class EventColdAnnouncement:
-    """Production cold-login announcement, separate from any privilege approval card."""
+    """Log the cold-login transition without creating a detached notice."""
 
     def announce(self, context: OuterContext) -> None:
-        events.event(
+        events.record(
             "privilege-ssh-cold",
-            "SSH authentication may require PIN or touch",
             context.label(),
             context.requester,
             detail="Open the private privilege connection before approval.",
-            context_max=1800,
+            action_max=1800,
         )
+
+
+def retain_checked_master_scope(pid: int, deadline: float) -> None:
+    """Move our still-held child to a finite user scope before SSH can start."""
+    remaining = deadline - time.monotonic()
+    if not math.isfinite(remaining) or remaining <= 0:
+        raise PrivateMasterProviderError("checked SSH master scope expired before start")
+    unit = f"omarchy-privilege-ssh-{secrets.token_hex(12)}.scope"
+    runtime = f"/run/user/{os.getuid()}"
+    try:
+        subprocess.run(
+            (
+                "/usr/bin/busctl", "--user", "--timeout=5s", "call",
+                "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager", "StartTransientUnit",
+                "ssa(sv)a(sa(sv))", unit, "fail", "2",
+                "PIDs", "au", "1", str(pid),
+                "RuntimeMaxUSec", "t", str(max(1, math.floor(remaining * 1_000_000))),
+                "0",
+            ),
+            env={"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": runtime,
+                 "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=_RUN_TIMEOUT_SECONDS,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise PrivateMasterProviderError("checked SSH master scope could not start") from error
+    verify_until = min(deadline, time.monotonic() + _RUN_TIMEOUT_SECONDS)
+    while time.monotonic() < verify_until:
+        if any(
+            line.startswith("0::/") and line.endswith(f"/{unit}")
+            for line in procs.cgroup(pid).splitlines()
+        ):
+            return
+        time.sleep(0.02)
+    raise PrivateMasterProviderError("checked SSH master scope migration was not verified")
 
 
 @dataclass(slots=True)
@@ -259,6 +297,7 @@ class GatedBarrierStarter:
     context_template: OuterContext
     children: dict[int, subprocess.Popen[bytes]]
     handle: TurnHandle | None = None
+    retain_until: float | None = None
 
     def start(self, argv: Sequence[str], *, environment: Mapping[str, str]) -> int:
         payload_environment = dict(environment)
@@ -281,6 +320,8 @@ class GatedBarrierStarter:
                 pass_fds=(reader,),
             )
         except (OSError, ValueError) as error:
+            if writer >= 0:
+                os.close(writer)
             raise ColdPrivilegeConnection(
                 "could not create the SSH execution barrier"
             ) from error
@@ -293,6 +334,7 @@ class GatedBarrierStarter:
         except LookupError:
             owner = None
         if owner is None or owner.pid != child.pid or owner.start_time <= 0:
+            os.close(writer)
             self._stop_child(child)
             raise ColdPrivilegeConnection(
                 "SSH execution barrier process is unavailable"
@@ -310,9 +352,14 @@ class GatedBarrierStarter:
             self.context_template.description,
         )
         try:
+            if self.retain_until is not None:
+                retain_checked_master_scope(child.pid, self.retain_until)
             self.handle = self.admission.admit(context)
             os.write(writer, b"1")
-        except OSError, PrivateMasterProviderError:
+        except PrivateMasterProviderError as error:
+            self._stop_child(child)
+            raise ColdPrivilegeConnection(str(error)) from None
+        except OSError:
             self._stop_child(child)
             raise ColdPrivilegeConnection(
                 "cold SSH authentication was not admitted"
@@ -409,7 +456,7 @@ class PrivateMasterProvider:
             raise PrivateMasterProviderError(
                 "private SSH connection lifetime must be finite and at most 86400 seconds"
             )
-        return self._open(plan=plan, lifetime_seconds=lifetime_seconds)
+        return self._open(plan=plan, lifetime_seconds=lifetime_seconds, retain=True)
 
     def close_connection(
         self, *, plan: PrivateRoutePlan, lease: PrivilegeSshLease
@@ -444,7 +491,7 @@ class PrivateMasterProvider:
             )
 
     def _open(
-        self, *, plan: PrivateRoutePlan, lifetime_seconds: int
+        self, *, plan: PrivateRoutePlan, lifetime_seconds: int, retain: bool = False
     ) -> PrivilegeSshLease:
         now = self._clock()
         paths = self._paths()
@@ -470,7 +517,7 @@ class PrivateMasterProvider:
             f"Open private privilege connection to {self._selected_route.target.label}",
         )
         self._announcement.announce(context)
-        starter = self._new_starter(context)
+        starter = self._new_starter(context, lease.deadline_monotonic if retain else None)
         try:
             bound = self._opener.open(
                 lease=lease,
@@ -496,6 +543,12 @@ class PrivateMasterProvider:
                 raise PrivateMasterProviderError(
                     "private SSH opener did not return verified bound readiness"
                 )
+            if retain:
+                try:
+                    self.verify(plan=plan, lease=bound, minimum_lifetime_seconds=1)
+                except PrivateMasterProviderError:
+                    self.close_connection(plan=plan, lease=bound)
+                    raise
             return bound
         finally:
             starter.close_turn()
@@ -564,7 +617,9 @@ class PrivateMasterProvider:
             return self._paths_factory()
         return PrivilegeSshPaths.for_runtime(settings.runtime_dir() / "privilege-ssh")
 
-    def _new_starter(self, context: OuterContext) -> GatedStarter:
+    def _new_starter(self, context: OuterContext, retain_until: float | None) -> GatedStarter:
         if self._starter_factory is not None:
             return self._starter_factory(context)
-        return GatedBarrierStarter(self._inspector, self._admission, context, {})
+        return GatedBarrierStarter(
+            self._inspector, self._admission, context, {}, retain_until=retain_until
+        )

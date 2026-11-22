@@ -171,7 +171,7 @@ function v4(phase = "approval", labels = ["0406", "0407"]) {
 }
 const v4Pin = v4("pin")
 assert.equal(model.validate(v4Pin), true)
-assert.equal(model.presentation(v4Pin).promptLabel, "Security key PIN")
+assert.equal(model.presentation(v4Pin).promptLabel, "Seat approval security-key PIN")
 assert.equal(model.presentation(v4("touch")).status, "Touch your security key")
 assert.equal(model.rows(v4("touch")).action, "Touch your security key to approve this root command")
 assert.equal(model.rows(v4Pin).seat, "Approve on Laptop")
@@ -183,7 +183,7 @@ assert.equal(model.presentation(v4("touch", ["a_b-C"])).status, "Touch your secu
 assert.equal(model.validate(v4("approval", Array.from({length: 8}, (_, i) => "k" + i))), true)
 assert.equal(model.validate(v4("approval", ["A".repeat(16)])), true)
 // v2 still shows its key.
-assert.equal(model.presentation(payload("pin")).promptLabel, "PIN for key 0406")
+assert.equal(model.presentation(payload("pin")).promptLabel, "Seat approval PIN for key 0406")
 assert.equal(model.presentation(payload("touch")).status, "Touch key 0406")
 assert.equal(model.presentation(payload("pin")).details.some(row => row.text.startsWith("Allowed keys")), false)
 

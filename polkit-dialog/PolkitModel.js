@@ -776,7 +776,7 @@ function presentation(options) {
   details.push({text:"Authentication: " + (context.method || "Local authentication")})
   if (o.actionId) details.push({text:"Polkit action: " + o.actionId})
   return {title:title, subtitle:originalAction, status:status, iconOnly:!o.submitted && !o.failed && ["key","fingerprint"].indexOf(o.mode) !== -1, warning:warnings.join("\n"), details:details,
-    promptLabel:o.mode === "pin" ? "Security-key PIN" : "Account password",
+    promptLabel:o.mode === "pin" ? "Local authorization security-key PIN" : "Account password",
     showInput:["key","fingerprint","waiting"].indexOf(o.mode) === -1,
     showSubmit:["key","fingerprint","waiting"].indexOf(o.mode) === -1,
     submitLabel:"Authorize"}

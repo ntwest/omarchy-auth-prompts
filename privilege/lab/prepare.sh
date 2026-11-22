@@ -154,7 +154,7 @@ disk_digests() (
 guest_source_sha256=$(sha256sum "$lab/guest-run.sh" | awk '{print $1}')
 if test -f "$build/serial/prepare.log" \
     && grep -q 'OMARCHY_PRIVILEGE_LAB prepare passed' "$build/serial/prepare.log" \
-    && grep -q 'OMARCHY_PRIVILEGE_LAB package_source https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst' "$build/serial/prepare.log" \
+    && grep -q 'OMARCHY_PRIVILEGE_LAB package_source https://umea.archive.pkgbuild.com/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst' "$build/serial/prepare.log" \
     && grep -q 'OMARCHY_PRIVILEGE_LAB package_signature verified' "$build/serial/prepare.log" \
     && grep -Eq 'OMARCHY_PRIVILEGE_LAB package_signer [0-9A-F]{40}' "$build/serial/prepare.log" \
     && grep -q 'OMARCHY_PRIVILEGE_LAB offline_waits masked' "$build/serial/prepare.log" \
@@ -191,6 +191,10 @@ prepare_attempt=$(date --utc +%Y%m%dT%H%M%S%N)
 write_prepare_metadata "$guest_source_sha256" "$prepare_attempt" >"$seed_dir/meta-data"
 cat >"$seed_dir/user-data" <<EOF
 #cloud-config
+# QEMU user networking may deliver HTTPS while blocking NTP. Cloud-init's
+# final stage must run before the guest can mask the offline wait units.
+bootcmd:
+  - [ systemctl, mask, --now, systemd-time-wait-sync.service ]
 users:
   - name: ntw
     uid: 1000
@@ -219,7 +223,7 @@ grep -q 'OMARCHY_PRIVILEGE_LAB prepare passed' "$serial" || {
     printf 'guest preparation did not complete; inspect %s\n' "$serial" >&2
     exit 70
 }
-grep -q 'OMARCHY_PRIVILEGE_LAB package_source https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst' "$serial" || {
+grep -q 'OMARCHY_PRIVILEGE_LAB package_source https://umea.archive.pkgbuild.com/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst' "$serial" || {
     printf 'guest package source evidence is missing\n' >&2
     exit 70
 }

@@ -211,7 +211,7 @@ function presentation(payload) {
     {text:"Account: " + payload.requesterUser + " → " + payload.executionUser},
     {text:value.expiry}].concat(v4 ? [{text:"Allowed keys: " + payload.keyLabels.join(", ")}] : []).concat([{text:"Exact arguments (escaped bytes):\n" + value.command}]).concat(value.diagnostics)
   return {title:"root@" + payload.target, command:command,
-    promptLabel:v4 ? "Security key PIN" : "PIN for key " + payload.keyLabel, phase:phase, status:status, warning:"", details:details,
+    promptLabel:v4 ? "Seat approval security-key PIN" : "Seat approval PIN for key " + payload.keyLabel, phase:phase, status:status, warning:"", details:details,
     showInput:["approval","pin","retry"].indexOf(phase) !== -1,
     showSubmit:["approval","pin","retry"].indexOf(phase) !== -1,
     submitLabel:"Approve", cancelLabel:["cancelled","failed","expired","unknown"].indexOf(phase) !== -1 ? "Close" : "Cancel"}

@@ -508,6 +508,11 @@ def test_resume_refuses_unknown_bytes_in_a_crashed_publication(tmp_path: Path) -
         fixture.coordinator().run(
             "resume", fixture.plan.candidate_sha256, fixture.plan_sha256, "main"
         )
+    assert changed.read_bytes() == b"unknown"
+    for role, contents in fixture.old_runtime.items():
+        path = fixture.files.path(RUNTIME_DESTINATIONS[role])
+        if path != changed:
+            assert path.read_bytes() == contents
 
 
 def test_rollback_restores_original_modes_and_recorded_absences(tmp_path: Path) -> None:

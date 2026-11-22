@@ -517,6 +517,90 @@ def test_main_passes_an_unrecognized_call_to_system_ssh_byte_for_byte(
     assert calls == [("/usr/bin/ssh", "-J", "jump", "other-host")]
 
 
+def test_stalled_master_check_refuses_without_fresh_login(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls: list[tuple[str, ...]] = []
+    resolved = ResolvedSession(
+        _hint(), host="basement",
+        control_path=Path("/home/ntw/.ssh/cm-ntw@basement:22"),
+    )
+
+    def run(argv: tuple[str, ...], **options: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append(argv)
+        assert argv[-3:] == ("-O", "check", "basement")
+        assert options["timeout"] == 5.0
+        raise subprocess.TimeoutExpired(argv, 5.0)
+
+    def resolve(_parsed: ParsedSSHCommand) -> ResolvedSession:
+        return resolved
+
+    monkeypatch.setattr(module, "resolve_session", resolve)
+    monkeypatch.setattr(module.subprocess, "run", run)
+    assert module.main(("basement",)) == 69
+    assert "stage=master-check" in capsys.readouterr().err
+    assert len(calls) == 1
+
+
+def test_stalled_forward_open_cancels_only_the_requested_forward(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls: list[tuple[str, ...]] = []
+    resolved = ResolvedSession(
+        _hint(), host="basement", control_path=tmp_path / "ordinary-control",
+    )
+    source_socket = tmp_path / "source"
+    command = ParsedSSHCommand(host="basement", port=None, command=("true",), tty_mode="default")
+
+    def run(argv: tuple[str, ...], **options: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append(argv)
+        assert options["timeout"] == 5.0
+        operation = argv[argv.index("-O") + 1]
+        if operation == "forward":
+            raise subprocess.TimeoutExpired(argv, 5.0)
+        assert operation == "cancel"
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    assert module.run_existing_carrier(command, resolved=resolved, source_socket=source_socket) == 69
+    opened, cancelled = calls
+    opened_forward = opened[opened.index("-R") + 1]
+    assert cancelled[cancelled.index("-R") + 1] == opened_forward
+    assert cancelled[cancelled.index("-S") + 1] == str(resolved.control_path)
+    assert "stage=forward-open" in capsys.readouterr().err
+
+
+def test_two_forward_timeouts_hand_cleanup_to_the_exact_watcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolved = ResolvedSession(
+        _hint(), host="basement", control_path=tmp_path / "ordinary-control",
+    )
+    source_socket = tmp_path / "source"
+    command = ParsedSSHCommand(host="basement", port=None, command=("true",), tty_mode="default")
+    operations: list[str] = []
+
+    class Watcher:
+        def finish(self, cancelled: bool) -> None:
+            assert not cancelled
+            operations.append("watcher")
+
+    def start(watch_session: ResolvedSession, watch_source: Path) -> Watcher:
+        assert watch_session == resolved
+        assert watch_source == source_socket
+        return Watcher()
+
+    def run(argv: tuple[str, ...], **options: object) -> subprocess.CompletedProcess[bytes]:
+        operations.append(argv[argv.index("-O") + 1])
+        assert options["timeout"] == 5.0
+        raise subprocess.TimeoutExpired(argv, 5.0)
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    monkeypatch.setattr(module.ForwardCleanupWatcher, "start", start)
+    assert module.run_existing_carrier(command, resolved=resolved, source_socket=source_socket) == 69
+    assert operations == ["forward", "cancel", "watcher"]
+
+
 def test_main_uses_the_enrolled_carrier_instead_of_the_raw_ssh_argv(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -762,7 +846,7 @@ def _security_key(seed: int) -> tuple[str, str]:
     return f"{kind.decode()} {base64.b64encode(blob).decode()}", fingerprint
 
 
-def _two_key_enrollment() -> PrivilegeEnrollment:
+def _two_key_enrollment(main_address: str = "omarchy-main") -> PrivilegeEnrollment:
     public_0406, print_0406 = _security_key(6)
     public_0407, print_0407 = _security_key(7)
 
@@ -773,7 +857,7 @@ def _two_key_enrollment() -> PrivilegeEnrollment:
             target=target,
             seat="laptop",
             allowed_fingerprints=(print_0406, print_0407),
-            address=f"omarchy-{target}",
+            address=main_address if target == "main" else f"omarchy-{target}",
             port=22,
             host_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFIXTUREKEYFORTESTINGONLY1234567890 t",
             identity_files={
@@ -804,6 +888,42 @@ def _ssh_g(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         return subprocess.CompletedProcess(args=[], returncode=0, stdout=output)
 
     monkeypatch.setattr(module.subprocess, "run", run)
+
+
+@pytest.mark.parametrize("alias", ["main", "omarchy-main"])
+@pytest.mark.parametrize("hostname", ["192.0.2.54", "omarchy-main"])
+def test_ordinary_aliases_require_the_enrolled_address(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, alias: str, hostname: str,
+) -> None:
+    enrollment = _two_key_enrollment("192.0.2.54")
+    monkeypatch.setattr(privilege_enrollment, "load_production_enrollment", lambda: enrollment)
+    monkeypatch.setenv("OMARCHY_PRIVILEGE_SSH_KEY", "0407")
+    control = tmp_path / "shared-main-control"
+    seen: list[tuple[str, ...]] = []
+
+    def inspect(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.append(tuple(argv))
+        output = (
+            f"hostname {hostname}\nport 22\ncontrolpath {control}\n"
+            "hostkeyalias omarchy-main\n"
+        )
+        return subprocess.CompletedProcess(args=argv, returncode=0, stdout=output)
+
+    monkeypatch.setattr(module.subprocess, "run", inspect)
+    resolved = module.resolve_session(
+        ParsedSSHCommand(host=alias, port=None, command=("true",), tty_mode="default")
+    )
+    assert len(seen) == 1
+    assert seen[0][-1] == alias
+    assert "-G" in seen[0]
+    assert "-i" not in seen[0]
+    if hostname == "192.0.2.54":
+        assert resolved is not None
+        assert resolved.hint.target == "main"
+        assert resolved.host == alias
+        assert resolved.control_path == control
+    else:
+        assert resolved is None
 
 
 def test_ordinary_ssh_asks_for_the_plugged_in_key(

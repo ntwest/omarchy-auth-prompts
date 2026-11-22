@@ -268,7 +268,7 @@ function presentation(options) {
     var finger = fingerNote(o.uvRetries, o.keyCount)
     if (finger.level === "warn") warnings.push(finger.text)
   }
-  var promptLabel = mode === "pin" || mode === "approve-pin" ? "Security-key PIN" : git ? (o.clear ? "Username" : "Password or access token") : o.serverPrompt ? "Server response" : placeholder(mode, o.prompt, false)
+  var promptLabel = mode === "pin" || mode === "approve-pin" ? "SSH login security-key PIN" : git ? (o.clear ? "Username" : "Password or access token") : o.serverPrompt ? "Server response" : placeholder(mode, o.prompt, false)
   if (mode === "text") {
     if (hostQuestion) description = String(o.prompt || "")
     else if (o.serverPrompt) description = "Server asks: " + String(o.prompt || "")

@@ -642,7 +642,10 @@ _SUITE_EVIDENCE_FIELDS = {
     "scope-attacks": _SCOPE_ATTACKS_EVIDENCE_FIELDS,
     "interactive-scope": _INTERACTIVE_SCOPE_EVIDENCE_FIELDS,
 }
-_POLKIT_PACKAGE_URL = "https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst"
+_POLKIT_PACKAGE_URLS = frozenset((
+    "https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst",
+    "https://umea.archive.pkgbuild.com/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst",
+))
 
 type JsonValue = str | int | bool | list[JsonValue] | dict[str, JsonValue] | None
 
@@ -1047,7 +1050,7 @@ def _read_report(path: Path, suite: str) -> LabReport:
                 name in _EVIDENCE_HASH_FIELDS | _POLICY_EVIDENCE_HASH_FIELDS | _PROOF_EVIDENCE_HASH_FIELDS
                 and _SHA256.fullmatch(value) is None
             )
-            or (name == "polkit_package_source_url" and value != _POLKIT_PACKAGE_URL)
+            or (name == "polkit_package_source_url" and value not in _POLKIT_PACKAGE_URLS)
             or (name == "polkit_package_signature_status" and value != "verified")
             or (name == "polkit_package_signer" and re.fullmatch(r"[0-9A-F]{40}", value) is None)
             or (name == "authority_pid" and (not value.isdecimal() or int(value) <= 0))

@@ -713,6 +713,53 @@ struct HeldPairDescriptors final {
     };
 }
 
+[[nodiscard]] auto reap_parent_nonblocking(const JobRecord &record) -> Result<bool>;
+
+[[nodiscard]] auto stop_and_reap_failed_held_parent(const JobRecord &record) -> bool {
+    if (!record.parent_pidfd.valid()) {
+        return false;
+    }
+    constexpr auto cleanup_timeout = std::chrono::milliseconds{250};
+    kill_pidfd(record.parent_pidfd.get());
+    const auto deadline = std::chrono::steady_clock::now() + cleanup_timeout;
+    pollfd pending{.fd = record.parent_pidfd.get(), .events = POLLIN, .revents = 0};
+    for (;;) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (remaining <= std::chrono::milliseconds{0}) {
+            return false;
+        }
+        const int ready = ::poll(&pending, 1U, static_cast<int>(remaining.count()));
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        return ready > 0 && reap_parent_nonblocking(record).value_or(false);
+    }
+}
+
+[[nodiscard]] auto read_held_child_pid(const int status, ProcessId &child,
+                                       const std::chrono::steady_clock::time_point deadline)
+    -> bool {
+    pollfd pending{.fd = status, .events = POLLIN, .revents = 0};
+    for (;;) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (remaining <= std::chrono::milliseconds{0}) {
+            errno = ETIMEDOUT;
+            return false;
+        }
+        const int ready = ::poll(&pending, 1U, static_cast<int>(remaining.count()));
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready == 0) {
+            errno = ETIMEDOUT;
+        }
+        // The owned parent writes one native PID in a single pipe write.
+        return ready > 0 && std::cmp_equal(::read(status, &child, sizeof(child)), sizeof(child));
+    }
+}
+
 auto capture_held_pair_processes(JobRecord &record, const ProcessId parent,
                                  const Descriptor &status_read) -> bool {
     record.parent = {
@@ -732,9 +779,11 @@ auto capture_held_pair_processes(JobRecord &record, const ProcessId parent,
     }
     ProcessId child{};
     errno = 0;
-    if (!read_exact(status_read.get(), &child, sizeof(child))) {
+    constexpr auto startup_timeout = std::chrono::milliseconds{500};
+    const auto startup_deadline =
+        std::min(record.deadline, std::chrono::steady_clock::now() + startup_timeout);
+    if (!read_held_child_pid(status_read.get(), child, startup_deadline)) {
         report_launcher_start_stage("child_pid_receive", errno);
-        kill_pidfd(record.parent_pidfd.get());
         return false;
     }
     if (child <= 0) {
@@ -815,6 +864,10 @@ auto start_held_pair(JobRecord &record) -> bool {
     }
     if (!capture_held_pair_processes(record, static_cast<ProcessId>(parent),
                                      descriptors->status_read)) {
+        descriptors->barrier_write.reset();
+        if (!stop_and_reap_failed_held_parent(record)) {
+            report_launcher_start_stage("held_parent_cleanup", 0);
+        }
         return false;
     }
     errno = 0;
@@ -2352,6 +2405,37 @@ auto Launcher::identity_refusal_observed(const RequestId &request_id) -> Result<
 }
 
 #ifdef OMARCHY_PRIVILEGE_LAUNCHER_AUTHENTICATION_SETTLEMENT_TEST_HARNESS
+auto LauncherAuthenticationSettlementTestAccess::held_child_pid_timeout() -> bool {
+    std::array<int, 2> descriptors{};
+    if (::pipe2(descriptors.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    const Descriptor reader{descriptors[0]};
+    Descriptor writer{descriptors[1]};
+    const auto parent = ::fork();
+    if (parent == 0) {
+        writer.reset();
+        char release{};
+        (void)::read(reader.get(), &release, 1U);
+        _exit(0);
+    }
+    if (parent < 0) {
+        return false;
+    }
+    JobRecord record{};
+    record.parent.pid = parent;
+    record.parent_pidfd = open_pidfd(parent);
+    ProcessId child{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{5};
+    const bool timed_out =
+        !read_held_child_pid(reader.get(), child, deadline) && errno == ETIMEDOUT;
+    const bool reaped = stop_and_reap_failed_held_parent(record);
+    writer.reset();
+    int status{};
+    const auto remaining = ::waitpid(parent, &status, reaped ? 1 : 0);
+    return timed_out && reaped && remaining < 0 && errno == ECHILD;
+}
+
 auto LauncherAuthenticationSettlementTestAccess::write_prepared_before_exposure(
     const std::filesystem::path &directory, const AuthenticationSettlementEvidence &evidence)
     -> Result<bool> {

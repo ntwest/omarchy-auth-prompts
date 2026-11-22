@@ -312,7 +312,7 @@ class PrivilegeRunSession:
             )
         except Exception as error:
             raise RunSessionUnknownOutcome(
-                "seat approval ended without a final signed result"
+                "seat approval ended without a final signed result (stage=admission)"
             ) from error
         try:
             approval = operation.approve()
@@ -322,18 +322,20 @@ class PrivilegeRunSession:
             if not isinstance(error, Exception):
                 raise
             raise RunSessionUnknownOutcome(
-                "seat approval ended without a final signed result"
+                "seat approval ended without a final signed result (stage=signing)"
             ) from error
+        target_stage = "approval-delivery"
         try:
             result = self._target.approve(approval)
             if result.state.outcome.kind is TargetOutcomeKind.COMMITTED:
+                target_stage = "signed-exit"
                 result = self._wait_for_terminal_result(result)
         except BaseException as error:
             _close_after_failure(operation, error)
             if not isinstance(error, Exception):
                 raise
             raise RunSessionUnknownOutcome(
-                "target approval ended without a final signed result"
+                f"target approval ended without a final signed result (stage={target_stage})"
             ) from error
         _finish_after_result(operation)
         return result

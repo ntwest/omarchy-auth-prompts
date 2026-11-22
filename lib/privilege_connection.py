@@ -18,6 +18,7 @@ import settings
 from privilege_master_provider import PrivateMasterProvider, PrivateMasterProviderError
 from privilege_ssh import (
     MAX_LIFETIME_SECONDS,
+    ColdPrivilegeConnection,
     LocalRuntimeInspector,
     PrivilegeSshLease,
     PrivilegeSshPaths,
@@ -489,7 +490,9 @@ class ManagedMasterProvider:
             lease = self._provider.open_connection(
                 plan=self._plan, lifetime_seconds=lifetime_seconds
             )
-        except (PrivateMasterProviderError, ValueError) as error:
+        except ColdPrivilegeConnection as error:
+            raise ConnectionError(f"could not open checked SSH connection: {error}") from error
+        except ValueError as error:
             raise ConnectionError("could not open checked SSH connection") from error
         if lease.host != self._plan.host:
             raise ConnectionError(

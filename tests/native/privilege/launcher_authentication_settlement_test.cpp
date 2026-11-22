@@ -314,7 +314,9 @@ namespace {
 } // namespace
 
 auto main() -> int {
-    return prepared_write_precedes_exposure() &&
+    return check(privilege::LauncherAuthenticationSettlementTestAccess::held_child_pid_timeout(),
+                 "a held launcher that never publishes a child PID times out and is reaped") &&
+                   prepared_write_precedes_exposure() &&
                    failed_prepare_never_exposes_or_settles_an_existing_record() &&
                    authenticating_write_precedes_registration() &&
                    failed_authenticating_write_never_registers() &&
