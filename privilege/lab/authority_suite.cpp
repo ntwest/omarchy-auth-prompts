@@ -7501,6 +7501,53 @@ class PreparedJobCleanup final {
     bool armed_{true};
 };
 
+[[nodiscard]] auto active_launcher_retires_interrupted_agent(ActiveLedgerContext &context) -> bool {
+    const auto invocation = active_true_invocation();
+    if (!invocation.has_value()) {
+        return false;
+    }
+    auto job = context.launcher->prepare_job(*invocation, context.scope->get());
+    if (!job.has_value()) {
+        return false;
+    }
+    PreparedJobCleanup cleanup{*context.launcher, *job};
+    const auto receipt =
+        verified_receipt(*context.launcher, *job, context.route, context.public_key);
+    if (!receipt.has_value() || !attach_guest_turn(*context.launcher, *job)) {
+        return false;
+    }
+    const auto committed = context.launcher->begin_commit(*job, *receipt);
+    cleanup.disarm_after_commit();
+    if (!committed.has_value() ||
+        !std::holds_alternative<privilege::Committed>(committed->outcome) ||
+        !read_active_ledger_snapshot(context.instance, context.route, context.scope->get(),
+                                     job->request_id, "authenticating")
+             .has_value()) {
+        return false;
+    }
+    constexpr int termination_signal{15};
+    const Descriptor pidfd{static_cast<int>(::syscall(SYS_pidfd_open, job->child.pid, 0U))};
+    if (!pidfd.valid() || process_start_identity(job->child.pid) != job->child.start_identity ||
+        ::syscall(SYS_pidfd_send_signal, pidfd.get(), termination_signal, nullptr, 0U) != 0) {
+        return false;
+    }
+    const auto terminal = poll_active_launcher(*context.launcher, *job);
+    const auto persisted = context.launcher->query_outcome(job->request_id);
+    const auto authenticated = context.launcher->authentication_observed(job->request_id);
+    const auto signaled = [](const privilege::ExecutionResult &result) {
+        const auto *const finished = std::get_if<privilege::Finished>(&result.outcome);
+        const auto *const signal = finished == nullptr
+                                       ? nullptr
+                                       : std::get_if<privilege::Signaled>(&finished->termination());
+        return signal != nullptr && signal->signal == termination_signal;
+    };
+    return terminal.has_value() && signaled(*terminal) && persisted.has_value() &&
+           signaled(*persisted) && authenticated.has_value() && !*authenticated &&
+           read_active_ledger_snapshot(context.instance, context.route, context.scope->get(),
+                                       job->request_id, "settled")
+               .has_value();
+}
+
 auto run_active_launcher_ledger() -> int {
     auto context = make_active_ledger_context();
     if (!context.has_value()) {
@@ -7547,6 +7594,10 @@ auto run_active_launcher_ledger() -> int {
         !check(truthful_outcome, "active_ledger_truthful_finished_zero") ||
         !check(true, "active_ledger_disposable_guest_compatibility_limited")) {
         std::cerr << "authority active_ledger stage=settled_snapshot_or_outcome\n";
+        return 1;
+    }
+    if (!active_launcher_retires_interrupted_agent(*context)) {
+        std::cerr << "authority active_ledger stage=interrupted_agent_retirement\n";
         return 1;
     }
     return 0;

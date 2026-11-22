@@ -658,7 +658,7 @@ run_launcher_probe() {
 		sed -n '1,64p' "$native_log" >&2
 		return 1
 	fi
-	if ! grep -Fxq 'privilege_agent stage=retirement_confirmed' "$native_log"; then
+	if [[ $(grep -Fxc 'privilege_agent stage=retirement_confirmed' "$native_log") != 2 ]]; then
 		printf 'activation launcher agent retirement was not confirmed\n' >&2
 		sed -n '1,64p' "$native_log" >&2
 		return 1
