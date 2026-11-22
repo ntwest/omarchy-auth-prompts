@@ -491,6 +491,49 @@ class Descriptor final {
                                           "reading as no current-boot evidence");
 }
 
+[[nodiscard]] auto interrupted_audit_refuses_fifo_without_waiting(const bool replace_marker)
+    -> bool {
+    using Access = privilege::AuthenticationSettlementTestAccess;
+    const auto directory = make_fixture_directory(replace_marker ? "-fifo-marker" : "-fifo-record");
+    if (!directory.has_value()) {
+        return false;
+    }
+    const privilege::AuthenticationSettlementTestPaths paths{.directory = *directory};
+    const auto request = evidence().request_id;
+    const auto fifo =
+        *directory / (replace_marker ? ".initialized-v1" : "01010101010101010101010101010101");
+    if (!Access::initialize(paths).has_value() || (replace_marker && ::unlink(fifo.c_str()) != 0) ||
+        ::mkfifo(fifo.c_str(), 0600U) != 0) {
+        std::error_code cleanup;
+        std::filesystem::remove_all(*directory, cleanup);
+        return false;
+    }
+    std::array<int, 2> channel{};
+    if (::pipe2(channel.data(), O_CLOEXEC) != 0) {
+        std::error_code cleanup;
+        std::filesystem::remove_all(*directory, cleanup);
+        return false;
+    }
+    Descriptor reader{channel[0]};
+    Descriptor writer{channel[1]};
+    const pid_t child = ::fork();
+    if (child == 0) {
+        reader.reset();
+        const auto result = Access::audit_interrupted(paths, request);
+        const char verdict = result == std::unexpected{privilege::Error::denied} ? 'D' : 'X';
+        static_cast<void>(::write(writer.get(), &verdict, sizeof(verdict)));
+        ::_exit(0);
+    }
+    writer.reset();
+    char verdict{};
+    const bool reported = child > 0 && read_child_result(reader.get(), verdict);
+    const bool reaped = child > 0 && wait_for_owned_child(child);
+    std::error_code cleanup;
+    std::filesystem::remove_all(*directory, cleanup);
+    return check(reported && reaped && verdict == 'D' && !cleanup,
+                 "a FIFO in the ledger refuses without blocking its audit");
+}
+
 [[nodiscard]] auto interrupted_audit_preserves_canonical_evidence() -> bool {
     using Access = privilege::AuthenticationSettlementTestAccess;
     const auto directory = make_fixture_directory("-interrupted-audit");
@@ -526,7 +569,9 @@ class Descriptor final {
 } // namespace
 
 auto main() -> int {
-    return interrupted_audit_preserves_canonical_evidence() &&
+    return interrupted_audit_refuses_fifo_without_waiting(false) &&
+                   interrupted_audit_refuses_fifo_without_waiting(true) &&
+                   interrupted_audit_preserves_canonical_evidence() &&
                    cancellation_before_authentication_can_settle() &&
                    transitions_are_durable_and_generation_fenced() &&
                    boot_evidence_distinguishes_current_boot_from_history() &&

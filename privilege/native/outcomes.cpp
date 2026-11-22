@@ -598,7 +598,8 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
 [[nodiscard]] auto read_record_bytes(const int directory, const RequestId &id)
     -> Result<std::optional<std::vector<std::uint8_t>>> {
     const std::string name = hex(id);
-    Descriptor const file{::openat(directory, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    Descriptor const file{
+        ::openat(directory, name.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)};
     if (file.get() < 0) {
         if (errno == ENOENT) {
             return std::nullopt;

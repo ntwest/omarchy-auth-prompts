@@ -411,7 +411,7 @@ struct Record final {
 [[nodiscard]] auto initialized_marker_is_valid_for(const int directory, const uid_t owner)
     -> Result<void> {
     const Descriptor marker{
-        ::openat(directory, initialized_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+        ::openat(directory, initialized_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)};
     struct stat metadata{};
     if (marker.get() < 0 || ::fstat(marker.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
         metadata.st_uid != owner || metadata.st_nlink != 1 ||
@@ -482,7 +482,8 @@ struct Record final {
 
 [[nodiscard]] auto read_record(const int directory, const RequestId &id) -> Result<Record> {
     const std::string name = encode_hex(id.value);
-    Descriptor const file{::openat(directory, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    Descriptor const file{
+        ::openat(directory, name.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)};
     struct stat metadata{};
     if (file.get() < 0 || ::fstat(file.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
         metadata.st_uid != ::geteuid() || (metadata.st_mode & 07777U) != record_mode ||
