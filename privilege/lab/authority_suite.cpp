@@ -96,6 +96,7 @@ constexpr char broker_public_key_path[] = "/var/lib/omarchy-privilege-lab/crypto
 constexpr char active_root_policy_path[] = "/etc/omarchy-privilege/root-policy-v1.json";
 constexpr char active_administrator_enrollment_path[] =
     "/etc/omarchy-privilege/administrator-enrollment-v1";
+constexpr char guest_interrupted_id_path[] = "/run/omarchy-privilege-lab-interrupted-id";
 constexpr char active_outcomes_path[] = "/var/lib/omarchy-privilege/outcomes";
 constexpr char active_broker_socket_path[] = "/run/omarchy-privilege-broker/broker.sock";
 constexpr char agent_death_path[] = "/run/omarchy-privilege-lab/agent-death-on-begin";
@@ -7560,7 +7561,7 @@ class PreparedJobCleanup final {
 
 // This suite runs only in the disposable guest. Restore the captured pre-retirement bytes
 // after testing modern cleanup to model a legacy guest with the same real terminal outcome.
-[[nodiscard]] auto guest_archives_legacy_snapshot(ActiveLedgerContext &context,
+[[nodiscard]] auto guest_restores_legacy_snapshot(ActiveLedgerContext &context,
                                                   const privilege::RequestId &id,
                                                   const std::string &snapshot) -> bool {
     context.launcher.reset();
@@ -7578,13 +7579,6 @@ class PreparedJobCleanup final {
         !std::cmp_equal(::write(record.get(), snapshot.data(), snapshot.size()), snapshot.size()) ||
         ::fsync(record.get()) != 0) {
         return false;
-    }
-    {
-        const auto lock = privilege::acquire_lifecycle_write_lock();
-        if (!lock.has_value() ||
-            !privilege::publish_pending_interrupted_authentication(*lock, id).has_value()) {
-            return false;
-        }
     }
     const auto pin = privilege::PinnedClosingManagedAuthority::capture();
     if (!pin.has_value() || pin->exited() != privilege::Result<bool>{false}) {
@@ -7607,21 +7601,12 @@ class PreparedJobCleanup final {
         std::cerr << "authority active_ledger stage=closing_managed_authority\n";
         return false;
     }
-    if (privilege::acquire_lifecycle_write_lock().has_value() ||
-        !privilege::archive_interrupted_authentication(id).has_value() ||
-        !privilege::archive_interrupted_authentication(id).has_value()) {
-        return false;
-    }
+    std::ofstream fixture_id{guest_interrupted_id_path};
+    fixture_id << name << '\n';
+    fixture_id.close();
     const auto ledger =
         privilege::AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
-    std::ifstream archived{
-        std::filesystem::path{"/var/lib/omarchy-privilege/interrupted-authentication-archive-v1"} /
-            name,
-        std::ios::binary};
-    const std::string bytes{std::istreambuf_iterator<char>{archived}, {}};
-    return ledger.has_value() && ledger->bytes == snapshot &&
-           bytes.starts_with("OMARCHY-INTERRUPTED-AUTHENTICATION-ARCHIVE-V1\n") &&
-           bytes.contains(snapshot);
+    return fixture_id.good() && ledger.has_value() && ledger->bytes == snapshot;
 }
 
 [[nodiscard]] auto active_launcher_retires_interrupted_agent(ActiveLedgerContext &context) -> bool {
@@ -7673,7 +7658,7 @@ class PreparedJobCleanup final {
            read_active_ledger_snapshot(context.instance, context.route, context.scope->get(),
                                        job->request_id, "settled")
                .has_value() &&
-           guest_archives_legacy_snapshot(context, job->request_id, *legacy_snapshot);
+           guest_restores_legacy_snapshot(context, job->request_id, *legacy_snapshot);
 }
 
 auto run_active_launcher_ledger() -> int {
@@ -7731,18 +7716,11 @@ auto run_active_launcher_ledger() -> int {
     return 0;
 }
 
-[[nodiscard]] auto archived_guest_request(const std::filesystem::path &directory)
-    -> std::optional<privilege::RequestId> {
-    std::error_code error;
-    std::filesystem::directory_iterator entry{directory, error};
-    if (error || entry == std::filesystem::directory_iterator{}) {
-        return std::nullopt;
-    }
-    const std::string name = entry->path().filename().string();
-    entry.increment(error);
+[[nodiscard]] auto guest_interrupted_request() -> std::optional<privilege::RequestId> {
+    std::ifstream file{guest_interrupted_id_path};
+    std::string name;
     privilege::RequestId id{};
-    if (error || entry != std::filesystem::directory_iterator{} ||
-        name.size() != id.value.size() * 2U) {
+    if (!std::getline(file, name) || name.size() != id.value.size() * 2U) {
         return std::nullopt;
     }
     for (std::size_t index{}; index < id.value.size(); ++index) {
@@ -7785,34 +7763,38 @@ auto run_active_launcher_ledger() -> int {
            ::waitpid(child, &status, 0) == child && status == 0;
 }
 
-[[nodiscard]] auto
-guest_record_recovery_masks(const privilege::ClosingManagedAuthorityObservation &old) -> bool {
-    std::ifstream policy{active_root_policy_path, std::ios::binary};
-    const std::string text{std::istreambuf_iterator<char>{policy}, {}};
-    const auto digest = sha256_text(text);
-    if (!digest.has_value()) {
+[[nodiscard]] auto guest_bind_legacy_broker(const privilege::RequestId &id,
+                                            const privilege::ProcessId pid) -> bool {
+    const auto audit =
+        privilege::AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
+    const auto start = process_start_identity(pid);
+    const auto directory = active_ledger_directory();
+    if (!audit.has_value() || !start.has_value() || !directory.has_value()) {
         return false;
     }
-    for (const std::string_view unit :
-         {"omarchy-privilege-broker.service", "omarchy-privilege-seat.service"}) {
-        const auto path = std::filesystem::path{"/run/systemd/system"} / unit;
-        struct stat identity{};
-        if (::lstat(path.c_str(), &identity) != 0 || !S_ISLNK(identity.st_mode) ||
-            !privilege::record_runtime_mask_ownership(
-                 unit, static_cast<std::uint64_t>(identity.st_dev),
-                 static_cast<std::uint64_t>(identity.st_ino), old.boot, old.generation,
-                 old.generation, *digest)
-                 .has_value()) {
-            return false;
-        }
+    const std::string original =
+        "broker_pid=" + std::to_string(audit->evidence.broker_pid) +
+        "\nbroker_start_identity=" + std::to_string(audit->evidence.broker_start_identity) + '\n';
+    const auto position = audit->bytes.find(original);
+    if (position == std::string::npos) {
+        return false;
     }
-    return true;
+    std::string changed = audit->bytes;
+    changed.replace(position, original.size(),
+                    "broker_pid=" + std::to_string(pid) +
+                        "\nbroker_start_identity=" + std::to_string(*start) + '\n');
+    const auto name = hex(id);
+    const Descriptor record{
+        ::openat(directory->get(), name.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW)};
+    return record.valid() &&
+           std::cmp_equal(::write(record.get(), changed.data(), changed.size()), changed.size()) &&
+           ::fsync(record.get()) == 0;
 }
 
 [[nodiscard]] auto guest_interrupt_teardown(const privilege::RequestId &id,
                                             const std::filesystem::path &directory) -> bool {
     const auto pin = privilege::PinnedClosingManagedAuthority::capture();
-    if (!pin.has_value() || !guest_record_recovery_masks(pin->observation()) ||
+    if (!pin.has_value() ||
         privilege::publish_interrupted_authority_retirement(id, *pin).has_value()) {
         return false;
     }
@@ -7836,19 +7818,23 @@ guest_record_recovery_masks(const privilege::ClosingManagedAuthorityObservation 
            !privilege::acquire_lifecycle_write_lock().has_value();
 }
 
-auto verify_guest_stock_replacement() -> int {
+auto verify_guest_stock_replacement(const privilege::ProcessId broker) -> int {
     const std::filesystem::path directory{
         "/var/lib/omarchy-privilege/interrupted-authentication-archive-v1"};
-    const auto id = archived_guest_request(directory);
-    if (!id.has_value()) {
+    const auto id = guest_interrupted_request();
+    if (!id.has_value() || !guest_bind_legacy_broker(*id, broker)) {
         std::cerr << "authority replacement stage=archive_request\n";
         return 1;
     }
     const auto receipt = directory / ("retired-" + hex(*id));
     const auto pending = directory.parent_path() / privilege::interrupted_recovery_name;
+    if (!guest_interrupt_teardown(*id, directory) || process_start_identity(broker).has_value()) {
+        std::cerr << "authority replacement stage=retire_running_broker\n";
+        return 1;
+    }
     std::ifstream pending_file{pending, std::ios::binary};
     const std::string original_journal{std::istreambuf_iterator<char>{pending_file}, {}};
-    if (!guest_interrupt_teardown(*id, directory) || !guest_reconcile_after_failed_sync(*id) ||
+    if (!guest_reconcile_after_failed_sync(*id) ||
         !privilege::acquire_lifecycle_write_lock().has_value()) {
         std::cerr << "authority replacement stage=reconcile_retired_ledger\n";
         return 1;
@@ -9500,14 +9486,27 @@ auto guarded_probe(const std::string_view command, char *const executable) -> st
     }
     return std::nullopt;
 }
-[[nodiscard]] auto run_guest_launcher_phase(const std::string_view command) -> std::optional<int> {
+[[nodiscard]] auto run_guest_launcher_phase(const int argc, char *const *const argv)
+    -> std::optional<int> {
     if (::getuid() != 0U || ::geteuid() != 0U) {
         return std::nullopt;
     }
-    if (command == "verify-guest-stock-replacement") {
-        return verify_guest_stock_replacement();
+    if (argc < 2) {
+        return std::nullopt;
     }
-    if (command != "run-active-launcher-ledger") {
+    const std::string_view command{argv[1]};
+    if (argc == 2 && command == "prepare-guest-running-recovery") {
+        return privilege::persist_maintenance_for_upgrade_closure().has_value() ? 0 : 1;
+    }
+    if (argc == 3 && command == "verify-guest-stock-replacement") {
+        const std::string_view text{argv[2]};
+        privilege::ProcessId pid{};
+        const auto result = std::from_chars(text.data(), text.data() + text.size(), pid);
+        return result.ec == std::errc{} && result.ptr == text.data() + text.size() && pid > 0
+                   ? verify_guest_stock_replacement(pid)
+                   : 1;
+    }
+    if (argc != 2 || command != "run-active-launcher-ledger") {
         return std::nullopt;
     }
     if (!activate_marker_channel(0U)) {
@@ -9541,7 +9540,7 @@ auto main(const int argc, char *const *const argv) -> int {
         ::geteuid() == 1000U) {
         return broker_peer();
     }
-    const auto launcher_phase = argc == 2 ? run_guest_launcher_phase(argv[1]) : std::nullopt;
+    const auto launcher_phase = run_guest_launcher_phase(argc, argv);
     if (launcher_phase.has_value()) {
         return *launcher_phase;
     }

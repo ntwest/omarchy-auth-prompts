@@ -581,7 +581,7 @@ prepare_launcher_signer_scratch() {
 run_launcher_probe() {
 	local mount=/run/omarchy-privilege-lab-handoff-seed marker_file marker_reader native_log native_markers native_status
 	local crypto=/var/lib/omarchy-privilege-lab/crypto handle=/etc/omarchy-privilege/handles/0407
-	local fence immutable_before immutable_after_quiesce immutable_after_probe broker_pid broker_start broker_exe outcomes_id outcomes_lock_id socket_id fd fd_count=0 ofd_lock_record unit_state
+	local attempt fence immutable_before immutable_after_quiesce immutable_after_probe broker_pid broker_start broker_exe outcomes_id outcomes_lock_id socket_id fd fd_count=0 ofd_lock_record unit_state
 	prepare_launcher_runtime || return 1
 	fence=$(mktemp /run/omarchy-privilege-lab-launcher-fence.XXXXXXXX) || return 1
 	immutable_before=$(mktemp /run/omarchy-privilege-lab-launcher-immutable-before.XXXXXXXX) || return 1
@@ -676,9 +676,15 @@ run_launcher_probe() {
 	} >"$fence" || return 1
 	publish_launcher_fence "$fence" || return 1
 	emit 'handoff_check launcher_store_owner_fenced passed'
-	systemctl stop omarchy-privilege-seat.service || return 1
-	systemctl mask --runtime omarchy-privilege-broker.service omarchy-privilege-seat.service || return 1
-	/usr/local/libexec/privilege_authority_suite verify-guest-stock-replacement || return 1
+	/usr/local/libexec/privilege_authority_suite prepare-guest-running-recovery || return 1
+	systemctl start omarchy-privilege-broker.service || return 1
+	for ((attempt = 0; attempt < 50; ++attempt)); do
+		if [[ -S /run/omarchy-privilege-broker/broker.sock ]]; then break; fi
+		sleep 0.1
+	done
+	test -S /run/omarchy-privilege-broker/broker.sock || return 1
+	broker_pid=$(systemctl show --property MainPID --value omarchy-privilege-broker.service) || return 1
+	/usr/local/libexec/privilege_authority_suite verify-guest-stock-replacement "$broker_pid" || return 1
 	emit 'handoff_check interrupted_authentication_stock_replacement passed'
 }
 
