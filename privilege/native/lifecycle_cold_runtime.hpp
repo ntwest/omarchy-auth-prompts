@@ -15,6 +15,7 @@ struct ClosingManagedAuthorityObservation;
 struct InterruptedAuthenticationAudit;
 struct FinishedOutcomeAudit;
 class LifecycleWriteLock;
+class PinnedClosingManagedAuthority;
 
 // Checks immutable evidence only. A match does not establish retirement of the old authority.
 [[nodiscard]] auto verify_interrupted_outcome_binding(const AuthenticationSettlementEvidence &entry,
@@ -28,6 +29,10 @@ class LifecycleWriteLock;
 // Preserves the audited pair after verifying its pending journal under the lifecycle and outcome
 // locks. This grants no authority retirement or ledger mutation.
 [[nodiscard]] auto archive_interrupted_authentication(const RequestId &id) -> Result<void>;
+
+// Publishes proof of retirement and the stock replacement without reconciling the ledger.
+[[nodiscard]] auto publish_interrupted_authority_retirement(
+    const RequestId &id, const PinnedClosingManagedAuthority &authority) -> Result<void>;
 
 // Retires only the exact idle Broker captured by request_lifecycle_settlement(). A positive
 // committed count always refuses before any unit, pidfd, cgroup, listener, or outcome action.

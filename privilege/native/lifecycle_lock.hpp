@@ -12,6 +12,8 @@ inline constexpr char interrupted_recovery_name[]{"interrupted-authentication-re
 
 // Owns the fixed root lifecycle lock. A caller holding this lock may subsequently acquire a
 // narrower durable-record lock, but durable record code never acquires this lock in reverse.
+class PinnedClosingManagedAuthority;
+
 class LifecycleWriteLock final {
   public:
     LifecycleWriteLock(const LifecycleWriteLock &) = delete;
@@ -30,6 +32,8 @@ class LifecycleWriteLock final {
     int descriptor_{-1};
 
     friend auto archive_interrupted_authentication(const RequestId &id) -> Result<void>;
+    friend auto publish_interrupted_authority_retirement(
+        const RequestId &id, const PinnedClosingManagedAuthority &authority) -> Result<void>;
     friend auto acquire_lifecycle_write_lock() -> Result<LifecycleWriteLock>;
 };
 

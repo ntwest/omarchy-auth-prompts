@@ -7701,12 +7701,51 @@ auto run_active_launcher_ledger() -> int {
     return 0;
 }
 
+[[nodiscard]] auto archived_guest_request(const std::filesystem::path &directory)
+    -> std::optional<privilege::RequestId> {
+    std::error_code error;
+    std::filesystem::directory_iterator entry{directory, error};
+    if (error || entry == std::filesystem::directory_iterator{}) {
+        return std::nullopt;
+    }
+    const std::string name = entry->path().filename().string();
+    entry.increment(error);
+    privilege::RequestId id{};
+    if (error || entry != std::filesystem::directory_iterator{} ||
+        name.size() != id.value.size() * 2U) {
+        return std::nullopt;
+    }
+    for (std::size_t index{}; index < id.value.size(); ++index) {
+        const auto digits = std::string_view{name}.substr(index * 2U, 2U);
+        unsigned int value{};
+        const auto result =
+            std::from_chars(digits.data(), digits.data() + digits.size(), value, 16);
+        if (result.ec != std::errc{} || result.ptr != digits.data() + digits.size()) {
+            return std::nullopt;
+        }
+        id.value[index] = static_cast<std::byte>(value);
+    }
+    return id;
+}
+
 // Only the disposable guest runs this after the launcher fixture has recorded its immutable
 // evidence and the guest has stopped both production units.
 auto verify_guest_stock_replacement() -> int {
+    const std::filesystem::path directory{
+        "/var/lib/omarchy-privilege/interrupted-authentication-archive-v1"};
+    const auto id = archived_guest_request(directory);
+    if (!id.has_value()) {
+        std::cerr << "authority replacement stage=archive_request\n";
+        return 1;
+    }
+    const auto receipt = directory / ("retired-" + hex(*id));
     const auto pin = privilege::PinnedClosingManagedAuthority::capture();
     if (!pin.has_value() || pin->observe_stock_replacement().has_value()) {
         std::cerr << "authority replacement stage=pin_old\n";
+        return 1;
+    }
+    if (privilege::publish_interrupted_authority_retirement(*id, *pin).has_value() ||
+        std::filesystem::exists(receipt)) {
         return 1;
     }
     char executable[] = "/usr/lib/omarchy-privilege/policy-transition";
@@ -7725,7 +7764,16 @@ auto verify_guest_stock_replacement() -> int {
         std::cerr << "authority replacement stage=verify_stock\n";
         return 1;
     }
-    return 0;
+    if (!privilege::publish_interrupted_authority_retirement(*id, *pin).has_value() ||
+        !privilege::publish_interrupted_authority_retirement(*id, *pin).has_value() ||
+        !privilege::AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(*id)
+             .has_value()) {
+        std::cerr << "authority replacement stage=retirement_receipt\n";
+        return 1;
+    }
+    std::ifstream proof{receipt, std::ios::binary};
+    const std::string bytes{std::istreambuf_iterator<char>{proof}, {}};
+    return bytes.starts_with("OMARCHY-INTERRUPTED-AUTHORITY-RETIREMENT-V1\n") ? 0 : 1;
 }
 
 auto lifecycle_job(privilege::Launcher &launcher, const privilege::Scope &scope,
