@@ -1207,8 +1207,9 @@ auto observe_maintenance_authority() -> Result<MaintenanceAuthorityObservation> 
     };
 }
 
-static auto verify_instance_for_mode(const AuthorityInstance &instance, const std::string_view mode)
-    -> Result<void> {
+static auto verify_instance_for_mode(const AuthorityInstance &instance, const std::string_view mode,
+                                     const ProfileSourceVerification verification =
+                                         ProfileSourceVerification::exact) -> Result<void> {
     if (instance.broker_boot_identity.value.size() != 32U || instance.profile.value.size() != 64U ||
         instance.authority_process.uid != 0U || instance.authority_process.pid <= 0 ||
         instance.authority_process.start_identity == 0U || instance.mount_namespace == 0U ||
@@ -1296,7 +1297,7 @@ static auto verify_instance_for_mode(const AuthorityInstance &instance, const st
         report_stage("verify_record_binding");
         return std::unexpected{Error::denied};
     }
-    if (!verify_live_profile_sources(instance).has_value()) {
+    if (!verify_live_profile_sources(instance, verification).has_value()) {
         report_stage("verify_live_policy_sources");
         return std::unexpected{Error::denied};
     }
@@ -1308,10 +1309,13 @@ auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
 }
 
 auto verify_closing_instance(const AuthorityInstance &instance) -> Result<void> {
-    const auto enabled = verify_instance_for_mode(instance, "enabled\n");
+    // Closure may proceed across safe source drift, but it grants no approval authority.
+    const auto enabled =
+        verify_instance_for_mode(instance, "enabled\n", ProfileSourceVerification::closure);
     return enabled.has_value() || enabled.error() != Error::denied
                ? enabled
-               : verify_instance_for_mode(instance, "maintenance\n");
+               : verify_instance_for_mode(instance, "maintenance\n",
+                                          ProfileSourceVerification::closure);
 }
 
 auto active_authority_record_digest_matches_published(const Bytes &current_digest,

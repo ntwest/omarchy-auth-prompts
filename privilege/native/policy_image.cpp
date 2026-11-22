@@ -1017,8 +1017,11 @@ auto source_tree_digest(const ProfileSources &sources) -> Result<Bytes> {
 
 auto verify_source_directories(
     const std::array<std::filesystem::path, policy_source_directory_count> &directories,
-    const Bytes &expected_digest) -> Result<void> {
-    if (expected_digest.size() != 32U) {
+    const Bytes &expected_digest,
+    const ProfileSourceVerification verification = ProfileSourceVerification::exact)
+    -> Result<void> {
+    if (expected_digest.size() != 32U || (verification != ProfileSourceVerification::exact &&
+                                          verification != ProfileSourceVerification::closure)) {
         return std::unexpected{Error::denied};
     }
     const ProfileSources sources{
@@ -1031,7 +1034,8 @@ auto verify_source_directories(
         .review_evidence_path = {},
     };
     const auto measured = source_tree_digest(sources);
-    if (!measured.has_value() || *measured != expected_digest) {
+    if (!measured.has_value() ||
+        (verification == ProfileSourceVerification::exact && *measured != expected_digest)) {
         return std::unexpected{Error::denied};
     }
     return {};
@@ -1323,7 +1327,8 @@ auto measure_profile_image(const std::filesystem::path &image) -> Result<ImageMe
     return measured_image(image);
 }
 
-auto verify_live_profile_sources(const AuthorityInstance &authority) -> Result<void> {
+auto verify_live_profile_sources(const AuthorityInstance &authority,
+                                 const ProfileSourceVerification verification) -> Result<void> {
     if (::geteuid() != 0) {
         return std::unexpected{Error::denied};
     }
@@ -1346,7 +1351,7 @@ auto verify_live_profile_sources(const AuthorityInstance &authority) -> Result<v
             return std::unexpected{Error::denied};
         }
     }
-    return verify_source_directories(directories, metadata->source_digest);
+    return verify_source_directories(directories, metadata->source_digest, verification);
 }
 
 auto inspect_profile_image(const ProfileSources &sources) -> Result<OfflineProfileInspection> {

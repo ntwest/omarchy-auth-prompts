@@ -1455,7 +1455,8 @@ struct BrokerStatusServer::Impl final {
     }
 
     [[nodiscard]] auto prepare_restart_for_lifecycle() -> Result<LifecycleSettlementStatus> {
-        if (authority == nullptr || policy == nullptr || !verify_instance(*authority).has_value() ||
+        if (authority == nullptr || policy == nullptr ||
+            !verify_closing_instance(*authority).has_value() ||
             !policy_matches_authority(*policy, *authority)) {
             return std::unexpected{Error::denied};
         }
