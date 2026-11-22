@@ -2264,6 +2264,7 @@ struct InterruptedRetirementEvidence final {
     InterruptedAuthenticationAudit ledger;
     MaintenanceAuthorityObservation replacement;
     std::string journal;
+    std::string archive_sha256;
     std::string name;
     std::string contents;
 };
@@ -2348,6 +2349,7 @@ capture_interrupted_retirement_evidence(const RequestId &id,
         .ledger = std::move(*ledger),
         .replacement = std::move(*replacement),
         .journal = std::move(*journal),
+        .archive_sha256 = hex(*archive_digest),
         .name = "retired-" + name,
         .contents = std::move(contents),
     };
@@ -2457,6 +2459,113 @@ namespace {
                .has_value();
 }
 
+[[nodiscard]] auto teardown_intent_prefix(const RequestId &id, const std::string_view journal,
+                                          const std::string_view archive_sha256)
+    -> Result<std::string> {
+    const auto digest = authority_record_digest(journal);
+    if (!digest.has_value() || !lower_hex(archive_sha256, 32U)) {
+        return std::unexpected{Error::denied};
+    }
+    return "OMARCHY-INTERRUPTED-AUTHORITY-TEARDOWN-V1\nrequest_id=" +
+           hex(Bytes{id.value.begin(), id.value.end()}) + "\npending_sha256=" + hex(*digest) +
+           "\narchive_sha256=" + std::string{archive_sha256} + '\n';
+}
+
+[[nodiscard]] auto
+publish_interrupted_teardown_intent(const RequestId &id,
+                                    const ClosingManagedAuthorityObservation &old) -> Result<void> {
+    const auto ledger = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
+    auto outcomes = audited_terminal_outcomes();
+    if (!ledger.has_value() || !outcomes.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const Descriptor state{
+        ::open("/var/lib/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    const auto journal = checked_pending_recovery_contents(state.get(), *ledger, old);
+    const auto archive = audit_interrupted_archive_bytes(**outcomes, id, *ledger);
+    if (!journal.has_value() || !archive.has_value() ||
+        !verify_existing_recovery_record(state.get(), interrupted_recovery_name, *journal)
+             .has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const Descriptor directory{::openat(state.get(), interrupted_archive_directory,
+                                        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    const std::string name = hex(Bytes{id.value.begin(), id.value.end()});
+    const auto hash = authority_record_digest(*archive);
+    if (directory.get() < 0 || ::fstat(directory.get(), &metadata) != 0 || metadata.st_uid != 0U ||
+        (metadata.st_mode & 07777U) != 0700U || !hash.has_value() ||
+        !verify_existing_recovery_record(directory.get(), name, *archive).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto prefix = teardown_intent_prefix(id, *journal, hex(*hash));
+    if (!prefix.has_value()) {
+        return std::unexpected{prefix.error()};
+    }
+    const std::string contents = *prefix + "old_pid=" + std::to_string(old.process.pid) +
+                                 "\nold_start=" + std::to_string(old.process.start_identity) +
+                                 "\nold_bus_owner_hex=" + hex(old.system_bus_owner) + '\n';
+    return publish_recovery_record(directory.get(), "teardown-" + name, contents);
+}
+
+[[nodiscard]] auto old_process_has_exited(const ProcessId pid, const ProcessStartIdentity start)
+    -> bool {
+    const long raw = ::syscall(SYS_pidfd_open, pid, 0U);
+    if (raw < 0) {
+        return errno == ESRCH;
+    }
+    if (raw > std::numeric_limits<int>::max()) {
+        return false;
+    }
+    const Descriptor process{static_cast<int>(raw)};
+    if (pidfd_is_dead(process.get())) {
+        return true;
+    }
+    const auto current_start = process_start_identity(pid);
+    return current_start.has_value() && *current_start != start;
+}
+
+[[nodiscard]] auto resume_interrupted_teardown(const RequestId &id) -> Result<void> {
+    const auto proof = capture_interrupted_retirement_evidence(id, nullptr);
+    if (!proof.has_value() || !listener_is_absent().has_value() || !managed_cgroups_are_empty() ||
+        systemctl_main_pid(broker_unit) != 0 || systemctl_main_pid(seat_unit) != 0) {
+        return std::unexpected{Error::denied};
+    }
+    const auto &entry = proof->ledger.evidence;
+    const auto digest = root_policy_sha256();
+    if (!digest.has_value() || !verify_owned_runtime_masks(entry.boot, entry.profile_epoch,
+                                                           entry.policy_generation, *digest)
+                                    .has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const std::string name = hex(Bytes{id.value.begin(), id.value.end()});
+    constexpr std::size_t maximum_intent_bytes{4'096U};
+    const auto intent = read_existing_recovery_record(proof->directory.get(), "teardown-" + name,
+                                                      maximum_intent_bytes);
+    const auto prefix = teardown_intent_prefix(id, proof->journal, proof->archive_sha256);
+    if (!intent.has_value() || !prefix.has_value() || !intent->starts_with(*prefix)) {
+        return std::unexpected{Error::denied};
+    }
+    std::size_t cursor = prefix->size();
+    const auto pid_text = read_ownership_value(*intent, cursor, "old_pid");
+    const auto start_text = read_ownership_value(*intent, cursor, "old_start");
+    const auto bus = read_ownership_value(*intent, cursor, "old_bus_owner_hex");
+    const auto pid = pid_text.has_value() ? parse_u64(*pid_text) : std::nullopt;
+    const auto start = start_text.has_value() ? parse_u64(*start_text) : std::nullopt;
+    if (!pid.has_value() || std::cmp_greater(*pid, std::numeric_limits<ProcessId>::max()) ||
+        !start.has_value() || !bus.has_value() || cursor != intent->size() ||
+        bus->size() % 2U != 0U || !lower_hex(*bus, bus->size() / 2U) ||
+        *bus == hex(proof->replacement.system_bus_owner) ||
+        !old_process_has_exited(static_cast<ProcessId>(*pid), *start)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto active = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
+    if (!active.has_value() || active->bytes != proof->ledger.bytes) {
+        return std::unexpected{Error::denied};
+    }
+    return publish_recovery_record(proof->directory.get(), proof->name, proof->contents);
+}
+
 [[nodiscard]] auto interrupted_recovery_stage_failure(const std::string_view stage,
                                                       const Error error) -> Result<void> {
     emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=");
@@ -2481,7 +2590,16 @@ auto recover_interrupted_authentication(const RequestId &id) -> Result<void> {
     }
     const auto authority = PinnedClosingManagedAuthority::capture();
     if (!authority.has_value()) {
-        return interrupted_recovery_stage_failure("managed-authority", authority.error());
+        {
+            const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+            if (!lock.has_value() || !resume_interrupted_teardown(id).has_value()) {
+                return interrupted_recovery_stage_failure("resume-teardown", Error::denied);
+            }
+        }
+        const auto finished = reconcile_interrupted_authentication(id);
+        return finished.has_value()
+                   ? Result<void>{}
+                   : interrupted_recovery_stage_failure("ledger-reconciliation", finished.error());
     }
     {
         const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
@@ -2509,6 +2627,12 @@ auto recover_interrupted_authentication(const RequestId &id) -> Result<void> {
     }
     if (!process_has_no_children(old.process.pid)) {
         return interrupted_recovery_stage_failure("authority-children", Error::denied);
+    }
+    {
+        const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+        if (!lock.has_value() || !publish_interrupted_teardown_intent(id, old).has_value()) {
+            return interrupted_recovery_stage_failure("teardown-intent", Error::denied);
+        }
     }
     const auto teardown = authority->teardown_for_interrupted_recovery();
     if (!teardown.has_value()) {
