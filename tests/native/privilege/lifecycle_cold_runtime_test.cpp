@@ -1001,6 +1001,35 @@ using Binding = privilege::LifecycleRecordedBindingForTest;
     return all_match;
 }
 
+[[nodiscard]] auto interrupted_archive_keeps_the_first_complete_record() -> bool {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("omarchy-interrupted-archive-" + std::to_string(::getpid()));
+    if (::mkdir(path.c_str(), 0700U) != 0) {
+        return false;
+    }
+    const int directory = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    privilege::RequestId id{};
+    id.value.fill(std::byte{1});
+    const auto record = path / "01010101010101010101010101010101";
+    constexpr std::string_view contents{"ledger\noutcome\0bytes", 20U};
+    const auto first = Access::publish_interrupted_archive(directory, id, contents);
+    const auto retry = Access::publish_interrupted_archive(directory, id, contents);
+    const auto conflict = Access::publish_interrupted_archive(directory, id, "changed");
+    std::ifstream file{record, std::ios::binary};
+    const std::string persisted{std::istreambuf_iterator<char>{file}, {}};
+    const bool replaced_with_fifo =
+        ::unlink(record.c_str()) == 0 && ::mkfifo(record.c_str(), 0600U) == 0;
+    const auto unsafe = Access::publish_interrupted_archive(directory, id, contents);
+    static_cast<void>(::close(directory));
+    std::error_code cleanup;
+    std::filesystem::remove_all(path, cleanup);
+    return check(first.has_value() && retry.has_value() && persisted == contents,
+                 "archive publishes full binary bytes and permits exact retry") &&
+           check(conflict == std::unexpected{privilege::Error::denied} && replaced_with_fifo &&
+                     unsafe == std::unexpected{privilege::Error::denied},
+                 "archive refuses different bytes and unsafe entries");
+}
+
 [[nodiscard]] auto interrupted_outcome_requires_exact_binding() -> bool {
     auto boot = privilege::authority_record_digest("01234567-89ab-cdef-1020-304050607080\n");
     if (!boot.has_value()) {
@@ -1083,7 +1112,8 @@ using Binding = privilege::LifecycleRecordedBindingForTest;
 } // namespace
 
 auto main() -> int {
-    return interrupted_outcome_requires_exact_binding() &&
+    return interrupted_archive_keeps_the_first_complete_record() &&
+                   interrupted_outcome_requires_exact_binding() &&
                    completed_maintenance_retires_the_old_runtime_without_authority_reuse() &&
                    incomplete_maintenance_never_retires_a_runtime() &&
                    positive_work_is_never_stopped() &&

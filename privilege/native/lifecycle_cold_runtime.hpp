@@ -12,11 +12,17 @@ namespace omarchy::privilege {
 
 struct AuthenticationSettlementEvidence;
 struct FinishedOutcomeAudit;
+class LifecycleWriteLock;
 
 // Checks immutable evidence only. A match does not establish retirement of the old authority.
 [[nodiscard]] auto verify_interrupted_outcome_binding(const AuthenticationSettlementEvidence &entry,
                                                       const FinishedOutcomeAudit &outcome)
     -> Result<void>;
+
+// Preserves the audited pair under the lifecycle and outcome locks. This grants no authority
+// retirement or ledger mutation.
+[[nodiscard]] auto archive_interrupted_authentication(const LifecycleWriteLock &lock,
+                                                      const RequestId &id) -> Result<void>;
 
 // Retires only the exact idle Broker captured by request_lifecycle_settlement(). A positive
 // committed count always refuses before any unit, pidfd, cgroup, listener, or outcome action.
@@ -247,6 +253,9 @@ struct LifecycleColdRuntimeTestBackend final {
 
 class LifecycleColdRuntimeTestAccess final {
   public:
+    [[nodiscard]] static auto publish_interrupted_archive(int directory, const RequestId &id,
+                                                          std::string_view contents)
+        -> Result<void>;
     [[nodiscard]] static auto recover_completed(const LifecycleSettlementStatus &status,
                                                 LifecycleColdRuntimeTestBackend &backend)
         -> Result<void>;

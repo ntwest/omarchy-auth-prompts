@@ -1881,6 +1881,141 @@ auto verify_interrupted_outcome_binding(const AuthenticationSettlementEvidence &
     return {};
 }
 
+namespace {
+
+[[nodiscard]] auto verify_existing_archive(const int directory, const std::string &name,
+                                           const std::string_view contents) -> Result<void> {
+    const Descriptor file{
+        ::openat(directory, name.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (file.get() < 0 || ::fstat(file.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != ::geteuid() || (metadata.st_mode & 07777U) != 0600U ||
+        metadata.st_nlink != 1U || std::cmp_not_equal(metadata.st_size, contents.size())) {
+        return std::unexpected{Error::denied};
+    }
+    std::string existing(contents.size(), '\0');
+    std::size_t offset{};
+    while (offset < existing.size()) {
+        const ssize_t count =
+            ::read(file.get(), existing.data() + offset, existing.size() - offset);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+    if (existing != contents) {
+        return std::unexpected{Error::denied};
+    }
+    return ::fsync(file.get()) == 0 && ::fsync(directory) == 0
+               ? Result<void>{}
+               : Result<void>{std::unexpected{Error::unavailable}};
+}
+
+[[nodiscard]] auto publish_archive(const int directory, const RequestId &id,
+                                   const std::string_view contents) -> Result<void> {
+    struct stat metadata{};
+    if (::fstat(directory, &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
+        metadata.st_uid != ::geteuid() || (metadata.st_mode & 07777U) != 0700U) {
+        return std::unexpected{Error::denied};
+    }
+    const std::string name = hex(Bytes{id.value.begin(), id.value.end()});
+    if (::fstatat(directory, name.c_str(), &metadata, AT_SYMLINK_NOFOLLOW) == 0) {
+        return verify_existing_archive(directory, name, contents);
+    }
+    if (errno != ENOENT) {
+        return std::unexpected{Error::unavailable};
+    }
+    const Descriptor file{::openat(directory, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600U)};
+    if (file.get() < 0 || ::fchmod(file.get(), 0600U) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    std::size_t offset{};
+    while (offset < contents.size()) {
+        const ssize_t count =
+            ::write(file.get(), contents.data() + offset, contents.size() - offset);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+    const auto descriptor_path = "/proc/self/fd/" + std::to_string(file.get());
+    if (::fsync(file.get()) != 0 || ::linkat(AT_FDCWD, descriptor_path.c_str(), directory,
+                                             name.c_str(), AT_SYMLINK_FOLLOW) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return ::fsync(directory) == 0 ? Result<void>{}
+                                   : Result<void>{std::unexpected{Error::unavailable}};
+}
+
+[[nodiscard]] auto interrupted_archive_contents(const InterruptedAuthenticationAudit &ledger,
+                                                const FinishedOutcomeAudit &outcome)
+    -> Result<std::string> {
+    const std::string outcome_bytes{outcome.bytes.begin(), outcome.bytes.end()};
+    const auto ledger_digest = authority_record_digest(ledger.bytes);
+    const auto outcome_digest = authority_record_digest(outcome_bytes);
+    if (!ledger_digest.has_value() || !outcome_digest.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return "OMARCHY-INTERRUPTED-AUTHENTICATION-ARCHIVE-V1\nledger_size=" +
+           std::to_string(ledger.bytes.size()) +
+           "\noutcome_size=" + std::to_string(outcome_bytes.size()) +
+           "\nledger_sha256=" + hex(*ledger_digest) + "\noutcome_sha256=" + hex(*outcome_digest) +
+           "\n\n" + ledger.bytes + outcome_bytes;
+}
+
+} // namespace
+
+auto archive_interrupted_authentication(const LifecycleWriteLock &lock, const RequestId &id)
+    -> Result<void> {
+    if (::geteuid() != 0U || !lock.valid()) {
+        return std::unexpected{Error::denied};
+    }
+    auto outcomes = audited_terminal_outcomes();
+    if (!outcomes.has_value()) {
+        return std::unexpected{outcomes.error()};
+    }
+    const auto outcome = (*outcomes)->audit_finished_for_lifecycle(id);
+    const auto ledger = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
+    if (!outcome.has_value() || !ledger.has_value() ||
+        !verify_interrupted_outcome_binding(ledger->evidence, *outcome).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto contents = interrupted_archive_contents(*ledger, *outcome);
+    if (!contents.has_value()) {
+        return std::unexpected{contents.error()};
+    }
+    constexpr char archive_directory[]{"interrupted-authentication-archive-v1"};
+    const Descriptor parent{
+        ::open("/var/lib/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (parent.get() < 0 || ::fstat(parent.get(), &metadata) != 0 || metadata.st_uid != 0U ||
+        (metadata.st_mode & 0022U) != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    if ((::mkdirat(parent.get(), archive_directory, 0700U) != 0 && errno != EEXIST) ||
+        ::fsync(parent.get()) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    const Descriptor directory{
+        ::openat(parent.get(), archive_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    return publish_archive(directory.get(), id, *contents);
+}
+
+#ifdef OMARCHY_PRIVILEGE_LIFECYCLE_COLD_RUNTIME_TEST_HARNESS
+auto LifecycleColdRuntimeTestAccess::publish_interrupted_archive(const int directory,
+                                                                 const RequestId &id,
+                                                                 const std::string_view contents)
+    -> Result<void> {
+    return publish_archive(directory, id, contents);
+}
+#endif
+
 HistoricalRuntimeMaskTransitionLock::HistoricalRuntimeMaskTransitionLock(
     const int descriptor) noexcept
     : descriptor_{descriptor} {}
