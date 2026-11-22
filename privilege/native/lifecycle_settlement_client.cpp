@@ -17,6 +17,7 @@
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <iostream>
 #include <string>
 #include <string_view>
 #include <sys/poll.h>
@@ -254,27 +255,35 @@ class Descriptor final {
     return std::pair{peer, Bytes{response.begin(), response.begin() + count}};
 }
 
+[[nodiscard]] auto settlement_failure(const std::string_view stage, const Error error)
+    -> std::unexpected<Error> {
+    std::cerr << "OMARCHY_LIFECYCLE_SETTLEMENT stage=" << stage
+              << " error=" << static_cast<int>(error) << '\n';
+    return std::unexpected{error};
+}
+
 } // namespace
 
 auto request_lifecycle_settlement(const LifecycleSettlementOperation operation)
     -> Result<LifecycleSettlementStatus> {
     const auto request = encode_lifecycle_settlement_wire_request(operation);
     if (!request.has_value()) {
-        return std::unexpected{request.error()};
+        return settlement_failure("encode", request.error());
     }
     const auto exchanged = exchange_with_root_broker(*request);
     if (!exchanged.has_value()) {
-        return std::unexpected{exchanged.error()};
+        return settlement_failure("exchange", exchanged.error());
     }
     const auto reply = decode_lifecycle_settlement_wire_response(exchanged->second, {});
     if (!reply.has_value()) {
-        return std::unexpected{reply.error()};
+        return settlement_failure("reply-decode", reply.error());
     }
     const auto *const success = std::get_if<LifecycleSettlementWireSuccess>(&*reply);
     if (success == nullptr || success->operation != operation) {
         const auto *const refusal = std::get_if<LifecycleSettlementWireRefusal>(&*reply);
-        return std::unexpected{
-            refusal != nullptr && refusal->operation == operation ? refusal->error : Error::denied};
+        return refusal != nullptr && refusal->operation == operation
+                   ? settlement_failure("broker-refused", refusal->error)
+                   : settlement_failure("reply-operation", Error::denied);
     }
     return LifecycleSettlementStatus{
         .boot = success->status.boot,
