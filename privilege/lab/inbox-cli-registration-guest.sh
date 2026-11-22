@@ -111,7 +111,10 @@ EOF
 	done
 	test -S /run/omarchy-privilege-seat/inbox-management.sock
 	status=0
-	setpriv --reuid 1000 --regid 1000 --init-groups /usr/bin/env \
+	# A stopped broker here detects the same lock conflict as a launcher-held lease.
+	flock --shared --nonblock --close /run/omarchy-privilege/authentication.lock \
+		timeout --kill-after=5 60 \
+		setpriv --reuid 1000 --regid 1000 --init-groups /usr/bin/env \
 		PATH=/usr/bin:/bin XDG_RUNTIME_DIR=/run/user/1000 \
 		/usr/bin/python3 -B -I -c \
 		'import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_path(sys.argv.pop(1),run_name="__main__")' \
