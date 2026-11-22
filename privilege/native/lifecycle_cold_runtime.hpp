@@ -28,6 +28,9 @@ class PinnedClosingManagedAuthority;
 [[nodiscard]] auto verify_idle_interrupted_recovery_services(const ProcessIdentity &broker)
     -> Result<void>;
 
+// Runs authenticated offline recovery and leaves the runtime in maintenance.
+[[nodiscard]] auto recover_interrupted_authentication(const RequestId &id) -> Result<void>;
+
 // Closes admission through the authenticated broker and retires idle pinned services only.
 [[nodiscard]] auto retire_interrupted_recovery_services(const RequestId &id) -> Result<void>;
 

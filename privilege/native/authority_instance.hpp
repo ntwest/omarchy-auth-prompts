@@ -62,6 +62,9 @@ class PinnedClosingManagedAuthority final {
     [[nodiscard]] static auto capture() -> Result<PinnedClosingManagedAuthority>;
 
   private:
+    [[nodiscard]] auto teardown_for_interrupted_recovery() const -> Result<void>;
+    friend auto recover_interrupted_authentication(const RequestId &id) -> Result<void>;
+
     struct State;
     explicit PinnedClosingManagedAuthority(std::unique_ptr<State> state) noexcept;
 

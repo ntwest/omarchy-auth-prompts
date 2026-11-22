@@ -806,10 +806,14 @@ auto trusted_transition_helper() -> Result<int> {
     return descriptor;
 }
 
+[[nodiscard]] auto is_profile_transition(const std::string_view operation) -> bool {
+    return operation == "activate" || operation == "prepare" || operation == "reprepare";
+}
+
 auto run_transition(const std::string_view operation, const ProfileManifest *const manifest)
     -> Result<std::string> {
-    if (operation != "activate" && operation != "prepare" && operation != "reprepare" &&
-        operation != "maintenance") {
+    const bool has_manifest = is_profile_transition(operation);
+    if (!has_manifest && operation != "maintenance" && operation != "teardown") {
         return std::unexpected{Error::invalid_input};
     }
     std::string image_path;
@@ -818,7 +822,7 @@ auto run_transition(const std::string_view operation, const ProfileManifest *con
     std::string profile_digest;
     std::string boot_digest;
     std::string generation;
-    if (operation == "activate" || operation == "prepare" || operation == "reprepare") {
+    if (has_manifest) {
         if (manifest == nullptr || manifest->image_path.native().size() > 4096U) {
             return std::unexpected{Error::invalid_input};
         }
@@ -856,8 +860,9 @@ auto run_transition(const std::string_view operation, const ProfileManifest *con
         char prepare_operation[] = "prepare";
         char reprepare_operation[] = "reprepare";
         char maintenance_operation[] = "maintenance";
+        char teardown_operation[] = "teardown";
         char *const environment[] = {nullptr};
-        if (operation == "activate" || operation == "prepare" || operation == "reprepare") {
+        if (has_manifest) {
             char *const arguments[] = {
                 program_name,
                 operation == "activate"  ? activate_operation
@@ -875,7 +880,7 @@ auto run_transition(const std::string_view operation, const ProfileManifest *con
         } else {
             char *const arguments[] = {
                 program_name,
-                maintenance_operation,
+                operation == "teardown" ? teardown_operation : maintenance_operation,
                 nullptr,
             };
             (void)::fexecve(*helper, arguments, environment);
@@ -1411,6 +1416,22 @@ auto PinnedClosingManagedAuthority::observe_stock_replacement() const
         return std::unexpected{Error::denied};
     }
     return current;
+}
+
+auto PinnedClosingManagedAuthority::teardown_for_interrupted_recovery() const -> Result<void> {
+    const auto dead = exited();
+    if (!dead.has_value() || *dead) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current = observe_closing_managed_authority();
+    if (!current.has_value() || current->record_digest != observation().record_digest) {
+        return std::unexpected{Error::denied};
+    }
+    const auto output = run_transition("teardown", nullptr);
+    if (!output.has_value() || !output->empty()) {
+        return std::unexpected{output.has_value() ? Error::denied : output.error()};
+    }
+    return {};
 }
 
 auto PinnedClosingManagedAuthority::capture() -> Result<PinnedClosingManagedAuthority> {

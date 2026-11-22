@@ -7760,7 +7760,15 @@ auto run_active_launcher_ledger() -> int {
         privilege::acquire_lifecycle_write_lock().has_value()) {
         return false;
     }
-    return privilege::reconcile_interrupted_authentication(id).has_value();
+    char executable[] = "/usr/libexec/omarchy-privilege/privilege-reactivation-quiesce";
+    char operation[] = "--recover-interrupted";
+    std::string name = hex(id);
+    char *const arguments[]{executable, operation, name.data(), nullptr};
+    char *const environment[]{nullptr};
+    int child{};
+    int status{};
+    return ::posix_spawn(&child, executable, nullptr, nullptr, arguments, environment) == 0 &&
+           ::waitpid(child, &status, 0) == child && status == 0;
 }
 
 [[nodiscard]] auto guest_publish_retirement_receipt(const privilege::RequestId &id,

@@ -2427,6 +2427,103 @@ auto reconcile_interrupted_authentication(const RequestId &id) -> Result<void> {
     return {};
 }
 
+namespace {
+
+[[nodiscard]] auto recovery_transaction_guard() -> Result<Descriptor> {
+    const auto directory = Descriptor{
+        ::open("/run/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (directory.get() < 0 || ::fstat(directory.get(), &metadata) != 0 || metadata.st_uid != 0U ||
+        (metadata.st_mode & 07777U) != 0700U) {
+        return std::unexpected{Error::denied};
+    }
+    Descriptor lock{::openat(directory.get(), "interrupted-recovery.lock",
+                             O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600U)};
+    if (lock.get() < 0 || ::fstat(lock.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != 0U || metadata.st_nlink != 1U || (metadata.st_mode & 07777U) != 0600U ||
+        ::flock(lock.get(), LOCK_EX | LOCK_NB) != 0) {
+        return std::unexpected{Error::denied};
+    }
+    return lock;
+}
+
+[[nodiscard]] auto interrupted_services_are_cold(const ClosingManagedAuthorityObservation &old)
+    -> bool {
+    const auto digest = root_policy_sha256();
+    return digest.has_value() && listener_is_absent().has_value() &&
+           systemctl_main_pid(broker_unit) == 0 && systemctl_main_pid(seat_unit) == 0 &&
+           managed_cgroups_are_empty() &&
+           verify_owned_runtime_masks(old.boot, old.generation, old.generation, *digest)
+               .has_value();
+}
+
+[[nodiscard]] auto interrupted_recovery_stage_failure(const std::string_view stage,
+                                                      const Error error) -> Result<void> {
+    emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=");
+    emit_cold_diagnostic(stage);
+    emit_cold_diagnostic("\n");
+    return std::unexpected{error};
+}
+
+} // namespace
+
+auto recover_interrupted_authentication(const RequestId &id) -> Result<void> {
+    if (::getuid() != 0U || ::geteuid() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto transaction = recovery_transaction_guard();
+    if (!transaction.has_value()) {
+        return interrupted_recovery_stage_failure("transaction-lock", transaction.error());
+    }
+    const auto resumed = reconcile_interrupted_authentication(id);
+    if (resumed.has_value()) {
+        return {};
+    }
+    const auto authority = PinnedClosingManagedAuthority::capture();
+    if (!authority.has_value()) {
+        return interrupted_recovery_stage_failure("managed-authority", authority.error());
+    }
+    {
+        const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+        if (!lock.has_value()) {
+            return interrupted_recovery_stage_failure("lifecycle-lock", lock.error());
+        }
+        const auto pending = publish_pending_interrupted_authentication(*lock, id);
+        if (!pending.has_value()) {
+            return interrupted_recovery_stage_failure("pending-record", pending.error());
+        }
+    }
+    const auto &old = authority->observation();
+    if (!interrupted_services_are_cold(old)) {
+        const auto retired = retire_interrupted_recovery_services(id);
+        if (!retired.has_value()) {
+            return interrupted_recovery_stage_failure("services", retired.error());
+        }
+    }
+    if (!interrupted_services_are_cold(old)) {
+        return interrupted_recovery_stage_failure("cold-runtime", Error::denied);
+    }
+    const auto archived = archive_interrupted_authentication(id);
+    if (!archived.has_value()) {
+        return interrupted_recovery_stage_failure("archive", archived.error());
+    }
+    if (!process_has_no_children(old.process.pid)) {
+        return interrupted_recovery_stage_failure("authority-children", Error::denied);
+    }
+    const auto teardown = authority->teardown_for_interrupted_recovery();
+    if (!teardown.has_value()) {
+        return interrupted_recovery_stage_failure("authority-teardown", teardown.error());
+    }
+    const auto proof = publish_interrupted_authority_retirement(id, *authority);
+    if (!proof.has_value()) {
+        return interrupted_recovery_stage_failure("retirement-receipt", proof.error());
+    }
+    const auto reconciled = reconcile_interrupted_authentication(id);
+    return reconciled.has_value()
+               ? Result<void>{}
+               : interrupted_recovery_stage_failure("ledger-reconciliation", reconciled.error());
+}
+
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_COLD_RUNTIME_TEST_HARNESS
 auto LifecycleColdRuntimeTestAccess::cgroup_tree_contains_only(const std::filesystem::path &root,
                                                                const ProcessId leader) -> bool {
