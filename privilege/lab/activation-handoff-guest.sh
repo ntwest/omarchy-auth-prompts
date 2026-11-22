@@ -676,6 +676,9 @@ run_launcher_probe() {
 	} >"$fence" || return 1
 	publish_launcher_fence "$fence" || return 1
 	emit 'handoff_check launcher_store_owner_fenced passed'
+	systemctl stop omarchy-privilege-seat.service || return 1
+	/usr/local/libexec/privilege_authority_suite verify-guest-stock-replacement || return 1
+	emit 'handoff_check interrupted_authentication_stock_replacement passed'
 }
 
 guest_failure() {

@@ -7701,6 +7701,33 @@ auto run_active_launcher_ledger() -> int {
     return 0;
 }
 
+// Only the disposable guest runs this after the launcher fixture has recorded its immutable
+// evidence and the guest has stopped both production units.
+auto verify_guest_stock_replacement() -> int {
+    const auto pin = privilege::PinnedClosingManagedAuthority::capture();
+    if (!pin.has_value() || pin->observe_stock_replacement().has_value()) {
+        std::cerr << "authority replacement stage=pin_old\n";
+        return 1;
+    }
+    char executable[] = "/usr/lib/omarchy-privilege/policy-transition";
+    char operation[] = "teardown";
+    char *const arguments[]{executable, operation, nullptr};
+    char *const environment[]{nullptr};
+    int child{};
+    int status{};
+    if (::posix_spawn(&child, executable, nullptr, nullptr, arguments, environment) != 0 ||
+        ::waitpid(child, &status, 0) != child || status != 0) {
+        std::cerr << "authority replacement stage=guest_teardown\n";
+        return 1;
+    }
+    if (pin->exited() != privilege::Result<bool>{true} ||
+        !pin->observe_stock_replacement().has_value()) {
+        std::cerr << "authority replacement stage=verify_stock\n";
+        return 1;
+    }
+    return 0;
+}
+
 auto lifecycle_job(privilege::Launcher &launcher, const privilege::Scope &scope,
                    const privilege::RequestId &output, const bool hold_command = false)
     -> privilege::Result<privilege::OwnedJob> {
@@ -9325,6 +9352,24 @@ auto guarded_probe(const std::string_view command, char *const executable) -> st
     }
     return std::nullopt;
 }
+[[nodiscard]] auto run_guest_launcher_phase(const std::string_view command) -> std::optional<int> {
+    if (::getuid() != 0U || ::geteuid() != 0U) {
+        return std::nullopt;
+    }
+    if (command == "verify-guest-stock-replacement") {
+        return verify_guest_stock_replacement();
+    }
+    if (command != "run-active-launcher-ledger") {
+        return std::nullopt;
+    }
+    if (!activate_marker_channel(0U)) {
+        std::cerr << "authority stage=marker_channel\n";
+        return 1;
+    }
+    (void)std::signal(13, +[](int) {});
+    return run_active_launcher_ledger();
+}
+
 } // namespace
 
 auto main(const int argc, char *const *const argv) -> int {
@@ -9348,14 +9393,9 @@ auto main(const int argc, char *const *const argv) -> int {
         ::geteuid() == 1000U) {
         return broker_peer();
     }
-    if (argc == 2 && std::string_view{argv[1]} == "run-active-launcher-ledger" &&
-        ::geteuid() == 0) {
-        if (!activate_marker_channel(0U)) {
-            std::cerr << "authority stage=marker_channel\n";
-            return 1;
-        }
-        (void)std::signal(13, +[](int) {});
-        return run_active_launcher_ledger();
+    const auto launcher_phase = argc == 2 ? run_guest_launcher_phase(argv[1]) : std::nullopt;
+    if (launcher_phase.has_value()) {
+        return *launcher_phase;
     }
     if (argc == 7 && std::string_view{argv[1]} == "run-reverse" && ::geteuid() == 0) {
         if (!activate_marker_channel(0U)) {
