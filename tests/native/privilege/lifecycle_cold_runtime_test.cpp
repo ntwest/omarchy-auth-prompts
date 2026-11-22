@@ -3,6 +3,7 @@
 #include "authentication_settlement.hpp"
 #include "broker_server.hpp"
 #include "lifecycle_cold_runtime.hpp"
+#include "lifecycle_lock.hpp"
 #include "outcomes.hpp"
 #include "policy_image.hpp"
 #include "types.hpp"
@@ -1001,6 +1002,39 @@ using Binding = privilege::LifecycleRecordedBindingForTest;
     return all_match;
 }
 
+[[nodiscard]] auto pending_publication_binds_one_ledger() -> bool {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("omarchy-pending-recovery-" + std::to_string(::getpid()));
+    if (::mkdir(path.c_str(), 0755U) != 0) {
+        return false;
+    }
+    const int directory = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    privilege::AuthenticationSettlementEvidence evidence{};
+    evidence.request_id.value.fill(std::byte{1});
+    privilege::InterruptedAuthenticationAudit ledger{
+        .evidence = evidence,
+        .bytes = "authenticating",
+    };
+    const auto first = Access::publish_pending_interrupted_authentication(directory, ledger);
+    const auto retry = Access::publish_pending_interrupted_authentication(directory, ledger);
+    ledger.bytes = "changed";
+    const auto conflict = Access::publish_pending_interrupted_authentication(directory, ledger);
+    const auto record = path / privilege::interrupted_recovery_name;
+    std::ifstream file{record, std::ios::binary};
+    const std::string persisted{std::istreambuf_iterator<char>{file}, {}};
+    static_cast<void>(::close(directory));
+    std::error_code cleanup;
+    std::filesystem::remove_all(path, cleanup);
+    constexpr std::string_view header{
+        "OMARCHY-INTERRUPTED-AUTHENTICATION-RECOVERY-V1\nstate=pending\n"
+        "request_id=01010101010101010101010101010101\nledger_sha256="};
+    return check(first.has_value() && retry.has_value() &&
+                     conflict == std::unexpected{privilege::Error::denied} &&
+                     persisted.starts_with(header) && persisted.size() == header.size() + 65U &&
+                     persisted.ends_with('\n') && !cleanup,
+                 "pending recovery durably fences the exact original ledger");
+}
+
 [[nodiscard]] auto interrupted_archive_keeps_the_first_complete_record() -> bool {
     const auto path = std::filesystem::temp_directory_path() /
                       ("omarchy-interrupted-archive-" + std::to_string(::getpid()));
@@ -1112,7 +1146,8 @@ using Binding = privilege::LifecycleRecordedBindingForTest;
 } // namespace
 
 auto main() -> int {
-    return interrupted_archive_keeps_the_first_complete_record() &&
+    return pending_publication_binds_one_ledger() &&
+                   interrupted_archive_keeps_the_first_complete_record() &&
                    interrupted_outcome_requires_exact_binding() &&
                    completed_maintenance_retires_the_old_runtime_without_authority_reuse() &&
                    incomplete_maintenance_never_retires_a_runtime() &&

@@ -11,6 +11,7 @@
 namespace omarchy::privilege {
 
 struct AuthenticationSettlementEvidence;
+struct InterruptedAuthenticationAudit;
 struct FinishedOutcomeAudit;
 class LifecycleWriteLock;
 
@@ -18,6 +19,10 @@ class LifecycleWriteLock;
 [[nodiscard]] auto verify_interrupted_outcome_binding(const AuthenticationSettlementEvidence &entry,
                                                       const FinishedOutcomeAudit &outcome)
     -> Result<void>;
+
+// Publishes the exact unresolved request before its recovery changes runtime state.
+[[nodiscard]] auto publish_pending_interrupted_authentication(const LifecycleWriteLock &lock,
+                                                              const RequestId &id) -> Result<void>;
 
 // Preserves the audited pair under the lifecycle and outcome locks. This grants no authority
 // retirement or ledger mutation.
@@ -253,6 +258,8 @@ struct LifecycleColdRuntimeTestBackend final {
 
 class LifecycleColdRuntimeTestAccess final {
   public:
+    [[nodiscard]] static auto publish_pending_interrupted_authentication(
+        int directory, const InterruptedAuthenticationAudit &ledger) -> Result<void>;
     [[nodiscard]] static auto publish_interrupted_archive(int directory, const RequestId &id,
                                                           std::string_view contents)
         -> Result<void>;

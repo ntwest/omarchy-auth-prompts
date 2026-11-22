@@ -19,7 +19,6 @@ namespace {
 constexpr std::string_view lock_directory{"/run/omarchy-privilege"};
 constexpr std::string_view lock_name{"authentication.lock"};
 constexpr char state_name[]{"omarchy-privilege"};
-constexpr char interrupted_recovery_name[]{"interrupted-authentication-recovery-v1"};
 
 class Descriptor final {
   public:

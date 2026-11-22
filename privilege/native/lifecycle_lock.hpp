@@ -8,6 +8,8 @@
 
 namespace omarchy::privilege {
 
+inline constexpr char interrupted_recovery_name[]{"interrupted-authentication-recovery-v1"};
+
 // Owns the fixed root lifecycle lock. A caller holding this lock may subsequently acquire a
 // narrower durable-record lock, but durable record code never acquires this lock in reverse.
 class LifecycleWriteLock final {

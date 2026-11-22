@@ -1883,8 +1883,9 @@ auto verify_interrupted_outcome_binding(const AuthenticationSettlementEvidence &
 
 namespace {
 
-[[nodiscard]] auto verify_existing_archive(const int directory, const std::string &name,
-                                           const std::string_view contents) -> Result<void> {
+[[nodiscard]] auto verify_existing_recovery_record(const int directory, const std::string &name,
+                                                   const std::string_view contents)
+    -> Result<void> {
     const Descriptor file{
         ::openat(directory, name.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)};
     struct stat metadata{};
@@ -1914,16 +1915,11 @@ namespace {
                : Result<void>{std::unexpected{Error::unavailable}};
 }
 
-[[nodiscard]] auto publish_archive(const int directory, const RequestId &id,
-                                   const std::string_view contents) -> Result<void> {
+[[nodiscard]] auto publish_recovery_record(const int directory, const std::string &name,
+                                           const std::string_view contents) -> Result<void> {
     struct stat metadata{};
-    if (::fstat(directory, &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
-        metadata.st_uid != ::geteuid() || (metadata.st_mode & 07777U) != 0700U) {
-        return std::unexpected{Error::denied};
-    }
-    const std::string name = hex(Bytes{id.value.begin(), id.value.end()});
     if (::fstatat(directory, name.c_str(), &metadata, AT_SYMLINK_NOFOLLOW) == 0) {
-        return verify_existing_archive(directory, name, contents);
+        return verify_existing_recovery_record(directory, name, contents);
     }
     if (errno != ENOENT) {
         return std::unexpected{Error::unavailable};
@@ -1953,6 +1949,37 @@ namespace {
                                    : Result<void>{std::unexpected{Error::unavailable}};
 }
 
+[[nodiscard]] auto publish_archive(const int directory, const RequestId &id,
+                                   const std::string_view contents) -> Result<void> {
+    struct stat metadata{};
+    if (::fstat(directory, &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
+        metadata.st_uid != ::geteuid() || (metadata.st_mode & 07777U) != 0700U) {
+        return std::unexpected{Error::denied};
+    }
+    const std::string name = hex(Bytes{id.value.begin(), id.value.end()});
+    return publish_recovery_record(directory, name, contents);
+}
+
+[[nodiscard]] auto publish_pending_recovery(const int directory,
+                                            const InterruptedAuthenticationAudit &ledger)
+    -> Result<void> {
+    struct stat metadata{};
+    if (::fstat(directory, &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
+        metadata.st_uid != ::geteuid() || (metadata.st_mode & 0022U) != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto digest = authority_record_digest(ledger.bytes);
+    if (!digest.has_value()) {
+        return std::unexpected{digest.error()};
+    }
+    const auto &id = ledger.evidence.request_id;
+    const std::string contents{
+        "OMARCHY-INTERRUPTED-AUTHENTICATION-RECOVERY-V1\nstate=pending\nrequest_id=" +
+            hex(Bytes{id.value.begin(), id.value.end()}) + "\nledger_sha256=" + hex(*digest) + "\n",
+    };
+    return publish_recovery_record(directory, interrupted_recovery_name, contents);
+}
+
 [[nodiscard]] auto interrupted_archive_contents(const InterruptedAuthenticationAudit &ledger,
                                                 const FinishedOutcomeAudit &outcome)
     -> Result<std::string> {
@@ -1970,6 +1997,20 @@ namespace {
 }
 
 } // namespace
+
+auto publish_pending_interrupted_authentication(const LifecycleWriteLock &lock, const RequestId &id)
+    -> Result<void> {
+    if (::getuid() != 0U || ::geteuid() != 0U || !lock.valid()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto ledger = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
+    if (!ledger.has_value()) {
+        return std::unexpected{ledger.error()};
+    }
+    const Descriptor parent{
+        ::open("/var/lib/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    return publish_pending_recovery(parent.get(), *ledger);
+}
 
 auto archive_interrupted_authentication(const LifecycleWriteLock &lock, const RequestId &id)
     -> Result<void> {
@@ -2008,6 +2049,11 @@ auto archive_interrupted_authentication(const LifecycleWriteLock &lock, const Re
 }
 
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_COLD_RUNTIME_TEST_HARNESS
+auto LifecycleColdRuntimeTestAccess::publish_pending_interrupted_authentication(
+    const int directory, const InterruptedAuthenticationAudit &ledger) -> Result<void> {
+    return publish_pending_recovery(directory, ledger);
+}
+
 auto LifecycleColdRuntimeTestAccess::publish_interrupted_archive(const int directory,
                                                                  const RequestId &id,
                                                                  const std::string_view contents)
