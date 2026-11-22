@@ -505,6 +505,27 @@ struct Record final {
                : Result<Record>{std::unexpected{Error::denied}};
 }
 
+[[nodiscard]] auto audit_interrupted(const int directory, const uid_t owner, const RequestId &id)
+    -> Result<InterruptedAuthenticationAudit> {
+    const auto lock = acquire_ledger_lock(directory, LOCK_SH);
+    if (!lock.has_value() || !initialized_marker_is_valid_for(directory, owner).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto record = read_record(directory, id);
+    if (!record.has_value()) {
+        return std::unexpected{record.error()};
+    }
+    if (record->state != AuthenticationSettlementState::authenticating) {
+        return std::unexpected{Error::denied};
+    }
+    // The parser already requires the persisted bytes to equal this canonical encoding.
+    auto bytes = encode(*record);
+    if (!bytes.has_value()) {
+        return std::unexpected{bytes.error()};
+    }
+    return InterruptedAuthenticationAudit{.evidence = record->evidence, .bytes = std::move(*bytes)};
+}
+
 [[nodiscard]] auto scan(const int directory, const BootIdentity &boot,
                         const PolicyGeneration profile_epoch,
                         const PolicyGeneration policy_generation) -> Result<std::size_t> {
@@ -834,6 +855,17 @@ auto AuthenticationSettlementLedger::has_unsettled_records() -> Result<bool> {
                                   : Result<bool>{std::unexpected{inspection.error()}};
 }
 
+auto AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(const RequestId &request_id)
+    -> Result<InterruptedAuthenticationAudit> {
+    const auto parent = root_owned_directory();
+    const auto ledger = parent.has_value() ? checked_ledger_directory(parent->get(), false)
+                                           : Result<Descriptor>{std::unexpected{parent.error()}};
+    if (!ledger.has_value()) {
+        return std::unexpected{ledger.error()};
+    }
+    return audit_interrupted(ledger->get(), 0U, request_id);
+}
+
 auto AuthenticationSettlementLedger::write_prepared(
     const AuthenticationSettlementEvidence &evidence) -> Result<void> {
     const auto parent = root_owned_directory();
@@ -995,6 +1027,16 @@ auto AuthenticationSettlementTestAccess::read_evidence(
     return record.has_value()
                ? Result<AuthenticationSettlementEvidence>{record->evidence}
                : Result<AuthenticationSettlementEvidence>{std::unexpected{record.error()}};
+}
+
+auto AuthenticationSettlementTestAccess::audit_interrupted(
+    const AuthenticationSettlementTestPaths &paths, const RequestId &request_id)
+    -> Result<InterruptedAuthenticationAudit> {
+    const auto directory = checked_test_directory(paths.directory);
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    return ::omarchy::privilege::audit_interrupted(directory->get(), ::geteuid(), request_id);
 }
 
 auto AuthenticationSettlementTestAccess::scan(const AuthenticationSettlementTestPaths &paths,

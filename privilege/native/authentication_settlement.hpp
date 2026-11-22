@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <string>
 
 namespace omarchy::privilege {
 
@@ -32,6 +33,11 @@ struct AuthenticationSettlementEvidence final {
     PolicyGeneration policy_generation{};
 };
 
+struct InterruptedAuthenticationAudit final {
+    AuthenticationSettlementEvidence evidence;
+    std::string bytes;
+};
+
 class AuthenticationSettlementLedger final {
   public:
     // Prepared-authority creation calls this once while it owns the lifecycle lock. A missing
@@ -57,6 +63,9 @@ class AuthenticationSettlementLedger final {
                                              PolicyGeneration profile_epoch,
                                              PolicyGeneration policy_generation)
         -> Result<std::size_t>;
+    // Read a canonical authenticating entry without changing its state.
+    [[nodiscard]] static auto audit_interrupted_for_lifecycle(const RequestId &request_id)
+        -> Result<InterruptedAuthenticationAudit>;
     // An explicit lifecycle transition may retire only records that are already terminal and
     // bind an older boot or generation. It validates the whole ledger before deleting anything.
     [[nodiscard]] static auto
@@ -90,6 +99,9 @@ class AuthenticationSettlementTestAccess final {
     [[nodiscard]] static auto read_evidence(const AuthenticationSettlementTestPaths &paths,
                                             const RequestId &request_id)
         -> Result<AuthenticationSettlementEvidence>;
+    [[nodiscard]] static auto audit_interrupted(const AuthenticationSettlementTestPaths &paths,
+                                                const RequestId &request_id)
+        -> Result<InterruptedAuthenticationAudit>;
     [[nodiscard]] static auto scan(const AuthenticationSettlementTestPaths &paths,
                                    const BootIdentity &boot, PolicyGeneration profile_epoch,
                                    PolicyGeneration policy_generation) -> Result<std::size_t>;
