@@ -26,8 +26,7 @@ class LifecycleWriteLock;
 
 // Preserves the audited pair after verifying its pending journal under the lifecycle and outcome
 // locks. This grants no authority retirement or ledger mutation.
-[[nodiscard]] auto archive_interrupted_authentication(const LifecycleWriteLock &lock,
-                                                      const RequestId &id) -> Result<void>;
+[[nodiscard]] auto archive_interrupted_authentication(const RequestId &id) -> Result<void>;
 
 // Retires only the exact idle Broker captured by request_lifecycle_settlement(). A positive
 // committed count always refuses before any unit, pidfd, cgroup, listener, or outcome action.

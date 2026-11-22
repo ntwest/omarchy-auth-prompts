@@ -25,8 +25,11 @@ class LifecycleWriteLock final {
   private:
     explicit LifecycleWriteLock(int descriptor) noexcept;
 
+    [[nodiscard]] static auto acquire_for_interrupted_recovery() -> Result<LifecycleWriteLock>;
+
     int descriptor_{-1};
 
+    friend auto archive_interrupted_authentication(const RequestId &id) -> Result<void>;
     friend auto acquire_lifecycle_write_lock() -> Result<LifecycleWriteLock>;
 };
 

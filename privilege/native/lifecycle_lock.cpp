@@ -120,6 +120,26 @@ class Descriptor final {
                               : Result<void>{std::unexpected{parent.error()}};
 }
 
+[[nodiscard]] auto lock_lifecycle_file(const int operation) -> Result<Descriptor> {
+    const auto directory = root_owned_lock_directory();
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    Descriptor lock{::openat(directory->get(), std::string{lock_name}.c_str(),
+                             O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (lock.get() < 0 || ::fstat(lock.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != 0 || metadata.st_nlink != 1 || (metadata.st_mode & 0777U) != 0600U) {
+        return std::unexpected{Error::denied};
+    }
+    while (::flock(lock.get(), operation) != 0) {
+        if (errno != EINTR) {
+            return std::unexpected{Error::unavailable};
+        }
+    }
+    return lock;
+}
+
 } // namespace
 
 LifecycleWriteLock::LifecycleWriteLock(const int descriptor) noexcept : descriptor_{descriptor} {}
@@ -146,27 +166,21 @@ LifecycleWriteLock::~LifecycleWriteLock() {
 auto LifecycleWriteLock::valid() const noexcept -> bool { return descriptor_ >= 0; }
 
 auto acquire_lifecycle_write_lock() -> Result<LifecycleWriteLock> {
-    const auto directory = root_owned_lock_directory();
-    if (!directory.has_value()) {
-        return std::unexpected{directory.error()};
-    }
-    Descriptor lock{::openat(directory->get(), std::string{lock_name}.c_str(),
-                             O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
-    struct stat metadata{};
-    if (lock.get() < 0 || ::fstat(lock.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
-        metadata.st_uid != 0 || metadata.st_nlink != 1 || (metadata.st_mode & 0777U) != 0600U) {
-        return std::unexpected{Error::denied};
-    }
-    while (::flock(lock.get(), LOCK_EX) != 0) {
-        if (errno != EINTR) {
-            return std::unexpected{Error::unavailable};
-        }
+    auto lock = lock_lifecycle_file(LOCK_EX);
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
     }
     const auto recovery = no_pending_recovery();
     if (!recovery.has_value()) {
         return std::unexpected{recovery.error()};
     }
-    return LifecycleWriteLock{lock.release()};
+    return LifecycleWriteLock{lock->release()};
+}
+
+auto LifecycleWriteLock::acquire_for_interrupted_recovery() -> Result<LifecycleWriteLock> {
+    auto lock = lock_lifecycle_file(LOCK_EX | LOCK_NB);
+    return lock.has_value() ? Result<LifecycleWriteLock>{LifecycleWriteLock{lock->release()}}
+                            : Result<LifecycleWriteLock>{std::unexpected{lock.error()}};
 }
 
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_LOCK_TEST_HARNESS

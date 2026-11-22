@@ -2036,10 +2036,13 @@ auto publish_pending_interrupted_authentication(const LifecycleWriteLock &lock, 
     return publish_pending_recovery(parent.get(), *ledger);
 }
 
-auto archive_interrupted_authentication(const LifecycleWriteLock &lock, const RequestId &id)
-    -> Result<void> {
-    if (::geteuid() != 0U || !lock.valid()) {
+auto archive_interrupted_authentication(const RequestId &id) -> Result<void> {
+    if (::getuid() != 0U || ::geteuid() != 0U) {
         return std::unexpected{Error::denied};
+    }
+    const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
     }
     auto outcomes = audited_terminal_outcomes();
     if (!outcomes.has_value()) {
