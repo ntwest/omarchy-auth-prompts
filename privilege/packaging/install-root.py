@@ -1439,7 +1439,9 @@ def _validate_candidate(directory: int, manifest_sha256: str) -> _Manifest:
     _validate_candidate_tree(directory, manifest)
     for artifact in manifest.artifacts:
         if _hash_candidate_artifact(directory, artifact) != artifact.sha256:
-            raise RootPreparationError("candidate artifact SHA-256 differs")
+            raise RootPreparationError(
+                f"candidate artifact SHA-256 differs: {artifact.role}"
+            )
     return manifest
 
 
@@ -1501,7 +1503,9 @@ def _copy_candidate_artifact(
             output.flush()
             os.fsync(output.fileno())
         if digest.hexdigest() != artifact.sha256:
-            raise RootPreparationError("candidate artifact SHA-256 differs")
+            raise RootPreparationError(
+                f"candidate artifact SHA-256 differs: {artifact.role}"
+            )
         target.chmod(0o700 if artifact.mode == 0o755 else 0o600)
     except OSError as error:
         raise RootPreparationError("candidate artifact cannot be staged") from error

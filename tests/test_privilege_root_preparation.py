@@ -404,6 +404,24 @@ def test_stage_ignores_allowed_payload_metadata_and_restricts_file_modes(
     assert stat.S_IMODE((staged / "root/install-root.py").stat().st_mode) == 0o700
 
 
+def test_check_identifies_the_artifact_with_a_mismatched_digest(tmp_path: Path) -> None:
+    module = _root_preparation()
+    candidate, digest, _ = _candidate(tmp_path)
+    manifest = candidate / "manifest.json"
+    pinned_manifest = manifest.read_bytes()
+    artifact = candidate / "root/install-root.py"
+    artifact.write_bytes(b"changed\n")
+
+    with pytest.raises(
+        module.RootPreparationError,
+        match="candidate artifact SHA-256 differs: root_lifecycle_executor",
+    ):
+        module.check(candidate, digest)
+
+    assert manifest.read_bytes() == pinned_manifest
+    assert artifact.read_bytes() == b"changed\n"
+
+
 def test_check_refuses_a_noncanonical_artifact_path(tmp_path: Path) -> None:
     module = _root_preparation()
     candidate, _, artifacts = _candidate(tmp_path)
