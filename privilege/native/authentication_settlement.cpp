@@ -966,6 +966,35 @@ auto AuthenticationSettlementLedger::retire_historical_settled(
     return retire_historical_records(ledger->get(), boot, profile_epoch, policy_generation);
 }
 
+auto AuthenticationSettlementLedger::retire_verified_interrupted(
+    const LifecycleWriteLock &lifecycle_lock, const InterruptedAuthenticationAudit &audit)
+    -> Result<void> {
+    if (!lifecycle_lock.valid()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto parent = root_owned_directory();
+    const auto ledger = parent.has_value() ? checked_ledger_directory(parent->get(), false)
+                                           : Result<Descriptor>{std::unexpected{parent.error()}};
+    if (!ledger.has_value()) {
+        return std::unexpected{ledger.error()};
+    }
+    const auto lock = acquire_ledger_lock(ledger->get(), LOCK_EX);
+    if (!lock.has_value() || !initialized_marker_is_valid(ledger->get()).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto &id = audit.evidence.request_id;
+    const auto record = read_record(ledger->get(), id);
+    if (!record.has_value() || record->state != AuthenticationSettlementState::authenticating ||
+        encode(*record) != audit.bytes) {
+        return std::unexpected{Error::denied};
+    }
+    const auto name = encode_hex(id.value);
+    if (::unlinkat(ledger->get(), name.c_str(), 0) != 0 || ::fsync(ledger->get()) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return {};
+}
+
 #ifdef OMARCHY_PRIVILEGE_AUTHENTICATION_SETTLEMENT_TEST_HARNESS
 auto AuthenticationSettlementTestAccess::write_prepared(
     const AuthenticationSettlementTestPaths &paths,

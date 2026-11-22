@@ -2118,19 +2118,23 @@ auto archive_interrupted_authentication(const RequestId &id) -> Result<void> {
     return publish_archive(directory.get(), id, *contents);
 }
 
-auto publish_interrupted_authority_retirement(const RequestId &id,
-                                              const PinnedClosingManagedAuthority &authority)
-    -> Result<void> {
-    if (::getuid() != 0U || ::geteuid() != 0U) {
-        return std::unexpected{Error::denied};
-    }
-    const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
-    if (!lock.has_value()) {
-        return std::unexpected{lock.error()};
-    }
+namespace {
+
+struct InterruptedRetirementEvidence final {
+    std::unique_ptr<OutcomeStore> outcome_lock;
+    Descriptor directory;
+    InterruptedAuthenticationAudit ledger;
+    std::string name;
+    std::string contents;
+};
+
+[[nodiscard]] auto
+capture_interrupted_retirement_evidence(const RequestId &id,
+                                        const PinnedClosingManagedAuthority &authority)
+    -> Result<InterruptedRetirementEvidence> {
     const auto replacement = authority.observe_stock_replacement();
     auto outcomes = audited_terminal_outcomes();
-    const auto ledger = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
+    auto ledger = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
     if (!replacement.has_value() || !outcomes.has_value() || !ledger.has_value()) {
         return std::unexpected{Error::denied};
     }
@@ -2144,8 +2148,8 @@ auto publish_interrupted_authority_retirement(const RequestId &id,
              .has_value()) {
         return std::unexpected{Error::denied};
     }
-    const Descriptor directory{::openat(state.get(), interrupted_archive_directory,
-                                        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    Descriptor directory{::openat(state.get(), interrupted_archive_directory,
+                                  O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
     struct stat metadata{};
     const std::string name = hex(Bytes{id.value.begin(), id.value.end()});
     if (directory.get() < 0 || ::fstat(directory.get(), &metadata) != 0 || metadata.st_uid != 0U ||
@@ -2158,7 +2162,7 @@ auto publish_interrupted_authority_retirement(const RequestId &id,
     if (!journal_digest.has_value() || !archive_digest.has_value()) {
         return std::unexpected{Error::denied};
     }
-    const std::string contents =
+    std::string contents =
         "OMARCHY-INTERRUPTED-AUTHORITY-RETIREMENT-V1\nrequest_id=" + name +
         "\npending_sha256=" + hex(*journal_digest) + "\narchive_sha256=" + hex(*archive_digest) +
         "\nreplacement_uid=" + std::to_string(replacement->process.uid) +
@@ -2166,7 +2170,54 @@ auto publish_interrupted_authority_retirement(const RequestId &id,
         "\nreplacement_start=" + std::to_string(replacement->process.start_identity) +
         "\nreplacement_mount_namespace=" + std::to_string(replacement->mount_namespace) +
         "\nreplacement_bus_owner_hex=" + hex(replacement->system_bus_owner) + '\n';
-    return publish_recovery_record(directory.get(), "retired-" + name, contents);
+    return InterruptedRetirementEvidence{
+        .outcome_lock = std::move(*outcomes),
+        .directory = std::move(directory),
+        .ledger = std::move(*ledger),
+        .name = "retired-" + name,
+        .contents = std::move(contents),
+    };
+}
+
+} // namespace
+
+auto publish_interrupted_authority_retirement(const RequestId &id,
+                                              const PinnedClosingManagedAuthority &authority)
+    -> Result<void> {
+    if (::getuid() != 0U || ::geteuid() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    auto proof = capture_interrupted_retirement_evidence(id, authority);
+    if (!proof.has_value()) {
+        return std::unexpected{proof.error()};
+    }
+    return publish_recovery_record(proof->directory.get(), proof->name, proof->contents);
+}
+
+auto reconcile_interrupted_authentication(const RequestId &id,
+                                          const PinnedClosingManagedAuthority &authority)
+    -> Result<void> {
+    if (::getuid() != 0U || ::geteuid() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    const auto proof = capture_interrupted_retirement_evidence(id, authority);
+    if (!proof.has_value() || !listener_is_absent().has_value() || !managed_cgroups_are_empty()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto receipt =
+        verify_existing_recovery_record(proof->directory.get(), proof->name, proof->contents);
+    if (!receipt.has_value()) {
+        return std::unexpected{receipt.error()};
+    }
+    return AuthenticationSettlementLedger::retire_verified_interrupted(*lock, proof->ledger);
 }
 
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_COLD_RUNTIME_TEST_HARNESS

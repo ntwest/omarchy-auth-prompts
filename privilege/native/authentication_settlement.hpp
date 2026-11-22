@@ -9,6 +9,7 @@
 namespace omarchy::privilege {
 
 class LifecycleWriteLock;
+class PinnedClosingManagedAuthority;
 
 enum class AuthenticationSettlementState {
     prepared,
@@ -72,6 +73,15 @@ class AuthenticationSettlementLedger final {
     retire_historical_settled(const LifecycleWriteLock &lifecycle_lock, const BootIdentity &boot,
                               PolicyGeneration profile_epoch, PolicyGeneration policy_generation)
         -> Result<std::size_t>;
+
+  private:
+    // Only the recovery transaction can remove an authenticating entry after receipt validation.
+    [[nodiscard]] static auto
+    retire_verified_interrupted(const LifecycleWriteLock &lock,
+                                const InterruptedAuthenticationAudit &audit) -> Result<void>;
+    friend auto reconcile_interrupted_authentication(const RequestId &id,
+                                                     const PinnedClosingManagedAuthority &authority)
+        -> Result<void>;
 };
 
 #ifdef OMARCHY_PRIVILEGE_AUTHENTICATION_SETTLEMENT_TEST_HARNESS

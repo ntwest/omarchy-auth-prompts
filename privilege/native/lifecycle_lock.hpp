@@ -34,6 +34,9 @@ class LifecycleWriteLock final {
     friend auto archive_interrupted_authentication(const RequestId &id) -> Result<void>;
     friend auto publish_interrupted_authority_retirement(
         const RequestId &id, const PinnedClosingManagedAuthority &authority) -> Result<void>;
+    friend auto reconcile_interrupted_authentication(const RequestId &id,
+                                                     const PinnedClosingManagedAuthority &authority)
+        -> Result<void>;
     friend auto acquire_lifecycle_write_lock() -> Result<LifecycleWriteLock>;
 };
 

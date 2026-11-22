@@ -7764,7 +7764,8 @@ auto verify_guest_stock_replacement() -> int {
         std::cerr << "authority replacement stage=verify_stock\n";
         return 1;
     }
-    if (!privilege::publish_interrupted_authority_retirement(*id, *pin).has_value() ||
+    if (privilege::reconcile_interrupted_authentication(*id, *pin).has_value() ||
+        !privilege::publish_interrupted_authority_retirement(*id, *pin).has_value() ||
         !privilege::publish_interrupted_authority_retirement(*id, *pin).has_value() ||
         !privilege::AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(*id)
              .has_value()) {
@@ -7773,7 +7774,22 @@ auto verify_guest_stock_replacement() -> int {
     }
     std::ifstream proof{receipt, std::ios::binary};
     const std::string bytes{std::istreambuf_iterator<char>{proof}, {}};
-    return bytes.starts_with("OMARCHY-INTERRUPTED-AUTHORITY-RETIREMENT-V1\n") ? 0 : 1;
+    if (!bytes.starts_with("OMARCHY-INTERRUPTED-AUTHORITY-RETIREMENT-V1\n") ||
+        !privilege::reconcile_interrupted_authentication(*id, *pin).has_value() ||
+        privilege::acquire_lifecycle_write_lock().has_value()) {
+        std::cerr << "authority replacement stage=reconcile_retired_ledger\n";
+        return 1;
+    }
+    const auto unsettled = privilege::AuthenticationSettlementLedger::has_unsettled_records();
+    auto outcomes = privilege::OutcomeStore::open_audit_for_lifecycle(active_outcomes_path);
+    if (unsettled != privilege::Result<bool>{false} || !outcomes.has_value()) {
+        return 1;
+    }
+    const auto durable = (*outcomes)->audit_finished_for_lifecycle(*id);
+    const auto *const signal =
+        durable.has_value() ? std::get_if<privilege::Signaled>(&durable->terminal.termination())
+                            : nullptr;
+    return signal != nullptr && signal->signal == 15 ? 0 : 1;
 }
 
 auto lifecycle_job(privilege::Launcher &launcher, const privilege::Scope &scope,

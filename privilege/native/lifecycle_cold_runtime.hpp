@@ -34,6 +34,10 @@ class PinnedClosingManagedAuthority;
 [[nodiscard]] auto publish_interrupted_authority_retirement(
     const RequestId &id, const PinnedClosingManagedAuthority &authority) -> Result<void>;
 
+// Removes the exact unresolved entry only after revalidating its durable retirement proof.
+[[nodiscard]] auto reconcile_interrupted_authentication(
+    const RequestId &id, const PinnedClosingManagedAuthority &authority) -> Result<void>;
+
 // Retires only the exact idle Broker captured by request_lifecycle_settlement(). A positive
 // committed count always refuses before any unit, pidfd, cgroup, listener, or outcome action.
 [[nodiscard]] auto retire_idle_lifecycle_broker(const LifecycleSettlementStatus &status)
