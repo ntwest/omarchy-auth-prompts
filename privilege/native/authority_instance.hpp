@@ -38,6 +38,13 @@ struct ClosingManagedAuthorityObservation final {
     Bytes record_digest;
 };
 
+struct MaintenanceAuthorityObservation final {
+    ProcessIdentity process;
+    NamespaceIdentity mount_namespace{};
+    Bytes system_bus_owner;
+    NamespaceIdentity host_mount_namespace{};
+};
+
 // Holds a kernel reference to the verified authority. It exposes no process-signaling API.
 class PinnedClosingManagedAuthority final {
   public:
@@ -50,6 +57,8 @@ class PinnedClosingManagedAuthority final {
 
     [[nodiscard]] auto observation() const noexcept -> const ClosingManagedAuthorityObservation &;
     [[nodiscard]] auto exited() const -> Result<bool>;
+    // Requires this exact process to have exited and a distinct stock authority in maintenance.
+    [[nodiscard]] auto observe_stock_replacement() const -> Result<MaintenanceAuthorityObservation>;
     [[nodiscard]] static auto capture() -> Result<PinnedClosingManagedAuthority>;
 
   private:
@@ -57,13 +66,6 @@ class PinnedClosingManagedAuthority final {
     explicit PinnedClosingManagedAuthority(std::unique_ptr<State> state) noexcept;
 
     std::unique_ptr<State> state_;
-};
-
-struct MaintenanceAuthorityObservation final {
-    ProcessIdentity process;
-    NamespaceIdentity mount_namespace{};
-    Bytes system_bus_owner;
-    NamespaceIdentity host_mount_namespace{};
 };
 
 // A maintenance-mode authority verified from the same root-owned evidence as an active

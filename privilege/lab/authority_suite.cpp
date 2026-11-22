@@ -7561,6 +7561,11 @@ class PreparedJobCleanup final {
         std::cerr << "authority active_ledger stage=pin_live_managed_authority\n";
         return false;
     }
+    const auto premature_replacement = pin->observe_stock_replacement();
+    if (premature_replacement != std::unexpected{privilege::Error::denied}) {
+        std::cerr << "authority active_ledger stage=live_managed_authority_replacement\n";
+        return false;
+    }
     const auto &old_authority = pin->observation();
     if (old_authority.process.pid != context.instance.authority_process.pid ||
         old_authority.process.start_identity != context.instance.authority_process.start_identity ||

@@ -1388,6 +1388,31 @@ auto PinnedClosingManagedAuthority::exited() const -> Result<bool> {
     return std::unexpected{Error::unavailable};
 }
 
+auto PinnedClosingManagedAuthority::observe_stock_replacement() const
+    -> Result<MaintenanceAuthorityObservation> {
+    const auto dead = exited();
+    if (!dead.has_value() || !*dead) {
+        return std::unexpected{dead.has_value() ? Error::denied : dead.error()};
+    }
+    const auto &old = observation();
+    const auto boot = current_boot_identity();
+    const auto epoch = current_profile_epoch();
+    if (!boot.has_value() || boot->value != old.boot.value || !epoch.has_value() ||
+        *epoch != old.generation) {
+        return std::unexpected{Error::denied};
+    }
+    auto current = observe_maintenance_authority();
+    if (!current.has_value()) {
+        return std::unexpected{current.error()};
+    }
+    if (current->system_bus_owner == old.system_bus_owner ||
+        (current->process.pid == old.process.pid &&
+         current->process.start_identity == old.process.start_identity)) {
+        return std::unexpected{Error::denied};
+    }
+    return current;
+}
+
 auto PinnedClosingManagedAuthority::capture() -> Result<PinnedClosingManagedAuthority> {
     auto old = observe_closing_managed_authority();
     if (!old.has_value()) {
