@@ -3,9 +3,12 @@
 
 #include <algorithm>
 #include <array>
+#include <asm-generic/socket.h>
 #include <bits/types/struct_iovec.h>
+#include <bits/types/struct_timeval.h>
 #include <cerrno>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -20,6 +23,12 @@ constexpr char recovery_socket_path[]{"/run/omarchy-privilege-recovery/recovery.
 [[nodiscard]] auto connect_recovery_socket() -> int {
     const int socket = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (socket < 0) {
+        return -1;
+    }
+    const timeval connect_timeout{.tv_sec = 5, .tv_usec = 0};
+    if (::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &connect_timeout, sizeof(connect_timeout)) !=
+        0) {
+        (void)::close(socket);
         return -1;
     }
     sockaddr_un address{};
@@ -44,7 +53,9 @@ constexpr char recovery_socket_path[]{"/run/omarchy-privilege-recovery/recovery.
            static_cast<ssize_t>(frame.size());
 }
 
-[[nodiscard]] auto receive_success(const int socket) -> bool {
+enum class RecoveryReply { success, refused, timeout, missing, invalid };
+
+[[nodiscard]] auto receive_reply(const int socket) -> RecoveryReply {
     std::array<std::byte, 6> reply{};
     alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
     iovec vector{.iov_base = reply.data(), .iov_len = reply.size()};
@@ -54,10 +65,17 @@ constexpr char recovery_socket_path[]{"/run/omarchy-privilege-recovery/recovery.
     message.msg_control = control.data();
     message.msg_controllen = control.size();
     const auto count = ::recvmsg(socket, &message, MSG_CMSG_CLOEXEC);
+    if (count < 0) {
+        return errno == EAGAIN || errno == EWOULDBLOCK ? RecoveryReply::timeout
+                                                       : RecoveryReply::missing;
+    }
+    if (count == 0) {
+        return RecoveryReply::missing;
+    }
     if ((static_cast<unsigned int>(message.msg_flags) &
          (static_cast<unsigned int>(MSG_CTRUNC) | static_cast<unsigned int>(MSG_TRUNC))) != 0U ||
         CMSG_FIRSTHDR(&message) != nullptr) {
-        return false;
+        return RecoveryReply::invalid;
     }
     const bool success =
         std::cmp_equal(count, omarchy::privilege::recovery_success_frame().size()) &&
@@ -68,27 +86,62 @@ constexpr char recovery_socket_path[]{"/run/omarchy-privilege-recovery/recovery.
         std::equal(omarchy::privilege::recovery_refusal_frame().begin(),
                    omarchy::privilege::recovery_refusal_frame().end(), reply.begin());
     if (!success && !refusal) {
-        return false;
+        return RecoveryReply::invalid;
     }
     std::byte extra{};
     const auto extra_count = ::recv(socket, &extra, sizeof(extra), MSG_DONTWAIT | MSG_PEEK);
     const bool complete =
         extra_count == 0 || (extra_count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
-    return success && complete;
+    if (!complete) {
+        return RecoveryReply::invalid;
+    }
+    return success ? RecoveryReply::success : RecoveryReply::refused;
 }
 
 } // namespace
 
 auto main(const int argc, char *const *const argv) -> int {
     if (argc != 1 || argv == nullptr) {
+        (void)std::fputs("privilege-recover: expected no arguments\n", stderr);
         return 1;
     }
     const int socket = connect_recovery_socket();
     if (socket < 0) {
+        (void)std::fputs("privilege-recover: recovery socket unavailable\n", stderr);
         return 1;
     }
-    const bool complete =
-        send_request(socket) && ::shutdown(socket, SHUT_WR) == 0 && receive_success(socket);
+    ucred peer{};
+    socklen_t peer_size = sizeof(peer);
+    const timeval reply_timeout{.tv_sec = 240, .tv_usec = 0};
+    if (::getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) != 0 ||
+        peer_size != sizeof(peer) || peer.uid != 0U ||
+        ::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &reply_timeout, sizeof(reply_timeout)) != 0) {
+        (void)::close(socket);
+        (void)std::fputs("privilege-recover: could not verify or configure recovery socket\n",
+                         stderr);
+        return 1;
+    }
+    if (!send_request(socket) || ::shutdown(socket, SHUT_WR) != 0) {
+        (void)::close(socket);
+        (void)std::fputs("privilege-recover: request delivery failed, outcome unknown\n", stderr);
+        return 1;
+    }
+    const auto reply = receive_reply(socket);
     (void)::close(socket);
-    return complete ? 0 : 1;
+    switch (reply) {
+    case RecoveryReply::success:
+        return 0;
+    case RecoveryReply::refused:
+        (void)std::fputs("privilege-recover: recovery refused, see recovery service journal\n",
+                         stderr);
+        return 1;
+    case RecoveryReply::timeout:
+        (void)std::fputs("privilege-recover: reply timed out, outcome unknown\n", stderr);
+        return 1;
+    case RecoveryReply::missing:
+    case RecoveryReply::invalid:
+        (void)std::fputs("privilege-recover: no valid reply, outcome unknown\n", stderr);
+        return 1;
+    }
+    return 1;
 }

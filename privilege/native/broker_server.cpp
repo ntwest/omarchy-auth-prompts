@@ -180,6 +180,11 @@ auto report_admission_handoff_stage(const std::string_view stage, const Error er
               << '\n';
 }
 
+auto report_lifecycle_settlement_stage(const std::string_view stage, const Error error) -> void {
+    std::cerr << "broker lifecycle-settlement stage=" << stage
+              << " error=" << static_cast<int>(error) << '\n';
+}
+
 // This adapter has no transport input. It reloads the root-owned policy for every operation, so
 // a policy change between the service's admission check and signature verification refuses.
 class BrokerOriginProofSigner final : public OriginProofSigner {
@@ -1450,7 +1455,8 @@ struct BrokerStatusServer::Impl final {
     }
 
     [[nodiscard]] auto prepare_restart_for_lifecycle() -> Result<LifecycleSettlementStatus> {
-        if (authority == nullptr || policy == nullptr || !verify_instance(*authority).has_value() ||
+        if (authority == nullptr || policy == nullptr ||
+            !verify_closing_instance(*authority).has_value() ||
             !policy_matches_authority(*policy, *authority)) {
             return std::unexpected{Error::denied};
         }
@@ -1589,11 +1595,11 @@ struct BrokerStatusServer::Impl final {
         if (!durable_admission_ack_required) {
             return true;
         }
-        const auto lock = acquire_lifecycle_write_lock();
+        const auto lock = try_acquire_lifecycle_read_lock();
         if (!lock.has_value()) {
             return false;
         }
-        const auto witness = verify_published_witness_for_active_handoff_with_lock(*lock);
+        const auto witness = verify_published_active_witness_with_lock(*lock);
         const auto transaction = read_activation_transaction();
         return witness.has_value() && transaction.has_value() &&
                transaction->state == ActivationTransactionState::acknowledged &&
@@ -3938,7 +3944,9 @@ struct BrokerStatusServer::Impl final {
         if (peer.process().uid != 0U) {
             return encode_maintenance_wire_response(MaintenanceWireRefusal{.error = Error::denied});
         }
-        const auto status = quiesce_for_maintenance();
+        const auto status = *request == MaintenanceWireOperation::status
+                                ? Result<BrokerMaintenanceStatus>{maintenance_status()}
+                                : quiesce_for_maintenance();
         if (!status.has_value()) {
             return encode_maintenance_wire_response(
                 MaintenanceWireRefusal{.error = status.error()});
@@ -4967,6 +4975,7 @@ auto BrokerStatusServer::settle_for_lifecycle_internal(const LifecycleSettlement
     }
     const auto quiesced = impl_->quiesce_for_maintenance();
     if (!quiesced.has_value()) {
+        report_lifecycle_settlement_stage("close-admission", quiesced.error());
         return std::unexpected{quiesced.error()};
     }
     if (!quiesced->admission_closed || !quiesced->scopes_closed || impl_->policy == nullptr ||
@@ -5000,10 +5009,12 @@ auto BrokerStatusServer::settle_for_lifecycle_internal(const LifecycleSettlement
             fresh_prepared->broker_boot_identity(), fresh_prepared->policy_generation(),
             current_policy->policy_generation());
         if (!authentication.has_value()) {
+            report_lifecycle_settlement_stage("authentication-ledger", authentication.error());
             return std::unexpected{authentication.error()};
         }
         const auto outcomes = impl_->outcomes->settle_for_lifecycle();
         if (!outcomes.has_value()) {
+            report_lifecycle_settlement_stage("outcome-store", outcomes.error());
             return std::unexpected{outcomes.error()};
         }
         LifecycleSettlementStatus status{};
@@ -5030,10 +5041,12 @@ auto BrokerStatusServer::settle_for_lifecycle_internal(const LifecycleSettlement
         impl_->authority->broker_boot_identity, impl_->authority->policy_generation,
         current_policy->policy_generation());
     if (!authentication.has_value()) {
+        report_lifecycle_settlement_stage("authentication-ledger", authentication.error());
         return std::unexpected{authentication.error()};
     }
     const auto outcomes = impl_->outcomes->settle_for_lifecycle();
     if (!outcomes.has_value()) {
+        report_lifecycle_settlement_stage("outcome-store", outcomes.error());
         return std::unexpected{outcomes.error()};
     }
     LifecycleSettlementStatus status{};

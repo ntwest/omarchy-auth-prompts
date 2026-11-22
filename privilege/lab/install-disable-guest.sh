@@ -229,6 +229,7 @@ refresh_after_policy_change() {
     local before_source after_source epoch_before output
     # A package update that adds a polkit action changes the measured tree, like
     # omarchy-power-profiles-daemon did on main; refresh must rebuild and stay enabled.
+    /usr/libexec/omarchy-privilege/policy-image-preparer status | grep -q '^profile=active '
     epoch_before=$(cat /var/lib/omarchy-privilege/profile-epoch)
     before_source=$(manifest_source)
     # The guest is enrolled as main; enrollment set the same hostname while collecting.
@@ -240,6 +241,10 @@ refresh_after_policy_change() {
         '<defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin</allow_active></defaults></action></policyconfig>' \
         >/usr/share/polkit-1/actions/org.omarchy.lab.refresh.policy
     chmod 0644 /usr/share/polkit-1/actions/org.omarchy.lab.refresh.policy
+    if /usr/libexec/omarchy-privilege/policy-image-preparer status; then
+        printf '%s\n' 'changed policy sources still verify for active use' >&2
+        return 1
+    fi
     output=$(/usr/libexec/omarchy-privilege/install-root.py refresh)
     emit "refresh_changed_output $output"
     printf '%s\n' "$output" | grep -qxE 'refresh=enabled profile_changed=true generation=[0-9]+'

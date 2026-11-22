@@ -1,9 +1,15 @@
 #include <sys/wait.h>
 
+#include "authentication_settlement.hpp"
+#include "authority_instance.hpp"
 #include "broker_server.hpp"
 #include "lifecycle_cold_runtime.hpp"
+#include "lifecycle_lock.hpp"
+#include "outcomes.hpp"
+#include "policy_image.hpp"
 #include "types.hpp"
 
+#include <array>
 #include <csignal>
 #include <cstddef>
 #include <expected>
@@ -997,10 +1003,216 @@ using Binding = privilege::LifecycleRecordedBindingForTest;
     return all_match;
 }
 
+[[nodiscard]] auto idle_cgroup_allows_only_selected_leader() -> bool {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("omarchy-idle-cgroup-" + std::to_string(::getpid()));
+    const auto nested = path / "nested";
+    std::error_code error;
+    if (!std::filesystem::create_directories(nested, error)) {
+        return false;
+    }
+    {
+        std::ofstream root{path / "cgroup.procs"};
+        root << "42\n";
+        const std::ofstream child{nested / "cgroup.procs"};
+    }
+    const bool exactly_one = Access::cgroup_tree_contains_only(path, 42);
+    const bool wrong_leader = Access::cgroup_tree_contains_only(path, 43);
+    const bool supposedly_empty = Access::cgroup_tree_contains_only(path, 0);
+    {
+        std::ofstream child{nested / "cgroup.procs"};
+        child << "51\n";
+    }
+    const bool nested_process = Access::cgroup_tree_contains_only(path, 42);
+    std::filesystem::remove_all(path, error);
+    return check(exactly_one && !wrong_leader && !supposedly_empty && !nested_process && !error,
+                 "recovery allows only the exact service leader in the root cgroup");
+}
+
+[[nodiscard]] auto pending_publication_binds_one_ledger() -> bool {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("omarchy-pending-recovery-" + std::to_string(::getpid()));
+    if (::mkdir(path.c_str(), 0755U) != 0) {
+        return false;
+    }
+    const int directory = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    privilege::AuthenticationSettlementEvidence evidence{};
+    evidence.request_id.value.fill(std::byte{1});
+    privilege::InterruptedAuthenticationAudit ledger{
+        .evidence = evidence,
+        .bytes = "authenticating",
+    };
+    ledger.evidence.boot.value = privilege::Bytes(32U, std::byte{2});
+    ledger.evidence.profile_epoch = 4U;
+    ledger.evidence.policy_generation = 4U;
+    privilege::ClosingManagedAuthorityObservation authority{
+        .process =
+            {
+                .uid = 0U,
+                .pid = 353,
+                .start_identity = 981U,
+            },
+        .mount_namespace = 441U,
+        .system_bus_owner = privilege::Bytes(4U, std::byte{3}),
+        .boot = ledger.evidence.boot,
+        .generation = 4U,
+        .record_digest = privilege::Bytes(32U, std::byte{5}),
+    };
+    const auto missing =
+        Access::verify_pending_interrupted_authentication(directory, ledger, authority);
+    const auto first =
+        Access::publish_pending_interrupted_authentication(directory, ledger, authority);
+    const auto retry =
+        Access::publish_pending_interrupted_authentication(directory, ledger, authority);
+    const auto matching =
+        Access::verify_pending_interrupted_authentication(directory, ledger, authority);
+    ++authority.process.start_identity;
+    const auto replacement =
+        Access::verify_pending_interrupted_authentication(directory, ledger, authority);
+    --authority.process.start_identity;
+    ++authority.generation;
+    const auto wrong_generation =
+        Access::verify_pending_interrupted_authentication(directory, ledger, authority);
+    --authority.generation;
+    ledger.bytes = "changed";
+    const auto mismatched =
+        Access::verify_pending_interrupted_authentication(directory, ledger, authority);
+    const auto conflict =
+        Access::publish_pending_interrupted_authentication(directory, ledger, authority);
+    const auto record = path / privilege::interrupted_recovery_name;
+    std::ifstream file{record, std::ios::binary};
+    const std::string persisted{std::istreambuf_iterator<char>{file}, {}};
+    static_cast<void>(::close(directory));
+    std::error_code cleanup;
+    std::filesystem::remove_all(path, cleanup);
+    constexpr std::string_view header{
+        "OMARCHY-INTERRUPTED-AUTHENTICATION-RECOVERY-V1\nstate=pending\n"
+        "request_id=01010101010101010101010101010101\nledger_sha256="};
+    return check(!missing.has_value() && first.has_value() && retry.has_value() &&
+                     matching.has_value() && !mismatched.has_value() && !replacement.has_value() &&
+                     !wrong_generation.has_value() &&
+                     conflict == std::unexpected{privilege::Error::denied} &&
+                     persisted.starts_with(header) &&
+                     persisted.contains("\nauthority_pid=353\nauthority_start=981\n") &&
+                     persisted.ends_with('\n') && !cleanup,
+                 "pending recovery binds the original ledger and the exact authority");
+}
+
+[[nodiscard]] auto interrupted_archive_keeps_the_first_complete_record() -> bool {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("omarchy-interrupted-archive-" + std::to_string(::getpid()));
+    if (::mkdir(path.c_str(), 0700U) != 0) {
+        return false;
+    }
+    const int directory = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    privilege::RequestId id{};
+    id.value.fill(std::byte{1});
+    const auto record = path / "01010101010101010101010101010101";
+    constexpr std::string_view contents{"ledger\noutcome\0bytes", 20U};
+    const auto first = Access::publish_interrupted_archive(directory, id, contents);
+    const auto retry = Access::publish_interrupted_archive(directory, id, contents);
+    const auto conflict = Access::publish_interrupted_archive(directory, id, "changed");
+    std::ifstream file{record, std::ios::binary};
+    const std::string persisted{std::istreambuf_iterator<char>{file}, {}};
+    const bool replaced_with_fifo =
+        ::unlink(record.c_str()) == 0 && ::mkfifo(record.c_str(), 0600U) == 0;
+    const auto unsafe = Access::publish_interrupted_archive(directory, id, contents);
+    static_cast<void>(::close(directory));
+    std::error_code cleanup;
+    std::filesystem::remove_all(path, cleanup);
+    return check(first.has_value() && retry.has_value() && persisted == contents,
+                 "archive publishes full binary bytes and permits exact retry") &&
+           check(conflict == std::unexpected{privilege::Error::denied} && replaced_with_fifo &&
+                     unsafe == std::unexpected{privilege::Error::denied},
+                 "archive refuses different bytes and unsafe entries");
+}
+
+[[nodiscard]] auto interrupted_outcome_requires_exact_binding() -> bool {
+    auto boot = privilege::authority_record_digest("01234567-89ab-cdef-1020-304050607080\n");
+    if (!boot.has_value()) {
+        return false;
+    }
+    privilege::AuthenticationSettlementEvidence entry{};
+    entry.request_id.value.fill(std::byte{1});
+    entry.route_id.value.fill(std::byte{2});
+    entry.scope_id.value.fill(std::byte{3});
+    entry.caller_uid = 1000U;
+    entry.caller_pid = 41;
+    entry.caller_start_identity = 42U;
+    entry.caller_cgroup = 43U;
+    entry.boot.value = *boot;
+    const privilege::MachineIdentity requester{};
+    const privilege::FinishedOutcomeAudit outcome{
+        .request_id = entry.request_id,
+        .bytes = {},
+        .boot_identity =
+            {
+                std::byte{0x01},
+                std::byte{0x23},
+                std::byte{0x45},
+                std::byte{0x67},
+                std::byte{0x89},
+                std::byte{0xab},
+                std::byte{0xcd},
+                std::byte{0xef},
+                std::byte{0x10},
+                std::byte{0x20},
+                std::byte{0x30},
+                std::byte{0x40},
+                std::byte{0x50},
+                std::byte{0x60},
+                std::byte{0x70},
+                std::byte{0x80},
+            },
+        .owner =
+            {
+                .route_id = entry.route_id,
+                .scope_id = entry.scope_id,
+                .scope_cgroup = entry.caller_cgroup,
+                .requester_broker = requester,
+                .caller_uid = entry.caller_uid,
+                .original_caller =
+                    {
+                        .uid = entry.caller_uid,
+                        .pid = entry.caller_pid,
+                        .start_identity = entry.caller_start_identity,
+                    },
+            },
+        .terminal = privilege::Finished{privilege::Signaled{.signal = 15}},
+    };
+    using Audit = privilege::FinishedOutcomeAudit;
+    using Mutation = void (*)(Audit &);
+    constexpr std::array<Mutation, 9> mutations{
+        [](Audit &item) { item.request_id.value.front() = std::byte{}; },
+        [](Audit &item) { item.owner.route_id.value.front() = std::byte{}; },
+        [](Audit &item) { item.owner.scope_id.value.front() = std::byte{}; },
+        [](Audit &item) { ++item.owner.caller_uid; },
+        [](Audit &item) { ++item.owner.original_caller.uid; },
+        [](Audit &item) { ++item.owner.original_caller.pid; },
+        [](Audit &item) { ++item.owner.original_caller.start_identity; },
+        [](Audit &item) { ++item.owner.scope_cgroup; },
+        [](Audit &item) { item.boot_identity.front() = std::byte{}; },
+    };
+    bool passed = check(privilege::verify_interrupted_outcome_binding(entry, outcome).has_value(),
+                        "matching request, boot, scope and caller bind");
+    for (const auto mutate : mutations) {
+        auto changed = outcome;
+        mutate(changed);
+        const auto result = privilege::verify_interrupted_outcome_binding(entry, changed);
+        passed = check(result == std::unexpected{privilege::Error::denied},
+                       "each changed evidence field independently refuses") &&
+                 passed;
+    }
+    return passed;
+}
+
 } // namespace
 
 auto main() -> int {
-    return completed_maintenance_retires_the_old_runtime_without_authority_reuse() &&
+    return idle_cgroup_allows_only_selected_leader() && pending_publication_binds_one_ledger() &&
+                   interrupted_archive_keeps_the_first_complete_record() &&
+                   interrupted_outcome_requires_exact_binding() &&
+                   completed_maintenance_retires_the_old_runtime_without_authority_reuse() &&
                    incomplete_maintenance_never_retires_a_runtime() &&
                    positive_work_is_never_stopped() &&
                    complete_idle_retirement_requires_every_proof() &&

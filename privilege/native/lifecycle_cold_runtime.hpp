@@ -3,12 +3,52 @@
 #include "broker_server.hpp"
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
 
 namespace omarchy::privilege {
+
+struct AuthenticationSettlementEvidence;
+struct ClosingManagedAuthorityObservation;
+struct InterruptedAuthenticationAudit;
+struct FinishedOutcomeAudit;
+class LifecycleWriteLock;
+class PinnedClosingManagedAuthority;
+
+// Checks immutable evidence only. A match does not establish retirement of the old authority.
+[[nodiscard]] auto verify_interrupted_outcome_binding(const AuthenticationSettlementEvidence &entry,
+                                                      const FinishedOutcomeAudit &outcome)
+    -> Result<void>;
+
+// A recovery caller must already hold authenticated closure evidence for this broker. Check
+// independently that only service leaders remain and no managed scope has any process.
+[[nodiscard]] auto verify_idle_interrupted_recovery_services(const ProcessIdentity &broker)
+    -> Result<void>;
+
+// Runs authenticated offline recovery and leaves the runtime in maintenance.
+[[nodiscard]] auto recover_interrupted_authentication(const RequestId &id) -> Result<void>;
+
+// Closes admission through the authenticated broker and retires idle pinned services only.
+[[nodiscard]] auto retire_interrupted_recovery_services(const RequestId &id) -> Result<void>;
+
+// Publishes the exact unresolved request before its recovery changes runtime state.
+[[nodiscard]] auto publish_pending_interrupted_authentication(const LifecycleWriteLock &lock,
+                                                              const RequestId &id) -> Result<void>;
+
+// Preserves the audited pair after verifying its pending journal under the lifecycle and outcome
+// locks. This grants no authority retirement or ledger mutation.
+[[nodiscard]] auto archive_interrupted_authentication(const RequestId &id) -> Result<void>;
+
+// Publishes proof of retirement and the stock replacement without reconciling the ledger.
+[[nodiscard]] auto publish_interrupted_authority_retirement(
+    const RequestId &id, const PinnedClosingManagedAuthority &authority) -> Result<void>;
+
+// Removes the exact unresolved entry only after revalidating its durable retirement proof.
+// Preserves the journal in the archive before clearing the pending fence.
+[[nodiscard]] auto reconcile_interrupted_authentication(const RequestId &id) -> Result<void>;
 
 // Retires only the exact idle Broker captured by request_lifecycle_settlement(). A positive
 // committed count always refuses before any unit, pidfd, cgroup, listener, or outcome action.
@@ -239,6 +279,17 @@ struct LifecycleColdRuntimeTestBackend final {
 
 class LifecycleColdRuntimeTestAccess final {
   public:
+    [[nodiscard]] static auto cgroup_tree_contains_only(const std::filesystem::path &root,
+                                                        ProcessId leader) -> bool;
+    [[nodiscard]] static auto publish_pending_interrupted_authentication(
+        int directory, const InterruptedAuthenticationAudit &ledger,
+        const ClosingManagedAuthorityObservation &authority) -> Result<void>;
+    [[nodiscard]] static auto verify_pending_interrupted_authentication(
+        int directory, const InterruptedAuthenticationAudit &ledger,
+        const ClosingManagedAuthorityObservation &authority) -> Result<void>;
+    [[nodiscard]] static auto publish_interrupted_archive(int directory, const RequestId &id,
+                                                          std::string_view contents)
+        -> Result<void>;
     [[nodiscard]] static auto recover_completed(const LifecycleSettlementStatus &status,
                                                 LifecycleColdRuntimeTestBackend &backend)
         -> Result<void>;

@@ -472,4 +472,6 @@ check(shortened.endsWith("…"), true, "long operation marks the cut")
 check(shortened.includes(" word"), true, "long operation keeps a whole word")
 check(m.presentation({context: {action: "Authentication is required to manage system service or unit files."}, mode: "key", messages: []}).title,
   "Manage system service or unit files", "presentation title is the operation")
+check(m.presentation({context: {action: "Authorize a command"}, mode: "pin", messages: []}).promptLabel,
+  "Local authorization security-key PIN", "PIN prompt names local authorization")
 console.log(passed + " model tests pass")

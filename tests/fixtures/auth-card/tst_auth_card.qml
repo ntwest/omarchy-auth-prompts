@@ -78,7 +78,7 @@ TestCase {
         var v4 = Object.assign({}, remote.payload, {keyLabel:"", keyLabels:["0406","0407"], expiresInSeconds:90})
         remote.payload = Object.assign({}, v4, {phase:"pin"})
         var shared = findChild(remote, "authCard")
-        compare(shared.promptLabel, "Security key PIN")
+        compare(shared.promptLabel, "Seat approval security-key PIN")
         remote.payload = Object.assign({}, v4, {phase:"touch"})
         verify(shared.iconOnly)
         verify(shared.command.length > 0)

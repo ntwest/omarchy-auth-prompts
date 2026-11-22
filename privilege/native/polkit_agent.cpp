@@ -334,6 +334,10 @@ struct PolkitAgent::Impl final {
     AgentBinding binding;
     Bus bus;
     Slot slot;
+    Slot pending_response;
+    Slot pending_retirement;
+    std::optional<bool> retirement_confirmed;
+    Message pending_begin;
     std::string object_path;
     bool did_authenticate{};
     bool saw_callback{};
@@ -345,6 +349,42 @@ struct PolkitAgent::Impl final {
         report_lab_agent_stage(stage);
         rejected = true;
         return -EPERM;
+    }
+
+    static auto finish_response(sd_bus_message *reply, void *data, sd_bus_error *) -> int {
+        auto &self = *static_cast<Impl *>(data);
+        std::scoped_lock const guard{*self.binding.coordinator_mutex};
+        const Message begin = std::move(self.pending_begin);
+        const bool expired = self.binding.stop_authentication->load() ||
+                             std::chrono::steady_clock::now() >= self.binding.deadline;
+        if (!begin || self.rejected || expired ||
+            sd_bus_message_is_method_error(reply, nullptr) != 0) {
+            if (begin) {
+                (void)sd_bus_reply_method_errno(begin.get(), EPERM, nullptr);
+            }
+            (void)self.reject(expired ? "response2_expired_or_stopped" : "response2_refused");
+            return 1;
+        }
+        if (sd_bus_reply_method_return(begin.get(), "") < 0) {
+            (void)self.reject("begin_reply");
+            return 1;
+        }
+        self.did_authenticate = true;
+        self.response_time = std::chrono::steady_clock::now();
+        report_lab_agent_stage("response2_accepted");
+        return 1;
+    }
+
+    static auto finish_retirement(sd_bus_message *reply, void *data, sd_bus_error *) -> int {
+        auto &self = *static_cast<Impl *>(data);
+        const char *const sender = sd_bus_message_get_sender(reply);
+        self.retirement_confirmed = sender != nullptr &&
+                                    self.binding.authority_bus_owner == sender &&
+                                    sd_bus_message_is_method_error(reply, nullptr) == 0;
+        if (self.retirement_confirmed == true) {
+            report_lab_agent_stage("retirement_confirmed");
+        }
+        return 1;
     }
 
     static auto receive(sd_bus_message *message, void *data, sd_bus_error *) -> int {
@@ -359,6 +399,9 @@ struct PolkitAgent::Impl final {
             return self.reject("binding_pointers");
         }
         std::scoped_lock const guard{*self.binding.coordinator_mutex};
+        if (self.pending_begin) {
+            return -EPERM;
+        }
         if (self.did_authenticate || self.rejected) {
             return self.reject("reused");
         }
@@ -401,20 +444,29 @@ struct PolkitAgent::Impl final {
             report_lab_agent_stage("bound_begin_agent_death");
             _exit(73);
         }
-        const int response =
-            sd_bus_call_method(self.bus.get(), authority_name, authority_path, authority_interface,
-                               "AuthenticationAgentResponse2", nullptr, nullptr, "us(sa{sv})",
-                               self.binding.subject_uid, challenge->cookie.c_str(), "unix-user", 1,
-                               "uid", "u", *administrator);
-        if (response < 0) {
-            return self.reject("response2_refused");
+        const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(
+            self.binding.deadline - std::chrono::steady_clock::now());
+        if (remaining.count() <= 0) {
+            return self.reject("expired_before_response2");
         }
-        if (sd_bus_reply_method_return(message, "") < 0 || sd_bus_flush(self.bus.get()) < 0) {
-            return self.reject("begin_reply");
+        sd_bus_message *raw_request = nullptr;
+        const int created = sd_bus_message_new_method_call(
+            self.bus.get(), &raw_request, self.binding.authority_bus_owner.c_str(), authority_path,
+            authority_interface, "AuthenticationAgentResponse2");
+        const Message request{raw_request};
+        if (created < 0 ||
+            sd_bus_message_append(request.get(), "us(sa{sv})", self.binding.subject_uid,
+                                  challenge->cookie.c_str(), "unix-user", 1, "uid", "u",
+                                  *administrator) < 0) {
+            return self.reject("response2_request");
         }
-        self.did_authenticate = true;
-        self.response_time = std::chrono::steady_clock::now();
-        report_lab_agent_stage("response2_accepted");
+        sd_bus_slot *raw_pending = nullptr;
+        if (sd_bus_call_async(self.bus.get(), &raw_pending, request.get(), finish_response, &self,
+                              static_cast<std::uint64_t>(remaining.count())) < 0) {
+            return self.reject("response2_send");
+        }
+        self.pending_response.reset(raw_pending);
+        self.pending_begin.reset(sd_bus_message_ref(message));
         return 1;
     }
 };
@@ -483,6 +535,10 @@ auto PolkitAgent::register_parent(const AuthorityInstance &instance, AgentBindin
     impl->instance = instance;
     impl->binding = std::move(binding);
     impl->bus.reset(raw_bus);
+    constexpr std::uint64_t registration_call_timeout_us = 500'000;
+    if (sd_bus_set_method_call_timeout(impl->bus.get(), registration_call_timeout_us) < 0) {
+        return std::unexpected{Error::unavailable};
+    }
     impl->object_path = "/org/omarchy/PrivilegeAgent/" + hex_id(impl->binding.request_id);
     sd_bus_message *raw_reply = nullptr;
     const int owner_result = sd_bus_call_method(
@@ -527,6 +583,44 @@ auto PolkitAgent::poll(const std::chrono::milliseconds timeout) -> Result<bool> 
         return std::unexpected{Error::unavailable};
     }
     return impl_->did_authenticate;
+}
+
+auto PolkitAgent::poll_retirement() -> Result<bool> {
+    if (!impl_->pending_retirement) {
+        impl_->binding.stop_authentication->store(true);
+        impl_->pending_response.reset();
+        const Message begin = std::move(impl_->pending_begin);
+        if (begin && sd_bus_reply_method_errno(begin.get(), EPERM, nullptr) < 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        sd_bus_message *raw_request = nullptr;
+        const int created = sd_bus_message_new_method_call(
+            impl_->bus.get(), &raw_request, impl_->binding.authority_bus_owner.c_str(),
+            authority_path, authority_interface, "UnregisterAuthenticationAgent");
+        const Message request{raw_request};
+        if (created < 0 ||
+            sd_bus_message_append(request.get(), "(sa{sv})s", "unix-process", 3, "pid", "u",
+                                  static_cast<std::uint32_t>(impl_->binding.parent_pid),
+                                  "start-time", "t", impl_->binding.parent_start, "uid", "i",
+                                  static_cast<std::int32_t>(impl_->binding.subject_uid),
+                                  impl_->object_path.c_str()) < 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        constexpr std::uint64_t retirement_timeout_us{250'000};
+        sd_bus_slot *raw_pending = nullptr;
+        if (sd_bus_call_async(impl_->bus.get(), &raw_pending, request.get(),
+                              Impl::finish_retirement, impl_.get(), retirement_timeout_us) < 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        impl_->pending_retirement.reset(raw_pending);
+    }
+    if (!impl_->retirement_confirmed.has_value() && sd_bus_process(impl_->bus.get(), nullptr) < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    if (impl_->retirement_confirmed == false) {
+        return std::unexpected{Error::denied};
+    }
+    return impl_->retirement_confirmed.value_or(false);
 }
 
 auto PolkitAgent::authenticated() const noexcept -> bool { return impl_->did_authenticate; }

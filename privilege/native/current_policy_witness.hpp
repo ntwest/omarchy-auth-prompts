@@ -41,6 +41,9 @@ struct CurrentPolicyWitness final {
 [[nodiscard]] auto
 verify_published_witness_for_active_handoff_with_lock(const LifecycleWriteLock &lock)
     -> Result<CurrentPolicyWitness>;
+// Active broker requests validate the same evidence while sharing the launcher's lease.
+[[nodiscard]] auto verify_published_active_witness_with_lock(const LifecycleReadLock &lock)
+    -> Result<CurrentPolicyWitness>;
 [[nodiscard]] auto current_policy_witnesses_match(const CurrentPolicyWitness &left,
                                                   const CurrentPolicyWitness &right) -> bool;
 // Publishes the captured witness at its fixed root-owned path. It does not admit requests.

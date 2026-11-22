@@ -980,6 +980,22 @@ def test_guest_report_keeps_only_bounded_public_events(tmp_path: Path) -> None:
     assert transport.requested_suites == ["bootstrap"]
 
 
+@pytest.mark.parametrize("trusted", [True, False])
+def test_guest_report_checks_the_archive_mirror(tmp_path: Path, trusted: bool) -> None:
+    report_path = tmp_path / "mirror.json"
+    write_report(report_path, events=[])
+    archive_host = "umea.archive.pkgbuild.com" if trusted else "untrusted.invalid"
+    report_path.write_text(
+        report_path.read_text().replace("archive.archlinux.org", archive_host)
+    )
+    vm = PrivilegeVM(transport=FixtureTransport(report_path))
+    if trusted:
+        assert vm.run_suite("bootstrap").passed
+    else:
+        with pytest.raises(ValidationError, match="invalid evidence"):
+            vm.run_suite("bootstrap")
+
+
 def test_guest_report_rejects_inconsistent_top_level_status(tmp_path: Path) -> None:
     """A failed suite cannot be relabelled as passed by its final check."""
     report_path = tmp_path / "inconsistent.json"

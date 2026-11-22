@@ -780,11 +780,12 @@ def _validate_root_policy(
         raise RootPreparationError("bootstrap broker key differs from enrollment")
     displayed: dict[str, tuple[str, str]] = {}
     for item in _required_array(policy.get("displayed_keys"), label="root policy keys"):
-        record = _exact_object(
-            item,
-            {"label", "fingerprint", "public_key"},
-            label="root policy key",
-        )
+        fields = {"label", "fingerprint", "public_key"}
+        if _is_object(item) and "approval" in item:
+            fields.add("approval")
+        record = _exact_object(item, fields, label="root policy key")
+        if record.get("approval", "pin") not in ("pin", "touch"):
+            raise RootPreparationError("root policy key approval is invalid")
         label = _required_text(record.get("label"), label="root policy key")
         fingerprint = _required_text(record.get("fingerprint"), label="root policy key")
         public_key = _required_text(record.get("public_key"), label="root policy key")
@@ -1439,7 +1440,9 @@ def _validate_candidate(directory: int, manifest_sha256: str) -> _Manifest:
     _validate_candidate_tree(directory, manifest)
     for artifact in manifest.artifacts:
         if _hash_candidate_artifact(directory, artifact) != artifact.sha256:
-            raise RootPreparationError("candidate artifact SHA-256 differs")
+            raise RootPreparationError(
+                f"candidate artifact SHA-256 differs: {artifact.role}"
+            )
     return manifest
 
 
@@ -1501,7 +1504,9 @@ def _copy_candidate_artifact(
             output.flush()
             os.fsync(output.fileno())
         if digest.hexdigest() != artifact.sha256:
-            raise RootPreparationError("candidate artifact SHA-256 differs")
+            raise RootPreparationError(
+                f"candidate artifact SHA-256 differs: {artifact.role}"
+            )
         target.chmod(0o700 if artifact.mode == 0o755 else 0o600)
     except OSError as error:
         raise RootPreparationError("candidate artifact cannot be staged") from error
@@ -2254,11 +2259,24 @@ def _upgrade_lock(state: Path, required_uid: int) -> Iterator[None]:
         os.close(descriptor)
 
 
+def _require_no_interrupted_recovery(state: Path) -> None:
+    """Refuse every pending journal entry without opening or interpreting it."""
+    try:
+        (state / "interrupted-authentication-recovery-v1").lstat()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise RootPreparationError("offline recovery journal is unavailable") from error
+    raise RootPreparationError("offline authentication recovery is pending")
+
+
 @contextmanager
 def _exclusive(destination_root: Path, required_uid: int) -> Iterator[None]:
     """Take the refresh lock, then the upgrade lock; both without waiting."""
     _, state, lock = _local_state(destination_root)
+    _require_no_interrupted_recovery(state)
     with _refresh_lock(lock), _upgrade_lock(state, required_uid):
+        _require_no_interrupted_recovery(state)
         yield
 
 
@@ -2464,6 +2482,8 @@ def refresh(
     policy = state / "policy"
     runner = _SystemRefreshTools(staging_root, required_uid) if tools is None else tools
     with nullcontext() if locked else _exclusive(destination_root, required_uid):
+        if locked:
+            _require_no_interrupted_recovery(state)
         plan = _document_object(
             _read_path_regular(
                 state / "enrollment-plan.json",
@@ -3176,7 +3196,9 @@ def _answer_locked(
             )
 
     try:
+        _require_no_interrupted_recovery(state)
         with _refresh_lock(lock):
+            _require_no_interrupted_recovery(state)
             return handle_refresh_request(
                 request,
                 authorize=rate_limited(

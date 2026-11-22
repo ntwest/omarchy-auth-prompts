@@ -16,9 +16,11 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/poll.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -343,9 +345,9 @@ auto current_bus_owner() -> Result<Bytes> {
         }
         (void)::close(pipe_descriptors[0]);
         (void)::close(pipe_descriptors[1]);
-        ::execl("/usr/bin/busctl", "busctl", "--system", "--no-pager", "--no-legend", "call",
-                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
-                "GetNameOwner", "s", "org.freedesktop.PolicyKit1", nullptr);
+        ::execl("/usr/bin/busctl", "busctl", "--system", "--timeout=500ms", "--no-pager",
+                "--no-legend", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                "org.freedesktop.DBus", "GetNameOwner", "s", "org.freedesktop.PolicyKit1", nullptr);
         _exit(127);
     }
     (void)::close(pipe_descriptors[1]);
@@ -395,9 +397,10 @@ auto bus_owner_pid(const Bytes &owner) -> Result<ProcessId> {
         }
         (void)::close(pipe_descriptors[0]);
         (void)::close(pipe_descriptors[1]);
-        ::execl("/usr/bin/busctl", "busctl", "--system", "--no-pager", "--no-legend", "call",
-                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
-                "GetConnectionUnixProcessID", "s", owner_text.c_str(), nullptr);
+        ::execl("/usr/bin/busctl", "busctl", "--system", "--timeout=500ms", "--no-pager",
+                "--no-legend", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                "org.freedesktop.DBus", "GetConnectionUnixProcessID", "s", owner_text.c_str(),
+                nullptr);
         _exit(127);
     }
     (void)::close(pipe_descriptors[1]);
@@ -803,10 +806,14 @@ auto trusted_transition_helper() -> Result<int> {
     return descriptor;
 }
 
+[[nodiscard]] auto is_profile_transition(const std::string_view operation) -> bool {
+    return operation == "activate" || operation == "prepare" || operation == "reprepare";
+}
+
 auto run_transition(const std::string_view operation, const ProfileManifest *const manifest)
     -> Result<std::string> {
-    if (operation != "activate" && operation != "prepare" && operation != "reprepare" &&
-        operation != "maintenance") {
+    const bool has_manifest = is_profile_transition(operation);
+    if (!has_manifest && operation != "maintenance" && operation != "teardown") {
         return std::unexpected{Error::invalid_input};
     }
     std::string image_path;
@@ -815,7 +822,7 @@ auto run_transition(const std::string_view operation, const ProfileManifest *con
     std::string profile_digest;
     std::string boot_digest;
     std::string generation;
-    if (operation == "activate" || operation == "prepare" || operation == "reprepare") {
+    if (has_manifest) {
         if (manifest == nullptr || manifest->image_path.native().size() > 4096U) {
             return std::unexpected{Error::invalid_input};
         }
@@ -853,8 +860,9 @@ auto run_transition(const std::string_view operation, const ProfileManifest *con
         char prepare_operation[] = "prepare";
         char reprepare_operation[] = "reprepare";
         char maintenance_operation[] = "maintenance";
+        char teardown_operation[] = "teardown";
         char *const environment[] = {nullptr};
-        if (operation == "activate" || operation == "prepare" || operation == "reprepare") {
+        if (has_manifest) {
             char *const arguments[] = {
                 program_name,
                 operation == "activate"  ? activate_operation
@@ -872,7 +880,7 @@ auto run_transition(const std::string_view operation, const ProfileManifest *con
         } else {
             char *const arguments[] = {
                 program_name,
-                maintenance_operation,
+                operation == "teardown" ? teardown_operation : maintenance_operation,
                 nullptr,
             };
             (void)::fexecve(*helper, arguments, environment);
@@ -1110,23 +1118,31 @@ auto prepare_profile_for_reactivation(const ProfileManifest &manifest)
     return prepare_profile_impl(manifest, true);
 }
 
+namespace {
+
+[[nodiscard]] auto instance_from_record(const RecordedInstance &record) -> AuthorityInstance {
+    return AuthorityInstance{
+        .profile = record.profile,
+        .broker_boot_identity = record.boot,
+        .policy_generation = record.generation,
+        .authority_process = record.process,
+        .mount_namespace = record.mount_namespace,
+        .system_bus_owner = record.bus_owner,
+        .policy_snapshot_digest = record.snapshot_digest,
+        .policy_snapshot_verity_digest = record.snapshot_verity_digest,
+        .policy_snapshot_device = record.snapshot_device,
+        .policy_snapshot_inode = record.snapshot_inode,
+    };
+}
+
+} // namespace
+
 auto load_active_instance() -> Result<AuthorityInstance> {
     auto record = current_record();
     if (!record.has_value()) {
         return std::unexpected{record.error()};
     }
-    AuthorityInstance instance{
-        .profile = record->profile,
-        .broker_boot_identity = record->boot,
-        .policy_generation = record->generation,
-        .authority_process = record->process,
-        .mount_namespace = record->mount_namespace,
-        .system_bus_owner = record->bus_owner,
-        .policy_snapshot_digest = record->snapshot_digest,
-        .policy_snapshot_verity_digest = record->snapshot_verity_digest,
-        .policy_snapshot_device = record->snapshot_device,
-        .policy_snapshot_inode = record->snapshot_inode,
-    };
+    auto instance = instance_from_record(*record);
     auto verified = verify_instance(instance);
     if (!verified.has_value()) {
         return std::unexpected{verified.error()};
@@ -1139,18 +1155,7 @@ auto load_prepared_instance() -> Result<PreparedAuthorityInstance> {
     if (!record.has_value()) {
         return std::unexpected{record.error()};
     }
-    AuthorityInstance instance{
-        .profile = record->profile,
-        .broker_boot_identity = record->boot,
-        .policy_generation = record->generation,
-        .authority_process = record->process,
-        .mount_namespace = record->mount_namespace,
-        .system_bus_owner = record->bus_owner,
-        .policy_snapshot_digest = record->snapshot_digest,
-        .policy_snapshot_verity_digest = record->snapshot_verity_digest,
-        .policy_snapshot_device = record->snapshot_device,
-        .policy_snapshot_inode = record->snapshot_inode,
-    };
+    auto instance = instance_from_record(*record);
     PreparedAuthorityInstance prepared{std::move(instance), std::move(record->serialized_digest)};
     auto verified = verify_prepared_instance(prepared);
     if (!verified.has_value()) {
@@ -1206,8 +1211,9 @@ auto observe_maintenance_authority() -> Result<MaintenanceAuthorityObservation> 
     };
 }
 
-static auto verify_instance_for_mode(const AuthorityInstance &instance, const std::string_view mode)
-    -> Result<void> {
+static auto verify_instance_for_mode(const AuthorityInstance &instance, const std::string_view mode,
+                                     const ProfileSourceVerification verification =
+                                         ProfileSourceVerification::exact) -> Result<void> {
     if (instance.broker_boot_identity.value.size() != 32U || instance.profile.value.size() != 64U ||
         instance.authority_process.uid != 0U || instance.authority_process.pid <= 0 ||
         instance.authority_process.start_identity == 0U || instance.mount_namespace == 0U ||
@@ -1295,7 +1301,7 @@ static auto verify_instance_for_mode(const AuthorityInstance &instance, const st
         report_stage("verify_record_binding");
         return std::unexpected{Error::denied};
     }
-    if (!verify_live_profile_sources(instance).has_value()) {
+    if (!verify_live_profile_sources(instance, verification).has_value()) {
         report_stage("verify_live_policy_sources");
         return std::unexpected{Error::denied};
     }
@@ -1307,10 +1313,145 @@ auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
 }
 
 auto verify_closing_instance(const AuthorityInstance &instance) -> Result<void> {
-    const auto enabled = verify_instance_for_mode(instance, "enabled\n");
+    // Closure may proceed across safe source drift, but it grants no approval authority.
+    const auto enabled =
+        verify_instance_for_mode(instance, "enabled\n", ProfileSourceVerification::closure);
     return enabled.has_value() || enabled.error() != Error::denied
                ? enabled
-               : verify_instance_for_mode(instance, "maintenance\n");
+               : verify_instance_for_mode(instance, "maintenance\n",
+                                          ProfileSourceVerification::closure);
+}
+
+auto observe_closing_managed_authority() -> Result<ClosingManagedAuthorityObservation> {
+    const auto mode = read_root_file(std::filesystem::path{mode_path});
+    if (!mode.has_value() || (*mode != "enabled\n" && *mode != "maintenance\n")) {
+        return std::unexpected{Error::denied};
+    }
+    const auto record = current_record(*mode);
+    if (!record.has_value()) {
+        return std::unexpected{record.error()};
+    }
+    const auto instance = instance_from_record(*record);
+    const auto verified =
+        verify_instance_for_mode(instance, *mode, ProfileSourceVerification::closure);
+    if (!verified.has_value()) {
+        return std::unexpected{verified.error()};
+    }
+    const auto current = current_record(*mode);
+    if (!current.has_value() || current->serialized_digest != record->serialized_digest) {
+        return std::unexpected{Error::denied};
+    }
+    return ClosingManagedAuthorityObservation{
+        .process = record->process,
+        .mount_namespace = record->mount_namespace,
+        .system_bus_owner = record->bus_owner,
+        .boot = record->boot,
+        .generation = record->generation,
+        .record_digest = record->serialized_digest,
+    };
+}
+
+struct PinnedClosingManagedAuthority::State final {
+    ClosingManagedAuthorityObservation observation;
+    int pidfd;
+
+    State(ClosingManagedAuthorityObservation observed, const int descriptor)
+        : observation{std::move(observed)}, pidfd{descriptor} {}
+    State(const State &) = delete;
+    auto operator=(const State &) -> State & = delete;
+    State(State &&) = delete;
+    auto operator=(State &&) -> State & = delete;
+    ~State() { static_cast<void>(::close(pidfd)); }
+};
+
+PinnedClosingManagedAuthority::PinnedClosingManagedAuthority(std::unique_ptr<State> state) noexcept
+    : state_{std::move(state)} {}
+PinnedClosingManagedAuthority::PinnedClosingManagedAuthority(
+    PinnedClosingManagedAuthority &&) noexcept = default;
+auto PinnedClosingManagedAuthority::operator=(PinnedClosingManagedAuthority &&) noexcept
+    -> PinnedClosingManagedAuthority & = default;
+PinnedClosingManagedAuthority::~PinnedClosingManagedAuthority() = default;
+
+auto PinnedClosingManagedAuthority::observation() const noexcept
+    -> const ClosingManagedAuthorityObservation & {
+    return state_->observation;
+}
+
+auto PinnedClosingManagedAuthority::exited() const -> Result<bool> {
+    if (state_ == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    pollfd pending{.fd = state_->pidfd, .events = POLLIN, .revents = 0};
+    const int ready = ::poll(&pending, 1U, 0);
+    if (ready == 0) {
+        return false;
+    }
+    if (ready == 1 &&
+        (static_cast<unsigned int>(pending.revents) & static_cast<unsigned int>(POLLIN)) != 0U) {
+        return true;
+    }
+    return std::unexpected{Error::unavailable};
+}
+
+auto PinnedClosingManagedAuthority::observe_stock_replacement() const
+    -> Result<MaintenanceAuthorityObservation> {
+    const auto dead = exited();
+    if (!dead.has_value() || !*dead) {
+        return std::unexpected{dead.has_value() ? Error::denied : dead.error()};
+    }
+    const auto &old = observation();
+    const auto boot = current_boot_identity();
+    const auto epoch = current_profile_epoch();
+    if (!boot.has_value() || boot->value != old.boot.value || !epoch.has_value() ||
+        *epoch != old.generation) {
+        return std::unexpected{Error::denied};
+    }
+    auto current = observe_maintenance_authority();
+    if (!current.has_value()) {
+        return std::unexpected{current.error()};
+    }
+    if (current->system_bus_owner == old.system_bus_owner ||
+        (current->process.pid == old.process.pid &&
+         current->process.start_identity == old.process.start_identity)) {
+        return std::unexpected{Error::denied};
+    }
+    return current;
+}
+
+auto PinnedClosingManagedAuthority::teardown_for_interrupted_recovery() const -> Result<void> {
+    const auto dead = exited();
+    if (!dead.has_value() || *dead) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current = observe_closing_managed_authority();
+    if (!current.has_value() || current->record_digest != observation().record_digest) {
+        return std::unexpected{Error::denied};
+    }
+    const auto output = run_transition("teardown", nullptr);
+    if (!output.has_value() || !output->empty()) {
+        return std::unexpected{output.has_value() ? Error::denied : output.error()};
+    }
+    return {};
+}
+
+auto PinnedClosingManagedAuthority::capture() -> Result<PinnedClosingManagedAuthority> {
+    auto old = observe_closing_managed_authority();
+    if (!old.has_value()) {
+        return std::unexpected{old.error()};
+    }
+    const long descriptor = ::syscall(SYS_pidfd_open, old->process.pid, 0U);
+    if (descriptor < 0 || descriptor > std::numeric_limits<int>::max()) {
+        return std::unexpected{Error::unavailable};
+    }
+    PinnedClosingManagedAuthority pin{
+        std::make_unique<State>(std::move(*old), static_cast<int>(descriptor))};
+    const auto rebound = observe_closing_managed_authority();
+    const auto dead = pin.exited();
+    if (!rebound.has_value() || rebound->record_digest != pin.observation().record_digest ||
+        !dead.has_value() || *dead) {
+        return std::unexpected{Error::denied};
+    }
+    return pin;
 }
 
 auto active_authority_record_digest_matches_published(const Bytes &current_digest,

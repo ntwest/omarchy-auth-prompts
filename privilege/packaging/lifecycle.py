@@ -57,6 +57,9 @@ _RUNTIME_MASK_ROOTS: Final = (
     Path("/run/omarchy-privilege/runtime-masks"),
 )
 _AUTHENTICATION_LOCK: Final = Path("/run/omarchy-privilege/authentication.lock")
+_INTERRUPTED_AUTHENTICATION_RECOVERY: Final = Path(
+    "/var/lib/omarchy-privilege/interrupted-authentication-recovery-v1"
+)
 # /run is empty after a boot. Create these before every capture so the measured tree matches
 # the directories polkit reads in place. The reviewed snapshot records them and is not mounted
 # over them.
@@ -556,6 +559,7 @@ class SystemBackend:
     def require_execution_context(self) -> None:
         if os.getuid() != 0 or os.geteuid() != 0:
             raise LifecycleError("real and effective UID 0 are required")
+        self._require_no_interrupted_authentication_recovery()
         for name in ("mnt", "cgroup"):
             try:
                 current = (Path("/proc/self/ns") / name).stat().st_ino
@@ -566,6 +570,16 @@ class SystemBackend:
                 raise LifecycleError(
                     "lifecycle must run in PID 1 mount and cgroup namespaces"
                 )
+
+    def _require_no_interrupted_authentication_recovery(self) -> None:
+        """Refuse any pending journal entry without following or opening it."""
+        try:
+            _INTERRUPTED_AUTHENTICATION_RECOVERY.lstat()
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            raise LifecycleError("offline recovery journal is unavailable") from error
+        raise LifecycleError("offline authentication recovery is pending")
 
     def secure_regular(self, path: Path) -> None:
         try:

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <dirent.h>
 #include <expected>
@@ -55,6 +56,12 @@ constexpr std::array<std::byte, 6> refusal_frame{
 };
 constexpr std::chrono::seconds recovery_receive_timeout{5};
 constexpr std::chrono::seconds recovery_cleanup_timeout{5};
+constexpr std::chrono::seconds recovery_helper_timeout{120};
+constexpr std::uint64_t recovery_polkit_timeout_us{90'000'000};
+
+auto report_recovery_stage(const char *stage) -> void {
+    (void)std::fprintf(stderr, "privilege-recovery stage=%s\n", stage);
+}
 constexpr char recovery_cgroup_root[]{"/sys/fs/cgroup"};
 constexpr char recovery_cgroup_prefix[]{"omarchy-privilege-recovery-"};
 constexpr long cgroup2_super_magic{0x63677270L};
@@ -426,7 +433,8 @@ struct RecoveryCgroup final {
 class LinuxFixedRecoveryChildOperations final : public FixedRecoveryChildOperations {
   public:
     auto wait_for(const ProcessId child, int &status) -> ProcessId override {
-        return ::waitpid(child, &status, 0);
+        constexpr int do_not_block = 1; // Linux WNOHANG ABI value.
+        return ::waitpid(child, &status, do_not_block);
     }
 
     auto reconcile_owned_cgroups() -> bool override { return reconcile_owned_recovery_cgroups(); }
@@ -484,17 +492,24 @@ class LinuxFixedRecoveryChildOperations final : public FixedRecoveryChildOperati
     }
 }
 
-[[nodiscard]] auto finish_fixed_recovery_child(const ProcessId child, const int pidfd,
-                                               FixedRecoveryChildOperations &operations,
-                                               const std::chrono::milliseconds cleanup_timeout)
-    -> Result<void> {
+[[nodiscard]] auto finish_fixed_recovery_child(
+    const ProcessId child, const int pidfd, FixedRecoveryChildOperations &operations,
+    const std::chrono::milliseconds cleanup_timeout,
+    const std::chrono::seconds helper_timeout = recovery_helper_timeout) -> Result<void> {
     int status{};
+    const auto deadline = std::chrono::steady_clock::now() + helper_timeout;
     for (;;) {
         const auto waited = operations.wait_for(child, status);
         if (waited == child) {
             break;
         }
-        if (waited < 0 && errno == EINTR) {
+        if (waited == 0 || (waited < 0 && errno == EINTR)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                report_recovery_stage("helper_timeout");
+                (void)settle_fixed_recovery_child(child, pidfd, operations, cleanup_timeout);
+                return std::unexpected{Error::unknown_execution_outcome};
+            }
+            (void)::poll(nullptr, 0U, 10);
             continue;
         }
         return settle_fixed_recovery_child(child, pidfd, operations, cleanup_timeout)
@@ -533,6 +548,7 @@ class LinuxFixedRecoveryChildOperations final : public FixedRecoveryChildOperati
 enum class RecoveryWaitScenario : std::uint8_t {
     interrupted,
     failed,
+    pending,
 };
 
 class ScriptedFixedRecoveryChildOperations final : public FixedRecoveryChildOperations {
@@ -542,6 +558,9 @@ class ScriptedFixedRecoveryChildOperations final : public FixedRecoveryChildOper
 
     auto wait_for(const ProcessId child, int &status) -> ProcessId override {
         ++wait_calls_;
+        if (scenario_ == RecoveryWaitScenario::pending) {
+            return 0;
+        }
         if (scenario_ == RecoveryWaitScenario::interrupted && wait_calls_ == 1U) {
             errno = EINTR;
             return -1;
@@ -579,9 +598,12 @@ class ScriptedFixedRecoveryChildOperations final : public FixedRecoveryChildOper
     ScriptedFixedRecoveryChildOperations operations{scenario};
     const auto settled = finish_fixed_recovery_child(
         42, 9, operations,
-        std::chrono::duration_cast<std::chrono::milliseconds>(recovery_cleanup_timeout));
+        std::chrono::duration_cast<std::chrono::milliseconds>(recovery_cleanup_timeout),
+        scenario == RecoveryWaitScenario::pending ? std::chrono::seconds{0}
+                                                  : recovery_helper_timeout);
     return {
         .settled = settled.has_value(),
+        .unknown = !settled.has_value() && settled.error() == Error::unknown_execution_outcome,
         .wait_calls = operations.wait_calls(),
         .cleanup_calls = operations.cleanup_calls(),
     };
@@ -790,10 +812,13 @@ class StockPolkitAuthorization final : public RecoveryAuthorization {
         }
         sd_bus_error error{};
         sd_bus_message *raw_reply{};
-        const int call = sd_bus_call(bus.get(), request.get(), 0U, &error, &raw_reply);
+        report_recovery_stage("polkit_wait");
+        const int call =
+            sd_bus_call(bus.get(), request.get(), recovery_polkit_timeout_us, &error, &raw_reply);
         sd_bus_error_free(&error);
         const Message reply{raw_reply};
         if (call < 0 || !reply) {
+            report_recovery_stage(call == -ETIMEDOUT ? "polkit_timeout" : "polkit_reply_error");
             return std::unexpected{Error::denied};
         }
         int authorized{};
@@ -916,15 +941,25 @@ auto classify_recovery_peer(const KernelPeer &peer) -> Result<RecoveryAdmission>
 
 auto complete_recovery(const RecoveryAdmission admission, RecoveryAuthorization &polkit,
                        RecoverySettler &settler) -> Result<Bytes> {
-    if (admission != RecoveryAdmission::admit || !polkit.authorize().has_value()) {
+    if (admission != RecoveryAdmission::admit) {
+        report_recovery_stage("peer_refused");
         return frame_as_bytes(recovery_refusal_frame());
     }
+    if (!polkit.authorize().has_value()) {
+        report_recovery_stage("authorization_refused");
+        return frame_as_bytes(recovery_refusal_frame());
+    }
+    report_recovery_stage("settlement_start");
     const auto settled = settler.recover_to_disabled();
     if (!settled.has_value()) {
+        report_recovery_stage(settled.error() == Error::unknown_execution_outcome
+                                  ? "settlement_unknown"
+                                  : "settlement_refused");
         return settled.error() == Error::unknown_execution_outcome
                    ? Result<Bytes>{std::unexpected{settled.error()}}
                    : Result<Bytes>{frame_as_bytes(recovery_refusal_frame())};
     }
+    report_recovery_stage("settlement_complete");
     return frame_as_bytes(recovery_success_frame());
 }
 
@@ -934,6 +969,7 @@ auto serve_recovery_connection(KernelPeer &peer) -> Result<Bytes> {
     }
     const auto admission = classify_recovery_peer(peer);
     if (!admission.has_value() || *admission != RecoveryAdmission::admit) {
+        report_recovery_stage("peer_or_scope_refused");
         return frame_as_bytes(recovery_refusal_frame());
     }
     StockPolkitAuthorization authorization{peer};
@@ -952,6 +988,10 @@ auto RecoveryAdmissionTestAccess::clear() -> void {
 
 auto RecoveryAdmissionTestAccess::interrupted_helper_wait() -> RecoveryHelperWaitTestResult {
     return scripted_helper_wait(RecoveryWaitScenario::interrupted);
+}
+
+auto RecoveryAdmissionTestAccess::pending_helper_wait() -> RecoveryHelperWaitTestResult {
+    return scripted_helper_wait(RecoveryWaitScenario::pending);
 }
 
 auto RecoveryAdmissionTestAccess::failed_helper_wait() -> RecoveryHelperWaitTestResult {

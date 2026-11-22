@@ -948,6 +948,8 @@ def open_master(
         owner_pid = starter.start(
             master_argv(lease=attempt, ssh=ssh), environment=master_environment
         )
+    except ColdPrivilegeConnection:
+        raise
     except (OSError, PrivilegeSshError) as error:
         raise ColdPrivilegeConnection(
             "could not open the dedicated privilege SSH connection"

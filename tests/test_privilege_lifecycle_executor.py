@@ -1015,6 +1015,33 @@ def test_system_backend_rejects_an_arbitrary_systemctl_enable_unit() -> None:
         )
 
 
+@pytest.mark.parametrize("operation", ["restart", "reactivate", "rebind", "boot-guard"])
+@pytest.mark.parametrize("dangling", [False, True])
+def test_lifecycle_dispatch_refuses_pending_offline_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    operation: str,
+    dangling: bool,
+) -> None:
+    module = _module()
+    journal = tmp_path / "interrupted-authentication-recovery-v1"
+    if dangling:
+        journal.symlink_to("missing")
+    else:
+        journal.write_bytes(b"pending")
+    monkeypatch.setattr(module, "_INTERRUPTED_AUTHENTICATION_RECOVERY", journal)
+    monkeypatch.setattr(os, "getuid", lambda: 0)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    def refuse_root_file_access(_backend: _SystemBackend, _path: Path) -> None:
+        pytest.fail("lifecycle accessed installed controls despite the recovery fence")
+
+    monkeypatch.setattr(module.SystemBackend, "secure_regular", refuse_root_file_access)
+    assert module.main([operation]) == 1
+    assert "offline authentication recovery is pending" in capsys.readouterr().err
+
+
 def test_system_backend_decodes_only_zero_job_native_maintenance_completion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

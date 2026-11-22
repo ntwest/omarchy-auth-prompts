@@ -89,7 +89,7 @@ prepare_enrollment() {
 
 assert_broker_closed() {
     local status
-    status=$(/usr/libexec/omarchy-privilege/broker-control.py)
+    status=$(/usr/libexec/omarchy-privilege/broker-control.py --quiesce)
     test "$status" = '{"active_committed_jobs":0,"admission_closed":true,"scopes_closed":true}'
 }
 

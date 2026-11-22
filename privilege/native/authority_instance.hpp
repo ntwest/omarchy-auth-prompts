@@ -3,6 +3,7 @@
 #include "policy_image.hpp"
 
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -28,11 +29,46 @@ struct StockPolkitPackage final {
     std::filesystem::path package_description;
 };
 
+struct ClosingManagedAuthorityObservation final {
+    ProcessIdentity process;
+    NamespaceIdentity mount_namespace{};
+    Bytes system_bus_owner;
+    BootIdentity boot;
+    PolicyGeneration generation{};
+    Bytes record_digest;
+};
+
 struct MaintenanceAuthorityObservation final {
     ProcessIdentity process;
     NamespaceIdentity mount_namespace{};
     Bytes system_bus_owner;
     NamespaceIdentity host_mount_namespace{};
+};
+
+// Holds a kernel reference to the verified authority. It exposes no process-signaling API.
+class PinnedClosingManagedAuthority final {
+  public:
+    PinnedClosingManagedAuthority(const PinnedClosingManagedAuthority &) = delete;
+    auto operator=(const PinnedClosingManagedAuthority &)
+        -> PinnedClosingManagedAuthority & = delete;
+    PinnedClosingManagedAuthority(PinnedClosingManagedAuthority &&) noexcept;
+    auto operator=(PinnedClosingManagedAuthority &&) noexcept -> PinnedClosingManagedAuthority &;
+    ~PinnedClosingManagedAuthority();
+
+    [[nodiscard]] auto observation() const noexcept -> const ClosingManagedAuthorityObservation &;
+    [[nodiscard]] auto exited() const -> Result<bool>;
+    // Requires this exact process to have exited and a distinct stock authority in maintenance.
+    [[nodiscard]] auto observe_stock_replacement() const -> Result<MaintenanceAuthorityObservation>;
+    [[nodiscard]] static auto capture() -> Result<PinnedClosingManagedAuthority>;
+
+  private:
+    [[nodiscard]] auto teardown_for_interrupted_recovery() const -> Result<void>;
+    friend auto recover_interrupted_authentication(const RequestId &id) -> Result<void>;
+
+    struct State;
+    explicit PinnedClosingManagedAuthority(std::unique_ptr<State> state) noexcept;
+
+    std::unique_ptr<State> state_;
 };
 
 // A maintenance-mode authority verified from the same root-owned evidence as an active
@@ -108,6 +144,9 @@ class PreparedAuthorityInstance final {
 [[nodiscard]] auto load_prepared_instance() -> Result<PreparedAuthorityInstance>;
 [[nodiscard]] auto verify_prepared_instance(const PreparedAuthorityInstance &instance)
     -> Result<void>;
+// Reads the exact durable authority record and verifies its live managed authority for closure.
+[[nodiscard]] auto observe_closing_managed_authority()
+    -> Result<ClosingManagedAuthorityObservation>;
 [[nodiscard]] auto observe_maintenance_authority() -> Result<MaintenanceAuthorityObservation>;
 // Closes only the durable lifecycle marker after a post-acknowledgement handoff failure. It does
 // not run a policy transition or change the profile epoch.

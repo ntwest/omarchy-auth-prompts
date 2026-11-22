@@ -642,7 +642,10 @@ _SUITE_EVIDENCE_FIELDS = {
     "scope-attacks": _SCOPE_ATTACKS_EVIDENCE_FIELDS,
     "interactive-scope": _INTERACTIVE_SCOPE_EVIDENCE_FIELDS,
 }
-_POLKIT_PACKAGE_URL = "https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst"
+_POLKIT_PACKAGE_URLS = frozenset((
+    "https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst",
+    "https://umea.archive.pkgbuild.com/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst",
+))
 
 type JsonValue = str | int | bool | list[JsonValue] | dict[str, JsonValue] | None
 
@@ -1047,7 +1050,7 @@ def _read_report(path: Path, suite: str) -> LabReport:
                 name in _EVIDENCE_HASH_FIELDS | _POLICY_EVIDENCE_HASH_FIELDS | _PROOF_EVIDENCE_HASH_FIELDS
                 and _SHA256.fullmatch(value) is None
             )
-            or (name == "polkit_package_source_url" and value != _POLKIT_PACKAGE_URL)
+            or (name == "polkit_package_source_url" and value not in _POLKIT_PACKAGE_URLS)
             or (name == "polkit_package_signature_status" and value != "verified")
             or (name == "polkit_package_signer" and re.fullmatch(r"[0-9A-F]{40}", value) is None)
             or (name == "authority_pid" and (not value.isdecimal() or int(value) <= 0))
@@ -1436,9 +1439,9 @@ _PROVENANCE_PREFIXES = {
     "authority-seat-death": "seat_death",
     "authority-reverse": "reverse",
 }
-_PRODUCTION_VERIFIER_SHA256 = "4b2ed53aafe10b24972da4b45682f880fcc6b4e3321ad7a832c9c218fcdb9c02"
-_PRODUCTION_BROKER_SIGNER_SHA256 = "1a13a2ac6dba3011d655af772b84ac5ca932a7abc1049e0f63322f009d4a9abf"
-_PROOF_SIGNER_SHA256 = "149c1ac5939d7dccd8bc34a70169fa5ac6d552bcce68e2b4d0c0845db01c47e1"
+_PRODUCTION_VERIFIER_SHA256 = "068f65d95c75cbdbe3723bec313f1327df1b9fd72b4801dd3091f5bffce794ce"
+_PRODUCTION_BROKER_SIGNER_SHA256 = "fe0be2603b9f746367f499e0cfec2aa501d38c133fdc5ed098a4c5738b49e93b"
+_PROOF_SIGNER_SHA256 = "f49ac88f6bd83b958703134d5e3d7061aa7e9407490615e2e6f17c73629051a4"
 _COMPOSITE_LIMITS = (
     "Uses a disposable fake SK provider and no physical authenticator.",
     "Reverse routes use two queues in one guest and one stock polkit service; cross-host transport is untested.",

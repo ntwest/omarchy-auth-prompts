@@ -1786,6 +1786,30 @@ def _boot_refresh(
     )
 
 
+def test_boot_refresh_refuses_pending_recovery_before_authorization(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module = _module()
+    machine = _machine(tmp_path, mode="enabled")
+    stick = _CountingStick()
+    before = machine.snapshot()
+    (machine.state / "interrupted-authentication-recovery-v1").symlink_to("missing")
+
+    code = module.boot_refresh(
+        destination_root=machine.root,
+        stick=stick,
+        boot_sha256=_BOOT,
+        required_uid=os.getuid(),
+    )
+
+    assert code == 1
+    assert "offline authentication recovery is pending" in capsys.readouterr().err
+    assert stick.authorized == 0
+    assert machine.snapshot() == before
+    assert not (machine.root / "run/omarchy-privilege-refresh.lock").exists()
+
+
 def test_boot_refresh_prints_the_refresh_line_for_an_enabled_machine(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

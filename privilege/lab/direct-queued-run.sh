@@ -118,13 +118,37 @@ direct_collection_failed() {
 	return "$status"
 }
 
+direct_record_auth_ui_links() (
+	set -euo pipefail
+	local path target expected
+	[[ -d auth-ui && ! -L auth-ui ]] || return 65
+	for path in polkit-dialog/AuthUi ssh-askpass/plugin/AuthUi ssh-askpass/privilege-plugin/AuthUi; do
+		case $path in
+		polkit-dialog/AuthUi) expected=../auth-ui ;;
+		*) expected=../../auth-ui ;;
+		esac
+		IFS= read -r -d '' target < <(readlink -z -- "$path") || return 65
+		[[ $target == "$expected" ]] || return 65
+		printf '%s\t%s\n' "$path" "$target"
+	done
+)
+
+direct_verify_sources() {
+	local repo=$1 manifest=$2 links=$3
+	(
+		cd -- "$repo" &&
+			sha256sum --check --status "$manifest" &&
+			direct_record_auth_ui_links | cmp --silent -- "$links" -
+	)
+}
+
 direct_host_main() {
 	if [[ ${OMARCHY_PRIVILEGE_LAB:-} != 1 ]]; then
 		printf 'Set OMARCHY_PRIVILEGE_LAB=1 to run the disposable guest.\n' >&2
 		return 69
 	fi
 	local proof_case=${1:-true} repo build lab source_status source_path qemu qemu_img accelerator=tcg
-	local seed_root seed_iso seed_manifest candidate source_manifest provider_root status prepared_build
+	local seed_root seed_iso seed_manifest candidate source_manifest source_links provider_root status prepared_build
 	[[ $# -le 1 ]] || return 64
 	case $proof_case in
 	true | output | frontend-precommit-loss | owner-precommit-loss | frontend-postcommit-loss) ;;
@@ -134,7 +158,7 @@ direct_host_main() {
 	[[ $repo != *,* ]] || return 65
 	build="$repo/.privilege-build"
 	lab="$repo/privilege/lab"
-	local -a source_roots=(lib privilege tests bin polkit-dialog ssh-askpass ssh Makefile install.py pyproject.toml uv.lock .editorconfig)
+	local -a source_roots=(lib privilege tests bin auth-ui polkit-dialog ssh-askpass ssh Makefile install.py pyproject.toml uv.lock .editorconfig)
 	source_status=$(git -C "$repo" status --porcelain --untracked-files=normal -- "${source_roots[@]}" ':!privilege/native/build')
 	if [[ -n $source_status ]]; then
 		printf 'Commit the reviewed proof sources before freezing a guest attempt.\n' >&2
@@ -154,18 +178,25 @@ direct_host_main() {
 	flock --exclusive --nonblock "$direct_run_lock"
 	git -C "$repo" rev-parse HEAD >"$direct_attempt/source-commit"
 	source_manifest="$direct_attempt/source-inputs.sha256"
-	git -C "$repo" ls-files -z -- "${source_roots[@]}" >"$direct_attempt/source-paths.nul"
+	source_links="$direct_attempt/source-links.tsv"
+	(cd "$repo" && direct_record_auth_ui_links) >"$source_links"
+	git -C "$repo" ls-files -z -- "${source_roots[@]}" \
+		':!polkit-dialog/AuthUi' ':!ssh-askpass/plugin/AuthUi' \
+		':!ssh-askpass/privilege-plugin/AuthUi' >"$direct_attempt/source-paths.nul"
 	local -a source_paths=()
 	mapfile -d '' -t source_paths <"$direct_attempt/source-paths.nul"
 	[[ ${#source_paths[@]} -gt 0 ]]
 	for source_path in "${source_paths[@]}"; do
-		test -f "$repo/$source_path" && test ! -L "$repo/$source_path"
+		if [[ ! -f $repo/$source_path || -L $repo/$source_path ]]; then
+			printf 'Unsupported proof source: %s\n' "$source_path" >&2
+			return 65
+		fi
 	done
 	(cd "$repo" && sha256sum -- "${source_paths[@]}") >"$source_manifest"
 	"$repo/privilege/native/gate.sh" all >"$direct_attempt/native-gate.log" 2>&1
 	direct_prepare_private_baseline "$repo" "$direct_attempt"
 	prepared_build=$direct_prepared_build
-	(cd "$repo" && sha256sum --check --status "$source_manifest")
+	direct_verify_sources "$repo" "$source_manifest" "$source_links"
 	qemu_img="$prepared_build/tools/qemu-img-11.1.2-1/usr/bin/qemu-img"
 	test -x "$qemu_img" && test ! -L "$qemu_img"
 	(cd "$prepared_build/images" && sha256sum --check --status prepared-disks.sha256)
@@ -206,14 +237,14 @@ direct_host_main() {
 	if [[ -r /dev/kvm && -w /dev/kvm ]]; then accelerator=kvm; fi
 	direct_build_qemu_arguments "$direct_attempt/root.qcow2" "$direct_attempt/data.qcow2" "$seed_iso" "$direct_attempt/serial.log" "$accelerator"
 	printf '%s\0' "$qemu" "${direct_qemu_args[@]}" >"$direct_attempt/qemu-argv.nul"
-	(cd "$repo" && sha256sum --check --status "$source_manifest")
+	direct_verify_sources "$repo" "$source_manifest" "$source_links"
 	direct_verify_seed "$seed_root" "$seed_manifest"
 	sha256sum --check --status "$direct_attempt/host-tools-and-seed.sha256"
 	direct_collection_status running 0
 	status=0
 	timeout --foreground 600 "$qemu" "${direct_qemu_args[@]}" || status=$?
 	printf '%s\n' "$status" >"$direct_attempt/qemu.exit"
-	(cd "$repo" && sha256sum --check --status "$source_manifest")
+	direct_verify_sources "$repo" "$source_manifest" "$source_links"
 	direct_verify_seed "$seed_root" "$seed_manifest"
 	sha256sum --check --status "$direct_attempt/host-tools-and-seed.sha256"
 	(cd "$prepared_build/images" && sha256sum --check --status "$direct_attempt/prepared-disks.sha256")

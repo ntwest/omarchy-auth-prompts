@@ -43,7 +43,7 @@ guest_data_device() {
 prepare() {
     package_dir=/var/lib/omarchy-privilege-lab-package
     package="$package_dir/polkit-128-1-x86_64.pkg.tar.zst"
-    package_url="https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst"
+    package_url="https://umea.archive.pkgbuild.com/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst"
     install --directory --mode 0700 "$package_dir"
     # The signed cloud image can ship without an initialized pacman keyring. Populate it only
     # from the Arch keyring packaged inside that verified image before installing anything.

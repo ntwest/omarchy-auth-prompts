@@ -69,6 +69,41 @@ def test_seed_inventory_refuses_changes_additions_and_symlinks(
     assert refused.returncode != 0
 
 
+@pytest.mark.parametrize("mutation", ["shared-file", "link-target", "link-newline"])
+def test_source_inventory_binds_shared_auth_ui(tmp_path: Path, mutation: str) -> None:
+    (tmp_path / ".nobackup").touch()
+    shared = tmp_path / "auth-ui"
+    shared.mkdir()
+    card = shared / "AuthCard.qml"
+    card.write_text("frozen UI", encoding="utf-8")
+    for directory, target in (
+        ("polkit-dialog", "../auth-ui"),
+        ("ssh-askpass/plugin", "../../auth-ui"),
+        ("ssh-askpass/privilege-plugin", "../../auth-ui"),
+    ):
+        parent = tmp_path / directory
+        parent.mkdir(parents=True)
+        (parent / "AuthUi").symlink_to(target)
+    manifest = tmp_path / "files.sha256"
+    links = tmp_path / "links.tsv"
+    recorded = _function(
+        'cd "$1"; sha256sum auth-ui/AuthCard.qml >"$2"; direct_record_auth_ui_links >"$3"',
+        tmp_path,
+        manifest,
+        links,
+    )
+    assert recorded.returncode == 0, recorded.stderr
+    command = 'direct_verify_sources "$1" "$2" "$3"'
+    assert _function(command, tmp_path, manifest, links).returncode == 0
+    if mutation == "shared-file":
+        card.write_text("changed UI", encoding="utf-8")
+    else:
+        link = tmp_path / "polkit-dialog/AuthUi"
+        link.unlink()
+        link.symlink_to("../other" if mutation == "link-target" else "../auth-ui\n")
+    assert _function(command, tmp_path, manifest, links).returncode != 0
+
+
 def test_qemu_arguments_keep_devices_isolated_and_paths_unsplit(tmp_path: Path) -> None:
     root = tmp_path / "root disk.qcow2"
     data = tmp_path / "data disk.qcow2"

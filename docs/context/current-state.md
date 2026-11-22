@@ -109,6 +109,8 @@ On 2026-11-14, root commands approved on main passed on basement at 06:25 and on
 
 ## Next work
 
+The [November 21 touch-only rollout fix plan](../plans/2026-11-21-touch-only-rollout-fixes.md) records the later incident and its proposed regression tests. The entries below describe the earlier November 16 work.
+
 Main's root seat uses the five-second begin window, installed 2026-11-16 from source `7838fd7`.
 
 Legion, basement and Asus were not updated.

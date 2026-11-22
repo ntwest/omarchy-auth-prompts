@@ -59,6 +59,7 @@ struct RecoveryAdmissionTestEnvironment final {
 
 struct RecoveryHelperWaitTestResult final {
     bool settled{};
+    bool unknown{};
     unsigned int wait_calls{};
     unsigned int cleanup_calls{};
 };
@@ -68,6 +69,7 @@ class RecoveryAdmissionTestAccess final {
     static auto install(RecoveryAdmissionTestEnvironment environment) -> void;
     static auto clear() -> void;
     [[nodiscard]] static auto interrupted_helper_wait() -> RecoveryHelperWaitTestResult;
+    [[nodiscard]] static auto pending_helper_wait() -> RecoveryHelperWaitTestResult;
     [[nodiscard]] static auto failed_helper_wait() -> RecoveryHelperWaitTestResult;
     [[nodiscard]] static auto failed_pidfd_cancels_unreleased_helper() -> bool;
     // Privileged cgroup creation and cgroup.kill behavior is proved later in an isolated VM.

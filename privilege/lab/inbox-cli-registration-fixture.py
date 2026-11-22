@@ -399,6 +399,7 @@ def main() -> int:
     from privilege_route_client import OpenRoute, RouteClient
     from privilege_scope_client import InboxVerificationStatus, InteractiveScopeClient
     from privilege_scope_launch import (
+        InteractiveExitKind,
         InteractiveLaunchRequest,
         InteractiveScopeProtocolError,
         InteractiveTopology,
@@ -454,7 +455,7 @@ def main() -> int:
         request = InteractiveLaunchRequest(
             route_id=route.route_id,
             topology=InteractiveTopology.PIPES,
-            argv=(b"/usr/bin/sleep", b"30"),
+            argv=(b"/usr/bin/bash", b"-c", b"exit 42"),
             cwd=b"/home/ntw",
             environment=(b"LANG=C.UTF-8",),
         )
@@ -516,6 +517,25 @@ def main() -> int:
                 raise ValueError("native PICV did not verify the production SIC claim")
             scope.release()
             print("OMARCHY_INBOX_REGISTRATION production_picv_verified=1", flush=True)
+            deadline = time.monotonic() + 5
+            result = None
+            scope.begin_exit_query()
+            while time.monotonic() < deadline:
+                result = scope.poll_exit_query()
+                if result is not None:
+                    if result.kind is not InteractiveExitKind.RUNNING:
+                        break
+                    scope.begin_exit_query()
+                time.sleep(0.025)
+            if result is None or result.kind is InteractiveExitKind.RUNNING:
+                raise ValueError("registered scope exit timed out")
+            if result.kind is not InteractiveExitKind.EXITED or result.code != 42:
+                raise ValueError(
+                    f"unexpected registered scope exit: {result.kind} {result.code}"
+                )
+            print("OMARCHY_INBOX_REGISTRATION registered_scope_exit=42", flush=True)
+            if management.status(route_id, key) is not InboxState.ready:
+                raise ValueError("controller lost readiness before passenger loss")
             passenger: int | None = None
             for entry in Path("/proc").iterdir():
                 if not entry.name.isdecimal():
@@ -557,6 +577,7 @@ def main() -> int:
                 "pre_picv_release_refused": True,
                 "native_pre_picv_release_refused": True,
                 "production_picv_verified": True,
+                "unprivileged_scope_exit": result.code,
                 "relay_loss_invalidated_ready": True,
                 "post_loss_state": final.name,
                 "pap2_approval": "not-tested-no-wayland-seat",

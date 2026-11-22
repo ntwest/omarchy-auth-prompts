@@ -30,6 +30,7 @@ inbox_registration_host_main() {
 	printf '%s\n' "$attempt"
 	git -C "$snapshot" rev-parse HEAD >"$attempt/source-commit"
 	cp -- "$snapshot/../source-inputs.sha256" "$attempt/source-inputs.sha256"
+	cp -- "$snapshot/../source-links.tsv" "$attempt/source-links.tsv"
 	cmake -S "$snapshot/privilege/native" -B "$snapshot/.privilege-build/native" \
 		-G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
 		>"$attempt/configure.log" 2>&1
@@ -40,6 +41,7 @@ inbox_registration_host_main() {
 	# The source helper and every copied seed input belong to the committed snapshot.
 	# shellcheck source=/dev/null
 	source "$snapshot/privilege/lab/direct-queued-run.sh"
+	direct_verify_sources "$snapshot" "$attempt/source-inputs.sha256" "$attempt/source-links.tsv"
 	direct_prepare_private_baseline "$repo" "$attempt"
 	for name in prepare.sh guest-run.sh image.lock arch-boxes.asc; do
 		cmp -- "$snapshot/privilege/lab/$name" "$attempt/preparation/privilege/lab/$name"
@@ -86,13 +88,13 @@ inbox_registration_host_main() {
 	direct_build_qemu_arguments "$attempt/root.qcow2" "$attempt/data.qcow2" "$attempt/seed.iso" "$attempt/serial.log" "$accelerator"
 	printf '%s\0' "$qemu" "${direct_qemu_args[@]}" >"$attempt/qemu-argv.nul"
 	sha256sum "$attempt/seed.iso" "$qemu" "$qemu_img" "${BASH_SOURCE[0]}" >"$attempt/host-tools-and-seed.sha256"
-	(cd -- "$snapshot" && sha256sum --check --status "$attempt/source-inputs.sha256")
+	direct_verify_sources "$snapshot" "$attempt/source-inputs.sha256" "$attempt/source-links.tsv"
 	direct_verify_seed "$seed" "$attempt/seed-manifest.sha256"
 	status=0
 	timeout --foreground 600 "$qemu" "${direct_qemu_args[@]}" || status=$?
 	printf '%s\n' "$status" >"$attempt/qemu.exit"
 	[[ $status == 0 ]]
-	(cd -- "$snapshot" && sha256sum --check --status "$attempt/source-inputs.sha256")
+	direct_verify_sources "$snapshot" "$attempt/source-inputs.sha256" "$attempt/source-links.tsv"
 	direct_verify_seed "$seed" "$attempt/seed-manifest.sha256"
 	sha256sum --check --status "$attempt/host-tools-and-seed.sha256"
 	(cd -- "$direct_prepared_build/images" && sha256sum --check --status prepared-disks.sha256)

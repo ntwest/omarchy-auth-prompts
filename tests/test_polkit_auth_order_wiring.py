@@ -39,7 +39,8 @@ def test_one_probe_then_one_step_then_a_new_probe() -> None:
 
 def test_programs_by_absolute_path_and_notices_without_a_shell() -> None:
     """Review m8: pkexec and the notifier are not looked up on the user's PATH."""
-    assert "Quickshell.execDetached(PolkitModel.notifyCommand(n.urgency, n.summary, n.body))" in body("postAuthNotice")
+    assert "blockedNoticeProc.command = PolkitModel.notifyCommand(" in QML
+    assert "postAuthNotice" not in QML
     assert "authStepProc.command = step.command" in body("runAuthStep")
     model = (Path(__file__).resolve().parent.parent / "polkit-dialog/PolkitModel.js").read_text()
     assert 'var PKEXEC = "/usr/bin/pkexec"' in model
@@ -74,9 +75,7 @@ def test_the_pin_tries_line_and_the_wrong_pin_word() -> None:
 
 
 def test_every_notice_of_the_plugin_is_an_omarchy_action_from_one_notifier() -> None:
-    """Final review 2 M-6: Omarchy shows `omarchy-action` toasts in Do Not Disturb (the critical
-    drift and refusal notices must not be hidden), and the plugin runs the notifier the Python side
-    runs (settings.TOOLS), by absolute path, from one constant."""
+    """Only the post-unlock blocked-request summary uses the shared notifier."""
     from pathlib import Path
 
     import settings
@@ -85,4 +84,4 @@ def test_every_notice_of_the_plugin_is_an_omarchy_action_from_one_notifier() -> 
     assert f'var NOTIFY = "{settings.TOOLS["notify"][0]}"' in model
     assert model.count("omarchy-notification-send") == 1
     assert "omarchy-notification-send" not in QML
-    assert QML.count("PolkitModel.notifyCommand(") == 3                  # auth notices, blocked, orphan
+    assert QML.count("PolkitModel.notifyCommand(") == 1

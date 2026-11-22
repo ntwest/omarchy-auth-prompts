@@ -4,6 +4,8 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <string>
+#include <string_view>
 
 namespace omarchy::privilege {
 
@@ -32,6 +34,11 @@ struct AuthenticationSettlementEvidence final {
     PolicyGeneration policy_generation{};
 };
 
+struct InterruptedAuthenticationAudit final {
+    AuthenticationSettlementEvidence evidence;
+    std::string bytes;
+};
+
 class AuthenticationSettlementLedger final {
   public:
     // Prepared-authority creation calls this once while it owns the lifecycle lock. A missing
@@ -57,12 +64,26 @@ class AuthenticationSettlementLedger final {
                                              PolicyGeneration profile_epoch,
                                              PolicyGeneration policy_generation)
         -> Result<std::size_t>;
+    // Read a canonical authenticating entry without changing its state.
+    [[nodiscard]] static auto audit_interrupted_for_lifecycle(const RequestId &request_id)
+        -> Result<InterruptedAuthenticationAudit>;
+    // Decodes immutable archive bytes. The caller still has to verify archive and receipt bindings.
+    [[nodiscard]] static auto decode_archived_interrupted(const RequestId &request_id,
+                                                          std::string_view bytes)
+        -> Result<InterruptedAuthenticationAudit>;
     // An explicit lifecycle transition may retire only records that are already terminal and
     // bind an older boot or generation. It validates the whole ledger before deleting anything.
     [[nodiscard]] static auto
     retire_historical_settled(const LifecycleWriteLock &lifecycle_lock, const BootIdentity &boot,
                               PolicyGeneration profile_epoch, PolicyGeneration policy_generation)
         -> Result<std::size_t>;
+
+  private:
+    // Only the recovery transaction can remove an authenticating entry after receipt validation.
+    [[nodiscard]] static auto
+    retire_verified_interrupted(const LifecycleWriteLock &lock,
+                                const InterruptedAuthenticationAudit &audit) -> Result<void>;
+    friend auto reconcile_interrupted_authentication(const RequestId &id) -> Result<void>;
 };
 
 #ifdef OMARCHY_PRIVILEGE_AUTHENTICATION_SETTLEMENT_TEST_HARNESS
@@ -90,6 +111,9 @@ class AuthenticationSettlementTestAccess final {
     [[nodiscard]] static auto read_evidence(const AuthenticationSettlementTestPaths &paths,
                                             const RequestId &request_id)
         -> Result<AuthenticationSettlementEvidence>;
+    [[nodiscard]] static auto audit_interrupted(const AuthenticationSettlementTestPaths &paths,
+                                                const RequestId &request_id)
+        -> Result<InterruptedAuthenticationAudit>;
     [[nodiscard]] static auto scan(const AuthenticationSettlementTestPaths &paths,
                                    const BootIdentity &boot, PolicyGeneration profile_epoch,
                                    PolicyGeneration policy_generation) -> Result<std::size_t>;

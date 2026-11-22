@@ -595,10 +595,11 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
     return record;
 }
 
-[[nodiscard]] auto read_record(const int directory, const RequestId &id)
-    -> Result<std::optional<Record>> {
+[[nodiscard]] auto read_record_bytes(const int directory, const RequestId &id)
+    -> Result<std::optional<std::vector<std::uint8_t>>> {
     const std::string name = hex(id);
-    Descriptor const file{::openat(directory, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    Descriptor const file{
+        ::openat(directory, name.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)};
     if (file.get() < 0) {
         if (errno == ENOENT) {
             return std::nullopt;
@@ -624,7 +625,19 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
         }
         position += static_cast<std::size_t>(count);
     }
-    auto parsed = decode(data, id);
+    return data;
+}
+
+[[nodiscard]] auto read_record(const int directory, const RequestId &id)
+    -> Result<std::optional<Record>> {
+    const auto data = read_record_bytes(directory, id);
+    if (!data.has_value()) {
+        return std::unexpected{data.error()};
+    }
+    if (!data->has_value()) {
+        return std::nullopt;
+    }
+    auto parsed = decode(**data, id);
     if (!parsed.has_value()) {
         return std::unexpected{parsed.error()};
     }
@@ -1453,6 +1466,34 @@ auto OutcomeStore::validate_terminal_for_lifecycle() -> Result<LifecycleOutcomeS
         ++settlement.active_committed_jobs;
     }
     return settlement;
+}
+
+auto OutcomeStore::audit_finished_for_lifecycle(const RequestId &id)
+    -> Result<FinishedOutcomeAudit> {
+    if (!owned_by_current_process() || !valid_id(id)) {
+        return std::unexpected{Error::denied};
+    }
+    const std::scoped_lock lock{mutex_};
+    auto data = read_record_bytes(directory_descriptor_, id);
+    if (!data.has_value() || !data->has_value()) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    auto record = decode(**data, id);
+    if (!record.has_value() || !record->owner.has_value()) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    const auto decoded = outcome(*record);
+    const auto *const finished = std::get_if<Finished>(&decoded.outcome);
+    if (finished == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    return FinishedOutcomeAudit{
+        .request_id = record->id,
+        .bytes = std::move(**data),
+        .boot_identity = record->boot_identity,
+        .owner = std::move(*record->owner),
+        .terminal = *finished,
+    };
 }
 
 auto OutcomeStore::count_current_boot_records_for_lifecycle() -> Result<std::size_t> {

@@ -19,11 +19,11 @@ namespace {
 } // namespace
 
 auto SeatActivationGate::verify() -> Result<void> {
-    const auto lock = acquire_lifecycle_write_lock();
+    const auto lock = try_acquire_lifecycle_read_lock();
     if (!lock.has_value()) {
         return std::unexpected{lock.error()};
     }
-    const auto current = verify_published_witness_for_active_handoff_with_lock(*lock);
+    const auto current = verify_published_active_witness_with_lock(*lock);
     const auto transaction = read_activation_transaction();
     if (!current.has_value() || !transaction.has_value() || !matches(*current, *transaction)) {
         return std::unexpected{Error::denied};

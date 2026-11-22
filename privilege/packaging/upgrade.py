@@ -1820,15 +1820,29 @@ class UpgradeCoordinator:
             journal = self._publish(journal)
         return journal
 
+    def _require_no_interrupted_recovery(self) -> None:
+        journal = self._filesystem.upgrade_root.parent / (
+            "interrupted-authentication-recovery-v1"
+        )
+        try:
+            journal.lstat()
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            raise UpgradeError("offline recovery journal is unavailable") from error
+        raise UpgradeError("offline authentication recovery is pending")
+
     def run(
         self, operation: str, candidate_sha256: str, plan_sha256: str, machine: str
     ) -> UpgradeJournal:
         """Run, resume, or explicitly rollback one fully bound upgrade transaction."""
         if operation not in _OPERATIONS:
             raise UpgradeError("upgrade operation is invalid")
+        self._require_no_interrupted_recovery()
         plan = self._load_plan(candidate_sha256, plan_sha256, machine)
         try:
             with self._journals.lock(plan_sha256):
+                self._require_no_interrupted_recovery()
                 journal = self._load_or_create(plan, plan_sha256)
                 if (
                     journal.machine != plan.machine

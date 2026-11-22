@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <sys/types.h>
+#include <vector>
 
 namespace omarchy::privilege {
 
@@ -39,6 +40,14 @@ class VerifiedBootIdentity final {
 struct DurableOwnedOutcome final {
     RequestOwner owner;
     ExecutionResult execution;
+};
+
+struct FinishedOutcomeAudit final {
+    RequestId request_id;
+    std::vector<std::uint8_t> bytes;
+    std::array<std::byte, 16> boot_identity;
+    RequestOwner owner;
+    Finished terminal;
 };
 
 // Durable outcome storage is deliberately bounded. A record reserves one slot before a
@@ -124,6 +133,9 @@ class OutcomeStore final {
     // Lifecycle retirement validation never prunes or rewrites durable records. It scans while
     // holding this store's existing OFD lock and refuses unresolved or ambiguous work.
     [[nodiscard]] auto validate_terminal_for_lifecycle() -> Result<LifecycleOutcomeSettlement>;
+    // Reads an exact owned, finished record under the store lock without pruning or rewriting it.
+    [[nodiscard]] auto audit_finished_for_lifecycle(const RequestId &id)
+        -> Result<FinishedOutcomeAudit>;
     // Counts every record, terminal or not, written under the current boot identity. Fresh-boot
     // establishment requires zero: a record proves privileged work ran since this boot began.
     [[nodiscard]] auto count_current_boot_records_for_lifecycle() -> Result<std::size_t>;

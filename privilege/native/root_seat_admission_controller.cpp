@@ -756,6 +756,7 @@ auto RootSeatAdmissionController::admit(const SeatAdmissionWireRequest &request)
         retire_locked(request_id, found->second.deadline);
         return std::unexpected{Error::denied};
     }
+    log_admission_event("seat_card_ready_for_delivery");
     return SeatAdmissionWireSuccess{
         .admission_record = *admission_record,
         .admission_signature = reply->admission.signature,

@@ -123,7 +123,9 @@ def test_present_but_invalid_hint_refuses_without_entering_local_authentication(
     monkeypatch.setattr(entry, "enter", forbidden_enter)
 
     assert entry.run_ssh_root(("/usr/bin/id",)) == 69
-    assert capsys.readouterr().err == "pkexec-queued: SSH root approval refused\n"
+    assert capsys.readouterr().err == (
+        "pkexec-queued: SSH root approval refused (stage=session-hint)\n"
+    )
 
 
 def test_target_hint_uses_its_local_route_not_the_source_policy_generation(

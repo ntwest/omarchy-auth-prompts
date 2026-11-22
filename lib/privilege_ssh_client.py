@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
 
 _MAX_COMMAND_BYTES = 4 * 1024
+_CONTROL_TIMEOUT_SECONDS = 5.0
 _KEY_LABEL = re.compile(r"[0-9A-Za-z_-]{1,16}\Z")
 _REMOTE_HELPER = "/home/ntw/.local/bin/privilege-ssh-entry"
 _FORWARD_WATCHER = (
@@ -426,6 +427,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"ssh: {error}", file=sys.stderr)
             return 2
         if resolved is not None:
+            try:
+                master_available = _control_master_available(resolved)
+            except subprocess.TimeoutExpired:
+                print("ssh: privilege SSH control timed out (stage=master-check)", file=sys.stderr)
+                return 69
             session_runtime = _BoundOrdinarySession(resolved)
             coordinator = SourceRouteCoordinator(
                 resolved.hint,
@@ -434,7 +440,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 only_selected_key=resolved.only_selected_key,
             )
             with PrivateControlListener(resolved.hint, coordinator) as listener:
-                if _control_master_available(resolved):
+                if master_available:
                     return run_existing_carrier(
                         parsed, resolved=resolved, source_socket=listener.path
                     )
@@ -873,6 +879,7 @@ def _control_master_available(resolved: ResolvedSession) -> bool:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
+                timeout=_CONTROL_TIMEOUT_SECONDS,
             ).returncode
             == 0
         )
@@ -890,7 +897,17 @@ def run_existing_carrier(
         source_socket=source_socket,
     )
     try:
-        opened = subprocess.run(forward, check=False)
+        opened = subprocess.run(forward, check=False, timeout=_CONTROL_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        print("ssh: privilege SSH control timed out (stage=forward-open)", file=sys.stderr)
+        if not _cancel_forward(resolved, source_socket):
+            try:
+                watcher = ForwardCleanupWatcher.start(resolved, source_socket)
+            except SSHSessionError:
+                print("ssh: privilege SSH forward cleanup could not be confirmed", file=sys.stderr)
+            else:
+                watcher.finish(cancelled=False)
+        return 69
     except OSError:
         return 127
     if opened.returncode != 0:
@@ -948,8 +965,9 @@ def _cancel_forward(resolved: ResolvedSession, source_socket: Path) -> bool:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
+            timeout=_CONTROL_TIMEOUT_SECONDS,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
     return result.returncode == 0
 
@@ -1020,7 +1038,7 @@ class ForwardCleanupWatcher:
                 os.write(self.writer, b"0")
             else:
                 os.write(self.writer, b"1")
-                sys.stderr.write("privilege SSH forward cleanup will continue in background\n")
+                sys.stderr.write("privilege SSH forward cleanup is being retried\n")
         except OSError:
             if not cancelled:
                 sys.stderr.write("privilege SSH forward watcher could not be signalled\n")

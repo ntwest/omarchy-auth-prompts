@@ -490,6 +490,9 @@ enum class CrashStage { prepared, committed, executed };
 
 [[nodiscard]] auto crash_case(const std::filesystem::path &root, const privilege::RequestId &id,
                               const CrashStage stage) -> bool {
+    if (::mkdir(root.c_str(), 0700) != 0) {
+        return false;
+    }
     const auto child = ::fork();
     if (child < 0) {
         return false;
@@ -622,6 +625,9 @@ enum class CrashStage { prepared, committed, executed };
 
 [[nodiscard]] auto race_case(const std::filesystem::path &root, const privilege::RequestId &id)
     -> bool {
+    if (::mkdir(root.c_str(), 0700) != 0) {
+        return false;
+    }
     auto store = privilege::OutcomeStore::open(root);
     if (!store.has_value() || !(*store)->record_prepared(id).has_value()) {
         return false;
@@ -654,6 +660,9 @@ enum class CrashStage { prepared, committed, executed };
 
 [[nodiscard]] auto corruption_case(const std::filesystem::path &root,
                                    const privilege::RequestId &id) -> bool {
+    if (::mkdir(root.c_str(), 0700) != 0) {
+        return false;
+    }
     auto store = privilege::OutcomeStore::open(root);
     if (!store.has_value() || !(*store)->record_prepared(id).has_value()) {
         return false;
@@ -1563,23 +1572,24 @@ lifecycle_audit_preserves_expired_terminal_evidence(const std::filesystem::path 
         return false;
     }
     emit("committed_result_never_becomes_not_started");
-    if (!crash_case(root, request(2U), CrashStage::prepared)) {
+    // Each crash leaves unresolved evidence that would block another case's settlement.
+    if (!crash_case(root / "crash-prepared", request(2U), CrashStage::prepared)) {
         return false;
     }
     emit("crash_before_commit_is_unknown");
-    if (!crash_case(root, request(3U), CrashStage::committed)) {
+    if (!crash_case(root / "crash-committed", request(3U), CrashStage::committed)) {
         return false;
     }
     emit("crash_after_commit_remains_committed");
-    if (!crash_case(root, request(4U), CrashStage::executed)) {
+    if (!crash_case(root / "crash-executed", request(4U), CrashStage::executed)) {
         return false;
     }
     emit("exec_before_response_remains_committed");
-    if (!race_case(root, request(5U))) {
+    if (!race_case(root / "cancel-commit-race", request(5U))) {
         return false;
     }
     emit("cancel_commit_race_linearized");
-    if (!corruption_case(root, request(6U))) {
+    if (!corruption_case(root / "corruption", request(6U))) {
         return false;
     }
     emit("missing_or_corrupt_outcome_is_unknown");

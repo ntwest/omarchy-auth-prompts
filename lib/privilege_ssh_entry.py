@@ -212,8 +212,8 @@ def classify_wrapper_entry() -> Literal["local", "remote", "ssh", "refuse"]:
     return "ssh" if SESSION_ENVIRONMENT in os.environ else "local"
 
 
-def _print_refusal() -> int:
-    print(_REFUSAL, file=sys.stderr)
+def _print_refusal(stage: str) -> int:
+    print(f"{_REFUSAL} (stage={stage})", file=sys.stderr)
     return 69
 
 
@@ -297,21 +297,26 @@ def run_ssh_root(argv: Sequence[str]) -> int:
     """Run one target-local scope and never fall back to local Polkit."""
     encoded = os.environ.get(SESSION_ENVIRONMENT)
     if encoded is None:
-        return _print_refusal()
+        return _print_refusal("session-hint")
     endpoint: ResultEndpoint | None = None
     client: ControlClient | None = None
     null_stdin = -1
     response: PrivilegeCLIResponse | None = None
+    stage = "command"
     try:
         command = _bounded_command(argv)
+        stage = "session-hint"
         hint, enrollment = _validate_session_hint(encoded, require_endpoint=True)
+        stage = "result-endpoint"
         attempt_nonce = secrets.token_bytes(16)
         endpoint = ResultEndpoint.open(attempt_nonce)
         request = _entry_request(hint, attempt_nonce, endpoint.path, command)
         null_stdin = os.open("/dev/null", os.O_RDONLY | os.O_CLOEXEC)
+        stage = "borrowed-control"
         client = ControlClient(hint)
         client.acquire(attempt_nonce)
         observed: list[InteractiveProxyResult] = []
+        stage = "target-entry"
         response = enter(
             request,
             enrollment,
@@ -328,7 +333,9 @@ def run_ssh_root(argv: Sequence[str]) -> int:
         client.finish(completion)
         return _response_exit_status(response)
     except OSError, SSHEntryRefused, SSHSessionError, TransportUnavailable, ValueError:
-        return _print_refusal() if response is None else _response_exit_status(response)
+        if response is None:
+            return _print_refusal(stage)
+        return _response_exit_status(response)
     finally:
         if null_stdin >= 0:
             # This is an owned descriptor; its close cannot alter native command state.

@@ -345,6 +345,7 @@ class Launcher final {
 // authority, a job, or a production authentication capability.
 class LauncherAuthenticationSettlementTestAccess final {
   public:
+    [[nodiscard]] static auto held_child_pid_timeout() -> bool;
     [[nodiscard]] static auto
     write_prepared_before_exposure(const std::filesystem::path &directory,
                                    const AuthenticationSettlementEvidence &evidence)

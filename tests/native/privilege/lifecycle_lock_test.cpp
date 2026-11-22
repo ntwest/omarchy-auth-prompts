@@ -1,5 +1,7 @@
 #include "lifecycle_lock.hpp"
+#include "types.hpp"
 
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -55,6 +57,41 @@ namespace {
            symlink_ancestor_refused && unowned_ancestor_refused && public_leaf_refused && removed;
 }
 
+[[nodiscard]] auto pending_recovery_blocks_ordinary_lifecycle() -> bool {
+    const auto parent = std::filesystem::temp_directory_path() /
+                        ("omarchy-recovery-fence-" + std::to_string(::getpid()));
+    if (::mkdir(parent.c_str(), 0700U) != 0) {
+        return false;
+    }
+    using Access = privilege::LifecycleLockTestAccess;
+    const auto state = parent / "omarchy-privilege";
+    const auto journal = state / "interrupted-authentication-recovery-v1";
+    const bool fresh = Access::no_pending_recovery_for_test(parent).has_value();
+    const bool created = ::mkdir(state.c_str(), 0700U) == 0;
+    const bool idle = Access::no_pending_recovery_for_test(parent).has_value();
+    const bool fifo = ::mkfifo(journal.c_str(), 0600U) == 0;
+    const auto unsafe = Access::no_pending_recovery_for_test(parent);
+    const bool linked =
+        ::unlink(journal.c_str()) == 0 && ::symlink("missing", journal.c_str()) == 0;
+    const auto dangling = Access::no_pending_recovery_for_test(parent);
+    const bool removed = ::unlink(journal.c_str()) == 0;
+    const bool cleared = Access::no_pending_recovery_for_test(parent).has_value();
+    std::ofstream file{journal};
+    file << "pending or malformed";
+    file.close();
+    const auto present = Access::no_pending_recovery_for_test(parent);
+    std::error_code cleanup;
+    std::filesystem::remove_all(parent, cleanup);
+    const auto denied = std::unexpected{privilege::Error::denied};
+    return fresh && created && idle && fifo && linked && removed && cleared && file.good() &&
+           unsafe == denied && dangling == denied && present == denied && !cleanup;
+}
+
 } // namespace
 
-auto main() -> int { return validates_safe_ancestors_and_private_leaf() ? 0 : 1; }
+auto main() -> int {
+    return validates_safe_ancestors_and_private_leaf() &&
+                   pending_recovery_blocks_ordinary_lifecycle()
+               ? 0
+               : 1;
+}

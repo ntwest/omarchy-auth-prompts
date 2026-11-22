@@ -169,4 +169,6 @@ for (const [key, seq, start] of [["aaaaaaaaaaaa", "12", "345"], ["bbbbbbbbbbbb",
   check(m.cancelCommand("/release/bin/auth-turn", seq, start), ["/release/bin/auth-turn", "cancel", "--seq", seq, "--start", start], "exact independent turn")
   for (const invalid of ["", "x", "aaaaaaaaaaaa\n", null]) check(m.closeMatches(key, invalid), false, "malformed close")
 }
+check(m.presentation({mode: "pin", kind: "ssh"}).promptLabel,
+  "SSH login security-key PIN", "PIN prompt names SSH login")
 console.log(passed + " askpass model tests pass")

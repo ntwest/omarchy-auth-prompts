@@ -122,7 +122,10 @@ class VerifiedRuntimeEligibility final {
 [[nodiscard]] auto measure_profile_image(const std::filesystem::path &image)
     -> Result<ImageMeasurement>;
 // Rechecks the live stock-polkit directories against this authority's reviewed profile.
-[[nodiscard]] auto verify_live_profile_sources(const AuthorityInstance &authority) -> Result<void>;
+enum class ProfileSourceVerification { exact, closure };
+[[nodiscard]] auto verify_live_profile_sources(
+    const AuthorityInstance &authority,
+    ProfileSourceVerification verification = ProfileSourceVerification::exact) -> Result<void>;
 // Checks a frozen image, enrollment, and review without measuring live policy source trees.
 [[nodiscard]] auto inspect_profile_image(const ProfileSources &sources)
     -> Result<OfflineProfileInspection>;

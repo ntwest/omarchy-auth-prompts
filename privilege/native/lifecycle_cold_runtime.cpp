@@ -277,18 +277,27 @@ class Descriptor final {
     return current_service_matches(broker, broker_executable_path);
 }
 
-[[nodiscard]] auto cgroup_tree_empty(const std::filesystem::path &root) -> bool {
+[[nodiscard]] auto cgroup_tree_contains_only(const std::filesystem::path &root,
+                                             const ProcessId leader = 0) -> bool {
     std::error_code error;
     if (!std::filesystem::exists(root, error) || error) {
-        return !error;
+        return !error && leader == 0;
     }
-    const auto cgroup_procs_is_empty = [](const std::filesystem::path &path) -> bool {
+    const auto cgroup_procs_matches = [](const std::filesystem::path &path,
+                                         const ProcessId expected) -> bool {
         std::ifstream processes{path / "cgroup.procs"};
         std::string process;
         (void)std::getline(processes, process);
-        return processes.eof() && process.empty();
+        if (expected == 0) {
+            return processes.eof() && process.empty();
+        }
+        if (!processes || process != std::to_string(expected)) {
+            return false;
+        }
+        std::string extra;
+        return !std::getline(processes, extra) && processes.eof();
     };
-    if (!cgroup_procs_is_empty(root)) {
+    if (!cgroup_procs_matches(root, leader)) {
         return false;
     }
     for (std::filesystem::recursive_directory_iterator entry{root, error};
@@ -297,7 +306,7 @@ class Descriptor final {
         if (!entry->is_directory(error) || error) {
             continue;
         }
-        if (!cgroup_procs_is_empty(entry->path())) {
+        if (!cgroup_procs_matches(entry->path(), 0)) {
             return false;
         }
     }
@@ -305,9 +314,11 @@ class Descriptor final {
 }
 
 [[nodiscard]] auto managed_cgroups_are_empty() -> bool {
-    return cgroup_tree_empty("/sys/fs/cgroup/system.slice/omarchy-privilege-broker.service") &&
-           cgroup_tree_empty("/sys/fs/cgroup/system.slice/omarchy-privilege-seat.service") &&
-           cgroup_tree_empty("/sys/fs/cgroup/omarchy-privilege");
+    return cgroup_tree_contains_only(
+               "/sys/fs/cgroup/system.slice/omarchy-privilege-broker.service") &&
+           cgroup_tree_contains_only(
+               "/sys/fs/cgroup/system.slice/omarchy-privilege-seat.service") &&
+           cgroup_tree_contains_only("/sys/fs/cgroup/omarchy-privilege");
 }
 
 [[nodiscard]] auto runtime_mask_path_for(const std::string_view unit)
@@ -890,7 +901,8 @@ struct PinnedModernServices final {
         return std::unexpected{Error::denied};
     }
     if (*seat_pid == 0) {
-        if (!cgroup_tree_empty("/sys/fs/cgroup/system.slice/omarchy-privilege-seat.service")) {
+        if (!cgroup_tree_contains_only(
+                "/sys/fs/cgroup/system.slice/omarchy-privilege-seat.service")) {
             return std::unexpected{Error::denied};
         }
         return PinnedModernServices{
@@ -941,12 +953,154 @@ struct PinnedModernServices final {
     return record_runtime_mask(seat_unit, status, policy_sha256);
 }
 
+[[nodiscard]] auto recovery_mask_already_owned(const std::string_view unit,
+                                               const std::string_view role,
+                                               const LifecycleSettlementStatus &status,
+                                               const std::string_view policy_sha256)
+    -> Result<bool> {
+    const Descriptor directory{
+        ::open(runtime_mask_ownership_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (directory.get() < 0) {
+        return errno == ENOENT && runtime_mask_is_absent(unit)
+                   ? Result<bool>{false}
+                   : Result<bool>{std::unexpected{Error::denied}};
+    }
+    struct stat metadata{};
+    if (::fstat(directory.get(), &metadata) != 0 || metadata.st_uid != 0U ||
+        (metadata.st_mode & 07777U) != 0700U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto ownership = read_runtime_mask_ownership(directory.get(), role);
+    if (!ownership.has_value()) {
+        return std::unexpected{ownership.error()};
+    }
+    if (!ownership->has_value()) {
+        return runtime_mask_is_absent(unit) ? Result<bool>{false}
+                                            : Result<bool>{std::unexpected{Error::denied}};
+    }
+    const auto mask = exact_runtime_mask(unit);
+    const auto &record = **ownership;
+    if (!mask.has_value() || record.unit != unit || record.device != mask->device ||
+        record.inode != mask->inode || record.boot_sha256 != hex(status.boot.value) ||
+        record.epoch != status.profile_epoch ||
+        record.policy_generation != status.policy_generation ||
+        record.policy_sha256 != policy_sha256) {
+        return std::unexpected{Error::denied};
+    }
+    return true;
+}
+
+[[nodiscard]] auto establish_or_resume_recovery_masks(const LifecycleSettlementStatus &status,
+                                                      const std::string_view policy_sha256)
+    -> Result<void> {
+    const auto broker =
+        recovery_mask_already_owned(broker_unit, "broker.ownership", status, policy_sha256);
+    const auto seat =
+        recovery_mask_already_owned(seat_unit, "seat.ownership", status, policy_sha256);
+    if (!broker.has_value() || !seat.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    if (!*broker && (!runs_systemctl({"mask", "--runtime", broker_unit}) ||
+                     !record_runtime_mask(broker_unit, status, policy_sha256).has_value())) {
+        return std::unexpected{Error::denied};
+    }
+    if (!*seat && (!runs_systemctl({"mask", "--runtime", seat_unit}) ||
+                   !record_runtime_mask(seat_unit, status, policy_sha256).has_value())) {
+        return std::unexpected{Error::denied};
+    }
+    return verify_owned_runtime_masks(status.boot, status.profile_epoch, status.policy_generation,
+                                      policy_sha256);
+}
+
 [[nodiscard]] auto services_remain_pinned(const LifecycleSettlementStatus &status,
                                           const PinnedModernServices &services) -> bool {
     const bool broker_matches = current_broker_matches(status.broker) &&
                                 systemctl_main_pid(broker_unit) == status.broker.pid;
     return broker_matches &&
            (services.seat_pid == 0 || systemctl_main_pid(seat_unit) == services.seat_pid);
+}
+
+[[nodiscard]] auto process_has_no_children(const ProcessId pid) -> bool {
+    if (pid == 0) {
+        return true;
+    }
+    const auto task = std::filesystem::path{"/proc"} / std::to_string(pid) / "task";
+    std::error_code error;
+    bool saw_thread{};
+    for (std::filesystem::directory_iterator entry{task, error};
+         !error && entry != std::filesystem::directory_iterator{}; entry.increment(error)) {
+        std::ifstream list{entry->path() / "children"};
+        if (!list || list.peek() != std::ifstream::traits_type::eof() || !list.eof()) {
+            return false;
+        }
+        saw_thread = true;
+    }
+    return !error && saw_thread;
+}
+
+[[nodiscard]] auto child_is_exited_zombie(const ProcessId parent_pid, const ProcessId child_pid)
+    -> bool {
+    std::ifstream status{std::filesystem::path{"/proc"} / std::to_string(child_pid) / "status"};
+    std::string line;
+    bool zombie{};
+    bool parent_matches{};
+    while (std::getline(status, line)) {
+        if (line.starts_with("State:")) {
+            zombie = line.contains("Z (zombie)");
+        } else if (line.starts_with("PPid:")) {
+            const std::string_view value{line.data() + 5, line.size() - 5U};
+            const auto first = value.find_first_not_of(" \t");
+            if (first == std::string_view::npos) {
+                return false;
+            }
+            const auto digits = value.substr(first);
+            ProcessId recorded_parent{};
+            const auto parsed =
+                std::from_chars(digits.data(), digits.data() + digits.size(), recorded_parent);
+            parent_matches = parsed.ec == std::errc{} &&
+                             parsed.ptr == digits.data() + digits.size() &&
+                             recorded_parent == parent_pid;
+        }
+    }
+    return status.eof() && zombie && parent_matches;
+}
+
+[[nodiscard]] auto process_has_no_live_children(const ProcessId pid) -> bool {
+    if (pid == 0) {
+        return true;
+    }
+    const auto task = std::filesystem::path{"/proc"} / std::to_string(pid) / "task";
+    std::error_code error;
+    bool saw_thread{};
+    for (std::filesystem::directory_iterator entry{task, error};
+         !error && entry != std::filesystem::directory_iterator{}; entry.increment(error)) {
+        std::ifstream children{entry->path() / "children"};
+        if (!children) {
+            return false;
+        }
+        ProcessId child{};
+        while (children >> child) {
+            if (!child_is_exited_zombie(pid, child)) {
+                return false;
+            }
+        }
+        if (!children.eof()) {
+            return false;
+        }
+        saw_thread = true;
+    }
+    return !error && saw_thread;
+}
+
+[[nodiscard]] auto recovery_service_trees_are_idle(const ProcessId broker, const ProcessId seat)
+    -> bool {
+    return broker > 0 && process_has_no_live_children(broker) &&
+           process_has_no_live_children(seat) &&
+           cgroup_tree_contains_only("/sys/fs/cgroup/system.slice/omarchy-privilege-broker.service",
+                                     broker) &&
+           cgroup_tree_contains_only("/sys/fs/cgroup/system.slice/omarchy-privilege-seat.service",
+                                     seat) &&
+           cgroup_tree_contains_only("/sys/fs/cgroup/omarchy-privilege");
 }
 
 [[nodiscard]] auto retire_pinned_modern_services(const PinnedModernServices &services)
@@ -1849,6 +2003,790 @@ class ScriptedRerecordOperations final : public RerecordOperations {
 #endif
 
 } // namespace
+
+auto verify_interrupted_outcome_binding(const AuthenticationSettlementEvidence &entry,
+                                        const FinishedOutcomeAudit &outcome) -> Result<void> {
+    const auto &owner = outcome.owner;
+    if (entry.request_id.value != outcome.request_id.value ||
+        entry.route_id.value != owner.route_id.value ||
+        entry.scope_id.value != owner.scope_id.value || entry.caller_uid != owner.caller_uid ||
+        entry.caller_uid != owner.original_caller.uid ||
+        entry.caller_pid != owner.original_caller.pid ||
+        entry.caller_start_identity != owner.original_caller.start_identity ||
+        entry.caller_cgroup != owner.scope_cgroup) {
+        return std::unexpected{Error::denied};
+    }
+    // OAPR stores the UUID as bytes. The ledger hashes the kernel's lowercase UUID plus newline.
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::string boot_text;
+    for (std::size_t index = 0; index < outcome.boot_identity.size(); ++index) {
+        if (index == 4U || index == 6U || index == 8U || index == 10U) {
+            boot_text.push_back('-');
+        }
+        const auto value = std::to_integer<unsigned int>(outcome.boot_identity[index]);
+        boot_text.push_back(digits[value >> 4U]);
+        boot_text.push_back(digits[value & 0x0fU]);
+    }
+    boot_text.push_back('\n');
+    const auto digest = authority_record_digest(boot_text);
+    if (!digest.has_value() || *digest != entry.boot.value) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
+namespace {
+
+[[nodiscard]] auto read_existing_recovery_record(const int directory, const std::string &name,
+                                                 const std::size_t maximum_bytes)
+    -> Result<std::string> {
+    const Descriptor file{
+        ::openat(directory, name.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (file.get() < 0 || ::fstat(file.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != ::geteuid() || (metadata.st_mode & 07777U) != 0600U ||
+        metadata.st_nlink != 1U || metadata.st_size <= 0 ||
+        std::cmp_greater(metadata.st_size, maximum_bytes)) {
+        return std::unexpected{Error::denied};
+    }
+    std::string existing(static_cast<std::size_t>(metadata.st_size), '\0');
+    std::size_t offset{};
+    while (offset < existing.size()) {
+        const ssize_t count =
+            ::read(file.get(), existing.data() + offset, existing.size() - offset);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+    if (::fsync(file.get()) != 0 || ::fsync(directory) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return existing;
+}
+
+[[nodiscard]] auto verify_existing_recovery_record(const int directory, const std::string &name,
+                                                   const std::string_view contents)
+    -> Result<void> {
+    const auto existing = read_existing_recovery_record(directory, name, contents.size());
+    if (!existing.has_value()) {
+        return std::unexpected{existing.error()};
+    }
+    return *existing == contents ? Result<void>{} : Result<void>{std::unexpected{Error::denied}};
+}
+
+[[nodiscard]] auto publish_recovery_record(const int directory, const std::string &name,
+                                           const std::string_view contents) -> Result<void> {
+    struct stat metadata{};
+    if (::fstatat(directory, name.c_str(), &metadata, AT_SYMLINK_NOFOLLOW) == 0) {
+        return verify_existing_recovery_record(directory, name, contents);
+    }
+    if (errno != ENOENT) {
+        return std::unexpected{Error::unavailable};
+    }
+    const Descriptor file{::openat(directory, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600U)};
+    if (file.get() < 0 || ::fchmod(file.get(), 0600U) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    std::size_t offset{};
+    while (offset < contents.size()) {
+        const ssize_t count =
+            ::write(file.get(), contents.data() + offset, contents.size() - offset);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+    const auto descriptor_path = "/proc/self/fd/" + std::to_string(file.get());
+    if (::fsync(file.get()) != 0 || ::linkat(AT_FDCWD, descriptor_path.c_str(), directory,
+                                             name.c_str(), AT_SYMLINK_FOLLOW) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return ::fsync(directory) == 0 ? Result<void>{}
+                                   : Result<void>{std::unexpected{Error::unavailable}};
+}
+
+[[nodiscard]] auto publish_archive(const int directory, const RequestId &id,
+                                   const std::string_view contents) -> Result<void> {
+    struct stat metadata{};
+    if (::fstat(directory, &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
+        metadata.st_uid != ::geteuid() || (metadata.st_mode & 07777U) != 0700U) {
+        return std::unexpected{Error::denied};
+    }
+    const std::string name = hex(Bytes{id.value.begin(), id.value.end()});
+    return publish_recovery_record(directory, name, contents);
+}
+
+[[nodiscard]] auto pending_recovery_contents(const InterruptedAuthenticationAudit &ledger,
+                                             const ClosingManagedAuthorityObservation &authority)
+    -> Result<std::string> {
+    const auto &entry = ledger.evidence;
+    if (authority.boot.value.size() != 32U || authority.boot.value != entry.boot.value ||
+        authority.generation == 0U || authority.generation != entry.profile_epoch ||
+        authority.generation != entry.policy_generation || authority.process.pid <= 0 ||
+        authority.process.uid != 0U || authority.process.start_identity == 0U ||
+        authority.mount_namespace == 0U || authority.system_bus_owner.empty() ||
+        authority.record_digest.size() != 32U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto digest = authority_record_digest(ledger.bytes);
+    if (!digest.has_value()) {
+        return std::unexpected{digest.error()};
+    }
+    const auto &id = entry.request_id;
+    return std::string{
+        "OMARCHY-INTERRUPTED-AUTHENTICATION-RECOVERY-V1\nstate=pending\nrequest_id=" +
+            hex(Bytes{id.value.begin(), id.value.end()}) + "\nledger_sha256=" + hex(*digest) +
+            "\nboot_sha256=" + hex(authority.boot.value) +
+            "\ngeneration=" + std::to_string(authority.generation) +
+            "\nauthority_uid=" + std::to_string(authority.process.uid) +
+            "\nauthority_pid=" + std::to_string(authority.process.pid) +
+            "\nauthority_start=" + std::to_string(authority.process.start_identity) +
+            "\nauthority_mount_namespace=" + std::to_string(authority.mount_namespace) +
+            "\nauthority_bus_owner_hex=" + hex(authority.system_bus_owner) +
+            "\nauthority_record_sha256=" + hex(authority.record_digest) + '\n',
+    };
+}
+
+[[nodiscard]] auto
+checked_pending_recovery_contents(const int directory, const InterruptedAuthenticationAudit &ledger,
+                                  const ClosingManagedAuthorityObservation &authority)
+    -> Result<std::string> {
+    struct stat metadata{};
+    if (::fstat(directory, &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
+        metadata.st_uid != ::geteuid() || (metadata.st_mode & 0022U) != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    return pending_recovery_contents(ledger, authority);
+}
+
+[[nodiscard]] auto publish_pending_recovery(const int directory,
+                                            const InterruptedAuthenticationAudit &ledger,
+                                            const ClosingManagedAuthorityObservation &authority)
+    -> Result<void> {
+    const auto contents = checked_pending_recovery_contents(directory, ledger, authority);
+    if (!contents.has_value()) {
+        return std::unexpected{contents.error()};
+    }
+    return publish_recovery_record(directory, interrupted_recovery_name, *contents);
+}
+
+[[nodiscard]] auto verify_pending_recovery(const int directory,
+                                           const InterruptedAuthenticationAudit &ledger,
+                                           const ClosingManagedAuthorityObservation &authority)
+    -> Result<void> {
+    const auto contents = checked_pending_recovery_contents(directory, ledger, authority);
+    if (!contents.has_value()) {
+        return std::unexpected{contents.error()};
+    }
+    return verify_existing_recovery_record(directory, interrupted_recovery_name, *contents);
+}
+
+[[nodiscard]] auto interrupted_archive_contents(const InterruptedAuthenticationAudit &ledger,
+                                                const FinishedOutcomeAudit &outcome)
+    -> Result<std::string> {
+    const std::string outcome_bytes{outcome.bytes.begin(), outcome.bytes.end()};
+    const auto ledger_digest = authority_record_digest(ledger.bytes);
+    const auto outcome_digest = authority_record_digest(outcome_bytes);
+    if (!ledger_digest.has_value() || !outcome_digest.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return "OMARCHY-INTERRUPTED-AUTHENTICATION-ARCHIVE-V1\nledger_size=" +
+           std::to_string(ledger.bytes.size()) +
+           "\noutcome_size=" + std::to_string(outcome_bytes.size()) +
+           "\nledger_sha256=" + hex(*ledger_digest) + "\noutcome_sha256=" + hex(*outcome_digest) +
+           "\n\n" + ledger.bytes + outcome_bytes;
+}
+
+[[nodiscard]] auto verify_pending_service_retirement(const RequestId &id)
+    -> Result<InterruptedAuthenticationAudit> {
+    auto ledger = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
+    if (!ledger.has_value()) {
+        return std::unexpected{ledger.error()};
+    }
+    const auto authority = PinnedClosingManagedAuthority::capture();
+    if (!authority.has_value()) {
+        return std::unexpected{authority.error()};
+    }
+    const Descriptor state{
+        ::open("/var/lib/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    const auto pending = verify_pending_recovery(state.get(), *ledger, authority->observation());
+    if (!pending.has_value()) {
+        return std::unexpected{pending.error()};
+    }
+    return ledger;
+}
+
+constexpr char interrupted_archive_directory[]{"interrupted-authentication-archive-v1"};
+
+[[nodiscard]] auto audit_interrupted_archive_bytes(OutcomeStore &outcomes, const RequestId &id,
+                                                   const InterruptedAuthenticationAudit &ledger)
+    -> Result<std::string> {
+    const auto outcome = outcomes.audit_finished_for_lifecycle(id);
+    if (!outcome.has_value() ||
+        !verify_interrupted_outcome_binding(ledger.evidence, *outcome).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return interrupted_archive_contents(ledger, *outcome);
+}
+
+} // namespace
+
+auto verify_idle_interrupted_recovery_services(const ProcessIdentity &broker) -> Result<void> {
+    if (::getuid() != 0U || ::geteuid() != 0U || !current_broker_matches(broker) ||
+        systemctl_main_pid(broker_unit) != broker.pid) {
+        return std::unexpected{Error::denied};
+    }
+    const auto seat = systemctl_main_pid(seat_unit);
+    if (!seat.has_value() || !recovery_service_trees_are_idle(broker.pid, *seat) ||
+        !current_broker_matches(broker) || systemctl_main_pid(seat_unit) != *seat) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
+auto retire_interrupted_recovery_services(const RequestId &id) -> Result<void> {
+    if (::getuid() != 0U || ::geteuid() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    {
+        const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+        if (!lock.has_value() || !verify_pending_service_retirement(id).has_value()) {
+            emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=pending-binding\n");
+            return std::unexpected{Error::denied};
+        }
+    }
+    // The broker may need the lifecycle lock to close its scopes. Take the authenticated
+    // closure response outside that lock, then revalidate the durable binding before any stops.
+    const auto closure = request_root_maintenance_status();
+    if (!closure.has_value() || closure->second.active_committed_jobs != 0U) {
+        emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=broker-closure\n");
+        return std::unexpected{Error::denied};
+    }
+    const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    const auto ledger = verify_pending_service_retirement(id);
+    auto status = load_current_fence_status();
+    const auto digest = root_policy_sha256();
+    if (!ledger.has_value() || !status.has_value() || !digest.has_value() ||
+        status->boot.value != ledger->evidence.boot.value ||
+        status->profile_epoch != ledger->evidence.profile_epoch ||
+        status->policy_generation != ledger->evidence.policy_generation ||
+        closure->first.pid != ledger->evidence.broker_pid ||
+        closure->first.start_identity != ledger->evidence.broker_start_identity) {
+        emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=broker-binding\n");
+        return std::unexpected{Error::denied};
+    }
+    status->broker = closure->first;
+    const auto services = pin_modern_services(*status);
+    if (!services.has_value() ||
+        !recovery_service_trees_are_idle(status->broker.pid, services->seat_pid) ||
+        !services_remain_pinned(*status, *services)) {
+        emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=service-idleness\n");
+        return std::unexpected{Error::denied};
+    }
+    if (!persist_maintenance_for_upgrade_closure().has_value() ||
+        !establish_or_resume_recovery_masks(*status, *digest).has_value() ||
+        !services_remain_pinned(*status, *services) ||
+        !recovery_service_trees_are_idle(status->broker.pid, services->seat_pid)) {
+        emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=service-masks\n");
+        return std::unexpected{Error::denied};
+    }
+    const auto retired = retire_pinned_modern_services(*services);
+    if (!retired.has_value()) {
+        emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=service-retirement\n");
+    }
+    return retired;
+}
+
+auto publish_pending_interrupted_authentication(const LifecycleWriteLock &lock, const RequestId &id)
+    -> Result<void> {
+    if (::getuid() != 0U || ::geteuid() != 0U || !lock.valid()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto ledger = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
+    if (!ledger.has_value()) {
+        return std::unexpected{ledger.error()};
+    }
+    const Descriptor parent{
+        ::open("/var/lib/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    const auto authority = PinnedClosingManagedAuthority::capture();
+    if (!authority.has_value()) {
+        return std::unexpected{authority.error()};
+    }
+    return publish_pending_recovery(parent.get(), *ledger, authority->observation());
+}
+
+auto archive_interrupted_authentication(const RequestId &id) -> Result<void> {
+    if (::getuid() != 0U || ::geteuid() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    auto outcomes = audited_terminal_outcomes();
+    if (!outcomes.has_value()) {
+        return std::unexpected{outcomes.error()};
+    }
+    const auto ledger = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
+    if (!ledger.has_value()) {
+        return std::unexpected{ledger.error()};
+    }
+    const auto contents = audit_interrupted_archive_bytes(**outcomes, id, *ledger);
+    if (!contents.has_value()) {
+        return std::unexpected{contents.error()};
+    }
+    const Descriptor parent{
+        ::open("/var/lib/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (parent.get() < 0 || ::fstat(parent.get(), &metadata) != 0 || metadata.st_uid != 0U ||
+        (metadata.st_mode & 0022U) != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto authority = PinnedClosingManagedAuthority::capture();
+    if (!authority.has_value()) {
+        return std::unexpected{authority.error()};
+    }
+    const auto pending = verify_pending_recovery(parent.get(), *ledger, authority->observation());
+    if (!pending.has_value()) {
+        return std::unexpected{pending.error()};
+    }
+    if ((::mkdirat(parent.get(), interrupted_archive_directory, 0700U) != 0 && errno != EEXIST) ||
+        ::fsync(parent.get()) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    const Descriptor directory{::openat(parent.get(), interrupted_archive_directory,
+                                        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    return publish_archive(directory.get(), id, *contents);
+}
+
+namespace {
+
+struct InterruptedRetirementEvidence final {
+    std::unique_ptr<OutcomeStore> outcome_lock;
+    Descriptor state;
+    Descriptor directory;
+    InterruptedAuthenticationAudit ledger;
+    MaintenanceAuthorityObservation replacement;
+    std::string journal;
+    std::string archive_sha256;
+    std::string name;
+    std::string contents;
+};
+
+[[nodiscard]] auto
+capture_interrupted_retirement_evidence(const RequestId &id,
+                                        const PinnedClosingManagedAuthority *const authority)
+    -> Result<InterruptedRetirementEvidence> {
+    auto replacement = authority == nullptr ? observe_maintenance_authority()
+                                            : authority->observe_stock_replacement();
+    auto outcomes = audited_terminal_outcomes();
+    if (!replacement.has_value() || !outcomes.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    Descriptor state{
+        ::open("/var/lib/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat state_metadata{};
+    if (state.get() < 0 || ::fstat(state.get(), &state_metadata) != 0 ||
+        state_metadata.st_uid != 0U || (state_metadata.st_mode & 0022U) != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    Descriptor directory{::openat(state.get(), interrupted_archive_directory,
+                                  O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (directory.get() < 0 || ::fstat(directory.get(), &metadata) != 0 || metadata.st_uid != 0U ||
+        (metadata.st_mode & 07777U) != 0700U) {
+        return std::unexpected{Error::denied};
+    }
+    const std::string name = hex(Bytes{id.value.begin(), id.value.end()});
+    constexpr std::size_t maximum_archive_bytes{1'048'576U};
+    const auto archive =
+        read_existing_recovery_record(directory.get(), name, maximum_archive_bytes);
+    const auto outcome = (*outcomes)->audit_finished_for_lifecycle(id);
+    if (!archive.has_value() || !outcome.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto header = archive->find("\n\n");
+    if (header == std::string::npos || archive->size() - (header + 2U) <= outcome->bytes.size()) {
+        return std::unexpected{Error::denied};
+    }
+    const std::string_view payload = std::string_view{*archive}.substr(header + 2U);
+    auto ledger = AuthenticationSettlementLedger::decode_archived_interrupted(
+        id, payload.substr(0, payload.size() - outcome->bytes.size()));
+    if (!ledger.has_value() ||
+        !verify_interrupted_outcome_binding(ledger->evidence, *outcome).has_value() ||
+        interrupted_archive_contents(*ledger, *outcome) != *archive) {
+        return std::unexpected{Error::denied};
+    }
+    const auto boot = current_boot_identity();
+    const auto epoch = current_profile_epoch();
+    if (!boot.has_value() || boot->value != ledger->evidence.boot.value || !epoch.has_value() ||
+        *epoch != ledger->evidence.profile_epoch || *epoch != ledger->evidence.policy_generation) {
+        return std::unexpected{Error::denied};
+    }
+    constexpr std::size_t maximum_pending_bytes{4'096U};
+    auto journal = read_existing_recovery_record(state.get(), interrupted_recovery_name,
+                                                 maximum_pending_bytes);
+    if (!journal.has_value()) {
+        return std::unexpected{journal.error()};
+    }
+    if (authority != nullptr && checked_pending_recovery_contents(
+                                    state.get(), *ledger, authority->observation()) != *journal) {
+        return std::unexpected{Error::denied};
+    }
+    const auto journal_digest = authority_record_digest(*journal);
+    const auto archive_digest = authority_record_digest(*archive);
+    if (!journal_digest.has_value() || !archive_digest.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    std::string contents =
+        "OMARCHY-INTERRUPTED-AUTHORITY-RETIREMENT-V1\nrequest_id=" + name +
+        "\npending_sha256=" + hex(*journal_digest) + "\narchive_sha256=" + hex(*archive_digest) +
+        "\nreplacement_uid=" + std::to_string(replacement->process.uid) +
+        "\nreplacement_pid=" + std::to_string(replacement->process.pid) +
+        "\nreplacement_start=" + std::to_string(replacement->process.start_identity) +
+        "\nreplacement_mount_namespace=" + std::to_string(replacement->mount_namespace) +
+        "\nreplacement_bus_owner_hex=" + hex(replacement->system_bus_owner) + '\n';
+    return InterruptedRetirementEvidence{
+        .outcome_lock = std::move(*outcomes),
+        .state = std::move(state),
+        .directory = std::move(directory),
+        .ledger = std::move(*ledger),
+        .replacement = std::move(*replacement),
+        .journal = std::move(*journal),
+        .archive_sha256 = hex(*archive_digest),
+        .name = "retired-" + name,
+        .contents = std::move(contents),
+    };
+}
+
+} // namespace
+
+auto publish_interrupted_authority_retirement(const RequestId &id,
+                                              const PinnedClosingManagedAuthority &authority)
+    -> Result<void> {
+    if (::getuid() != 0U || ::geteuid() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    auto proof = capture_interrupted_retirement_evidence(id, &authority);
+    if (!proof.has_value()) {
+        return std::unexpected{proof.error()};
+    }
+    const auto active = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
+    if (!active.has_value() || active->bytes != proof->ledger.bytes) {
+        return std::unexpected{Error::denied};
+    }
+    return publish_recovery_record(proof->directory.get(), proof->name, proof->contents);
+}
+
+auto reconcile_interrupted_authentication(const RequestId &id) -> Result<void> {
+    if (::getuid() != 0U || ::geteuid() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    const auto proof = capture_interrupted_retirement_evidence(id, nullptr);
+    if (!proof.has_value() || !listener_is_absent().has_value() || !managed_cgroups_are_empty()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto receipt =
+        verify_existing_recovery_record(proof->directory.get(), proof->name, proof->contents);
+    if (!receipt.has_value()) {
+        return std::unexpected{receipt.error()};
+    }
+    const std::string name = "journal-" + hex(Bytes{id.value.begin(), id.value.end()});
+    const auto archived_journal =
+        publish_recovery_record(proof->directory.get(), name, proof->journal);
+    if (!archived_journal.has_value()) {
+        return std::unexpected{archived_journal.error()};
+    }
+    const auto retired =
+        AuthenticationSettlementLedger::retire_verified_interrupted(*lock, proof->ledger);
+    if (!retired.has_value()) {
+        return std::unexpected{retired.error()};
+    }
+    const auto &entry = proof->ledger.evidence;
+    const auto settled = AuthenticationSettlementLedger::verify_settled(
+        entry.boot, entry.profile_epoch, entry.policy_generation);
+    const auto current = observe_maintenance_authority();
+    const auto &replacement = proof->replacement;
+    if (!settled.has_value() || !current.has_value() ||
+        current->process.uid != replacement.process.uid ||
+        current->process.pid != replacement.process.pid ||
+        current->process.start_identity != replacement.process.start_identity ||
+        current->mount_namespace != replacement.mount_namespace ||
+        current->system_bus_owner != replacement.system_bus_owner ||
+        !verify_existing_recovery_record(proof->state.get(), interrupted_recovery_name,
+                                         proof->journal)
+             .has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    if (::unlinkat(proof->state.get(), interrupted_recovery_name, 0) != 0 ||
+        ::fsync(proof->state.get()) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return {};
+}
+
+namespace {
+
+[[nodiscard]] auto recovery_transaction_guard() -> Result<Descriptor> {
+    const auto directory = Descriptor{
+        ::open("/run/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (directory.get() < 0 || ::fstat(directory.get(), &metadata) != 0 || metadata.st_uid != 0U ||
+        (metadata.st_mode & 07777U) != 0700U) {
+        return std::unexpected{Error::denied};
+    }
+    Descriptor lock{::openat(directory.get(), "interrupted-recovery.lock",
+                             O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600U)};
+    if (lock.get() < 0 || ::fstat(lock.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != 0U || metadata.st_nlink != 1U || (metadata.st_mode & 07777U) != 0600U ||
+        ::flock(lock.get(), LOCK_EX | LOCK_NB) != 0) {
+        return std::unexpected{Error::denied};
+    }
+    return lock;
+}
+
+[[nodiscard]] auto interrupted_services_are_cold(const ClosingManagedAuthorityObservation &old)
+    -> bool {
+    const auto digest = root_policy_sha256();
+    return digest.has_value() && listener_is_absent().has_value() &&
+           systemctl_main_pid(broker_unit) == 0 && systemctl_main_pid(seat_unit) == 0 &&
+           managed_cgroups_are_empty() &&
+           verify_owned_runtime_masks(old.boot, old.generation, old.generation, *digest)
+               .has_value();
+}
+
+[[nodiscard]] auto teardown_intent_prefix(const RequestId &id, const std::string_view journal,
+                                          const std::string_view archive_sha256)
+    -> Result<std::string> {
+    const auto digest = authority_record_digest(journal);
+    if (!digest.has_value() || !lower_hex(archive_sha256, 32U)) {
+        return std::unexpected{Error::denied};
+    }
+    return "OMARCHY-INTERRUPTED-AUTHORITY-TEARDOWN-V1\nrequest_id=" +
+           hex(Bytes{id.value.begin(), id.value.end()}) + "\npending_sha256=" + hex(*digest) +
+           "\narchive_sha256=" + std::string{archive_sha256} + '\n';
+}
+
+[[nodiscard]] auto
+publish_interrupted_teardown_intent(const RequestId &id,
+                                    const ClosingManagedAuthorityObservation &old) -> Result<void> {
+    const auto ledger = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
+    auto outcomes = audited_terminal_outcomes();
+    if (!ledger.has_value() || !outcomes.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const Descriptor state{
+        ::open("/var/lib/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    const auto journal = checked_pending_recovery_contents(state.get(), *ledger, old);
+    const auto archive = audit_interrupted_archive_bytes(**outcomes, id, *ledger);
+    if (!journal.has_value() || !archive.has_value() ||
+        !verify_existing_recovery_record(state.get(), interrupted_recovery_name, *journal)
+             .has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const Descriptor directory{::openat(state.get(), interrupted_archive_directory,
+                                        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    const std::string name = hex(Bytes{id.value.begin(), id.value.end()});
+    const auto hash = authority_record_digest(*archive);
+    if (directory.get() < 0 || ::fstat(directory.get(), &metadata) != 0 || metadata.st_uid != 0U ||
+        (metadata.st_mode & 07777U) != 0700U || !hash.has_value() ||
+        !verify_existing_recovery_record(directory.get(), name, *archive).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto prefix = teardown_intent_prefix(id, *journal, hex(*hash));
+    if (!prefix.has_value()) {
+        return std::unexpected{prefix.error()};
+    }
+    const std::string contents = *prefix + "old_pid=" + std::to_string(old.process.pid) +
+                                 "\nold_start=" + std::to_string(old.process.start_identity) +
+                                 "\nold_bus_owner_hex=" + hex(old.system_bus_owner) + '\n';
+    return publish_recovery_record(directory.get(), "teardown-" + name, contents);
+}
+
+[[nodiscard]] auto old_process_has_exited(const ProcessId pid, const ProcessStartIdentity start)
+    -> bool {
+    const long raw = ::syscall(SYS_pidfd_open, pid, 0U);
+    if (raw < 0) {
+        return errno == ESRCH;
+    }
+    if (raw > std::numeric_limits<int>::max()) {
+        return false;
+    }
+    const Descriptor process{static_cast<int>(raw)};
+    if (pidfd_is_dead(process.get())) {
+        return true;
+    }
+    const auto current_start = process_start_identity(pid);
+    return current_start.has_value() && *current_start != start;
+}
+
+[[nodiscard]] auto resume_interrupted_teardown(const RequestId &id) -> Result<void> {
+    const auto proof = capture_interrupted_retirement_evidence(id, nullptr);
+    if (!proof.has_value() || !listener_is_absent().has_value() || !managed_cgroups_are_empty() ||
+        systemctl_main_pid(broker_unit) != 0 || systemctl_main_pid(seat_unit) != 0) {
+        return std::unexpected{Error::denied};
+    }
+    const auto &entry = proof->ledger.evidence;
+    const auto digest = root_policy_sha256();
+    if (!digest.has_value() || !verify_owned_runtime_masks(entry.boot, entry.profile_epoch,
+                                                           entry.policy_generation, *digest)
+                                    .has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const std::string name = hex(Bytes{id.value.begin(), id.value.end()});
+    constexpr std::size_t maximum_intent_bytes{4'096U};
+    const auto intent = read_existing_recovery_record(proof->directory.get(), "teardown-" + name,
+                                                      maximum_intent_bytes);
+    const auto prefix = teardown_intent_prefix(id, proof->journal, proof->archive_sha256);
+    if (!intent.has_value() || !prefix.has_value() || !intent->starts_with(*prefix)) {
+        return std::unexpected{Error::denied};
+    }
+    std::size_t cursor = prefix->size();
+    const auto pid_text = read_ownership_value(*intent, cursor, "old_pid");
+    const auto start_text = read_ownership_value(*intent, cursor, "old_start");
+    const auto bus = read_ownership_value(*intent, cursor, "old_bus_owner_hex");
+    const auto pid = pid_text.has_value() ? parse_u64(*pid_text) : std::nullopt;
+    const auto start = start_text.has_value() ? parse_u64(*start_text) : std::nullopt;
+    if (!pid.has_value() || std::cmp_greater(*pid, std::numeric_limits<ProcessId>::max()) ||
+        !start.has_value() || !bus.has_value() || cursor != intent->size() ||
+        bus->size() % 2U != 0U || !lower_hex(*bus, bus->size() / 2U) ||
+        *bus == hex(proof->replacement.system_bus_owner) ||
+        !old_process_has_exited(static_cast<ProcessId>(*pid), *start)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto active = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
+    if (!active.has_value() || active->bytes != proof->ledger.bytes) {
+        return std::unexpected{Error::denied};
+    }
+    return publish_recovery_record(proof->directory.get(), proof->name, proof->contents);
+}
+
+[[nodiscard]] auto interrupted_recovery_stage_failure(const std::string_view stage,
+                                                      const Error error) -> Result<void> {
+    emit_cold_diagnostic("OMARCHY_INTERRUPTED_RECOVERY stage=");
+    emit_cold_diagnostic(stage);
+    emit_cold_diagnostic("\n");
+    return std::unexpected{error};
+}
+
+} // namespace
+
+auto recover_interrupted_authentication(const RequestId &id) -> Result<void> {
+    if (::getuid() != 0U || ::geteuid() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto transaction = recovery_transaction_guard();
+    if (!transaction.has_value()) {
+        return interrupted_recovery_stage_failure("transaction-lock", transaction.error());
+    }
+    const auto resumed = reconcile_interrupted_authentication(id);
+    if (resumed.has_value()) {
+        return {};
+    }
+    const auto authority = PinnedClosingManagedAuthority::capture();
+    if (!authority.has_value()) {
+        {
+            const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+            if (!lock.has_value() || !resume_interrupted_teardown(id).has_value()) {
+                return interrupted_recovery_stage_failure("resume-teardown", Error::denied);
+            }
+        }
+        const auto finished = reconcile_interrupted_authentication(id);
+        return finished.has_value()
+                   ? Result<void>{}
+                   : interrupted_recovery_stage_failure("ledger-reconciliation", finished.error());
+    }
+    {
+        const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+        if (!lock.has_value()) {
+            return interrupted_recovery_stage_failure("lifecycle-lock", lock.error());
+        }
+        const auto pending = publish_pending_interrupted_authentication(*lock, id);
+        if (!pending.has_value()) {
+            return interrupted_recovery_stage_failure("pending-record", pending.error());
+        }
+    }
+    const auto &old = authority->observation();
+    if (!interrupted_services_are_cold(old)) {
+        const auto retired = retire_interrupted_recovery_services(id);
+        if (!retired.has_value()) {
+            return interrupted_recovery_stage_failure("services", retired.error());
+        }
+    }
+    if (!interrupted_services_are_cold(old)) {
+        return interrupted_recovery_stage_failure("cold-runtime", Error::denied);
+    }
+    const auto archived = archive_interrupted_authentication(id);
+    if (!archived.has_value()) {
+        return interrupted_recovery_stage_failure("archive", archived.error());
+    }
+    if (!process_has_no_children(old.process.pid)) {
+        return interrupted_recovery_stage_failure("authority-children", Error::denied);
+    }
+    {
+        const auto lock = LifecycleWriteLock::acquire_for_interrupted_recovery();
+        if (!lock.has_value() || !publish_interrupted_teardown_intent(id, old).has_value()) {
+            return interrupted_recovery_stage_failure("teardown-intent", Error::denied);
+        }
+    }
+    const auto teardown = authority->teardown_for_interrupted_recovery();
+    if (!teardown.has_value()) {
+        return interrupted_recovery_stage_failure("authority-teardown", teardown.error());
+    }
+    const auto proof = publish_interrupted_authority_retirement(id, *authority);
+    if (!proof.has_value()) {
+        return interrupted_recovery_stage_failure("retirement-receipt", proof.error());
+    }
+    const auto reconciled = reconcile_interrupted_authentication(id);
+    return reconciled.has_value()
+               ? Result<void>{}
+               : interrupted_recovery_stage_failure("ledger-reconciliation", reconciled.error());
+}
+
+#ifdef OMARCHY_PRIVILEGE_LIFECYCLE_COLD_RUNTIME_TEST_HARNESS
+auto LifecycleColdRuntimeTestAccess::cgroup_tree_contains_only(const std::filesystem::path &root,
+                                                               const ProcessId leader) -> bool {
+    return ::omarchy::privilege::cgroup_tree_contains_only(root, leader);
+}
+
+auto LifecycleColdRuntimeTestAccess::publish_pending_interrupted_authentication(
+    const int directory, const InterruptedAuthenticationAudit &ledger,
+    const ClosingManagedAuthorityObservation &authority) -> Result<void> {
+    return publish_pending_recovery(directory, ledger, authority);
+}
+
+auto LifecycleColdRuntimeTestAccess::verify_pending_interrupted_authentication(
+    const int directory, const InterruptedAuthenticationAudit &ledger,
+    const ClosingManagedAuthorityObservation &authority) -> Result<void> {
+    return verify_pending_recovery(directory, ledger, authority);
+}
+
+auto LifecycleColdRuntimeTestAccess::publish_interrupted_archive(const int directory,
+                                                                 const RequestId &id,
+                                                                 const std::string_view contents)
+    -> Result<void> {
+    return publish_archive(directory, id, contents);
+}
+#endif
 
 HistoricalRuntimeMaskTransitionLock::HistoricalRuntimeMaskTransitionLock(
     const int descriptor) noexcept

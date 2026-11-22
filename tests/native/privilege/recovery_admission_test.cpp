@@ -155,6 +155,12 @@ class ChannelLossSettler final : public privilege::RecoverySettler {
     return result.settled && result.wait_calls == 2U && result.cleanup_calls == 1U;
 }
 
+[[nodiscard]] auto pending_helper_wait_times_out_with_unknown_outcome() -> bool {
+    const auto result = privilege::RecoveryAdmissionTestAccess::pending_helper_wait();
+    return result.unknown && !result.settled && result.wait_calls == 1U &&
+           result.cleanup_calls == 1U;
+}
+
 [[nodiscard]] auto failed_helper_wait_terminates_and_reaps() -> bool {
     const auto result = privilege::RecoveryAdmissionTestAccess::failed_helper_wait();
     return !result.settled && result.wait_calls == 1U && result.cleanup_calls == 1U;
@@ -529,7 +535,9 @@ auto main() -> int {
         !unresolved_helper_cleanup_closes_the_channel()
 #if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
         || !interrupted_helper_wait_retries_then_cleans_up() ||
-        !failed_helper_wait_terminates_and_reaps() || !failed_pidfd_cancels_unreleased_helper() ||
+        !failed_helper_wait_terminates_and_reaps() ||
+        !pending_helper_wait_times_out_with_unknown_outcome() ||
+        !failed_pidfd_cancels_unreleased_helper() ||
         !recovery_containment_releases_only_after_cgroup_enrollment() ||
         !failed_recovery_containment_cleans_up_without_touching_jobs() ||
         !cleanup_failures_retry_before_the_channel_can_reply() ||

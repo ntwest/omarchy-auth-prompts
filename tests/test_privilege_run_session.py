@@ -556,7 +556,7 @@ def test_committed_approval_without_a_bound_terminal_result_is_unknown(
         clock=clock,
     )
 
-    with pytest.raises(RunSessionUnknownOutcome):
+    with pytest.raises(RunSessionUnknownOutcome, match="stage=signed-exit"):
         session.run(request_id=REQUEST_ID, invocation=_invocation())
 
     assert events.count("approve") == 1

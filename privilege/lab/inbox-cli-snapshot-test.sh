@@ -10,7 +10,14 @@ snapshot_test_main() (
 	trap 'rm -rf -- "$temporary"' EXIT
 	fixture="$temporary/fixture"
 	install --directory --mode 0700 "$fixture/privilege/lab" "$fixture/lib"
-	cp -- "$repo/privilege/lab/inbox-cli-snapshot.sh" "$fixture/privilege/lab/"
+	cp -- "$repo/privilege/lab/inbox-cli-snapshot.sh" "$repo/privilege/lab/direct-queued-run.sh" \
+		"$fixture/privilege/lab/"
+	install --directory --mode 0700 "$fixture/auth-ui" "$fixture/polkit-dialog" \
+		"$fixture/ssh-askpass/plugin" "$fixture/ssh-askpass/privilege-plugin"
+	printf 'shared UI\n' >"$fixture/auth-ui/AuthCard.qml"
+	ln -s ../auth-ui "$fixture/polkit-dialog/AuthUi"
+	ln -s ../../auth-ui "$fixture/ssh-askpass/plugin/AuthUi"
+	ln -s ../../auth-ui "$fixture/ssh-askpass/privilege-plugin/AuthUi"
 	git -C "$fixture" init --quiet
 	printf 'old\n' >"$fixture/lib/changed.py"
 	printf 'removed\n' >"$fixture/lib/deleted.py"
@@ -33,6 +40,9 @@ snapshot_test_main() (
 	[[ $(sha256sum "$fixture/.git/index") == "$index_before" ]]
 	cmp -- "$fixture/lib/changed.py" "$temporary/frozen/source/lib/changed.py"
 	cmp -- "$fixture/lib/new.py" "$temporary/frozen/source/lib/new.py"
+	[[ $(readlink -- "$temporary/frozen/source/polkit-dialog/AuthUi") == ../auth-ui ]]
+	cmp -- "$fixture/auth-ui/AuthCard.qml" "$temporary/frozen/source/polkit-dialog/AuthUi/AuthCard.qml"
+	(cd -- "$temporary/frozen/source" && sha256sum --check --status ../source-inputs.sha256)
 	test ! -e "$temporary/frozen/source/lib/deleted.py"
 	test ! -e "$temporary/frozen/source/privilege/native/build"
 	[[ -z $(git -C "$temporary/frozen/source" status --porcelain --untracked-files=all) ]]

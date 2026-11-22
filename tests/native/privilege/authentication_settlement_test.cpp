@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -271,7 +272,8 @@ class Descriptor final {
     return check(prepared.has_value() && !committed_refused.has_value() &&
                      !unknown_refused.has_value() && cancelled.has_value() && scanned.has_value() &&
                      *scanned == 1U,
-                 "pre-authentication cancellation settles without starting authentication");
+                 "pre-authentication cancellation settles without starting "
+                 "authentication");
 }
 
 [[nodiscard]] auto transitions_are_durable_and_generation_fenced() -> bool {
@@ -439,16 +441,19 @@ class Descriptor final {
     std::error_code error;
     std::filesystem::remove_all(*directory, error);
     return check(initialized.has_value() && reinitialized.has_value(),
-                 "an empty unmarked ledger directory is completed and then idempotent") &&
+                 "an empty unmarked ledger directory is completed and then "
+                 "idempotent") &&
            check(empty.has_value() && !*empty, "an empty ledger holds no current-boot record") &&
            check(old_written && old_only.has_value() && !*old_only && old_seen.has_value() &&
                      *old_seen,
-                 "a settled old-boot record is history, not current-boot evidence") &&
+                 "a settled old-boot record is history, not current-boot "
+                 "evidence") &&
            check(current_written && unsettled_current.has_value() && *unsettled_current,
                  "an unsettled current-boot record is current-boot evidence") &&
            check(!blocked.has_value() && preserved.has_value() &&
                      same_evidence(*preserved, old_boot),
-                 "an unsettled current-boot record blocks retirement without deletion") &&
+                 "an unsettled current-boot record blocks retirement without "
+                 "deletion") &&
            check(empty_unsettled.has_value() && !*empty_unsettled && old_unsettled.has_value() &&
                      !*old_unsettled && pending_unsettled.has_value() && *pending_unsettled &&
                      settled_unsettled.has_value() && !*settled_unsettled,
@@ -456,7 +461,8 @@ class Descriptor final {
            check(current_settled && retired.has_value() && *retired == 1U &&
                      settled_current.has_value() && *settled_current && kept.has_value() &&
                      *kept == 1U,
-                 "retirement removes old-boot history and keeps the settled current-boot record");
+                 "retirement removes old-boot history and keeps the settled "
+                 "current-boot record");
 }
 
 [[nodiscard]] auto crashed_or_ambiguous_ledgers_never_initialize_silently() -> bool {
@@ -479,15 +485,94 @@ class Descriptor final {
     std::filesystem::remove_all(*with_record, error);
     std::filesystem::remove_all(*malformed, error);
     return check(record_written && !refused.has_value() && marker_absent,
-                 "an unmarked directory holding a record is never adopted as a ledger") &&
-           check(!unreadable.has_value(),
-                 "a malformed record refuses instead of reading as no current-boot evidence");
+                 "an unmarked directory holding a record is never adopted as a "
+                 "ledger") &&
+           check(!unreadable.has_value(), "a malformed record refuses instead of "
+                                          "reading as no current-boot evidence");
+}
+
+[[nodiscard]] auto interrupted_audit_refuses_fifo_without_waiting(const bool replace_marker)
+    -> bool {
+    using Access = privilege::AuthenticationSettlementTestAccess;
+    const auto directory = make_fixture_directory(replace_marker ? "-fifo-marker" : "-fifo-record");
+    if (!directory.has_value()) {
+        return false;
+    }
+    const privilege::AuthenticationSettlementTestPaths paths{.directory = *directory};
+    const auto request = evidence().request_id;
+    const auto fifo =
+        *directory / (replace_marker ? ".initialized-v1" : "01010101010101010101010101010101");
+    if (!Access::initialize(paths).has_value() || (replace_marker && ::unlink(fifo.c_str()) != 0) ||
+        ::mkfifo(fifo.c_str(), 0600U) != 0) {
+        std::error_code cleanup;
+        std::filesystem::remove_all(*directory, cleanup);
+        return false;
+    }
+    std::array<int, 2> channel{};
+    if (::pipe2(channel.data(), O_CLOEXEC) != 0) {
+        std::error_code cleanup;
+        std::filesystem::remove_all(*directory, cleanup);
+        return false;
+    }
+    Descriptor reader{channel[0]};
+    Descriptor writer{channel[1]};
+    const pid_t child = ::fork();
+    if (child == 0) {
+        reader.reset();
+        const auto result = Access::audit_interrupted(paths, request);
+        const char verdict = result == std::unexpected{privilege::Error::denied} ? 'D' : 'X';
+        static_cast<void>(::write(writer.get(), &verdict, sizeof(verdict)));
+        ::_exit(0);
+    }
+    writer.reset();
+    char verdict{};
+    const bool reported = child > 0 && read_child_result(reader.get(), verdict);
+    const bool reaped = child > 0 && wait_for_owned_child(child);
+    std::error_code cleanup;
+    std::filesystem::remove_all(*directory, cleanup);
+    return check(reported && reaped && verdict == 'D' && !cleanup,
+                 "a FIFO in the ledger refuses without blocking its audit");
+}
+
+[[nodiscard]] auto interrupted_audit_preserves_canonical_evidence() -> bool {
+    using Access = privilege::AuthenticationSettlementTestAccess;
+    const auto directory = make_fixture_directory("-interrupted-audit");
+    if (!directory.has_value()) {
+        return false;
+    }
+    const privilege::AuthenticationSettlementTestPaths paths{.directory = *directory};
+    const auto expected = evidence();
+    const bool marked = Access::initialize(paths).has_value();
+    const bool prepared = Access::write_prepared(paths, expected).has_value();
+    const auto refused_prepared = Access::audit_interrupted(paths, expected.request_id);
+    const bool started =
+        Access::transition(paths, expected.request_id,
+                           privilege::AuthenticationSettlementState::authenticating)
+            .has_value();
+    const auto audit = Access::audit_interrupted(paths, expected.request_id);
+    std::ifstream file{*directory / "01010101010101010101010101010101", std::ios::binary};
+    const std::string persisted{std::istreambuf_iterator<char>{file}, {}};
+    const bool matches = audit.has_value() && !persisted.empty() && audit->bytes == persisted &&
+                         audit->evidence.request_id.value == expected.request_id.value;
+    const bool settled = Access::transition(paths, expected.request_id,
+                                            privilege::AuthenticationSettlementState::settled)
+                             .has_value();
+    const auto refused_settled = Access::audit_interrupted(paths, expected.request_id);
+    std::error_code error;
+    std::filesystem::remove_all(*directory, error);
+    return check(marked && prepared && started && settled && matches &&
+                     !refused_prepared.has_value() && !refused_settled.has_value(),
+                 "interrupted audit returns unchanged canonical bytes only for "
+                 "authenticating");
 }
 
 } // namespace
 
 auto main() -> int {
-    return cancellation_before_authentication_can_settle() &&
+    return interrupted_audit_refuses_fifo_without_waiting(false) &&
+                   interrupted_audit_refuses_fifo_without_waiting(true) &&
+                   interrupted_audit_preserves_canonical_evidence() &&
+                   cancellation_before_authentication_can_settle() &&
                    transitions_are_durable_and_generation_fenced() &&
                    boot_evidence_distinguishes_current_boot_from_history() &&
                    crashed_or_ambiguous_ledgers_never_initialize_silently() &&
