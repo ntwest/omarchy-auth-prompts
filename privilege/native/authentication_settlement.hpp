@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace omarchy::privilege {
 
@@ -66,6 +67,10 @@ class AuthenticationSettlementLedger final {
         -> Result<std::size_t>;
     // Read a canonical authenticating entry without changing its state.
     [[nodiscard]] static auto audit_interrupted_for_lifecycle(const RequestId &request_id)
+        -> Result<InterruptedAuthenticationAudit>;
+    // Decodes immutable archive bytes. The caller still has to verify archive and receipt bindings.
+    [[nodiscard]] static auto decode_archived_interrupted(const RequestId &request_id,
+                                                          std::string_view bytes)
         -> Result<InterruptedAuthenticationAudit>;
     // An explicit lifecycle transition may retire only records that are already terminal and
     // bind an older boot or generation. It validates the whole ledger before deleting anything.

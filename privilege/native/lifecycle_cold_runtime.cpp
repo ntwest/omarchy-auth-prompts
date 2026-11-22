@@ -1883,18 +1883,19 @@ auto verify_interrupted_outcome_binding(const AuthenticationSettlementEvidence &
 
 namespace {
 
-[[nodiscard]] auto verify_existing_recovery_record(const int directory, const std::string &name,
-                                                   const std::string_view contents)
-    -> Result<void> {
+[[nodiscard]] auto read_existing_recovery_record(const int directory, const std::string &name,
+                                                 const std::size_t maximum_bytes)
+    -> Result<std::string> {
     const Descriptor file{
         ::openat(directory, name.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)};
     struct stat metadata{};
     if (file.get() < 0 || ::fstat(file.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
         metadata.st_uid != ::geteuid() || (metadata.st_mode & 07777U) != 0600U ||
-        metadata.st_nlink != 1U || std::cmp_not_equal(metadata.st_size, contents.size())) {
+        metadata.st_nlink != 1U || metadata.st_size <= 0 ||
+        std::cmp_greater(metadata.st_size, maximum_bytes)) {
         return std::unexpected{Error::denied};
     }
-    std::string existing(contents.size(), '\0');
+    std::string existing(static_cast<std::size_t>(metadata.st_size), '\0');
     std::size_t offset{};
     while (offset < existing.size()) {
         const ssize_t count =
@@ -1907,12 +1908,20 @@ namespace {
         }
         offset += static_cast<std::size_t>(count);
     }
-    if (existing != contents) {
-        return std::unexpected{Error::denied};
+    if (::fsync(file.get()) != 0 || ::fsync(directory) != 0) {
+        return std::unexpected{Error::unavailable};
     }
-    return ::fsync(file.get()) == 0 && ::fsync(directory) == 0
-               ? Result<void>{}
-               : Result<void>{std::unexpected{Error::unavailable}};
+    return existing;
+}
+
+[[nodiscard]] auto verify_existing_recovery_record(const int directory, const std::string &name,
+                                                   const std::string_view contents)
+    -> Result<void> {
+    const auto existing = read_existing_recovery_record(directory, name, contents.size());
+    if (!existing.has_value()) {
+        return std::unexpected{existing.error()};
+    }
+    return *existing == contents ? Result<void>{} : Result<void>{std::unexpected{Error::denied}};
 }
 
 [[nodiscard]] auto publish_recovery_record(const int directory, const std::string &name,
@@ -2137,26 +2146,42 @@ capture_interrupted_retirement_evidence(const RequestId &id,
     -> Result<InterruptedRetirementEvidence> {
     auto replacement = authority.observe_stock_replacement();
     auto outcomes = audited_terminal_outcomes();
-    auto ledger = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
-    if (!replacement.has_value() || !outcomes.has_value() || !ledger.has_value()) {
+    if (!replacement.has_value() || !outcomes.has_value()) {
         return std::unexpected{Error::denied};
     }
     Descriptor state{
         ::open("/var/lib/omarchy-privilege", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
-    auto journal = checked_pending_recovery_contents(state.get(), *ledger, authority.observation());
-    const auto archive = audit_interrupted_archive_bytes(**outcomes, id, *ledger);
-    if (!journal.has_value() || !archive.has_value() ||
-        !verify_existing_recovery_record(state.get(), interrupted_recovery_name, *journal)
-             .has_value()) {
-        return std::unexpected{Error::denied};
-    }
     Descriptor directory{::openat(state.get(), interrupted_archive_directory,
                                   O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
     struct stat metadata{};
-    const std::string name = hex(Bytes{id.value.begin(), id.value.end()});
     if (directory.get() < 0 || ::fstat(directory.get(), &metadata) != 0 || metadata.st_uid != 0U ||
-        (metadata.st_mode & 07777U) != 0700U ||
-        !verify_existing_recovery_record(directory.get(), name, *archive).has_value()) {
+        (metadata.st_mode & 07777U) != 0700U) {
+        return std::unexpected{Error::denied};
+    }
+    const std::string name = hex(Bytes{id.value.begin(), id.value.end()});
+    constexpr std::size_t maximum_archive_bytes{1'048'576U};
+    const auto archive =
+        read_existing_recovery_record(directory.get(), name, maximum_archive_bytes);
+    const auto outcome = (*outcomes)->audit_finished_for_lifecycle(id);
+    if (!archive.has_value() || !outcome.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto header = archive->find("\n\n");
+    if (header == std::string::npos || archive->size() - (header + 2U) <= outcome->bytes.size()) {
+        return std::unexpected{Error::denied};
+    }
+    const std::string_view payload = std::string_view{*archive}.substr(header + 2U);
+    auto ledger = AuthenticationSettlementLedger::decode_archived_interrupted(
+        id, payload.substr(0, payload.size() - outcome->bytes.size()));
+    if (!ledger.has_value() ||
+        !verify_interrupted_outcome_binding(ledger->evidence, *outcome).has_value() ||
+        interrupted_archive_contents(*ledger, *outcome) != *archive) {
+        return std::unexpected{Error::denied};
+    }
+    auto journal = checked_pending_recovery_contents(state.get(), *ledger, authority.observation());
+    if (!journal.has_value() ||
+        !verify_existing_recovery_record(state.get(), interrupted_recovery_name, *journal)
+             .has_value()) {
         return std::unexpected{Error::denied};
     }
     const auto journal_digest = authority_record_digest(*journal);
@@ -2199,6 +2224,10 @@ auto publish_interrupted_authority_retirement(const RequestId &id,
     auto proof = capture_interrupted_retirement_evidence(id, authority);
     if (!proof.has_value()) {
         return std::unexpected{proof.error()};
+    }
+    const auto active = AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id);
+    if (!active.has_value() || active->bytes != proof->ledger.bytes) {
+        return std::unexpected{Error::denied};
     }
     return publish_recovery_record(proof->directory.get(), proof->name, proof->contents);
 }

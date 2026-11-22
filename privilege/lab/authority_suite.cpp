@@ -107,10 +107,26 @@ auto fail_next_outcome_fsync() -> bool & {
     return enabled;
 }
 
+auto ledger_sync_to_interrupt() -> std::optional<struct stat> & {
+    static std::optional<struct stat> target;
+    return target;
+}
+
+[[nodiscard]] auto interrupts_ledger_sync(const int descriptor) -> bool {
+    auto &target = ledger_sync_to_interrupt();
+    struct stat actual{};
+    if (!target.has_value() || ::fstat(descriptor, &actual) != 0 ||
+        actual.st_dev != target->st_dev || actual.st_ino != target->st_ino) {
+        return false;
+    }
+    target.reset();
+    return true;
+}
+
 extern "C" int real_fsync(int descriptor) asm("__real_fsync");
 extern "C" int wrapped_fsync(int descriptor) asm("__wrap_fsync");
 extern "C" int wrapped_fsync(const int descriptor) {
-    if (fail_next_outcome_fsync()) {
+    if (fail_next_outcome_fsync() || interrupts_ledger_sync(descriptor)) {
         fail_next_outcome_fsync() = false;
         errno = EIO;
         return -1;
@@ -7730,6 +7746,25 @@ auto run_active_launcher_ledger() -> int {
 
 // Only the disposable guest runs this after the launcher fixture has recorded its immutable
 // evidence and the guest has stopped both production units.
+[[nodiscard]] auto
+guest_reconcile_after_failed_sync(const privilege::RequestId &id,
+                                  const privilege::PinnedClosingManagedAuthority &pin) -> bool {
+    struct stat ledger{};
+    if (::stat("/var/lib/omarchy-privilege/authentication-settlement-v1", &ledger) != 0) {
+        return false;
+    }
+    ledger_sync_to_interrupt() = ledger;
+    const auto first = privilege::reconcile_interrupted_authentication(id, pin);
+    if (first != std::unexpected{privilege::Error::unavailable} ||
+        ledger_sync_to_interrupt().has_value() ||
+        privilege::AuthenticationSettlementLedger::audit_interrupted_for_lifecycle(id)
+            .has_value() ||
+        privilege::acquire_lifecycle_write_lock().has_value()) {
+        return false;
+    }
+    return privilege::reconcile_interrupted_authentication(id, pin).has_value();
+}
+
 auto verify_guest_stock_replacement() -> int {
     const std::filesystem::path directory{
         "/var/lib/omarchy-privilege/interrupted-authentication-archive-v1"};
@@ -7778,7 +7813,7 @@ auto verify_guest_stock_replacement() -> int {
     std::ifstream proof{receipt, std::ios::binary};
     const std::string bytes{std::istreambuf_iterator<char>{proof}, {}};
     if (!bytes.starts_with("OMARCHY-INTERRUPTED-AUTHORITY-RETIREMENT-V1\n") ||
-        !privilege::reconcile_interrupted_authentication(*id, *pin).has_value() ||
+        !guest_reconcile_after_failed_sync(*id, *pin) ||
         !privilege::acquire_lifecycle_write_lock().has_value()) {
         std::cerr << "authority replacement stage=reconcile_retired_ledger\n";
         return 1;

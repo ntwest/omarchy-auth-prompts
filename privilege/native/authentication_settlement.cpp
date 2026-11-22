@@ -966,6 +966,23 @@ auto AuthenticationSettlementLedger::retire_historical_settled(
     return retire_historical_records(ledger->get(), boot, profile_epoch, policy_generation);
 }
 
+auto AuthenticationSettlementLedger::decode_archived_interrupted(const RequestId &request_id,
+                                                                 const std::string_view bytes)
+    -> Result<InterruptedAuthenticationAudit> {
+    if (bytes.size() > maximum_record_bytes) {
+        return std::unexpected{Error::denied};
+    }
+    const auto record = parse(bytes);
+    if (!record.has_value() || record->state != AuthenticationSettlementState::authenticating ||
+        record->evidence.request_id.value != request_id.value) {
+        return std::unexpected{Error::denied};
+    }
+    return InterruptedAuthenticationAudit{
+        .evidence = record->evidence,
+        .bytes = std::string{bytes},
+    };
+}
+
 auto AuthenticationSettlementLedger::retire_verified_interrupted(
     const LifecycleWriteLock &lifecycle_lock, const InterruptedAuthenticationAudit &audit)
     -> Result<void> {
@@ -983,12 +1000,18 @@ auto AuthenticationSettlementLedger::retire_verified_interrupted(
         return std::unexpected{Error::denied};
     }
     const auto &id = audit.evidence.request_id;
+    const auto name = encode_hex(id.value);
+    struct stat metadata{};
+    if (::fstatat(ledger->get(), name.c_str(), &metadata, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT && ::fsync(ledger->get()) == 0
+                   ? Result<void>{}
+                   : Result<void>{std::unexpected{Error::unavailable}};
+    }
     const auto record = read_record(ledger->get(), id);
     if (!record.has_value() || record->state != AuthenticationSettlementState::authenticating ||
         encode(*record) != audit.bytes) {
         return std::unexpected{Error::denied};
     }
-    const auto name = encode_hex(id.value);
     if (::unlinkat(ledger->get(), name.c_str(), 0) != 0 || ::fsync(ledger->get()) != 0) {
         return std::unexpected{Error::unavailable};
     }
