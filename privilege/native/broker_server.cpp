@@ -3938,7 +3938,9 @@ struct BrokerStatusServer::Impl final {
         if (peer.process().uid != 0U) {
             return encode_maintenance_wire_response(MaintenanceWireRefusal{.error = Error::denied});
         }
-        const auto status = quiesce_for_maintenance();
+        const auto status = *request == MaintenanceWireOperation::status
+                                ? Result<BrokerMaintenanceStatus>{maintenance_status()}
+                                : quiesce_for_maintenance();
         if (!status.has_value()) {
             return encode_maintenance_wire_response(
                 MaintenanceWireRefusal{.error = status.error()});

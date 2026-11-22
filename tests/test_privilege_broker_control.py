@@ -64,6 +64,7 @@ class _Module(Protocol):
         required_uid: int,
         transport: _Transport,
         monotonic: Callable[[], float],
+        quiesce: bool = False,
     ) -> object: ...
 
     def main(self, arguments: Sequence[str] | None = None) -> int: ...
@@ -108,7 +109,8 @@ def _endpoint(tmp_path: Path) -> Path:
 
 @final
 class _FakeTransport:
-    def __init__(self, packet: _Packet) -> None:
+    def __init__(self, packet: _Packet, request: bytes = b"PMNS\x01") -> None:
+        self._request = request
         self.calls = 0
         self.deadlines: list[float] = []
         self._packet = packet
@@ -117,12 +119,27 @@ class _FakeTransport:
         self.calls += 1
         self.deadlines.append(deadline)
         del endpoint
-        assert request == b"PMNT\x01"
+        assert request == self._request
         return self._packet
 
 
 def _status_packet(module: _Module) -> _Packet:
     return module.Packet(b"PMNA\x01\x01\x00\x00\x00\x00\x02")
+
+
+def test_quiesce_sends_the_legacy_mutating_frame_explicitly(tmp_path: Path) -> None:
+    module = _module()
+    transport = _FakeTransport(_status_packet(module), request=b"PMNT\x01")
+
+    module.maintenance_status(
+        endpoint=_endpoint(tmp_path),
+        required_uid=os.getuid(),
+        transport=transport,
+        monotonic=lambda: 10.0,
+        quiesce=True,
+    )
+
+    assert transport.calls == 1
 
 
 def test_decodes_the_native_success_frame_and_sends_once(tmp_path: Path) -> None:

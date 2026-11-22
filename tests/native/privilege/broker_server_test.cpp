@@ -3090,6 +3090,46 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                  "admission-handoff failure closes without regular maintenance transition");
 }
 
+[[nodiscard]] auto maintenance_status_wire_keeps_admission_open() -> bool {
+    const TemporaryDirectory directory;
+    if (!directory.valid()) {
+        return false;
+    }
+    auto endpoint = endpoint_for(directory);
+    endpoint.owner = 0U;
+    endpoint.group = 0U;
+    const int child = ::fork();
+    if (child < 0) {
+        return false;
+    }
+    if (child == 0) {
+        if (!enter_root_user_namespace()) {
+            _exit(2);
+        }
+        const auto server = privilege::BrokerStatusServer::create(endpoint);
+        const auto request =
+            privilege::encode_maintenance_wire_request(privilege::MaintenanceWireOperation::status);
+        const Descriptor client = connect_client(endpoint.path);
+        if (!server.has_value() || !request.has_value() || client.get() < 0 ||
+            !(*server)->accept_client().has_value() || !write_packet(client.get(), *request) ||
+            !(*server)->serve_request().has_value()) {
+            _exit(1);
+        }
+        const auto response = privilege::decode_maintenance_wire_response(
+            read_response_for(client.get(), std::chrono::milliseconds{500}), {});
+        const auto *const status = response.has_value()
+                                       ? std::get_if<privilege::BrokerMaintenanceStatus>(&*response)
+                                       : nullptr;
+        const auto live = (*server)->maintenance_status_internal();
+        _exit(status != nullptr && !status->admission_closed && !status->scopes_closed &&
+                      !live.admission_closed && !live.scopes_closed
+                  ? 0
+                  : 1);
+    }
+    return check(wait_for_owned_child_for(child, std::chrono::seconds{2}),
+                 "root status observes admission without closing it");
+}
+
 [[nodiscard]] auto maintenance_wire_refuses_nonroot_without_latching() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -3940,6 +3980,7 @@ auto main() -> int {
         unread_client_cannot_block_response() &&
         maintenance_status_latches_admission_before_empty_cleanup() &&
         admission_handoff_failure_closes_without_regular_maintenance_transition() &&
+        maintenance_status_wire_keeps_admission_open() &&
         maintenance_wire_refuses_nonroot_without_latching() &&
         lifecycle_settlement_wire_refuses_nonroot_without_latching() &&
         closed_runtime_starts_closed_and_refuses_public_frames() &&

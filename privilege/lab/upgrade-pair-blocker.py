@@ -1156,15 +1156,16 @@ def observe(expected: str, nonce: str, network: str) -> None:
         preserved(prepared, selected)
         # The ONE PMNT is an explicit part of attempted replacement. It closes
         # admission/scopes and asks native broker state for the actual count.
-        count_bytes = successful(
-            (
-                "/usr/bin/python3",
-                "-B",
-                "-I",
-                "/usr/libexec/omarchy-privilege/broker-control.py",
-            ),
-            "actual-positive-pmnt",
+        broker_control = (
+            "/usr/bin/python3",
+            "-B",
+            "-I",
+            "/usr/libexec/omarchy-privilege/broker-control.py",
         )
+        usage = successful((*broker_control, "--help"), "broker-control-capabilities")
+        # Captured legacy clients only support the unadorned quiesce command.
+        arguments = (*broker_control, "--quiesce") if b"--quiesce" in usage else broker_control
+        count_bytes = successful(arguments, "actual-positive-pmnt")
         count = document(count_bytes)
         if (
             set(count) != {"admission_closed", "scopes_closed", "active_committed_jobs"}

@@ -16,6 +16,9 @@ namespace {
 constexpr std::array<std::byte, 5> request_magic{
     std::byte{'P'}, std::byte{'M'}, std::byte{'N'}, std::byte{'T'}, std::byte{1},
 };
+constexpr std::array<std::byte, 5> status_magic{
+    std::byte{'P'}, std::byte{'M'}, std::byte{'N'}, std::byte{'S'}, std::byte{1},
+};
 constexpr std::array<std::byte, 5> success_magic{
     std::byte{'P'}, std::byte{'M'}, std::byte{'N'}, std::byte{'A'}, std::byte{1},
 };
@@ -53,24 +56,27 @@ auto append_u32(Bytes &output, const std::uint32_t value) -> void {
 } // namespace
 
 auto is_maintenance_wire_candidate(const ByteView frame) -> bool {
-    return starts_with(frame, request_magic);
+    return starts_with(frame, request_magic) || starts_with(frame, status_magic);
 }
 
 auto is_maintenance_wire_request(const ByteView frame) -> bool {
-    return frame.size() == request_magic.size() && starts_with(frame, request_magic);
+    return frame.size() == request_magic.size() && is_maintenance_wire_candidate(frame);
 }
 
-auto encode_maintenance_wire_request() -> Result<Bytes> {
-    return Bytes{request_magic.begin(), request_magic.end()};
+auto encode_maintenance_wire_request(const MaintenanceWireOperation operation) -> Result<Bytes> {
+    const auto &magic =
+        operation == MaintenanceWireOperation::status ? status_magic : request_magic;
+    return Bytes{magic.begin(), magic.end()};
 }
 
 auto decode_maintenance_wire_request(const ByteView frame, const BrokerPacketMetadata &metadata)
-    -> Result<void> {
+    -> Result<MaintenanceWireOperation> {
     if (metadata.received_file_descriptors != 0U || metadata.packet_truncated ||
         metadata.control_truncated || !is_maintenance_wire_request(frame)) {
         return std::unexpected{Error::invalid_input};
     }
-    return {};
+    return starts_with(frame, status_magic) ? MaintenanceWireOperation::status
+                                            : MaintenanceWireOperation::quiesce;
 }
 
 auto encode_maintenance_wire_response(const BrokerMaintenanceStatus &status) -> Result<Bytes> {

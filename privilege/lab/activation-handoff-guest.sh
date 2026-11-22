@@ -459,7 +459,7 @@ launcher_proc_locks_has_record() {
 
 launcher_assert_quiescent() {
 	local status path entries initialized task broker_pid
-	status=$(/usr/bin/python3 -I /usr/libexec/omarchy-privilege/broker-control.py) || return 1
+	status=$(/usr/bin/python3 -I /usr/libexec/omarchy-privilege/broker-control.py --quiesce) || return 1
 	[[ $status == '{"active_committed_jobs":0,"admission_closed":true,"scopes_closed":true}' ]] || return 1
 	for path in /var/lib/omarchy-privilege/outcomes /var/lib/omarchy-privilege/authentication-settlement-v1 /var/lib/omarchy-privilege/scopes /sys/fs/cgroup/omarchy-privilege; do
 		test -d "$path" && test ! -L "$path" || return 1

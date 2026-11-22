@@ -20,7 +20,8 @@ if TYPE_CHECKING:
 
 
 _ENDPOINT: Final = Path("/run/omarchy-privilege-broker/broker.sock")
-_REQUEST: Final = b"PMNT\x01"
+_STATUS_REQUEST: Final = b"PMNS\x01"
+_QUIESCE_REQUEST: Final = b"PMNT\x01"
 _SUCCESS: Final = b"PMNA\x01"
 _REFUSAL: Final = b"PMNR\x01"
 _DEADLINE_SECONDS: Final = 120.0
@@ -301,20 +302,23 @@ def maintenance_status(
     required_uid: int = 0,
     transport: Transport | None = None,
     monotonic: Callable[[], float] = time.monotonic,
+    quiesce: bool = False,
 ) -> BrokerStatus | BrokerRefusal:
     """Request broker maintenance progress; it never claims authentication settled."""
     if os.getuid() != required_uid or os.geteuid() != required_uid:
         raise BrokerControlError("broker control requires real and effective UID 0")
     _secure_endpoint(endpoint, required_uid)
     runner = _SocketTransport() if transport is None else transport
-    return _decode(runner.exchange(endpoint, _REQUEST, monotonic() + _DEADLINE_SECONDS))
+    request = _QUIESCE_REQUEST if quiesce else _STATUS_REQUEST
+    return _decode(runner.exchange(endpoint, request, monotonic() + _DEADLINE_SECONDS))
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="broker-control")
-    parser.parse_args(arguments)
+    parser.add_argument("--quiesce", action="store_true", help="close admission and scopes")
+    parsed = parser.parse_args(arguments)
     try:
-        reply = maintenance_status()
+        reply = maintenance_status(quiesce=parsed.quiesce)
         if isinstance(reply, BrokerStatus):
             print(
                 json.dumps(
