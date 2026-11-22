@@ -28,6 +28,7 @@ class LifecycleWriteLock final {
     friend auto acquire_lifecycle_write_lock() -> Result<LifecycleWriteLock>;
 };
 
+// Acquires the ordinary lifecycle lock only while there is no pending offline recovery.
 [[nodiscard]] auto acquire_lifecycle_write_lock() -> Result<LifecycleWriteLock>;
 
 #ifdef OMARCHY_PRIVILEGE_LIFECYCLE_LOCK_TEST_HARNESS
@@ -38,6 +39,8 @@ class LifecycleLockTestAccess final {
     [[nodiscard]] static auto directory_is_safe_for_test(const std::filesystem::path &root,
                                                          const std::filesystem::path &relative)
         -> bool;
+    [[nodiscard]] static auto no_pending_recovery_for_test(const std::filesystem::path &parent)
+        -> Result<void>;
 };
 #endif
 

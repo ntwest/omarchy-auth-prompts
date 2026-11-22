@@ -18,6 +18,8 @@ namespace {
 
 constexpr std::string_view lock_directory{"/run/omarchy-privilege"};
 constexpr std::string_view lock_name{"authentication.lock"};
+constexpr char state_name[]{"omarchy-privilege"};
+constexpr char interrupted_recovery_name[]{"interrupted-authentication-recovery-v1"};
 
 class Descriptor final {
   public:
@@ -57,7 +59,8 @@ class Descriptor final {
 
 [[nodiscard]] auto root_owned_lock_directory(Descriptor current,
                                              const std::filesystem::path &relative_path,
-                                             const uid_t expected_owner) -> Result<Descriptor> {
+                                             const uid_t expected_owner, const bool private_leaf)
+    -> Result<Descriptor> {
     struct stat metadata{};
     if (::fstat(current.get(), &metadata) != 0 ||
         !directory_metadata_is_safe(metadata, expected_owner, false)) {
@@ -66,7 +69,7 @@ class Descriptor final {
     for (auto component = relative_path.begin(); component != relative_path.end(); ++component) {
         Descriptor next{::openat(current.get(), component->c_str(),
                                  O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
-        const bool is_lock_directory = std::next(component) == relative_path.end();
+        const bool is_lock_directory = private_leaf && std::next(component) == relative_path.end();
         if (next.get() < 0 || ::fstat(next.get(), &metadata) != 0 ||
             !directory_metadata_is_safe(metadata, expected_owner, is_lock_directory)) {
             return std::unexpected{Error::denied};
@@ -85,7 +88,37 @@ class Descriptor final {
         return std::unexpected{Error::unavailable};
     }
     return root_owned_lock_directory(
-        std::move(root), std::filesystem::path{std::string{lock_directory}}.relative_path(), 0);
+        std::move(root), std::filesystem::path{std::string{lock_directory}}.relative_path(), 0,
+        true);
+}
+
+// Every existing journal entry blocks ordinary lifecycle operations, even if its bytes or
+// metadata are unreadable. The authenticated recovery path will validate the actual record.
+[[nodiscard]] auto no_pending_recovery(const int state_parent, const uid_t owner) -> Result<void> {
+    struct stat metadata{};
+    if (::fstatat(state_parent, state_name, &metadata, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? Result<void>{} : Result<void>{std::unexpected{Error::denied}};
+    }
+    if (!directory_metadata_is_safe(metadata, owner, false)) {
+        return std::unexpected{Error::denied};
+    }
+    const Descriptor state{
+        ::openat(state_parent, state_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (state.get() < 0 || ::fstat(state.get(), &metadata) != 0 ||
+        !directory_metadata_is_safe(metadata, owner, false)) {
+        return std::unexpected{Error::denied};
+    }
+    return ::fstatat(state.get(), interrupted_recovery_name, &metadata, AT_SYMLINK_NOFOLLOW) != 0 &&
+                   errno == ENOENT
+               ? Result<void>{}
+               : Result<void>{std::unexpected{Error::denied}};
+}
+
+[[nodiscard]] auto no_pending_recovery() -> Result<void> {
+    Descriptor root{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    const auto parent = root_owned_lock_directory(std::move(root), "var/lib", 0U, false);
+    return parent.has_value() ? no_pending_recovery(parent->get(), 0U)
+                              : Result<void>{std::unexpected{parent.error()}};
 }
 
 } // namespace
@@ -130,6 +163,10 @@ auto acquire_lifecycle_write_lock() -> Result<LifecycleWriteLock> {
             return std::unexpected{Error::unavailable};
         }
     }
+    const auto recovery = no_pending_recovery();
+    if (!recovery.has_value()) {
+        return std::unexpected{recovery.error()};
+    }
     return LifecycleWriteLock{lock.release()};
 }
 
@@ -145,7 +182,17 @@ auto LifecycleLockTestAccess::directory_is_safe_for_test(const std::filesystem::
     if (root_descriptor.get() < 0) {
         return false;
     }
-    return root_owned_lock_directory(std::move(root_descriptor), relative, ::geteuid()).has_value();
+    return root_owned_lock_directory(std::move(root_descriptor), relative, ::geteuid(), true)
+        .has_value();
+}
+auto LifecycleLockTestAccess::no_pending_recovery_for_test(const std::filesystem::path &parent)
+    -> Result<void> {
+    const Descriptor descriptor{
+        ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (descriptor.get() < 0) {
+        return std::unexpected{Error::denied};
+    }
+    return no_pending_recovery(descriptor.get(), ::geteuid());
 }
 #endif
 
