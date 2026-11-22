@@ -578,6 +578,38 @@ prepare_launcher_signer_scratch() {
 	[[ $metadata == 0:0:700 ]]
 }
 
+launcher_verify_post_recovery_reactivation() {
+	local previous=$1 retired_broker=$2 id outcome outcome_before broker current
+	read -r id </run/omarchy-privilege-lab-interrupted-id || return 1
+	[[ $id =~ ^[0-9a-f]{32}$ ]] || return 1
+	outcome=/var/lib/omarchy-privilege/outcomes/o-$id
+	outcome_before=$(launcher_regular_sha256 "$outcome") || return 1
+	/usr/bin/env -i /usr/bin/python3 -B -I /usr/libexec/omarchy-privilege/lifecycle.py restart </dev/null || return 1
+	current=$(mktemp /run/omarchy-privilege-lab-recovered-runtime.XXXXXXXX) || return 1
+	launcher_capture_immutable "$current" || return 1
+	diff -u <(grep -E '^(profile_epoch|root_policy|public_enrollment)_sha256=' "$previous") \
+		<(grep -E '^(profile_epoch|root_policy|public_enrollment)_sha256=' "$current") || return 1
+	[[ $(launcher_regular_sha256 "$outcome") == "$outcome_before" ]] || return 1
+	broker=$(systemctl show --property MainPID --value omarchy-privilege-broker.service) || return 1
+	[[ $broker =~ ^[1-9][0-9]*$ && $broker != "$retired_broker" ]] || return 1
+	/usr/bin/env -i /usr/bin/python3 -B -I - "$broker" <<'PYTHON' || return 1
+import socket
+import struct
+import sys
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as broker:
+    broker.settimeout(3)
+    broker.connect("/run/omarchy-privilege-broker/broker.sock")
+    pid, uid, _ = struct.unpack("3i", broker.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if pid != int(sys.argv[1]) or uid != 0:
+        raise SystemExit("post-recovery broker identity differs")
+    broker.sendall(b"PMNS\x01")
+    if broker.recv(32) != b"PMNA\x01" + bytes(6):
+        raise SystemExit("post-recovery broker admission is not open and idle")
+PYTHON
+	emit 'handoff_check interrupted_authentication_reactivated passed'
+}
+
 run_launcher_probe() {
 	local mount=/run/omarchy-privilege-lab-handoff-seed marker_file marker_reader native_log native_markers native_status
 	local crypto=/var/lib/omarchy-privilege-lab/crypto handle=/etc/omarchy-privilege/handles/0407
@@ -686,6 +718,7 @@ run_launcher_probe() {
 	broker_pid=$(systemctl show --property MainPID --value omarchy-privilege-broker.service) || return 1
 	/usr/local/libexec/privilege_authority_suite verify-guest-stock-replacement "$broker_pid" || return 1
 	emit 'handoff_check interrupted_authentication_stock_replacement passed'
+	launcher_verify_post_recovery_reactivation "$immutable_before" "$broker_pid" || return 1
 }
 
 guest_failure() {
