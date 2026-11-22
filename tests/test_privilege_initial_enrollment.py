@@ -90,6 +90,7 @@ def _staging(
     machine: _EnrollmentMachine = "main",
     *,
     public_version: object = 2,
+    approval: object = None,
     public_generation: object = 1,
     policy_generation: int = 1,
     third_owner_key: bool = False,
@@ -142,7 +143,9 @@ def _staging(
     if public_version == 3:
         public["policy_generation"] = public_generation
     boot = _sha(Path("/proc/sys/kernel/random/boot_id").read_bytes())
-    displayed_keys: list[dict[str, str]] = list(public_keys)
+    displayed_keys: list[dict[str, object]] = [dict(key) for key in public_keys]
+    if approval is not None:
+        displayed_keys[1]["approval"] = approval
     allowed_keys = list(selected_keys)
     policy = {
         "version": 1,
@@ -403,13 +406,15 @@ def test_initial_enrollment_publishes_the_optional_third_owner_handle(
     assert public["keys"][-1]["label"] == "0408"
 
 
+@pytest.mark.parametrize("approval", [None, "pin", "touch"])
 def test_initial_enrollment_accepts_v3_public_enrollment_bound_to_root_policy(
     tmp_path: Path,
+    approval: object,
 ) -> None:
     """Removing v3 support must prevent installation of renderer output."""
     module = _module()
     root, candidate_sha, plan_sha, keys, _profile_directory = _staging(
-        tmp_path, public_version=3
+        tmp_path, public_version=3, approval=approval
     )
     destination = tmp_path / "destination"
     destination.mkdir(mode=0o700)
@@ -425,6 +430,31 @@ def test_initial_enrollment_accepts_v3_public_enrollment_bound_to_root_policy(
     )
 
     assert (destination / "etc/omarchy-privilege/installed").exists()
+
+
+@pytest.mark.parametrize("approval", ["other", True, []])
+def test_initial_enrollment_refuses_unknown_approval(
+    tmp_path: Path, approval: object
+) -> None:
+    module = _module()
+    root, candidate_sha, plan_sha, keys, _profile_directory = _staging(
+        tmp_path, public_version=3, approval=approval
+    )
+    destination = tmp_path / "destination"
+    destination.mkdir(mode=0o700)
+
+    with pytest.raises(module.RootPreparationError, match="key approval is invalid"):
+        module.enroll(
+            candidate_sha,
+            plan_sha,
+            staging_root=root,
+            destination_root=destination,
+            required_uid=os.getuid(),
+            effective_uid=os.getuid(),
+            ssh_public_key=keys.__getitem__,
+        )
+
+    assert not tuple(destination.iterdir())
 
 
 def test_initial_enrollment_accepts_a_fresh_matching_generation_two_policy(

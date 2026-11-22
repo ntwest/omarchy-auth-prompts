@@ -780,11 +780,12 @@ def _validate_root_policy(
         raise RootPreparationError("bootstrap broker key differs from enrollment")
     displayed: dict[str, tuple[str, str]] = {}
     for item in _required_array(policy.get("displayed_keys"), label="root policy keys"):
-        record = _exact_object(
-            item,
-            {"label", "fingerprint", "public_key"},
-            label="root policy key",
-        )
+        fields = {"label", "fingerprint", "public_key"}
+        if _is_object(item) and "approval" in item:
+            fields.add("approval")
+        record = _exact_object(item, fields, label="root policy key")
+        if record.get("approval", "pin") not in ("pin", "touch"):
+            raise RootPreparationError("root policy key approval is invalid")
         label = _required_text(record.get("label"), label="root policy key")
         fingerprint = _required_text(record.get("fingerprint"), label="root policy key")
         public_key = _required_text(record.get("public_key"), label="root policy key")

@@ -3287,6 +3287,8 @@ auto Broker::verify_direct_queued_prepare_internal(KernelPeer &peer, const Reque
         return std::unexpected{Error::denied};
     }
 
+    const auto verification =
+        approval_verification_from_shell_toml(approval_verification_shell_path);
     std::shared_ptr<QueuedOriginalOwnerGuard> origin_guard;
     std::optional<DirectQueuedRoleBinding> delivered_role;
     OriginPreflightNotice notice{};
@@ -3308,6 +3310,8 @@ auto Broker::verify_direct_queued_prepare_internal(KernelPeer &peer, const Reque
             return std::unexpected{Error::denied};
         }
         const auto controller = interactive_controllers_.find(scope->request_id.value);
+        const auto keys = onward_key_choice(*enrollment, lease->second.route.selected_key,
+                                            lease->second.key_scope, verification);
         const auto &stored = queued->second;
         const DirectQueuedRoleBinding *const stored_role =
             stored.delivered_role
@@ -3337,7 +3341,7 @@ auto Broker::verify_direct_queued_prepare_internal(KernelPeer &peer, const Reque
             challenge.challenge.route_id.value != route_id.value ||
             challenge.challenge.broker_boot_identity.value != policy_.boot_identity().value ||
             challenge.challenge.policy_generation != policy_.policy_generation() ||
-            challenge.challenge.selected_key.value != lease->second.route.selected_key.value ||
+            !keys.has_value() || !onward_challenge_matches_key_choice(challenge.challenge, *keys) ||
             challenge.challenge.origin_proof_binding.value != origin_binding->value ||
             decoded_origin->request_id.value != request_id.value ||
             decoded_origin->route_id.value != route_id.value ||
