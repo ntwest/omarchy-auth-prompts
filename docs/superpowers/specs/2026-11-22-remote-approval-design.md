@@ -242,11 +242,17 @@ So B decides up front, as step 0 before the sources below run. The owner accepte
 
 - If B is unlocked and has a local herdr client on the requester's pane, you are probably at B:
   `approve-pam` steps aside at once and B's local card handles the request with no wait.
+- If the request comes from B's own desktop and B is unlocked, you are probably at B: `approve-pam`
+  steps aside at once. A request counts as from the desktop when its requester is in no SSH login
+  session and has no `HERDR_PANE_ID` in its environment. Added on 2026-11-23, after the slice 3
+  check showed B's key doing nothing while `approve-pam` waited on a remote seat.
 - If B is locked, the request goes to the remote seats.
-- An explicit seat choice overrides both.
+- An explicit seat choice overrides all of these.
 
 This limit ends when the local prompts are rebuilt on `auth-cards` in a later project. B's local
-card and B's seat then become the same thing, and B can join the race.
+card and B's seat then become the same thing, and B can join the race. Revisit every step-0 rule
+then: with B in the race, desktop and herdr requests can go to every seat at once, B included, and
+the first touch wins.
 
 **When several seats qualify, `approve-pam` races them.** The `race` module owns this; `seat` only
 talks to one seat:
