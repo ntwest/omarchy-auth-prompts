@@ -65,6 +65,17 @@ These would make the project a failure even if it worked:
 - Per-host install scripts written by hand for each release.
 - A gate that checks the whole tree on every change, or mandatory reviewer passes on small changes.
 
+## Prior art
+
+- **`pam_rssh`** (Rust) and `pam_ssh_agent_auth` (C) authenticate `sudo` by asking a forwarded
+  agent to sign. `pam_rssh` supports `sk-ssh-ed25519`. Neither fits as is: they find the agent
+  through `SSH_AUTH_SOCK`, which the polkit helper does not have; they sign random bytes, so the
+  seat cannot show what is being approved; and `pam_rssh` accepted sk signatures without the
+  user-presence flag until its issue #38. `trust` rejects that case.
+- **Rust polkit agents** such as `waycrate/zbus_polkit_agent` (GPL-3.0), `badged` and `soteria`
+  implement the agent D-Bus interface and the helper socket protocol. `session-agent` follows the
+  same protocol with its own code.
+
 ## Approaches considered
 
 1. **Stock `pam_rssh` with agent forwarding.** The least code, but the card could only show the
@@ -288,8 +299,12 @@ spike found two failures:
 - With no terminal, as in a Codex or Claude tool shell, `pkexec` fails before PAM runs: it cannot
   open `/dev/tty` for its text agent.
 - With a terminal, `pkexec`'s own text agent runs as root. `approve-pam` succeeded, but polkitd
-  rejected the helper's answer with "No session for cookie", and `pkexec` exited 127. The cause is
-  not known yet. The desktop agent, given the same approval, worked.
+  rejected the helper's answer with "No session for cookie", and `pkexec` exited 127. This is
+  upstream polkit issue #686: the socket-started helper takes the agent's uid from `SO_PEERCRED`,
+  which is the effective uid, so `pkexec`'s setuid text agent shows as root and never matches. It
+  affects every `pkexec` from a terminal on polkit 127 and 128, with or without this project. The
+  fix, pull request #693, is not merged. Any agent running as the user works, including
+  `pkttyagent` and the desktop agent.
 
 `session-agent` is a polkit agent with no terminal that registers for such sessions, so `pkexec`
 never starts its text agent. It holds no rules and makes no decision; the request still goes
