@@ -341,6 +341,21 @@ Seat omarchy-main, target omarchy-legion-laptop. Evidence, logs and checksums:
   after the first with "remote privilege scope could not be verified". The spike used plain
   `pkexec` instead.
 
+**Slice 3 live check (2026-11-23).** On the Legion, with main as the seat:
+- `session-agent` approved `pkexec` over SSH with and without a terminal.
+- `approve-pam`, `approval-record` and the real rule approved both cases. The journal logged the
+  seat, the request, the checked socket, then `verified`.
+- With no seat chosen, `approve-pam` stepped aside within 40 ms.
+- Install and removal were approved through these pieces with main's key, and the PAM file's
+  checksum came back to the original.
+
+Evidence: `/mnt/scratch/omarchy-auth-prompts/remote-approval-slice3/findings.md`.
+
+One finding for slice 4. For a desktop request on B, B's own card appears at once, but B's own key
+does nothing while `approve-pam` waits for the remote seat, because `pam_u2f` runs after it. The
+card must either say it is waiting for a remote seat, or B must not show a key cue until
+`approve-pam` steps aside.
+
 ## Phone seat, deferred
 
 The owner wants to approve from a phone later. This version does not build it, but keeps room for
