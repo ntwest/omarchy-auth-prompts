@@ -131,8 +131,13 @@ B: pkexec ─▶ polkitd ─▶ polkit rule records the request (root)
    only for forwarded connections. The seat's own SSH logins keep working as today, through `yk-ssh`
    and the askpass. The proxy classifies the request (see "Classifying signing requests"), waits
    for a turn in the seat's auth-turn queue, and only then shows the card. Requests waiting for a
-   turn are shown as queued. If you approve, the dedicated agent asks the key for the touch; the
-   proxy leaves `SSH_ASKPASS` unset for that agent, so its own touch notice never appears.
+   turn are shown as queued. The card opens asking for the touch, and the proxy sends the sign
+   request to the dedicated agent at the same moment: the touch is the approval, with no Enter
+   first. Escape, or the seat locking while the card shows, refuses; a signature that arrives
+   after that is thrown away. One sign reaches the dedicated agent at a time, so a late touch can
+   never sign the next request. The proxy leaves `SSH_ASKPASS` unset for that agent, so its own
+   touch notice never appears. (Changed 2026-11-23 after the first live run: the card used to
+   wait for Enter before asking the key.)
 9. **B checks the signature** with `trust` and exits 0. PAM skips the rest of the `auth` stack and
    `pkexec` runs the command.
 
@@ -140,8 +145,14 @@ Any failure exits non-zero and PAM falls through to B's existing lines. Failures
 no seat, no trusted key, Cancel, a timeout and a bad signature. Each one writes a log line (see
 "Logging").
 
-**What the card shows.**
+**What the card shows.** The face carries the title "Approve root on <host>", the user and uid,
+the command, any warning, and the key icon with "Touch your security key to approve · Escape
+cancels". Everything else sits behind a Details button, as on the frozen card.
 
+- B's host by name, from the seat's `~/.ssh/known_hosts`. People do not remember fingerprints, so
+  the fingerprint is only a Details row. When the observed first hop differs from B and both are
+  known, the card names both as two hops. Only an unknown or unverified host is a warning.
+  Hashed `known_hosts` entries give no name.
 - Trusted: B's host, the user and uid, the polkit action, and the resolved program and arguments.
   A program in a user-writable directory is flagged.
 - Reported, as a hint: the parent chain, such as Codex in a herdr pane.
@@ -362,6 +373,20 @@ does nothing while `approve-pam` waits for the remote seat, because `pam_u2f` ru
 card must either say it is waiting for a remote seat, or B must not show a key cue until
 `approve-pam` steps aside.
 
+**Slice 4 live check (2026-11-23).** On the Legion, with main as the seat running
+`seat-agent-proxy`, the dedicated agent and the `auth-cards` plugin:
+- A touch alone approved `pkexec` in 2 to 3 s, also in a one-line `ssh` right after login, with no
+  kill from the frozen watchdog.
+- Escape refused, and nothing was signed. The Legion then waited 30 s on its password fallback and
+  `pkexec` failed.
+- With main locked, the proxy refused within 1 s and showed no card.
+- A file signature through the forwarded agent was refused at once with no card. The forwarded
+  agent lists only the approval key.
+- Uninstall on both machines left the Legion's PAM file at its original checksum and main's SSH
+  config and `shell.json` equal to their backups.
+
+Evidence: `/mnt/scratch/omarchy-auth-prompts/remote-approval-slice4/findings.md`.
+
 ## Phone seat, deferred
 
 The owner wants to approve from a phone later. This version does not build it, but keeps room for
@@ -407,7 +432,7 @@ interface and generic rows instead.
 - **Owns:** card layout, states (queued, waiting, touch, error, cancelled), the one Quickshell
   plugin that hosts cards, and the display protocol.
 - **Display protocol:** reuses the pattern ssh-askpass already uses, a JSON payload plus a reply
-  channel, not a new one. Payload: title, rows (each marked trusted, reported or observed), state,
+  channel, not a new one. Payload: title, optional subtitle and command for the card face, rows (each marked trusted, reported or observed), state,
   deadline, and a reply path. Replies: approve, cancel, closed. The protocol's schema is one JSON
   file in this repo, with a contract test here and in `card-client`.
 - **Consumers in this project:** `seat-agent-proxy` only.
