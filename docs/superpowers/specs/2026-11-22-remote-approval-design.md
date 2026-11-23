@@ -74,7 +74,8 @@ These would make the project a failure even if it worked:
   user-presence flag until its issue #38. `trust` rejects that case.
 - **Rust polkit agents** such as `waycrate/zbus_polkit_agent` (GPL-3.0), `badged` and `soteria`
   implement the agent D-Bus interface and the helper socket protocol. `session-agent` follows the
-  same protocol with its own code.
+  same protocol with its own code. The full licence and reuse scan, with a clean-room description
+  of the helper protocol, is `/mnt/scratch/omarchy-auth-prompts/prior-art-scan/report.md`.
 
 ## Approaches considered
 
@@ -261,9 +262,12 @@ talks to one seat:
 **Seat names and the socket resolver.** A seat name is a host such as `laptop` or `main`, or
 `auto`, which clears the choice. The resolver finds the user's SSH sessions on B from logind and
 sshd's own records, never from a process's environment. Forwarded sockets live in `~/.ssh/agent/`
-(OpenSSH 10.6's default `AgentSocketPath`). Before use, the resolver checks the path is a socket and
-that its peer belongs to the requester's uid, and holds a pidfd for the session process so a reused
-pid cannot swap sessions. If you named a seat with no such session, `approve-pam` steps aside; it
+(OpenSSH 10.6's default `AgentSocketPath`), named with the pid of the session's `sshd-session`
+child that runs as the user; logind's leader is that child's root parent. Before use, the resolver
+checks the owner's parent is a session leader from the seat, that the path is a socket whose peer
+is that owner with the requester's uid, and holds a pidfd for the owner so a reused pid cannot swap
+sessions. Seat names map to addresses through a root-owned `/etc/remote-approval/seats`, because
+the helper has no network for DNS. If you named a seat with no such session, `approve-pam` steps aside; it
 never sends the card to a different seat.
 
 **Choices expire.** They are stored in `$XDG_RUNTIME_DIR` on B, which can live for days while a
@@ -429,13 +433,17 @@ cue and would claim the key was reached.
 
 `remote-approval-install` does every host's setup, so no per-release scripts are written:
 
-- **Target role (B):** the polkit rule, the spool directory, the trusted credential list, and one
+- **Target role (B):** a drop-in for `polkit-agent-helper@.service` setting `ProtectHome=read-only`
+  (upstream sets `yes`; main and the Legion only see `~/.ssh/agent/` because the pam-u2f package
+  ships that override; `doctor` checks the effective value), the seats file, the polkit rule, the
+  spool directory, the trusted credential list, and one
   line first in the `auth` section of `/etc/pam.d/polkit-1`:
   `auth [success=done default=ignore] pam_exec.so <path>/approve-pam`. It sits before
   `auth-turn-pam`, so that line's `[success=1 ...]` skip still lands where it does today. Every
   failure, crash or missing binary falls through. The PAM edit follows the security-keys skill,
   with a root shell kept open and `sudo` untouched as the way back. Plus `session-agent`.
-- **Seat role:** a dedicated ssh-agent holding only the touch keys' handles, `seat-agent-proxy` in
+- **Seat role:** a dedicated ssh-agent holding only the touch keys' handles, added without `-c`
+  or `-h` and enrolled without `verify-required`, since each makes the agent refuse at once, `seat-agent-proxy` in
   front of it, both user services, and the `auth-cards` plugin.
 - **SSH config:** per host, `ForwardAgent <proxy socket path>`. Every host block in
   `~/.ssh/config` uses `ControlMaster auto`, so the master decides forwarding: install closes open

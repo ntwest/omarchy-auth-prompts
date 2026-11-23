@@ -82,6 +82,7 @@ This is the gate for the rest of the plan. If it fails, stop and bring the evide
 - [ ] **Step 4: Run with a terminal.** `ssh -tt -P no-auth-turn -o IdentityFile=~/.ssh/id_ed25519_sk_ntw_touch_0407 -o ForwardAgent=$SSH_AUTH_SOCK -o ControlPath=none laptop 'pkexec /usr/bin/true APPROVE-slice3-tty; echo pkexec_rc=$?'`. Tell the owner: two touches on main's key.
   Expected: `pkexec_rc=0`; the journal shows `remote-approval-session-agent` begin and `Success`, the helper unit name ends in `-1000`, and `approve-spike` logs `verify ok`.
 - [ ] **Step 5: Run without a terminal.** The same with no `-tt` and label `APPROVE-slice3-notty`. Expected: `pkexec_rc=0`.
+- [ ] **Step 5b: Run from outside any session.** From the Legion's user manager: `ssh laptop 'systemd-run --user --wait --collect --pipe pkexec /usr/bin/true APPROVE-slice3-nosession'` while a forwarded session is held open. Record which agent answered (desktop card or `session-agent`): polkitd falls back to the user's logind Display session, which on a headless host could be an SSH session.
 - [ ] **Step 6: Run a mux channel.** With one session held open (`sleep 60` in the background), open a second channel through the same connection and check `pgrep -c session-agent` on the Legion counts one agent for that session.
 - [ ] **Step 7: Leave it installed** for Task 6, or, if Task 6 will not run today, remove it with `remove-APPROVE-slice3-2` the same way (approved through the spike path with main's key) and check the sha256 is `baad6305…`.
 - [ ] **Step 8: Write `findings.md`** with the journal lines for each step, then fold a dated "session-agent proof" paragraph into the spec's "Sessions with no polkit agent" and commit it in omarchy-auth-prompts.
@@ -129,10 +130,10 @@ This is the gate for the rest of the plan. If it fails, stop and bring the evide
 - Produces:
   - `pub struct SshSession { pub leader_pid: u32, pub remote_host: String, pub uid: u32 }`
   - `pub trait Sessions { fn ssh_sessions(&self, uid: u32) -> Vec<SshSession>; }` with `pub struct Logind` implementing it from `org.freedesktop.login1` (sessions whose `Service` is `sshd`, with `Leader` and `RemoteHost`).
-  - `pub trait SeatAddresses { fn addresses(&self, seat: &str) -> Vec<IpAddr>; }` with `pub struct Resolve` using the system resolver.
+  - `pub trait SeatAddresses { fn addresses(&self, seat: &str) -> Vec<IpAddr>; }` with `pub struct SeatFile` reading `/etc/remote-approval/seats` (`<name> <address>...`). Not DNS: the helper has no network.
   - `pub struct Resolved { pub socket: PathBuf, pub leader_pid: u32, pub pidfd: OwnedFd }`
   - `pub fn resolve(seat: &str, uid: u32, home: &Path, sessions: &dyn Sessions, addrs: &dyn SeatAddresses) -> Option<Resolved>`
-- Rules: a session belongs to the seat when its `RemoteHost` is one of the seat's addresses. Its socket is the one in `<home>/.ssh/agent/` named `s.*.sshd.<leader_pid>.*`. Before returning, `resolve` opens a pidfd for the leader, connects to the socket and checks `SO_PEERCRED`: pid equals `leader_pid` and uid equals `uid`. With several sessions from the seat, take the newest socket by modification time. Any failed check means `None`.
+- Rules: a session belongs to the seat when its `RemoteHost` is one of the seat's addresses. Its socket is the one in `<home>/.ssh/agent/` named `s.*.sshd.<owner_pid>.*`, where the owner is the leader's `sshd-session` child running as the user (checked on the Legion). Before returning, `resolve` opens a pidfd for the owner, connects to the socket and checks `SO_PEERCRED`: pid equals the owner and uid equals `uid`. With several sessions from the seat, take the newest socket by modification time. Any failed check means `None`.
 
 - [ ] **Step 1: Write failing tests** with fake `Sessions` and `SeatAddresses` and real sockets in a temporary home:
   - `finds_socket_of_session_from_named_seat`: the test binds the socket itself, so the leader pid is the test's own pid.
