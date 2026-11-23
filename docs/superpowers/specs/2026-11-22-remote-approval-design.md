@@ -46,9 +46,6 @@ result from a design small enough to change in minutes.
 - No `sudo`. The owner decided on 2026-11-22 to leave `sudo` untouched: Omarchy updates run
   through the automatic updaters, so remote `sudo` approval is not needed.
 - No phone seat in this version.
-- No hard deny from a seat. PAM's `pam_exec` reports every failure the same way, so when you press
-  Cancel at a seat, B closes the other remote cards and falls through to its own local lines
-  (`pam_u2f`, then the password), exactly as if no seat had answered.
 - No moving the frozen local polkit card or ssh-askpass onto `auth-cards` in this project. That is
   a later project; in this one the seat's proxy is the only consumer.
 - No upgrader, no hash pinning, no provenance records until the owner has used a working version.
@@ -141,13 +138,34 @@ B: pkexec ─▶ polkitd ─▶ polkit rule records the request (root)
 9. **B checks the signature** with `trust` and exits 0. PAM skips the rest of the `auth` stack and
    `pkexec` runs the command.
 
-Any failure exits non-zero and PAM falls through to B's existing lines. Failures include no record,
-no seat, no trusted key, Cancel, a timeout and a bad signature. Each one writes a log line (see
-"Logging").
+Any failure exits non-zero and PAM falls through to B's existing lines, as if no seat had
+answered. Failures include no record, no seat, no trusted key, a locked seat, a timeout, a card
+that could not be shown and a bad signature. Each one writes a log line (see "Logging").
+
+**Escape is a hard no.** Escape or Cancel on the card ends the request on B at once: B does not go
+on to its own key or password. Only that explicit no does this; a lock or a timeout means nobody
+answered, and B falls through as above. The proxy answers a sign request it was told no to with
+`SSH_AGENT_EXTENSION_FAILURE` (28) instead of `SSH_AGENT_FAILURE` (5), and the card plugin answers
+`EXPIRED`, not `CANCEL`, when a card's deadline passes. `pam_exec` reports every non-zero exit the
+same way, so on a no `approve-pam` leaves a note under `/run/remote-approval/refused` for its
+helper process, and a second line after ours, `auth [success=die default=ignore] pam_exec.so quiet
+quiet_log approve-pam --was-refused`, ends the stack when it finds one (libpam turns `die` on a
+module's success into `PAM_PERM_DENIED`). No note, or a missing program, falls through. A no can
+only deny a request, never approve one, so a fake agent sending it can at worst refuse.
+(Changed 2026-11-23 at the owner's request. This was a non-goal, "No hard deny from a seat": a
+cancel fell through to B's own key, which waited 30 s, and a retry in that time was ambiguous.)
 
 **What the card shows.** The face carries the title "Approve root on <host>", the user and uid,
 the command, any warning, and the key icon with "Touch your security key to approve · Escape
 cancels". Everything else sits behind a Details button, as on the frozen card.
+
+**When the key is still busy.** After Escape, a lock or a timeout with the sign at the key, the key
+keeps blinking until its own timeout. Main shows a "Security key still waiting" notification:
+touch to release it (the cancelled request will not run), or wait about 30 s. A card opened in that
+time is in the busy state, with the frozen polkit card's wording: "Key held by the cancelled
+request '…'. Touch to release it (it will not run), then touch again to approve." The proxy keeps
+retrying the sign the busy key refuses, and the card turns into the normal touch card once the key
+asks for this request. The notification closes when a card takes over or a request is signed.
 
 - B's host by name, from the seat's `~/.ssh/known_hosts`. People do not remember fingerprints, so
   the fingerprint is only a Details row. When the observed first hop differs from B and both are
@@ -211,8 +229,11 @@ The proxy has one `classify` module, with its own tests, that returns approval, 
   agent cancel, and stops when the requester exits.
 - The proxy allows one pending request per connection and a small total, and refuses new requests
   while the seat is locked. A flood of requests cannot bury the real card or hold the seat's queue.
-- After a cancelled or lost race, the proxy waits until the dedicated agent's pending sign returns
-  or times out before starting the next one, so a later touch cannot be taken by a stale request.
+- After a cancelled or lost race, the proxy restarts the dedicated agent if its sign is still
+  waiting at the key, which ends that sign, so a later touch cannot be taken by a stale request.
+  `ssh-agent` answers nothing else while a security-key sign waits, so the proxy answers key
+  listings from its last listing that had keys. The key itself keeps waiting for the touch until
+  its own timeout, about 30 s; nothing on the computer can stop that.
 
 ## Choosing the seat
 
@@ -272,9 +293,9 @@ talks to one seat:
   and the other seats are told to close their cards.
 - A seat that cannot answer drops out and the others keep going. Cannot answer means locked, no
   key present, the card timing out, or a broken connection.
-- Cancel at a seat that showed a card ends the race and falls through to B's local lines. A
-  refusal from a seat that never showed a card counts as dropping out, so a fake agent cannot end
-  the race for the real ones.
+- Escape at a seat ends the race and the request (see "Escape is a hard no"). A plain refusal
+  counts as dropping out. A fake agent can end a request by sending a no, but only ever to deny
+  it.
 
 **Seat names and the socket resolver.** A seat name is a host such as `laptop` or `main`, or
 `auto`, which clears the choice. The resolver finds the user's SSH sessions on B from logind and
@@ -385,6 +406,13 @@ card must either say it is waiting for a remote seat, or B must not show a key c
 - Uninstall on both machines left the Legion's PAM file at its original checksum and main's SSH
   config and `shell.json` equal to their backups.
 
+Later the same day, after the review fixes:
+- An approval right after a cancel used to find no approval key for about a minute; it now works.
+- Escape ends the Legion's request at once, and a card opened while the key was still held showed
+  the busy state; a release touch and a second touch approved it.
+- Three cancel tests got a touch instead of Escape. As soon as a card appears the key blinks for
+  it, and touching a blinking key is a strong habit.
+
 Evidence: `/mnt/scratch/omarchy-auth-prompts/remote-approval-slice4/findings.md`.
 
 ## Phone seat, deferred
@@ -429,11 +457,11 @@ The shared look and feel, starting from `auth-ui/AuthCard.qml`. That file import
 `qs.Commons` theme and has polkit-specific properties, so the new module defines a small theme
 interface and generic rows instead.
 
-- **Owns:** card layout, states (queued, waiting, touch, error, cancelled), the one Quickshell
+- **Owns:** card layout, states (queued, waiting, touch, busy, error, cancelled), the one Quickshell
   plugin that hosts cards, and the display protocol.
 - **Display protocol:** reuses the pattern ssh-askpass already uses, a JSON payload plus a reply
   channel, not a new one. Payload: title, optional subtitle and command for the card face, rows (each marked trusted, reported or observed), state,
-  deadline, and a reply path. Replies: approve, cancel, closed. The protocol's schema is one JSON
+  deadline, and a reply path. Replies: shown, approve, cancel, expired, closed. The protocol's schema is one JSON
   file in this repo, with a contract test here and in `card-client`.
 - **Consumers in this project:** `seat-agent-proxy` only.
 - Knows nothing about PAM, SSH or keys.
@@ -484,9 +512,11 @@ cue and would claim the key was reached.
   ships that override; `doctor` checks the effective value), the seats file, the polkit rule, the
   spool directory, the trusted credential list, and one
   line first in the `auth` section of `/etc/pam.d/polkit-1`:
-  `auth [success=done default=ignore] pam_exec.so <path>/approve-pam`. It sits before
-  `auth-turn-pam`, so that line's `[success=1 ...]` skip still lands where it does today. Every
-  failure, crash or missing binary falls through. The PAM edit follows the security-keys skill,
+  `auth [success=done default=ignore] pam_exec.so <path>/approve-pam`, followed by the
+  `--was-refused` line from "Escape is a hard no". Both sit before `auth-turn-pam`, so that line's
+  `[success=1 ...]` skip still lands where it does today. Every failure other than the owner's no,
+  and any crash or missing binary, falls through. The polkit helper's drop-in also allows writing
+  `/run/remote-approval/refused`. The PAM edit follows the security-keys skill,
   with a root shell kept open and `sudo` untouched as the way back. Plus `session-agent`.
 - **Seat role:** a dedicated ssh-agent holding only the touch keys' handles, added without `-c`
   or `-h` and enrolled without `verify-required`, since each makes the agent refuse at once, `seat-agent-proxy` in
