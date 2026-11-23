@@ -63,7 +63,7 @@
   - `different_sessions_do_not_block`
 - [ ] **Step 3: Run** `just check polkit-agent`. Expected: compile errors for the missing items.
 - [ ] **Step 4: Implement** `helper.rs` and `lock.rs`. The lock is an `flock` on `<dir>/session-<id>.lock`, created mode 0600; `session_id` must match `^[A-Za-z0-9]+$` or `acquire` returns `InvalidInput`.
-- [ ] **Step 5: Run** `just check polkit-agent`. Expected: 8 tests pass.
+- [ ] **Step 5: Run** `just check polkit-agent`. Expected: 9 tests pass.
 - [ ] **Step 6: Implement** `agent.rs` with `zbus::blocking`: the `org.freedesktop.PolicyKit1.AuthenticationAgent` interface's `BeginAuthentication(action_id, message, icon_name, details, cookie, identities)` and `CancelAuthentication(cookie)`. Begin refuses with `org.freedesktop.PolicyKit1.Error.Failed` unless `identities` contains `("unix-user", {"uid": <our uid>})`; otherwise it calls `authenticate` with a 30 s deadline and returns an error on anything but `Success`. Cancel closes that cookie's helper connection. `run_agent` exits when logind's session object for `session_id` reports `State` `closing` or disappears. Each begin, outcome and cancel is one journal line with identifier `remote-approval-session-agent`.
 - [ ] **Step 7: Write `session-agent/src/main.rs`.** Read `XDG_SESSION_ID`, `USER` and the real uid. Exit 0 quietly when `XDG_SESSION_ID` is unset or `SessionLock::acquire` under `$XDG_RUNTIME_DIR/remote-approval/` returns `None`. Otherwise detach (`setsid`, stdio to `/dev/null`) and call `run_agent`.
 - [ ] **Step 8: Run** `just check polkit-agent && just check session-agent`. Expected: all pass.
