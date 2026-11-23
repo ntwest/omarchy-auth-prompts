@@ -98,7 +98,8 @@ B: pkexec ─▶ polkitd ─▶ polkit rule records the request (root)
    to a root-owned spool through `polkit.spawn`, keyed by subject pid and start time, and returns
    no decision. This record is the only source of the label's trusted part. It is root-written and
    uses the program path polkit resolved, so a user's `PATH` cannot make the card show `apt` while
-   root runs `~/x/apt`. The spike proves this works; see "Build order".
+   root runs `~/x/apt`. The spike showed it works for `pkexec` and for desktop D-Bus requests; see
+   "Spike results". The recorded subject pid is `pkexec`'s parent, not `pkexec`.
 3. **The helper runs PAM.** polkit starts `polkit-agent-helper@`, which runs the `polkit-1` PAM
    stack. Its first `auth` line runs `approve-pam` through `pam_exec`.
 4. **`approve-pam` finds the request.** The helper's unit name carries the socket peer's pid and
@@ -207,12 +208,16 @@ forwarded agent socket on B. Each source in `seat-locator` is its own piece with
    a pane.
 4. **The herdr clients looking at the requester's pane.** Only seats with a herdr client attached
    to B right now qualify. Take every client whose selected pane is the requester's pane, failing
-   that every client on the same workspace, failing that every attached client. `herdr client list`
-   gives each client's pid and selected pane; whether it is remote comes from the pid's SSH session.
-   The query runs as the user, since herdr's socket is the user's.
+   that every client on the same workspace, failing that every attached client. The query runs as
+   the user, since herdr's socket is the user's; the spike showed `runuser` from PAM works. But
+   `herdr client list` returned `"pid":null`, `"process_start_time":null` and `"selection":null`
+   for the attached client, so it cannot yet say which machine is attached or which pane it shows.
+   This source needs a herdr change that fills those fields, or another way to see attached
+   clients, before slice 8.
 5. **Every connected seat, for requests from outside any terminal or pane,** such as an Omarchy
-   menu action or an app asking for root. This depends on the polkit rule recording desktop
-   requests too; until the spike shows it does, these step aside to B's local lines.
+   menu action or an app asking for root. The spike showed the rule records desktop requests,
+   such as `org.freedesktop.timedate1.set-ntp`, with the caller's pid and start time and an empty
+   program and command line.
 6. **Nothing found.** Step aside to B's local lines.
 
 **B's own seat never joins.** If you might be at B, B's local lines handle it after `approve-pam`
@@ -277,11 +282,45 @@ out.
 
 ## Sessions with no polkit agent
 
-`pkexec` starts its own text agent only when it has a terminal. A Codex or Claude tool shell has
-none, so in an SSH-started session with no desktop agent, `pkexec` would fail before PAM runs. A
-small `session-agent` fills that gap: a polkit agent with no terminal that registers for such
-sessions. It holds no rules and makes no decision; the request still goes through PAM and
-`approve-pam`. The spike checks whether it is needed.
+`session-agent` is required, for every SSH-started session, with or without a terminal. The
+spike found two failures:
+
+- With no terminal, as in a Codex or Claude tool shell, `pkexec` fails before PAM runs: it cannot
+  open `/dev/tty` for its text agent.
+- With a terminal, `pkexec`'s own text agent runs as root. `approve-pam` succeeded, but polkitd
+  rejected the helper's answer with "No session for cookie", and `pkexec` exited 127. The cause is
+  not known yet. The desktop agent, given the same approval, worked.
+
+`session-agent` is a polkit agent with no terminal that registers for such sessions, so `pkexec`
+never starts its text agent. It holds no rules and makes no decision; the request still goes
+through PAM and `approve-pam`. Slice 3 must show that polkitd accepts a helper's success through it
+before anything else builds on it.
+
+## Spike results (2026-11-23)
+
+Seat omarchy-main, target omarchy-legion-laptop. Evidence, logs and checksums:
+`/mnt/scratch/omarchy-auth-prompts/remote-approval-spike/findings.md`.
+
+- **Approval works through the desktop agent.** A `pkexec` on the Legion, answered by its desktop
+  agent, ran a PAM script that signed through the forwarded agent with a touch on main's key.
+  The signature verified and `pkexec` exited 0. The spike's own removal was approved this way.
+- **The script reaches the forwarded agent from inside the helper.** The socket was
+  `~/.ssh/agent/s.<random>.sshd.<pid>.<random>`; root in the sandboxed helper listed and used it.
+- **`pkexec`'s own text agent fails after PAM succeeds**, with "No session for cookie". See
+  "Sessions with no polkit agent".
+- **No terminal:** `pkexec` fails before PAM. `session-agent` is required.
+- **The polkit rule** records `pkexec` requests with program and command line, and desktop requests
+  with the caller's pid. Matching a record to a helper works by uid and time in the spike; the
+  helper unit name ends in the peer uid, `-1000` for the desktop agent and `-0` for `pkexec`'s
+  root text agent.
+- **herdr:** `herdr client list` works from PAM, but returns no client pid or selection. A herdr
+  pane on the Legion runs outside any login session, like a transient user unit, which the
+  desktop agent answered. Not run in a real pane.
+- **Seat side:** `SSH_AUTH_SOCK` must be set for forwarding, and the frozen watchdog must not see
+  agent signing as the key being taken. See "Install".
+- **Unrelated, found on the way:** the frozen `pkexec-queued` on the Legion refused every call
+  after the first with "remote privilege scope could not be verified". The spike used plain
+  `pkexec` instead.
 
 ## Phone seat, deferred
 
@@ -350,7 +389,7 @@ interface and generic rows instead.
 | `approve-pam` (bin, B) | Glue only: `requester`, `seat-locator`, `socket-resolver`, `race`, `trust`. | the crates above |
 | `approval-seat` (bin, B) | The seat choice command. | `seat-choice` |
 | `seat-agent-proxy` (bin, seat) | Classify, lock check, limits, queue turn, card, pass to the dedicated agent. Holds the `classify` module. | `approval-msg`, `card-client` |
-| `session-agent` (bin, B) | polkit agent for sessions with no terminal, if the spike shows it is needed. | none |
+| `session-agent` (bin, B) | polkit agent for every SSH-started session, so `pkexec` never starts its own text agent. Required. | none |
 | `remote-approval-install` (bin) | `install --role seat|target`, `uninstall`, `doctor`. Idempotent, prints what it changes. | none |
 
 The ssh-agent protocol comes from an existing crate, such as `ssh-agent-lib`, if one covers it;
@@ -380,12 +419,21 @@ cue and would claim the key was reached.
   `auth [success=done default=ignore] pam_exec.so <path>/approve-pam`. It sits before
   `auth-turn-pam`, so that line's `[success=1 ...]` skip still lands where it does today. Every
   failure, crash or missing binary falls through. The PAM edit follows the security-keys skill,
-  with a root shell kept open and `sudo` untouched as the way back. Plus `session-agent` if needed.
+  with a root shell kept open and `sudo` untouched as the way back. Plus `session-agent`.
 - **Seat role:** a dedicated ssh-agent holding only the touch keys' handles, `seat-agent-proxy` in
   front of it, both user services, and the `auth-cards` plugin.
 - **SSH config:** per host, `ForwardAgent <proxy socket path>`. Every host block in
   `~/.ssh/config` uses `ControlMaster auto`, so the master decides forwarding: install closes open
-  masters, including any opened by `herdr-ssh-keeper`.
+  masters, including any opened by `herdr-ssh-keeper`. `herdr --remote` reuses that master, so it
+  gets the agent only when the master forwards it.
+- **`SSH_AUTH_SOCK` on the seat:** `ssh` silently drops agent forwarding when its own
+  `SSH_AUTH_SOCK` reaches no agent, even with `ForwardAgent <path>`. The spike hit this from an
+  agent shell. Install and `doctor` must make sure it is set wherever `ssh` starts.
+- **The seat's frozen ssh watchdog:** while a security-key login's turn is open, the frozen
+  `lib/watchdog.py` treats any other process using the key as taking it. It killed the SSH session
+  when the forwarded agent's `ssh-sk-helper` signed, which cut the agent. The spike used
+  `ssh -P no-auth-turn`. The proxy's signing must hold its own turn in a way the watchdog accepts,
+  or the seat role must opt its forwarding connections out.
 - `uninstall` removes each piece and restores the PAM file. `doctor` checks each piece and reads
   the log.
 
@@ -395,7 +443,9 @@ cue and would claim the key was reached.
 - The helper unit runs with `PrivateTmp`, `PrivateNetwork`, `ProtectHome=read-only`,
   `RestrictAddressFamilies=AF_UNIX`, `NoNewPrivileges` and `@system-service`, but without
   `ProtectProc` or a capability limit. Root in it can read `/proc` and connect to sockets under
-  `~/.ssh/agent/`. Checked on omarchy-main on 2026-11-22.
+  `~/.ssh/agent/`. Checked on omarchy-main on 2026-11-22; the spike signed through such a socket
+  from inside the helper on omarchy-legion-laptop on 2026-11-23.
+- On main, `ssh` resolves to the frozen `privilege-ssh` wrapper before `/usr/bin/ssh`.
 - `approve-pam` runs as root from PAM: small, fast to start, and failing to the next PAM line.
 - The frozen system keeps running alongside. `herdr --remote` currently runs through the frozen
   `privilege-ssh` wrapper, so that attach style depends on the old system until it is replaced.
@@ -413,7 +463,7 @@ cue and would claim the key was reached.
 
 Thin slices, each usable on its own:
 
-1. **Spike, throwaway.** On two machines, prove:
+1. **Spike, throwaway. Done 2026-11-23; see "Spike results".** On two machines, prove:
    - polkit's helper runs `pam_exec`, the script reaches the forwarded agent under `~/.ssh/agent/`,
      signs through one hop with a touch, and `pkexec` succeeds;
    - a polkit rule can record the subject, action and resolved command for `pkexec` and for a
