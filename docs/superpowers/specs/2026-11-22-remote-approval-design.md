@@ -490,25 +490,34 @@ interface and generic rows instead.
 
 ### `remote-approval` (new repo, Rust workspace)
 
+As built (2026-11-23, after the modularizing pass; `cargo metadata`). Shared paths and names
+live only in `layout`; the installer's asset files are tested against it.
+
 | Crate | Job | Depends on |
 |---|---|---|
-| `approval-msg` | Challenge format: encode, decode, prefix. No I/O. | none |
-| `trust` | Trusted credential list and every signature check: key type, presence flag, issued challenge, single-use nonce, expiry. | `approval-msg` |
-| `requester` | Read the polkit rule's record and the subject's parent chain. Reads `/proc` and the spool through traits, so tests use fixtures. | none |
-| `seat-choice` | Store, expire and show seat choices. | none |
-| `seat-locator` | Turn the request and choices into seat names, from the sources in order. herdr behind a trait. | `requester`, `seat-choice` |
-| `socket-resolver` | Seat name to a checked forwarded agent socket, from logind and sshd records. | none |
-| `seat` | Talk to one seat: "sign this challenge, or refuse", with refusals marked cannot-answer or cancelled. | `approval-msg` |
-| `race` | Run several seats against one challenge with a verify callback; outcomes signed, all dropped out, cancelled, deadline. | `seat` |
-| `card-client` | Speak the `auth-cards` display protocol. | none |
-| `approve-pam` (bin, B) | Glue only: `requester`, `seat-locator`, `socket-resolver`, `race`, `trust`. | the crates above |
-| `approval-seat` (bin, B) | The seat choice command. | `seat-choice` |
-| `seat-agent-proxy` (bin, seat) | Classify, lock check, limits, queue turn, card, pass to the dedicated agent. Holds the `classify` module. | `approval-msg`, `card-client` |
-| `session-agent` (bin, B) | polkit agent for every SSH-started session, so `pkexec` never starts its own text agent. Required. | none |
-| `remote-approval-install` (bin) | `install --role seat|target`, `uninstall`, `doctor`. Idempotent, prints what it changes. | none |
+| `layout` | Every path and name more than one part uses: run, etc and lib paths, sockets, the PAM flag, the cards plugin id. | none |
+| `agent-wire` | The ssh-agent wire format: messages, SSH strings, deadlines. | none |
+| `journal` | One syslog line, for every program; a debug-only test socket. | none |
+| `approval-msg` | Challenge format: encode, decode, prefix, and the challenge's life (`CHALLENGE_SECS`, the request path's whole budget). No I/O. | none |
+| `trust` | Trusted credential list and every signature check: key type, presence flag, issued challenge, expiry. | `agent-wire`, `approval-msg` |
+| `requester` | The polkit rule's record and the requester's `/proc` lineage (parents, herdr pane ids), under a given proc root so tests use a fake tree. | `approval-msg` |
+| `seat-choice` | Seat names and the seats file; storing, expiring and showing seat choices. | none |
+| `host-lock` | This host's lock state from Hyprland's socket, bounded and owner-checked. | none |
+| `socket-resolver` | Seat name to a checked forwarded agent socket, from logind and sshd records. | `requester`, `seat-choice` |
+| `seat-locator` | The request and choices to a seat, from the sources in order, with the desktop rule. | `requester`, `seat-choice`, `socket-resolver`, `host-lock` |
+| `seat` | Talk to one seat: "sign this challenge, or refuse", with refusals marked cannot-answer or refused. | `agent-wire`, `trust` |
+| `race` | Not built (slice 7): run several seats against one challenge. | `seat` |
+| `classify` | On the seat: what a sign request is, session-binds, and naming the host that asked. | `agent-wire`, `approval-msg` |
+| `card-client` | Speak the `auth-cards` display protocol, including its text cleaning. | `layout` |
+| `polkit-agent` | A polkit agent for one session, driving the helper. | `agent-wire` |
+| `approve-pam` (bin, B) | Glue: record, locate, resolve, ask the seat, verify, note the refusal. | `approval-msg`, `host-lock`, `journal`, `layout`, `requester`, `seat`, `seat-choice`, `seat-locator`, `socket-resolver`, `trust` |
+| `approval-record` (bin, B) | Run by the polkit rule: write the request record. | `layout`, `requester` |
+| `approval-seat` (bin, B) | The seat choice command. | `layout`, `seat-choice` |
+| `seat-agent-proxy` (bin, seat) | Classify, lock check, limits, queue turn, card (`card`), the dedicated agent (`signer`). | `agent-wire`, `approval-msg`, `card-client`, `classify`, `host-lock`, `journal`, `layout` |
+| `session-agent` (bin, B) | polkit agent for every SSH-started session, so `pkexec` never starts its own text agent. | `journal`, `polkit-agent` |
+| `remote-approval-install` (bin) | `install --role seat|target`, `uninstall`, `doctor`; the PAM edit (`pam`) and agent skills (`skills`). | `layout` |
 
-The ssh-agent protocol comes from an existing crate, such as `ssh-agent-lib`, if one covers it;
-otherwise a small `agent-io` crate.
+`seat` depends on `trust` only to choose which key to offer; the owner may narrow that later.
 
 Rules for the workspace:
 
@@ -520,8 +529,8 @@ Rules for the workspace:
 
 Every step of `approve-pam` and the proxy writes one line to the journal: the request, the seats
 chosen and why, each seat's outcome, and the final result, such as no record, no seat, cancelled,
-deadline or bad signature. `remote-approval-install doctor` reads these and checks each host's
-setup. `pam_exec` runs without `quiet`, so a fall-through is visible in the journal too.
+deadline or bad signature. `remote-approval-install doctor` checks each host's setup; reading
+these lines is not built yet. `pam_exec` runs without `quiet`, so a fall-through is visible in the journal too.
 `approve-pam` writes nothing to PAM's output: the frozen local card treats any message as the key
 cue and would claim the key was reached.
 
@@ -554,9 +563,10 @@ cue and would claim the key was reached.
   `lib/watchdog.py` treats any other process using the key as taking it. It killed the SSH session
   when the forwarded agent's `ssh-sk-helper` signed, which cut the agent. The spike used
   `ssh -P no-auth-turn`. The proxy's signing must hold its own turn in a way the watchdog accepts,
-  or the seat role must opt its forwarding connections out.
-- `uninstall` removes each piece and restores the PAM file. `doctor` checks each piece and reads
-  the log.
+  or the seat role must opt its forwarding connections out. Handled: the proxy takes the seat's
+  auth-turn before it signs, and the slice 4 live check saw no kill.
+- `uninstall` removes each piece and restores the PAM file. `doctor` checks each piece; reading
+  the log is not built yet.
 
 ## Constraints
 
