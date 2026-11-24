@@ -249,7 +249,11 @@ forwarded agent socket on B. Each source in `seat-locator` is its own piece with
 3. **The requester's own SSH session, outside herdr.** If the requester is in an SSH session and not
    in a herdr pane, that session's seat. A herdr pane inherits its environment from the herdr
    server, which may come from whichever seat first started it, so this step never applies inside
-   a pane.
+   a pane. The requester counts as inside a pane when it or any ancestor has a `HERDR_PANE_ID` in
+   its environment, valid or not, so a tool that clears its own environment cannot reach the
+   session that started herdr. The session is found by walking the requester's ancestors in
+   `/proc` (at most 64) to a logind SSH session leader; its address must be in the seats file. For
+   `pkexec`, polkit's subject is pkexec's parent, the shell.
 4. **The herdr clients looking at the requester's pane.** Only seats with a herdr client attached
    to B right now qualify. Take every client whose selected pane is the requester's pane, failing
    that every client on the same workspace, failing that every attached client. The query runs as
@@ -316,13 +320,21 @@ herdr server keeps your session open:
 - A pane choice ends when the pane closes, and otherwise follows the same idle rule.
 - An expired choice means `auto`.
 - `approval-seat show` prints each choice with its remaining time.
+- Choices are files under `$XDG_RUNTIME_DIR/remote-approval/choices/` (`all`, `pane-<id>`),
+  written by `approval-seat` and read by `approve-pam` only if they are regular files the user
+  owns. `approve-pam` cannot write there from polkit's sandbox, so each approval that used a
+  choice leaves a note in the root-owned `/run/remote-approval/used`, which restarts the clock.
+- `approval-seat` drops a pane's choice once `herdr pane list` no longer lists the pane; it gives
+  herdr 2 seconds and drops nothing when herdr cannot answer. This is lazy: `approve-pam` does not
+  ask herdr.
 
 **Ways to set it,** all calling `approval-seat` on B:
 
 - From a shell: `approval-seat use laptop`, `approval-seat use auto`, `approval-seat show`.
 - From an agent: three small command files, `/seat <name>` for Claude and custom prompts for Codex
   and Grok, kept in the agent-plugins marketplace. Each only runs `approval-seat`. In Codex and
-  Grok the command takes a model turn.
+  Grok the command takes a model turn. Not built yet: they follow slices 5 and 6 as a small plan in
+  agent-plugins; until then an agent runs `approval-seat` itself.
 - From Collie: a trick or button that runs `approval-seat`. `collie sessions` reports a seat per
   agent session and can become a `seat-locator` source later.
 
@@ -573,8 +585,9 @@ Thin slices, each usable on its own:
 3. `approve-pam` with `requester`, an explicit seat and one hop, against a fake agent, with logging.
 4. `seat-agent-proxy` with a minimal card through the display protocol, a real touch and the queue
    turn, plus `remote-approval-install` for both roles. The first real end-to-end slice.
-5. `seat-choice`, `approval-seat` and the slash commands.
-6. SSH session detection, step 3.
+5. `seat-choice`, `approval-seat` and the slash commands. Done 2026-11-23, except the slash
+   commands.
+6. SSH session detection, step 3. Done 2026-11-23.
 7. The race across several seats.
 8. herdr sources, step 4.
 9. Desktop requests, step 5, if the spike's polkit rule records them.
