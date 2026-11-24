@@ -138,13 +138,15 @@ limits, the auth-turn queue, the card and withdrawn-request handling. What chang
 
 ### Which keys each socket offers
 
-The owner's call is pending; this is the proposal, explained to the owner on 2026-11-24:
+The owner decided on 2026-11-24:
 
-- **Local socket:** every login key, touch and PIN, but only the keys the host's entry allows.
-  These are the per-host sets the `yk-has-cred` blocks express today, for example 0406, 0407 and
-  0408 for root on the basement.
-- **Forwarded socket:** touch login keys and the `id_ed25519_sk_ntw_approval_touch_040x` approval
-  keys. No root PIN keys, so a machine holding the forwarded agent cannot ask for a root login.
+- **Both sockets offer every login key, touch and PIN,** limited to the keys each destination's
+  entry allows. These are the per-host sets the `yk-has-cred` blocks express today, for example
+  0406, 0407 and 0408 for root on the basement. The forwarded socket also offers the
+  `id_ed25519_sk_ntw_approval_touch_040x` approval keys.
+- **Root logins through a hop are allowed.** Each still needs the card on the seat, the PIN and a
+  touch. The card names the first hop and the destination, and says that the hop will control the
+  resulting session.
 - **Purpose:** approval keys sign only approval challenges; login keys sign only logins.
 
 ### One signature, step by step
