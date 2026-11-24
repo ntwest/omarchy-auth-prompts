@@ -331,10 +331,13 @@ herdr server keeps your session open:
 **Ways to set it,** all calling `approval-seat` on B:
 
 - From a shell: `approval-seat use laptop`, `approval-seat use auto`, `approval-seat show`.
-- From an agent: three small command files, `/seat <name>` for Claude and custom prompts for Codex
-  and Grok, kept in the agent-plugins marketplace. Each only runs `approval-seat`. In Codex and
-  Grok the command takes a model turn. Not built yet: they follow slices 5 and 6 as a small plan in
-  agent-plugins; until then an agent runs `approval-seat` itself.
+- From an agent: two skills that `remote-approval-install` puts in `~/.claude/skills` and
+  `~/.codex/skills` with `approval-seat` (Grok reads the Claude folder), marked as its own and
+  removed on uninstall. `seat` is the command you type: `/seat main` in Claude and Grok, `$seat
+  main` in Codex; no agent invokes it on its own. In Claude it runs `approval-seat` before the model
+  sees the prompt; in Codex and Grok it takes a model turn. `approval-seat` is the skill an agent
+  uses when asked to change or show the seat. (Changed 2026-11-23: the owner keeps shipped
+  projects' skills out of the agent-plugins marketplace.)
 - From Collie: a trick or button that runs `approval-seat`. `collie sessions` reports a seat per
   agent session and can become a `seat-locator` source later.
 
@@ -585,8 +588,7 @@ Thin slices, each usable on its own:
 3. `approve-pam` with `requester`, an explicit seat and one hop, against a fake agent, with logging.
 4. `seat-agent-proxy` with a minimal card through the display protocol, a real touch and the queue
    turn, plus `remote-approval-install` for both roles. The first real end-to-end slice.
-5. `seat-choice`, `approval-seat` and the slash commands. Done 2026-11-23, except the slash
-   commands.
+5. `seat-choice`, `approval-seat` and the slash commands. Done 2026-11-23.
 6. SSH session detection, step 3. Done 2026-11-23.
 7. The race across several seats.
 8. herdr sources, step 4.
