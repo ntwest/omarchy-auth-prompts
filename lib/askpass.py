@@ -19,6 +19,7 @@ import select
 import signal
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
@@ -285,6 +286,17 @@ def next_step(prompt: str) -> Next:
         info = sshkey.read(Path(m["key"]))
         return "wait" if info is not None and info.type in sshkey.SK_TYPES else "none"
     return "none"
+
+
+def pin_not_needed(prompt: str) -> bool:
+    """True for ssh's PIN prompt naming a key file whose flags say it needs no PIN. ssh asks for a
+    PIN after any failed security key signature, a timed-out touch included; for such a key a PIN
+    card would only lead to another touch request. An unreadable or encrypted file is not judged."""
+    m = PIN_PROMPT.match(prompt)
+    if m is None:
+        return False
+    info = sshkey.read(Path(m["key"]))
+    return info is not None and info.type in sshkey.SK_TYPES and info.pin is False
 
 
 def pin_marker(ssh_pid: int, ssh_start: int) -> Path:
@@ -562,6 +574,12 @@ def main(argv: list[str]) -> int:
         mode = resolved
     else:
         if mode == "confirm":
+            return 1
+        if mode == "pin" and pin_not_needed(prompt):
+            print(
+                "ssh-askpass: this security key needs no PIN; the touch was not made in time",
+                file=sys.stderr,
+            )
             return 1
         ctx = context()
     if ctx.get("seatDetails") and not prompt_ui_ready():

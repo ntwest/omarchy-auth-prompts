@@ -48,7 +48,14 @@ def write_sk(path: Path, key_type: str, flags: int, *, cipher: str = "none") -> 
 def test_unencrypted_security_key_tells_whether_a_touch_follows(tmp_path: Path, key_type: str, flags: int,
                                                                  touch: bool) -> None:
     info = sshkey.read(write_sk(tmp_path / "k", key_type, flags))
-    assert info == sshkey.KeyInfo(key_type, encrypted=False, touch=touch)
+    assert info == sshkey.KeyInfo(key_type, encrypted=False, touch=touch, pin=bool(flags & 0x04))
+
+
+@pytest.mark.parametrize(("flags", "pin"), [(0x01, False), (0x21, False), (0x05, True), (0x04, True)])
+def test_unencrypted_security_key_tells_whether_it_needs_a_pin(tmp_path: Path, flags: int, pin: bool) -> None:
+    info = sshkey.read(write_sk(tmp_path / "k", ED25519_SK, flags))
+    assert info is not None
+    assert info.pin is pin
 
 
 def test_encrypted_security_key_has_a_type_but_no_flags(tmp_path: Path) -> None:

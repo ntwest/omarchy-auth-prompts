@@ -22,6 +22,7 @@ ED25519_SK = "sk-ssh-ed25519@openssh.com"
 ECDSA_SK = "sk-ecdsa-sha2-nistp256@openssh.com"
 SK_TYPES = frozenset({ED25519_SK, ECDSA_SK})
 USER_PRESENCE = 0x01  # SSH_SK_USER_PRESENCE_REQD: the key must be touched
+USER_VERIFICATION = 0x04  # SSH_SK_USER_VERIFICATION_REQD: the key needs its PIN
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class KeyInfo:
     type: str
     encrypted: bool
     touch: bool | None  # a security key's touch flag; None when not a security key or encrypted
+    pin: bool | None = None  # a security key's PIN flag; None when not a security key or encrypted
 
 
 class _Reader:
@@ -96,4 +98,9 @@ def read(path: Path) -> KeyInfo | None:
         flags = p.take(1)[0]
     except (ValueError, UnicodeDecodeError):
         return None
-    return KeyInfo(key_type, encrypted=False, touch=bool(flags & USER_PRESENCE))
+    return KeyInfo(
+        key_type,
+        encrypted=False,
+        touch=bool(flags & USER_PRESENCE),
+        pin=bool(flags & USER_VERIFICATION),
+    )

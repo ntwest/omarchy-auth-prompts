@@ -577,6 +577,30 @@ def test_sigterm_in_pin_mode_hides_and_removes_the_fifo(
     assert calls(shell_stub)[-1][:3] == ["shell", "hide", "ntw.ssh-askpass"]
 
 
+def test_a_pin_prompt_for_a_touch_only_key_is_refused_without_a_card(
+    shell_stub: Path, tmp_path: Path
+) -> None:
+    # ssh asks for a PIN after a touch-only key's signature fails (the touch timed out): the key
+    # needs no PIN, so a PIN card would only lead to another touch request
+    key = write_sk(tmp_path / "id_touch", ED25519_SK, 0x01)
+    proc = spawn(f"Enter PIN for ED25519-SK key {key}: ", STUB_LOG=str(shell_stub))
+    out, _ = proc.communicate(timeout=10)
+    assert proc.returncode == 1
+    assert out == ""
+    assert calls(shell_stub) == []
+
+
+def test_a_pin_prompt_for_a_pin_key_still_shows_the_card(
+    shell_stub: Path, tmp_path: Path
+) -> None:
+    key = write_sk(tmp_path / "id_pin", ED25519_SK, 0x05)
+    proc = spawn(f"Enter PIN for ED25519-SK key {key}: ", STUB_LOG=str(shell_stub))
+    wait_for(lambda: ["done"] in calls(shell_stub), "summon returned")
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=10) == 1
+    assert calls(shell_stub)[0][1] == "summon"
+
+
 def test_sigterm_during_a_slow_summon_hides_after_it(shell_stub: Path) -> None:
     proc = spawn(PIN, STUB_LOG=str(shell_stub), SUMMON_DELAY="1")
     wait_for(lambda: len(calls(shell_stub)) >= 1, "summon started")
