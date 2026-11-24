@@ -163,11 +163,14 @@ cancels". Everything else sits behind a Details button, as on the frozen card.
 
 **When the key is still busy.** After Escape, a lock or a timeout with the sign at the key, the key
 keeps blinking until its own timeout. Main shows a "Security key still waiting" notification:
-touch to release it (the cancelled request will not run), or wait about 30 s. A card opened in that
-time is in the busy state, with the frozen polkit card's wording: "Key held by the cancelled
-request '…'. Touch to release it (it will not run), then touch again to approve." The proxy keeps
-retrying the sign the busy key refuses, and the card turns into the normal touch card once the key
-asks for this request. The notification closes when a card takes over or a request is signed.
+touch to release it (the cancelled request will not run), or wait about 30 s. The proxy leaves
+that sign with the dedicated agent and throws its answer away, so the agent hears when the key
+lets go: the notification closes at the release touch, or when the key's own wait ends. A card
+opened in that time is in the busy state, with the frozen polkit card's wording: "Key held by the
+cancelled request '…'. Touch to release it (it will not run), then touch again to approve." Its
+sign waits behind the cancelled one, and the card turns into the normal touch card once the key
+asks for this request. (Changed 2026-11-24: the proxy used to restart the agent, which ended the
+sign but left nothing to hear the release touch, so the notification stayed up until it expired.)
 
 - B's host by name, from the seat's `~/.ssh/known_hosts`. People do not remember fingerprints, so
   the fingerprint is only a Details row. When the observed first hop differs from B and both are
@@ -245,8 +248,10 @@ The proxy has one `classify` module, with its own tests, that returns approval, 
   agent cancel, and stops when the requester exits.
 - The proxy allows one pending request per connection and a small total, and refuses new requests
   while the seat is locked. A flood of requests cannot bury the real card or hold the seat's queue.
-- After a cancelled or lost race, the proxy restarts the dedicated agent if its sign is still
-  waiting at the key, which ends that sign, so a later touch cannot be taken by a stale request.
+- After a cancelled or lost race, a sign still waiting at the key stays with the dedicated agent
+  until the key lets go, and its answer is thrown away; one sign reaches the agent at a time, so a
+  later touch can only release it, never sign the next request with it. A sign still out after
+  `held_secs` (35 s, past the key's own wait) gets the agent restarted, as stuck.
   `ssh-agent` answers nothing else while a security-key sign waits, so the proxy answers key
   listings from its last listing that had keys. The key itself keeps waiting for the touch until
   its own timeout, about 30 s; nothing on the computer can stop that.
