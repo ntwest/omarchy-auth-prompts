@@ -265,7 +265,10 @@ forwarded agent socket on B. Each source in `seat-locator` is its own piece with
 5. **Every connected seat, for requests from outside any terminal or pane,** such as an Omarchy
    menu action or an app asking for root. The spike showed the rule records desktop requests,
    such as `org.freedesktop.timedate1.set-ntp`, with the caller's pid and start time and an empty
-   program and command line.
+   program and command line. Until slice 7 races them, only one connected seat is used; with
+   several, `approve-pam` steps aside and names them. **Blocked in practice:** the frozen local
+   polkit agent cancels every request while B is locked, before PAM runs (slice 9 live check,
+   2026-11-23), so this step cannot happen until B's local prompts are rebuilt on `auth-cards`.
 6. **Nothing found.** Step aside to B's local lines.
 
 **B's own seat never joins.** If you might be at B, B's local lines handle it after `approve-pam`
@@ -284,6 +287,10 @@ So B decides up front, as step 0 before the sources below run. The owner accepte
   check showed B's key doing nothing while `approve-pam` waited on a remote seat.
 - If B is locked, the request goes to the remote seats.
 - An explicit seat choice overrides all of these.
+- B's lock state is read as root from Hyprland's socket (`j/monitors`, `LOCK` in
+  `solitaryBlockedBy`), the way `omarchy-hyprland-session-locked` reads it; logind's `LockedHint`
+  is not set by Omarchy's locker. Unknown counts as unlocked, so the request stays with B. The
+  check takes at most 750 ms, follows no symlinks and uses only the user's own sockets.
 
 This limit ends when the local prompts are rebuilt on `auth-cards` in a later project. B's local
 card and B's seat then become the same thing, and B can join the race. Revisit every step-0 rule
@@ -592,5 +599,6 @@ Thin slices, each usable on its own:
 6. SSH session detection, step 3. Done 2026-11-23.
 7. The race across several seats.
 8. herdr sources, step 4.
-9. Desktop requests, step 5, if the spike's polkit rule records them.
+9. Desktop requests, step 5, if the spike's polkit rule records them. Done 2026-11-23: step 0's
+   desktop rule works live; step 5 is built but blocked by the frozen local agent (see step 5).
 10. Onward logins.
