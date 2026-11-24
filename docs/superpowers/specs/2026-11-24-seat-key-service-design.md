@@ -35,6 +35,8 @@ delegation path. Those retire with the old system and are not changed here.
 - Every signature waits for its turn in the auth-turn queue and shows a card that names who asked.
 - Escape or a withdrawn request stops the key waiting, with CTAPHID_CANCEL where the key honours
   it.
+- Anyone can set it up from a documented config file per role, with nothing specific to the
+  owner in the code. See "Configuration".
 
 ## Non-goals
 
@@ -127,21 +129,66 @@ limits, the auth-turn queue, the card and withdrawn-request handling. What chang
 - **It has two front doors.** The forwarded socket stays as it is. A new local socket, 0600 in the
   owner's runtime directory, serves the seat's own ssh. Both speak the ssh-agent protocol, so ssh
   needs no change beyond config.
-- **It holds key handles, not secrets.** It loads the enrolled security-key files (handle,
-  application, flags, public key) from a key list the remote-approval installer writes, and
-  reloads it on `SIGHUP`. Each entry says which socket may use the key and for what. See "Which
-  keys each socket offers".
+- **It holds key handles, not secrets.** It loads the security-key files named in the seat config
+  (handle, application, flags, public key) and reloads them on `SIGHUP`. Each key says what it may
+  sign. See "Configuration" and "Which keys each socket offers".
 - **It is always there.** systemd starts it by socket activation for both sockets, with
   `Restart=on-failure`. If it dies mid-signature, the request gets a failure answer when the
   connection closes. ssh then reports "agent refused operation" and the login fails. The next try
-  starts a fresh service, and the key list is read again at each start.
+  starts a fresh service, which reads the seat config again.
+
+### Configuration
+
+Each role has one config file. The installer generates everything else from it, and `doctor`
+reports anything that has drifted. Generated files say so in a first-line comment and are
+rewritten on each install; nobody edits them.
+
+- **Seat role: `~/.config/remote-approval/seat.toml`,** owned by the person who sits at the seat.
+  It lists the keys and the SSH hosts:
+
+  ```toml
+  [[key]]
+  file = "~/.ssh/id_ed25519_sk_approval_a"   # key handle file
+  purpose = "approval"                        # signs only approval challenges
+
+  [[key]]
+  file = "~/.ssh/id_ed25519_sk_root_a"
+  purpose = "login"                           # signs only logins
+  logins = ["root@basement", "root@legion"]   # user@host it may log in as
+
+  [[host]]
+  alias = "basement-root"   # ssh alias; the installer writes its managed ssh block
+  forward = true            # also forward the seat socket here, for remote approval
+  ```
+
+  From it the installer generates the managed `~/.ssh/config` block, the user units and the
+  card plugin link. The service reads it directly. `logins` replaces the per-host key sets the
+  owner's hand-written `yk-has-cred` blocks express today. A `user@host` there is matched against
+  the login's user and the destination's name: the `known_hosts` name of a verified host key, or
+  the reported host for a plain `publickey` login.
+- **Target role: `/etc/remote-approval/target.toml`,** root-owned, because it decides who may
+  approve root actions on that machine:
+
+  ```toml
+  trusted = ["sk-ssh-ed25519@openssh.com AAAA… approval-a"]   # keys whose touch approves
+  seats = ["main", "legion"]                                  # seat names, for the seat choice
+  ```
+
+  It replaces the installer's `--trusted` and `--seats` flags. The installer generates
+  `/etc/remote-approval/trusted` and `/etc/remote-approval/seats` from it.
+- **Nothing owner-specific in the code.** The card plugin id `ntw.auth-cards` becomes
+  `remote-approval.auth-cards`. The repo gains a README with an install guide and an example of
+  each config file.
+- **The installer writes only its managed block** in `~/.ssh/config`, never text outside it. Moving
+  the owner's existing hand-written `yk-has-cred` blocks out of the way is a one-time step of the
+  rollout, done by hand with a backup.
 
 ### Which keys each socket offers
 
 The owner decided on 2026-11-24:
 
-- **Both sockets offer every login key, touch and PIN,** limited to the keys each destination's
-  entry allows. These are the per-host sets the `yk-has-cred` blocks express today, for example
+- **Both sockets offer every login key, touch and PIN,** limited to each key's `logins` in the
+  seat config. These are the per-host sets the `yk-has-cred` blocks express today, for example
   0406, 0407 and 0408 for root on the basement. The forwarded socket also offers the
   `id_ed25519_sk_ntw_approval_touch_040x` approval keys.
 - **Root logins through a hop are allowed.** Each still needs the card on the seat, the PIN and a
@@ -221,9 +268,9 @@ The `auth-cards` plugin gets a PIN mode for this card; the touch and approval mo
 ### Who uses it
 
 - **The seat's own SSH logins.** For hosts that use security keys, a managed block in
-  `~/.ssh/config` sets `IdentityAgent` to the local socket and `IdentityFile` to the public key
-  files, with `IdentitiesOnly yes`. It replaces that host's hand-written `yk-has-cred` blocks.
-  The remote-approval installer owns these blocks, as it already owns the `laptop` block. Its
+  `~/.ssh/config`, generated from the seat config's `[[host]]` entries, sets `IdentityAgent` to the
+  local socket and `IdentityFile` to the public key files, with `IdentitiesOnly yes`. The
+  remote-approval installer owns this block, as it already owns the `laptop` block. Its
   `laptop` block switches from `seat.sock` to the local socket for `IdentityAgent` and keeps
   `ForwardAgent seat.sock`. The installer never edits the shared
   `~/machine-configuration-common/ssh/basement-git.conf`. The service takes the auth-turn itself,
@@ -260,13 +307,16 @@ The `auth-cards` plugin gets a PIN mode for this card; the touch and approval mo
 
 ## Rollout
 
-Seat machines only: main first, then the Legion. The installer switches one host block at a time
-to the service, so the old path stays usable until the new one is checked live. Rollback restores
-the previous managed blocks and `yk-has-cred` blocks and starts the stock agent again.
+Seat machines only: main first, then the Legion. The owner's current setup is written into a
+`seat.toml` and `target.toml` per machine first. Hosts are added to `seat.toml` one at a time, and
+each host's hand-written `yk-has-cred` blocks are moved out of `~/.ssh/config` by hand, with a
+backup, when it switches. The old path stays usable for the other hosts until each is checked
+live. Rollback removes the host from `seat.toml`, puts its blocks back from the backup and, for the
+last host, starts the stock agent again.
 
 ## Left to the builder
 
 - The libfido2 binding: bindgen output or hand-written declarations for the handful of calls
   used.
-- Crate and socket names, the key list format, and the card channel's message fields.
+- Crate and socket names, and the card channel's message fields.
 - Whether the local socket shares the forwarded socket's connection code or gets its own module.
