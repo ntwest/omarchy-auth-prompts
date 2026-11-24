@@ -149,11 +149,11 @@ rewritten on each install; nobody edits them.
   ```toml
   [[key]]
   file = "~/.ssh/id_ed25519_sk_approval_a"   # key handle file
-  purpose = "approval"                        # signs only approval challenges
+  purposes = ["approval"]                     # signs only approval challenges
 
   [[key]]
   file = "~/.ssh/id_ed25519_sk_root_a"
-  purpose = "login"                           # signs only logins
+  purposes = ["login", "approval"]            # one key may do both
   logins = ["root@basement", "root@legion"]   # user@host it may log in as
 
   [[host]]
@@ -194,7 +194,11 @@ The owner decided on 2026-11-24:
 - **Root logins through a hop are allowed.** Each still needs the card on the seat, the PIN and a
   touch. The card names the first hop and the destination, and says that the hop will control the
   resulting session.
-- **Purpose:** approval keys sign only approval challenges; login keys sign only logins.
+- **Purpose:** each key signs only what its `purposes` list allows: `login`, `approval` or both.
+  Both is safe because the two kinds of signed data cannot be mistaken for each other: an
+  approval is over the target's own challenge, with `approval-msg`'s header and a fresh nonce,
+  and a login is over SSH's userauth data. A key's touch and PIN settings belong to the credential,
+  so a PIN key used for approvals asks for its PIN on every approval.
 
 ### One signature, step by step
 
