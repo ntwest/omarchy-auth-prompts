@@ -67,6 +67,10 @@ The PIN always sits in memory for a moment, in two places, because the key has n
 
 - **The desktop shell**, where the card's text field lives. QML strings cannot be wiped. The card
   clears its field when it sends, which drops the reference but does not erase the memory.
+- **The pipe into `card-pin`.** The shell writes the PIN to the helper's stdin. The helper makes
+  itself non-dumpable first and reads the pipe at once, before it checks the service, so other
+  processes cannot open its `/proc/<pid>/fd/0` while the PIN waits there. Found while building:
+  without that, any owner process could read the PIN out of the pipe.
 - **The key service** and libfido2 inside it. libfido2 copies the PIN while it computes the PIN
   hash. The service keeps its copy in an `mlock`ed buffer and wipes it after the call.
 
