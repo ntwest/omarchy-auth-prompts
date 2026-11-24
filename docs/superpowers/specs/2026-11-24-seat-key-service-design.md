@@ -72,8 +72,9 @@ The PIN always sits in memory for a moment, in two places, because the key has n
 
 Both run as the owner. Arch's default Yama `ptrace_scope=1` stops another owner process from
 reading them unless it is their parent. The service also sets `PR_SET_DUMPABLE=0` and
-`RLIMIT_CORE=0`, and its unit uses `NoNewPrivileges=yes`, `ProtectProc=invisible` and
-`LockPersonality=yes`, so no core dump or `/proc/<pid>/mem` read holds it.
+`RLIMIT_CORE=0`, and its unit uses `NoNewPrivileges=yes` and `LockPersonality=yes`, so no core
+dump or `/proc/<pid>/mem` read holds it. `ProtectProc=invisible` was dropped while building:
+systemd does not support it in user units, and it would hide nothing extra here.
 
 ## How it works today
 
@@ -213,15 +214,22 @@ The owner decided on 2026-11-24:
    - **Local socket:** it reads the peer's pid and start time from `SO_PEERCRED`. It checks that
      `/proc/<pid>/exe` is `/usr/bin/ssh` and that the pid has not exited. A peer that is not ssh
      is shown as "unverified caller", and its PIN-key requests are refused outright. An ssh
-     started with `SecurityKeyProvider`, `PKCS11Provider` or `ProxyCommand` overrides on its
-     command line is treated as unverified.
+     started with `SecurityKeyProvider`, `PKCS11Provider`, `ProxyCommand` or `-F` on its command
+     line, or with any `LD_` variable in its environment, is treated as unverified. Accepted
+     limits: an override set in `~/.ssh/config`, a process that connects and then starts ssh, and
+     a debugger attached by the same user all pass this check.
+   - **Destination for a plain `publickey` login:** the host as typed. If it is a `[[host]]`
+     alias, it is matched against `logins` as that entry's `host`.
    - **Forwarded socket:** the requester is the first hop, as today.
-3. It checks the key is plugged in, before any turn or card. For each plugged device it asks
-   whether the device holds the credential, without a touch or a PIN: an assertion with user
-   presence off and no PIN. If none does, it refuses at once, so ssh moves on to the host's next
-   key with no card. The plan's first live test confirms the probe needs no PIN on these keys (see
-   "Testing"). If a key demands one, the probe compares the key's stored credential id instead.
-4. It waits for a turn in the auth-turn queue and checks the seat is unlocked.
+3. It waits for a turn in the auth-turn queue and checks the seat is unlocked.
+4. It checks the key is plugged in, before any card. For each plugged device it asks whether the
+   device holds the credential, without a touch or a PIN: an assertion with user presence off and
+   no PIN, limited to 2 s. If none does, it refuses and gives up the turn, so ssh moves on to the
+   host's next key with no card. A device already signing for this service is not asked again; it
+   counts as holding the key if its last check found it. The plan's first live test confirms the
+   probe needs no PIN on these keys (see "Testing"). If a key demands one, the probe compares the
+   key's stored credential id instead. Changed while building: the probe runs after the turn, not
+   before, so it never reaches a key while a pkexec touch may be waiting (see "Contention").
 5. It shows the card: who asked, the destination and user, and what is needed. For a touch key
    that is "touch the key". For a PIN key the card asks for the PIN first, then the touch.
 6. For a PIN key, the card sends the PIN over the card channel, described below. The service calls
@@ -256,11 +264,13 @@ The PIN goes from the card to the key service directly, never through the reques
 check each other:
 
 - The service opens a private socket per card, 0600 in a 0700 directory in the runtime dir, and
-  passes its path in the summon.
+  passes its path in the summon. The summon never names the program that talks to that socket:
+  the card always runs the installed `card-pin` helper, from a path it works out itself.
 - **The card checks the service.** Any owner process can summon a card, which is how the
   2026-11-24 leak happened. So before it shows a PIN field, the card connects to that socket and
-  checks the peer with `SO_PEERCRED`. The peer must have the owner uid and the pid of the running
-  key service unit, and that pid's `/proc/<pid>/exe` must be the installed service binary. The
+  checks the peer with `SO_PEERCRED`. The peer must have the owner uid and be the main pid of the
+  running key service unit, as systemd reports it. The service is not dumpable, so other
+  processes cannot read its `/proc/<pid>/exe`; that check was dropped while building. The
   card's text (who asked, the destination) comes from the service over that checked socket, not
   from the summon. A summon whose socket fails the check shows no PIN field and logs the attempt.
 - **The service checks the card.** It accepts the PIN only from the running desktop shell (owner
