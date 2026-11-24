@@ -63,7 +63,7 @@ These would make it a failure even if it worked:
 
 ## Where the PIN can still be
 
-The PIN always sits in memory for a moment, in two places, because the key has no keyboard:
+The PIN always sits in memory for a moment, in three places, because the key has no keyboard:
 
 - **The desktop shell**, where the card's text field lives. QML strings cannot be wiped. The card
   clears its field when it sends, which drops the reference but does not erase the memory.
