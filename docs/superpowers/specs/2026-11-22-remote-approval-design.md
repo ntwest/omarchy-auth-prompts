@@ -120,7 +120,7 @@ B: pkexec ─▶ polkitd ─▶ polkit rule records the request (root)
 5. **It picks seats.** See "Choosing the seat".
 6. **It builds a challenge** with `approval-msg`: B's host key fingerprint, the user and uid, a
    hash of the polkit request, the action id, the resolved program and arguments, the reported
-   parent chain, a single-use random nonce and an expiry. The format is described under
+   parent chain, a random nonce and an expiry. The format is described under
    "Challenge format".
 7. **It asks each seat to sign** through its forwarded agent socket. The request travels back
    through each hop's forwarded agent to the seat.
@@ -136,7 +136,9 @@ B: pkexec ─▶ polkitd ─▶ polkit rule records the request (root)
    touch notice never appears. (Changed 2026-11-23 after the first live run: the card used to
    wait for Enter before asking the key.)
 9. **B checks the signature** with `trust` and exits 0. PAM skips the rest of the `auth` stack and
-   `pkexec` runs the command.
+   `pkexec` runs the command. `approve-pam` accepts only a signature over the challenge it just issued,
+   and the nonce makes every challenge unique, so no record of used nonces is kept. (Changed
+   2026-11-23: a per-run nonce ledger was dead code and was removed.)
 
 Any failure exits non-zero and PAM falls through to B's existing lines, as if no seat had
 answered. Failures include no record, no seat, no trusted key, a locked seat, a timeout, a card
