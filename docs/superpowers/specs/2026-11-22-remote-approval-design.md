@@ -218,8 +218,22 @@ The proxy has one `classify` module, with its own tests, that returns approval, 
 - **Login:** the bytes parse exactly as SSH user-authentication data, and the connection has a
   session-bind record whose signature the proxy verified itself, whose session id equals the one
   in the data. The card says "Log in to <destination> as <user>, asked from <first hop>", naming the
-  destination's host key from the seat's `known_hosts` or showing it as unverified. Logins are built
-  after approvals work.
+  destination's host key from the seat's `known_hosts` or showing it as unverified. Built
+  2026-11-24 (slice 10), matching binds the way OpenSSH's agent checks a destination-constrained
+  key (`ssh-agent.c` `process_ext_session_bind`, `identity_permitted`, `parse_userauth_request`):
+  - The proxy keeps every bind on a connection, outermost hop first: at most 8 (OpenSSH keeps
+    16), none after a login's non-forwarding bind, a repeat taking no place, the same session with
+    another key refused.
+  - A login is accepted only when the last bind is non-forwarding and every earlier one is
+    forwarding, the data's session id and host key equal the last bind's, and the key in the data
+    is the key asked to sign. A login for a forwarding bind, such as the seat's own hop to B whose
+    session id B knows, is refused. The card names every hop.
+  - Only the host-bound method (`publickey-hostbound-v00@openssh.com`) is accepted, as OpenSSH
+    requires once there is more than one bind, which through the proxy is always. Servers older
+    than OpenSSH 8.9 cannot be logged into this way.
+  - Only `ssh-ed25519` host keys are verified. A bind that fails to verify marks its connection,
+    and every login on it is refused with the bind's reason, since a hop may be missing; an
+    approval's host row then warns. Hosts reached by ECDSA or RSA host keys need more verifiers.
 - **Refuse:** anything else, including SSH file and git signatures and anything that does not
   parse.
 
@@ -267,8 +281,7 @@ forwarded agent socket on B. Each source in `seat-locator` is its own piece with
 5. **Every connected seat, for requests from outside any terminal or pane,** such as an Omarchy
    menu action or an app asking for root. The spike showed the rule records desktop requests,
    such as `org.freedesktop.timedate1.set-ntp`, with the caller's pid and start time and an empty
-   program and command line. Until slice 7 races them, only one connected seat is used; with
-   several, `approve-pam` steps aside and names them. **Blocked in practice:** the frozen local
+   program and command line. Every connected seat is raced (slice 7, 2026-11-24). **Blocked in practice:** the frozen local
    polkit agent cancels every request while B is locked, before PAM runs (slice 9 live check,
    2026-11-23), so this step cannot happen until B's local prompts are rebuilt on `auth-cards`.
 6. **Nothing found.** Step aside to B's local lines.
@@ -303,7 +316,11 @@ the first touch wins.
 talks to one seat:
 
 - The same challenge goes to every seat at once. The first signature that `trust` accepts wins,
-  and the other seats are told to close their cards.
+  and the other seats are told to close their cards: `race` shuts their connections, and the
+  proxy drops a request whose connection has closed, whether it waits for its turn, shows its
+  card or waits at the key. The same happens when `pkexec` is cancelled. Built 2026-11-24
+  (slice 7); every request goes through the race, so one seat is a race of one. Each seat's
+  outcome is logged.
 - A seat that cannot answer drops out and the others keep going. Cannot answer means locked, no
   key present, the card timing out, or a broken connection.
 - Escape at a seat ends the race and the request (see "Escape is a hard no"). A plain refusal
@@ -508,14 +525,14 @@ live only in `layout`; the installer's asset files are tested against it.
 | `socket-resolver` | Seat name to a checked forwarded agent socket, from logind and sshd records. | `requester`, `seat-choice` |
 | `seat-locator` | The request and choices to a seat, from the sources in order, with the desktop rule. | `requester`, `seat-choice`, `socket-resolver`, `host-lock` |
 | `seat` | Talk to one seat: "sign this challenge, or refuse", with refusals marked cannot-answer or refused. | `agent-wire`, `trust` |
-| `race` | Not built (slice 7): run several seats against one challenge. | `seat` |
-| `classify` | On the seat: what a sign request is, session-binds, and naming the host that asked. | `agent-wire`, `approval-msg` |
+| `race` | Run several seats against one challenge; the first accepted signature wins, Escape anywhere ends it, the rest are shut. | `seat` |
+| `classify` | On the seat: what a sign request is (approval, onward login, refuse), session-binds and login matching, and naming the host that asked. | `agent-wire`, `approval-msg` |
 | `card-client` | Speak the `auth-cards` display protocol, including its text cleaning. | `layout` |
 | `polkit-agent` | A polkit agent for one session, driving the helper. | `agent-wire` |
-| `approve-pam` (bin, B) | Glue: record, locate, resolve, ask the seat, verify, note the refusal. | `approval-msg`, `host-lock`, `journal`, `layout`, `requester`, `seat`, `seat-choice`, `seat-locator`, `socket-resolver`, `trust` |
+| `approve-pam` (bin, B) | Glue: record, locate, resolve, race the seats, verify, note the refusal. | `approval-msg`, `host-lock`, `journal`, `layout`, `race`, `requester`, `seat-choice`, `seat-locator`, `socket-resolver`, `trust` |
 | `approval-record` (bin, B) | Run by the polkit rule: write the request record. | `layout`, `requester` |
 | `approval-seat` (bin, B) | The seat choice command. | `layout`, `seat-choice` |
-| `seat-agent-proxy` (bin, seat) | Classify, lock check, limits, queue turn, card (`card`), the dedicated agent (`signer`). | `agent-wire`, `approval-msg`, `card-client`, `classify`, `host-lock`, `journal`, `layout` |
+| `seat-agent-proxy` (bin, seat) | Classify, a connection's binds (`binds`), lock check, limits, queue turn, card (`card`), the dedicated agent (`signer`), dropping a withdrawn request. | `agent-wire`, `approval-msg`, `card-client`, `classify`, `host-lock`, `journal`, `layout` |
 | `session-agent` (bin, B) | polkit agent for every SSH-started session, so `pkexec` never starts its own text agent. | `journal`, `polkit-agent` |
 | `remote-approval-install` (bin) | `install --role seat|target`, `uninstall`, `doctor`; the PAM edit (`pam`) and agent skills (`skills`). | `layout` |
 
@@ -609,8 +626,8 @@ Thin slices, each usable on its own:
    turn, plus `remote-approval-install` for both roles. The first real end-to-end slice.
 5. `seat-choice`, `approval-seat` and the slash commands. Done 2026-11-23.
 6. SSH session detection, step 3. Done 2026-11-23.
-7. The race across several seats.
+7. The race across several seats. Done 2026-11-24.
 8. herdr sources, step 4.
 9. Desktop requests, step 5, if the spike's polkit rule records them. Done 2026-11-23: step 0's
    desktop rule works live; step 5 is built but blocked by the frozen local agent (see step 5).
-10. Onward logins.
+10. Onward logins. Done 2026-11-24.
