@@ -246,8 +246,13 @@ The owner decided on 2026-11-24:
 5. It shows the card: who asked, the destination and user, and what is needed. For a touch key
    that is "touch the key". For a PIN key the card asks for the PIN first, then the touch.
 6. For a PIN key, the card sends the PIN over the card channel, described below. The service calls
-   libfido2's assertion with it. libfido2 runs ClientPIN: it agrees a shared secret with the key
-   and sends only the encrypted PIN hash. The service wipes its buffer as soon as the call returns.
+   libfido2 with it, first to check the PIN alone and then to sign. The check reads the key's
+   credential-management metadata, which needs a valid PIN token and no touch. The card stays on
+   "Checking the PIN" until the key accepts the PIN, and shows the touch state only after that, so
+   a wrong PIN never flashes the key. A key without credential management answers "unsupported";
+   the service then skips the check and signs, as before. In both calls libfido2 runs ClientPIN:
+   it agrees a shared secret with the key and sends only the encrypted PIN hash. The service wipes
+   its buffer as soon as the last call returns.
 7. The owner touches the key. The service builds the SSH security-key signature (signature, flags,
    counter) and answers the request.
 8. **Escape, a withdrawn request or the deadline:** the service calls `fido_dev_cancel`, which
