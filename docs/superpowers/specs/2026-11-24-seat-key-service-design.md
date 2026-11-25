@@ -55,30 +55,39 @@ delegation path. Those retire with the old system and are not changed here.
 
 These would make it a failure even if it worked:
 
-- A PIN handed to any process other than the key service, or written to a file, a log, an
-  environment variable or a command line.
+- A PIN handed to any process other than the card, its `card-pin` helper and the key service, or
+  written to a file, a log, an environment variable or a command line.
 - A PIN cache. Each signature asks again.
 - A key reachable without a card. The service has no silent path.
-- The seat's ordinary SSH logins getting slower or less reliable than today.
+- The seat's ordinary SSH logins getting s## Where the PIN can still be
 
-## Where the PIN can still be
+The PIN protects a lost or stolen key: someone holding only the key cannot use it. It does not
+protect against software running as the owner, and nothing in this design tries to. Every other
+place the owner types this PIN has the same limit: Brave's WebAuthn dialog, `ssh-keygen -K`,
+`ykman`, `fido2-token` and ssh's own `ssh-sk-helper` pipe all take it in processes running as the
+owner. Against such software the key's touch remains the limit: nothing signs without a finger on
+the key.
 
-The PIN always sits in memory for a moment, in three places, because the key has no keyboard:
+The PIN sits in memory for a moment in three places, all running as the owner, because the key has
+no keyboard:
 
 - **The desktop shell**, where the card's text field lives. QML strings cannot be wiped. The card
   clears its field when it sends, which drops the reference but does not erase the memory.
-- **The pipe into `card-pin`.** The shell writes the PIN to the helper's stdin. The helper makes
-  itself non-dumpable first and reads the pipe at once, before it checks the service, so other
-  processes cannot open its `/proc/<pid>/fd/0` while the PIN waits there. Found while building:
-  without that, any owner process could read the PIN out of the pipe.
+- **The pipe into `card-pin`.** The shell writes the PIN to the helper's stdin. Any owner process
+  can open that pipe through the shell's own `/proc/<pid>/fd` entry and read the PIN first; a test
+  while building confirmed it. The helper makes itself non-dumpable and reads the pipe at once,
+  which closes only its own end. Found while building and accepted: closing the shell's end would
+  take the PIN prompt out of the owner's session, for no gain over the other PIN prompts above.
 - **The key service** and libfido2 inside it. libfido2 copies the PIN while it computes the PIN
   hash. The service keeps its copy in an `mlock`ed buffer and wipes it after the call.
 
-Both run as the owner. Arch's default Yama `ptrace_scope=1` stops another owner process from
-reading them unless it is their parent. The service also sets `PR_SET_DUMPABLE=0` and
-`RLIMIT_CORE=0`, and its unit uses `NoNewPrivileges=yes` and `LockPersonality=yes`, so no core
-dump or `/proc/<pid>/mem` read holds it. `ProtectProc=invisible` was dropped while building:
-systemd does not support it in user units, and it would hide nothing extra here.
+The service also sets `PR_SET_DUMPABLE=0` and `RLIMIT_CORE=0`, and its unit uses
+`NoNewPrivileges=yes` and `LockPersonality=yes`, so no core dump holds the PIN. Arch's default Yama
+`ptrace_scope=1` stops another owner process from reading the shell's or the service's memory
+unless it is their parent. `ProtectProc=invisible` was dropped while building: systemd does not
+support it in user units, and it would hide nothing extra here.
+
+ it would hide nothing extra here.
 
 ## How it works today
 
