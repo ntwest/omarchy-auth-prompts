@@ -52,6 +52,8 @@ Read the [protocol and operating commands](docs/architecture/remote-privilege.md
 
 ## What is here
 
+Proposed work: [screen unlock and USB/YubiKey boot unlock](docs/superpowers/plans/2026-10-25-screen-and-boot-unlock.md), drafted 2026-10-25 and reviewed 2026-11-25. The proposal is plan-only. It does not authorize an auth rollout.
+
 | Path | What |
 |---|---|
 | `polkit-dialog/` | `ntw.polkit`, a clone of Omarchy's `omarchy.polkit` shell plugin: YubiKey touch/PIN states, orphan and contention detection, optional reversed label. Plus the helpers it ships with (`security-key-status.py`, `fido_locks.py`, `pam-u2f-trace.py`) and the root-side guards (`fido-wait-free`, `fido-contention-watch`) |
