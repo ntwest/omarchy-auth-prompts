@@ -1,17 +1,20 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-11-14"
+kind: archive
+status: retired
 created_at: "2026-11-14T04:20:39Z"
-owner: ntw
-branch: fix/unify-ordinary-ssh-touch
-scope: unified-ssh-touch
-worktree: /mnt/work/worktrees/omarchy-auth-prompts/unify-ordinary-ssh-touch
-base_commit: ef3375a
+owner: "ntw"
+branch: "fix/unify-ordinary-ssh-touch"
+scope: "unified-ssh-touch"
+worktree: "/mnt/work/worktrees/omarchy-auth-prompts/unify-ordinary-ssh-touch"
+base_commit: "ef3375a"
 supersedes: "2026-11-14-034635-unified-ssh-card-handoff.md"
-handoff_reason: stopping
-host: claude-code
+handoff_reason: "stopping"
+host: "claude-code"
+created: "2026-11-14"
+last_verified: "2026-11-25"
 ---
+
+> **Retired — superseded by `docs/handoff/2026-11-25-151734-seat-key-service-live-rollout-on-main.md`.**
 
 ## Goal
 

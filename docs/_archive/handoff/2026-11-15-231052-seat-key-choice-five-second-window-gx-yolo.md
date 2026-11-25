@@ -1,19 +1,22 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-11-15"
+kind: archive
+status: retired
 created_at: "2026-11-15T23:10:52Z"
-owner: ntw
-branch: fix/seat-approval-cancellation-20261115
-scope: seat-key-choice
-worktree: /mnt/work/worktrees/omarchy-auth-prompts/seat-key-choice
-base_commit: c81eee174bda486935326c6dd4fa03a1952313f6
-supersedes: 2026-11-15-193431-seat-key-choice-all-hosts-installed.md
-handoff_reason: user_requested
-host: codex
+owner: "ntw"
+branch: "fix/seat-approval-cancellation-20261115"
+scope: "seat-key-choice"
+worktree: "/mnt/work/worktrees/omarchy-auth-prompts/seat-key-choice"
+base_commit: "c81eee174bda486935326c6dd4fa03a1952313f6"
+supersedes: "2026-11-15-193431-seat-key-choice-all-hosts-installed.md"
+handoff_reason: "user_requested"
+host: "codex"
+created: "2026-11-15"
+last_verified: "2026-11-25"
 ---
 
 # Five-second admission change awaits test resolution and installation
+
+> **Retired — superseded by `docs/handoff/2026-11-25-151734-seat-key-service-live-rollout-on-main.md`.**
 
 ## Goal
 

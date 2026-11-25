@@ -1,19 +1,21 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-11-22"
+kind: archive
+status: retired
 created_at: "2026-11-22T23:16:22Z"
-owner: ntw
-branch: master
-scope: touch-only-rollout
-worktree: /mnt/work/projects/omarchy-auth-prompts
-base_commit: 7e352b03e07b2ee038cc45ec362bece319df5283
-supersedes: ""
-handoff_reason: agent_switch
-host: codex
+owner: "ntw"
+branch: "master"
+scope: "touch-only-rollout"
+worktree: "/mnt/work/projects/omarchy-auth-prompts"
+base_commit: "7e352b03e07b2ee038cc45ec362bece319df5283"
+handoff_reason: "agent_switch"
+host: "codex"
+created: "2026-11-22"
+last_verified: "2026-11-25"
 ---
 
 # All four hosts are updated. Two live approval paths still fail.
+
+> **Retired — superseded by `docs/handoff/2026-11-25-151734-seat-key-service-live-rollout-on-main.md`.**
 
 ## Goal
 

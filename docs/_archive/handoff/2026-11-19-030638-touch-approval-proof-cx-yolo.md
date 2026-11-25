@@ -1,19 +1,22 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-11-19"
+kind: archive
+status: retired
 created_at: "2026-11-19T03:06:38Z"
-owner: ntw
-branch: plan/approval-verification
-scope: touch-only-root-approval
-worktree: /mnt/work/worktrees/omarchy-auth-prompts/approval-verification
-base_commit: 63132b6a0b83bd1b9b0f123c50da6c003192152f
-supersedes: 2026-11-18-171822-touch-only-root-approval.md
-handoff_reason: agent_switch
-host: grok
+owner: "ntw"
+branch: "plan/approval-verification"
+scope: "touch-only-root-approval"
+worktree: "/mnt/work/worktrees/omarchy-auth-prompts/approval-verification"
+base_commit: "63132b6a0b83bd1b9b0f123c50da6c003192152f"
+supersedes: "2026-11-18-171822-touch-only-root-approval.md"
+handoff_reason: "agent_switch"
+host: "grok"
+created: "2026-11-19"
+last_verified: "2026-11-25"
 ---
 
 # Touch approval proof is committed and awaits one gate
+
+> **Retired — superseded by `docs/handoff/2026-11-25-151734-seat-key-service-live-rollout-on-main.md`.**
 
 ## Goal
 
