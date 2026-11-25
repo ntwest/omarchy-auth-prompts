@@ -286,8 +286,13 @@ check each other:
   processes cannot read its `/proc/<pid>/exe`; that check was dropped while building. The
   card's text (who asked, the destination) comes from the service over that checked socket, not
   from the summon. A summon whose socket fails the check shows no PIN field and logs the attempt.
-- **The service checks the card.** It accepts the PIN only from the running desktop shell (owner
-  uid, the shell's pid and start time) and only while that card is open. One PIN per card.
+- **The service checks the card.** It accepts the PIN only from a process of the owner's uid
+  whose name (`comm` in `/proc/<pid>/stat`) is exactly `card-pin` and whose parent is the running
+  desktop shell (the shell's pid and start time), and only while that card is open. One PIN per
+  card. The helper is not checked by its program file: it makes itself non-dumpable, so the kernel
+  hides its `/proc/<pid>/exe`, while its name stays readable. A process can set its own name, so
+  the name and parent narrow who may connect; the PIN's protection is the owner-uid and shell
+  checks, as before.
 - The PIN is a fixed-size buffer, read once and wiped after the libfido2 call.
 
 The `auth-cards` plugin gets a PIN mode for this card; the touch and approval modes stay.
