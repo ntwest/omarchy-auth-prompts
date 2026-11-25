@@ -31,7 +31,7 @@ A fourth check on 2026-11-16, label `APPROVE-five-second-20261116-1`, passed the
 - Policy generations: main 4, Legion 3, basement 2, Asus 2.
 - Main, Legion and Asus are approval seats. Basement is a target only.
 
-The [current handoff](../handoff/2026-11-15-231052-seat-key-choice-five-second-window-gx-yolo.md) owns the November 15 state and evidence paths. Its text still says the five-second change is not installed. That sentence is the pre-install record. This page is the later record. The [deployment architecture](../architecture/remote-privilege-deployment.md) owns deployment details. The [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) owns the November 13–14 attempts, including the failures.
+The [archived November 15 handoff](../_archive/handoff/2026-11-15-231052-seat-key-choice-five-second-window-gx-yolo.md) owns the November 15 state and evidence paths. Its text still says the five-second change is not installed. That sentence is the pre-install record. This page is the later record. The [deployment architecture](../architecture/remote-privilege-deployment.md) owns deployment details. The [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) owns the November 13–14 attempts, including the failures.
 
 ## Verification
 
