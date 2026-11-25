@@ -1,0 +1,87 @@
+[growth]
+mode = "observe"
+dup_min_lines = 8
+source = ["**/*.c", "**/*.cpp", "**/*.hpp", "**/*.js", "**/*.py", "**/*.sh"]
+tests = ["tests/**", "**/tests/**", "**/test_*.py", "**/*_test.py", "**/*.test.*", "**/*.spec.*"]
+generated = []
+vendor = []
+
+[hygiene]
+require_files = ["AGENTS.md"]
+pytest_timeout = true
+max_unpushed_commits = 30
+
+[[module]]
+name = "tests"
+paths = ["tests/**", "**/tests/**", "**/test_*.py", "**/*_test.py", "**/*.test.*", "**/*.spec.*"]
+budget_lines = 153274
+reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
+
+[[module]]
+name = "handoffs"
+paths = ["handoffs/**"]
+budget_lines = 44
+reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
+owns = ""
+capabilities = []
+consumers = []
+
+[[module]]
+name = "lib"
+paths = ["lib/**"]
+budget_lines = 49088
+reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
+owns = ""
+capabilities = ["network", "subprocess"]
+consumers = []
+
+[[module]]
+name = "polkit-dialog"
+paths = ["polkit-dialog/**"]
+budget_lines = 3392
+reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
+owns = ""
+capabilities = ["subprocess"]
+consumers = []
+
+[[module]]
+name = "privilege"
+paths = ["privilege/**"]
+budget_lines = 158622
+reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
+owns = ""
+capabilities = ["crypto", "network", "subprocess", "system-bus"]
+consumers = []
+
+[[module]]
+name = "ssh"
+paths = ["ssh/**"]
+budget_lines = 195
+reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
+owns = ""
+capabilities = ["subprocess"]
+consumers = []
+
+[[module]]
+name = "ssh-askpass"
+paths = ["ssh-askpass/**"]
+budget_lines = 1299
+reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
+owns = ""
+capabilities = []
+consumers = []
+
+[[module]]
+name = "tools"
+paths = ["tools/**"]
+budget_lines = 1993
+reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
+owns = ""
+capabilities = ["network", "subprocess"]
+consumers = []
+
+[[module]]
+name = "unassigned"
+paths = []
+budget_lines = 1638
+reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
