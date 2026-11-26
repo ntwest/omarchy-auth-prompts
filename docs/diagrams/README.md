@@ -24,7 +24,9 @@ Each folder covers one process and keeps its PlantUML sources, PNGs, and SVGs to
 
 Read the diagrams in context in [local authentication](../architecture/local-authentication.md), [ordinary SSH](../architecture/ordinary-ssh.md), [remote privilege](../architecture/remote-privilege.md), and [delegated seat signing](../architecture/seat-signing.md).
 
-A linked box opens the related picture.
+A linked box opens the related picture. Each picture below is embedded as SVG and as PNG. Open the SVG to follow a box link. The PNG is the same picture without those links.
+
+Copies of the seat and card pictures are in `remote-approval/` and `auth-cards/` beside this page. The [three-repository map](../architecture/three-repositories.md) embeds those copies. The sources remain in those repositories' working trees.
 
 The broker picture links back.
 
@@ -47,15 +49,27 @@ These pictures were checked against the named source on 18 November 2026.
 
 [container-ssh-turn.svg](ssh-login/container-ssh-turn.svg) is a container picture.
 
+[![SSH login and the turn list, container](ssh-login/container-ssh-turn.svg)](ssh-login/container-ssh-turn.svg)
+
+[![PNG of the SSH login container](ssh-login/container-ssh-turn.png)](ssh-login/container-ssh-turn.png)
+
 This picture has no further zoom.
 
 [sequence-ssh-turn.svg](ssh-login/sequence-ssh-turn.svg) is the order when a login does take a turn.
+
+[![Order when an SSH login takes a turn](ssh-login/sequence-ssh-turn.svg)](ssh-login/sequence-ssh-turn.svg)
+
+[![PNG of that SSH login order](ssh-login/sequence-ssh-turn.png)](ssh-login/sequence-ssh-turn.png)
 
 The askpass card reads the parent ssh entry.
 
 The askpass card does not register a turn.
 
 [activity-ssh-gate.svg](ssh-login/activity-ssh-gate.svg) is the decision.
+
+[![Decision for the SSH gate](ssh-login/activity-ssh-gate.svg)](ssh-login/activity-ssh-gate.svg)
+
+[![PNG of the SSH gate decision](ssh-login/activity-ssh-gate.png)](ssh-login/activity-ssh-gate.png)
 
 An error after registration removes the entry and leaves ssh unchanged.
 
@@ -64,6 +78,10 @@ They follow [lib/gate.py](../../lib/gate.py), [lib/watchdog.py](../../lib/watchd
 ## Polkit request and the turn list
 
 [container-polkit-turn.svg](polkit/container-polkit-turn.svg) is a container picture.
+
+[![Polkit request and the turn list, container](polkit/container-polkit-turn.svg)](polkit/container-polkit-turn.svg)
+
+[![PNG of the polkit container](polkit/container-polkit-turn.png)](polkit/container-polkit-turn.png)
 
 This picture has no further zoom.
 
@@ -79,15 +97,27 @@ The waiter never authenticates.
 
 [sequence-polkit-turn.svg](polkit/sequence-polkit-turn.svg) is that order.
 
+[![Order of one polkit request and its turn](polkit/sequence-polkit-turn.svg)](polkit/sequence-polkit-turn.svg)
+
+[![PNG of that polkit order](polkit/sequence-polkit-turn.png)](polkit/sequence-polkit-turn.png)
+
 They follow [lib/polkit_session.py](../../lib/polkit_session.py), [lib/pam_waiter.py](../../lib/pam_waiter.py), and [polkit-dialog/PolkitAgent.qml](../../polkit-dialog/PolkitAgent.qml).
 
 ## Ordinary SSH carries a root request
 
 [container-ordinary-ssh.svg](ordinary-ssh/container-ordinary-ssh.svg) is a container picture.
 
+[![Ordinary SSH carrying a root request, container](ordinary-ssh/container-ordinary-ssh.svg)](ordinary-ssh/container-ordinary-ssh.svg)
+
+[![PNG of the ordinary SSH container](ordinary-ssh/container-ordinary-ssh.png)](ordinary-ssh/container-ordinary-ssh.png)
+
 The broker box links to [component-broker.svg](remote-privilege/component-broker.svg).
 
 [sequence-ordinary-ssh.svg](ordinary-ssh/sequence-ordinary-ssh.svg) is one root request on that connection.
+
+[![One root request on an ordinary SSH connection](ordinary-ssh/sequence-ordinary-ssh.svg)](ordinary-ssh/sequence-ordinary-ssh.svg)
+
+[![PNG of that root request](ordinary-ssh/sequence-ordinary-ssh.png)](ordinary-ssh/sequence-ordinary-ssh.png)
 
 The entry lists the current route with PRPC.
 
@@ -111,9 +141,17 @@ They follow [lib/privilege_ssh_client.py](../../lib/privilege_ssh_client.py), [l
 
 [container-seat-signing.svg](seat-signing/container-seat-signing.svg) is a container picture.
 
+[![One session and its signer, container](seat-signing/container-seat-signing.svg)](seat-signing/container-seat-signing.svg)
+
+[![PNG of the seat-signing container](seat-signing/container-seat-signing.png)](seat-signing/container-seat-signing.png)
+
 This picture has no further zoom.
 
 [sequence-seat-signing.svg](seat-signing/sequence-seat-signing.svg) is one job on that session.
+
+[![One delegated signing job](seat-signing/sequence-seat-signing.svg)](seat-signing/sequence-seat-signing.svg)
+
+[![PNG of that signing job](seat-signing/sequence-seat-signing.png)](seat-signing/sequence-seat-signing.png)
 
 The capture socket returns an empty identity list.
 
@@ -137,11 +175,19 @@ They follow [lib/seat_session.py](../../lib/seat_session.py), [lib/seat_session_
 
 [activity-turn-ready.svg](authentication-turns/activity-turn-ready.svg) is an activity picture.
 
+[![Which authentication request is ready](authentication-turns/activity-turn-ready.svg)](authentication-turns/activity-turn-ready.svg)
+
+[![PNG of that readiness decision](authentication-turns/activity-turn-ready.png)](authentication-turns/activity-turn-ready.png)
+
 It follows `ready` in [lib/turns.py](../../lib/turns.py).
 
 ## When does the SSH turn end?
 
 [activity-watchdog.svg](ssh-login/activity-watchdog.svg) is one poll of [lib/watchdog.py](../../lib/watchdog.py) `decide` and the taken check in `run`.
+
+[![One poll of the SSH turn watchdog](ssh-login/activity-watchdog.svg)](ssh-login/activity-watchdog.svg)
+
+[![PNG of that watchdog poll](ssh-login/activity-watchdog.png)](ssh-login/activity-watchdog.png)
 
 While the action is wait, the poll repeats.
 
@@ -157,9 +203,17 @@ The limits drawn here are the defaults in that file: 180 seconds, 2 seconds, 10 
 
 [component-broker.svg](remote-privilege/component-broker.svg) is a component picture.
 
+[![One command inside the broker](remote-privilege/component-broker.svg)](remote-privilege/component-broker.svg)
+
+[![PNG of the broker components](remote-privilege/component-broker.png)](remote-privilege/component-broker.png)
+
 This picture links back to [container-ordinary-ssh.svg](ordinary-ssh/container-ordinary-ssh.svg).
 
 [sequence-broker-command.svg](remote-privilege/sequence-broker-command.svg) is the same order as messages.
+
+[![Message order of one broker command](remote-privilege/sequence-broker-command.svg)](remote-privilege/sequence-broker-command.svg)
+
+[![PNG of that broker command](remote-privilege/sequence-broker-command.png)](remote-privilege/sequence-broker-command.png)
 
 The frontend binds output before approval.
 

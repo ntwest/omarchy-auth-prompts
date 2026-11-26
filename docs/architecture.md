@@ -1,12 +1,14 @@
 ---
 kind: architecture
 status: active
-last_verified: 2026-11-16
+last_verified: 2026-11-25
 ---
 
 # Authentication prompts and remote approval architecture
 
 The project has four built layers: local authentication turns, a shared authentication card, delegated SSH signing and remote root approval. Ordinary SSH ties the last one to a plain `ssh` login. Boot unlock is a planned fifth layer with no code yet. The [roadmap](../../plans/README.md) holds delivery order; the [current state](context/current-state.md) holds what is installed today.
+
+The [three-repository map](architecture/three-repositories.md) names the seat and the card that live in remote-approval and auth-cards, the contracts between the three repositories, and which plan is the cutover. The layers below are the path this repository still installs.
 
 The [handoff pictures](diagrams/README.md) draw the SSH and polkit turns, ordinary SSH, seat signing, and one broker command, with a sequence for each. The shared card has no picture in that set.
 
