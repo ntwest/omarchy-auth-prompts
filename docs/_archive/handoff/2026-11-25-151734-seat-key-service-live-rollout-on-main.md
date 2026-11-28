@@ -1,19 +1,21 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-11-25"
+kind: archive
+status: retired
 created_at: "2026-11-25T15:17:34Z"
-owner: ntw
-branch: master
-scope: seat-key-service
-worktree: /mnt/work/projects/omarchy-auth-prompts
-base_commit: 7571ca8af7c38328c2b6bc00b7f8e1cc5ced6a73
-supersedes: ""
-handoff_reason: user_requested
-host: claude-code
+owner: "ntw"
+branch: "master"
+scope: "seat-key-service"
+worktree: "/mnt/work/projects/omarchy-auth-prompts"
+base_commit: "7571ca8af7c38328c2b6bc00b7f8e1cc5ced6a73"
+handoff_reason: "user_requested"
+host: "claude-code"
+created: "2026-11-25"
+last_verified: "2026-11-28"
 ---
 
 # The seat key service runs on main for the Legion. Two reviewed changes wait to be installed.
+
+> **Retired — superseded by `docs/handoff/2026-11-28-150611-seat-key-service-next-steps.md`.**
 
 ## Goal
 
