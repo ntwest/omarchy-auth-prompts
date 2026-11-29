@@ -433,8 +433,37 @@ def read_auth_card(path: Path) -> bytes:
     return data
 
 
-def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path | None = None,
-                  privilege_bundle: Path | None = None, auth_card: Path | None = None) -> Path:
+@dataclass(frozen=True)
+class ReleaseInputs:
+    source: Path
+    seat_bundle: Path | None = None
+    privilege_bundle: Path | None = None
+    auth_card: Path | None = None
+
+
+def _copy_release_sources(stage: Path, source: Path, *, seat: bool) -> None:
+    patterns = list(RELEASE_FILES)
+    if seat:
+        patterns.extend(SEAT_LAUNCHERS.values())
+        patterns.extend(SEAT_MODULES)
+    for pattern in patterns:
+        matches = sorted(source.glob(pattern))
+        if not matches:
+            raise InstallError(f"missing from the source: {pattern}")
+        for src in matches:
+            if "__pycache__" in src.parts or src.suffix in {".pyc", ".pyo"}:
+                raise InstallError(f"refusing preexisting source cache: {src}")
+            dst = stage / src.relative_to(source)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    if "ntw.privilege-seat" in PLUGINS:
+        for destination, origin in PRIVILEGE_PLUGIN_SHARED.items():
+            target = stage / destination
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(stage / origin, target)
+
+
+def build_release(lay: Layout, version: str, inputs: ReleaseInputs) -> Path:
     """Copy, byte-compile and verify the release in a staging dir, then rename it into place."""
     lay.releases.mkdir(parents=True, exist_ok=True)
     stage = lay.releases / f".stage-{version}-{os.getpid()}"
@@ -443,35 +472,17 @@ def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path 
     try:
         stage.mkdir()
         (stage / ".nobackup").touch()
-        patterns = list(RELEASE_FILES)
-        if seat_bundle is not None:
-            patterns.extend(SEAT_LAUNCHERS.values())
-            patterns.extend(SEAT_MODULES)
-        for pattern in patterns:
-            matches = sorted(source.glob(pattern))
-            if not matches:
-                raise InstallError(f"missing from the source: {pattern}")
-            for src in matches:
-                if "__pycache__" in src.parts or src.suffix in {".pyc", ".pyo"}:
-                    raise InstallError(f"refusing preexisting source cache: {src}")
-                dst = stage / src.relative_to(source)
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-        if "ntw.privilege-seat" in PLUGINS:
-            for destination, origin in PRIVILEGE_PLUGIN_SHARED.items():
-                target = stage / destination
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(stage / origin, target)
-        if (card := selected_auth_card(lay, auth_card)) is not None:
+        _copy_release_sources(stage, inputs.source, seat=inputs.seat_bundle is not None)
+        if (card := selected_auth_card(lay, inputs.auth_card)) is not None:
             (stage / LOCAL_AUTH_CARD).write_bytes(read_auth_card(card))
             (stage / LOCAL_AUTH_CARD_MARKER).touch()
         (stage / "VERSION").write_text(version + "\n")
-        (stage / "INSTALL.json").write_text(ReleaseSpec.current(seat=seat_bundle is not None).dump())
-        if seat_bundle is not None:
-            stage_seat_bundle(stage, source, seat_bundle)
-        if privilege_bundle is not None:
+        (stage / "INSTALL.json").write_text(ReleaseSpec.current(seat=inputs.seat_bundle is not None).dump())
+        if inputs.seat_bundle is not None:
+            stage_seat_bundle(stage, inputs.source, inputs.seat_bundle)
+        if inputs.privilege_bundle is not None:
             try:
-                stage_privilege_bundle(stage / "privilege/inactive", privilege_bundle)
+                stage_privilege_bundle(stage / "privilege/inactive", inputs.privilege_bundle)
             except PrivilegeBundleError as exc:
                 raise InstallError(f"invalid inactive privilege bundle: {exc}") from exc
         done = subprocess.run([PYTHON, "-I", "-m", "compileall", "-q", str(stage)],
@@ -940,8 +951,8 @@ def build(version: str, *, home: Path | None = None, source: Path = REPO,
     if lay.current.exists() and lay.current.read_text().strip() == version:
         raise InstallError("cannot rebuild the active release; choose a new version")
     out(f"Building inactive release {version} in {lay.releases}")
-    release = build_release(lay, version, source, seat_bundle=seat_bundle,
-                            privilege_bundle=privilege_bundle, auth_card=auth_card)
+    inputs = ReleaseInputs(source, seat_bundle=seat_bundle, privilege_bundle=privilege_bundle, auth_card=auth_card)
+    release = build_release(lay, version, inputs)
     out(f"Inactive release: {release}")
     return release
 
@@ -962,7 +973,7 @@ def install(version: str, *, home: Path | None = None, source: Path = REPO,
                         *(lay.home / t for t in HOME_TEMPLATES),
                         *([(lay.home / ENV_FILE).parent] if session_env else [])])
     out(f"Building release {version} in {lay.releases}")
-    release = build_release(lay, version, source, seat_bundle=seat_bundle, auth_card=auth_card)
+    release = build_release(lay, version, ReleaseInputs(source, seat_bundle=seat_bundle, auth_card=auth_card))
     if compare:
         compare_yk_has_cred(lay, inst.m, release, out)
         if not ask(f"Activate release {version}?"):
@@ -1386,10 +1397,7 @@ def _check_apply(root: Path, text: str, out: Callable[[str], None]) -> int:
     return bad
 
 
-def main(argv: list[str]) -> int:
-    if argv == ["--version"]:
-        print(settings.release_version())
-        return 0
+def _parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="install.py", description=__doc__.splitlines()[0] if __doc__ else None)
     sub = p.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("install")
@@ -1429,6 +1437,34 @@ def main(argv: list[str]) -> int:
             p.error(f"--{flag.replace('_', '-')} needs --system")
     if args.cmd == "install" and args.system and args.auth_card is not None:
         p.error("--auth-card needs a user release")
+    return args
+
+
+def _run_release_command(args: argparse.Namespace) -> None:
+    if (REPO / "VERSION").exists():
+        raise InstallError("install from a checkout: this copy is an installed release")
+    version, dirty = source_version(REPO)
+    if dirty and not args.allow_dirty:
+        raise InstallError(f"the working tree has uncommitted changes ({version}); "
+                           "commit them or pass --allow-dirty")
+    auth_card = selected_auth_card(Layout(Path.home()), args.auth_card)
+    if auth_card is not None:
+        digest = hashlib.sha256(read_auth_card(auth_card)).hexdigest()[:12]
+        version += f"-card-{digest}"
+    if args.cmd == "build":
+        build(version, seat_bundle=args.seat_agent_bundle,
+              privilege_bundle=args.privilege_bundle, auth_card=auth_card)
+    else:
+        install(version, session_env=args.session_env, ssh_config=args.ssh_config,
+                seat_bundle=args.seat_agent_bundle, auth_card=auth_card,
+                compare=args.compare_yk_has_cred, restart=not args.no_restart)
+
+
+def main(argv: list[str]) -> int:
+    if argv == ["--version"]:
+        print(settings.release_version())
+        return 0
+    args = _parse_args(argv)
     try:
         if args.cmd == "install" and args.system:
             if args.check:
@@ -1440,23 +1476,7 @@ def main(argv: list[str]) -> int:
         elif args.cmd == "uninstall" and args.system:
             system_uninstall(trial=args.trial)
         elif args.cmd in {"install", "build"}:
-            if (REPO / "VERSION").exists():
-                raise InstallError("install from a checkout: this copy is an installed release")
-            version, dirty = source_version(REPO)
-            if dirty and not args.allow_dirty:
-                raise InstallError(f"the working tree has uncommitted changes ({version}); "
-                                   "commit them or pass --allow-dirty")
-            auth_card = selected_auth_card(Layout(Path.home()), args.auth_card)
-            if auth_card is not None:
-                digest = hashlib.sha256(read_auth_card(auth_card)).hexdigest()[:12]
-                version += f"-card-{digest}"
-            if args.cmd == "build":
-                build(version, seat_bundle=args.seat_agent_bundle,
-                      privilege_bundle=args.privilege_bundle, auth_card=auth_card)
-            else:
-                install(version, session_env=args.session_env, ssh_config=args.ssh_config,
-                        seat_bundle=args.seat_agent_bundle, auth_card=auth_card,
-                        compare=args.compare_yk_has_cred, restart=not args.no_restart)
+            _run_release_command(args)
         elif args.cmd == "uninstall":
             uninstall(ssh_config_only=args.ssh_config, restart=not args.no_restart and not args.ssh_config,
                       force=args.force)

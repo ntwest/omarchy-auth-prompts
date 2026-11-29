@@ -1072,20 +1072,37 @@ def test_seat_activation_refuses_missing_hash_manifest(home: Path, seat_bundle: 
     assert not lay.current.exists()
 
 
-def test_cli_build_never_calls_install(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
+@pytest.mark.parametrize("with_auth_card", [False, True])
+def test_cli_build_never_calls_install(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                       with_auth_card: bool) -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+
     def stage(version: str, **kwargs: object) -> Path:
-        calls.append(version)
+        calls.append((version, kwargs))
         return home / "candidate"
+
     def forbidden(*args: object, **kwargs: object) -> None:
         raise AssertionError("build attempted installation")
+
     def clean(source: Path) -> tuple[str, bool]:
         return "clean", False
+
     monkeypatch.setattr(install, "source_version", clean)
     monkeypatch.setattr(install, "build", stage)
     monkeypatch.setattr(install, "install", forbidden)
-    assert install.main(["build", "--seat-agent-bundle", "/fake/bundle"]) == 0
-    assert calls == ["clean"]
+    seat_bundle = tmp_path / "seat"
+    privilege_bundle = tmp_path / "privilege"
+    args = ["build", "--seat-agent-bundle", str(seat_bundle), "--privilege-bundle", str(privilege_bundle)]
+    card = None
+    version = "clean"
+    if with_auth_card:
+        card = tmp_path / "AuthCard.qml"
+        card.write_bytes(b"import QtQuick\nItem {}\n")
+        args.extend(["--auth-card", str(card)])
+        version += f"-card-{hashlib.sha256(card.read_bytes()).hexdigest()[:12]}"
+    assert install.main(args) == 0
+    assert calls == [(version, {"seat_bundle": seat_bundle, "privilege_bundle": privilege_bundle,
+                                "auth_card": card})]
 
 
 def test_seat_recipe_is_independent_of_checkout_path(tmp_path: Path, seat_bundle: Path) -> None:
