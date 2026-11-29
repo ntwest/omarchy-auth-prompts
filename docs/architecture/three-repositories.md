@@ -31,7 +31,7 @@ auth-cards' master is the sprawl-baseline commit [5d842bd](https://github.com/nt
 
 **remote-approval** approves a root action on one machine from a security key at another. A program on the target asks for root through `pkexec`. A card appears on the seat. A touch-only key approves on the touch. A PIN key sends the PIN through `card-pin` before that touch. The seat key service design says a PIN key used for approvals asks for its PIN on every approval. The target checks the signature. Entry: [/mnt/work/projects/remote-approval/README.md](/mnt/work/projects/remote-approval/README.md) and [/mnt/work/projects/remote-approval/AGENTS.md](/mnt/work/projects/remote-approval/AGENTS.md). AGENTS.md points at the [22 November design](../superpowers/specs/2026-11-22-remote-approval-design.md) in this repository. The README does not.
 
-**auth-cards** is the shared card and the display protocol. It knows nothing about PAM, SSH, or keys. Its one consumer so far is `seat-agent-proxy`, through the `card-client` crate. Entry: [/mnt/work/projects/auth-cards/AGENTS.md](/mnt/work/projects/auth-cards/AGENTS.md). There is no README in that checkout.
+**auth-cards** owns the shared card and the display protocol. The seat proxy uses the protocol through `card-client`. The local polkit controller can use the card component directly. Entry: [/mnt/work/projects/auth-cards/AGENTS.md](/mnt/work/projects/auth-cards/AGENTS.md). There is no README in that checkout.
 
 ## A login and a remote approval
 
@@ -144,6 +144,8 @@ Rules that bind every crate are in remote-approval's AGENTS.md. One crate, one j
 ## The card, one level down
 
 auth-cards is one Omarchy shell panel plugin, id `remote-approval.auth-cards`, plus the display protocol. The plugin directory holds `shell.qml`, `Card.qml`, `AuthCard.qml`, `CardModel.js`, and `manifest.json`. The protocol file is `protocol/card-v1.schema.json`. Shared fixtures are `protocol/examples/`.
+
+The local polkit controller can also use `AuthCard.qml` from this repository. The user release installer packages it with the local plugin when given `--auth-card`. The local controller continues to use its polkit connection. [Local polkit card decision](../adr/0001-local-polkit-shares-auth-card.md)
 
 The plugin is `keepLoaded`. Saving a file does not reach the running shell. A shell restart applies it, and only when no `pkexec` is in flight. Enter approves. Escape cancels. Replies go to a FIFO the caller created, written from a child with a five-second timeout. The caller never creates a regular file for that reply. Those rules are in auth-cards' AGENTS.md.
 

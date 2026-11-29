@@ -173,6 +173,44 @@ def test_launcher_runs_the_current_release(home: Path) -> None:
     assert done.stdout == "t1 a b c\n"
 
 
+def test_local_polkit_can_use_the_auth_cards_component(home: Path, tmp_path: Path) -> None:
+    card = tmp_path / "AuthCard.qml"
+    card.write_bytes((install.REPO / "auth-ui/AuthCard.qml").read_bytes() + b"\n// shared source\n")
+    install.install("before", home=home, out=Out())
+    install.install("shared", home=home, auth_card=card, out=Out())
+
+    lay = install.Layout(home)
+    installed = lay.plugins / "ntw.polkit/AuthUi/AuthCard.qml"
+    staged = lay.releases / "shared/polkit-dialog/AuthUi/AuthCard.qml"
+    assert installed.read_bytes() == staged.read_bytes() == card.read_bytes()
+    assert (lay.plugins / "ntw.ssh-askpass/AuthUi/AuthCard.qml").read_bytes() != card.read_bytes()
+    card.unlink()
+    install.verify_release_hashes(lay.releases / "shared")
+    install.install("next", home=home, out=Out())
+    assert installed.read_bytes() == staged.read_bytes()
+    install.rollback(home=home, out=Out())
+    assert installed.read_bytes() == staged.read_bytes()
+    install.rollback(home=home, out=Out())
+    assert installed.read_bytes() == (install.REPO / "auth-ui/AuthCard.qml").read_bytes()
+
+
+def test_local_polkit_rejects_a_missing_auth_card_before_activation(home: Path, tmp_path: Path) -> None:
+    install.install("before", home=home, out=Out())
+    with pytest.raises(install.InstallError, match="auth-cards component"):
+        install.install("missing", home=home, auth_card=tmp_path / "AuthCard.qml", out=Out())
+    assert install.Layout(home).current.read_text() == "before\n"
+
+
+def test_local_polkit_does_not_carry_a_modified_release_card_forward(home: Path, tmp_path: Path) -> None:
+    card = tmp_path / "AuthCard.qml"
+    card.write_bytes((install.REPO / "auth-ui/AuthCard.qml").read_bytes())
+    install.install("shared", home=home, auth_card=card, out=Out())
+    release = install.Layout(home).releases / "shared"
+    (release / install.LOCAL_AUTH_CARD).write_text("// changed after installation\n")
+    with pytest.raises(install.InstallError, match="release digest mismatch"):
+        install.build("next", home=home, out=Out())
+
+
 def test_installed_privilege_seat_launcher_reports_its_staged_version(home: Path) -> None:
     install.install("t1", home=home, out=Out())
     launcher = install.Layout(home).bin / "privilege-seat"

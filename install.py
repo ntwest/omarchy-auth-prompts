@@ -28,6 +28,8 @@ The shell is restarted only when no authentication prompt is live.
 Both `build` and `install` accept an optional --seat-agent-bundle PATH to package the exact
 reviewed production signer and the ssh-seat-job/ssh-seat-remote/ssh-seat-session launchers. Ordinary releases
 need no agent bundle. No roster or default agent forwarding configuration is generated.
+Use --auth-card PATH with either command to package AuthCard.qml from auth-cards for local polkit.
+Later releases keep using the active release's component until an explicit replacement is supplied.
 
 The release holds a copy of this file and ~/.local/bin/omarchy-auth-prompts runs it, so status,
 uninstall and rollback work without the checkout; `install` runs only from a checkout.
@@ -82,6 +84,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 NAME = "omarchy-auth-prompts"
 PYTHON = "/usr/bin/python3"
+LOCAL_AUTH_CARD = "polkit-dialog/AuthUi/AuthCard.qml"
+LOCAL_AUTH_CARD_MARKER = "LOCAL_AUTH_CARD"
 
 # Release contents, as globs relative to the repo. Later tasks add their files here.
 RELEASE_FILES: list[str] = [
@@ -123,7 +127,7 @@ RELEASE_FILES: list[str] = [
 PRIVILEGE_PLUGIN_SHARED: dict[str, str] = {
     "ssh-askpass/privilege-plugin/PrivilegeCard.qml": "ssh-askpass/plugin/PrivilegeCard.qml",
     "ssh-askpass/privilege-plugin/PrivilegeModel.js": "ssh-askpass/plugin/PrivilegeModel.js",
-    "polkit-dialog/AuthUi/AuthCard.qml": "auth-ui/AuthCard.qml",
+    LOCAL_AUTH_CARD: "auth-ui/AuthCard.qml",
     "ssh-askpass/plugin/AuthUi/AuthCard.qml": "auth-ui/AuthCard.qml",
     "ssh-askpass/privilege-plugin/AuthUi/AuthCard.qml": "auth-ui/AuthCard.qml",
 }
@@ -407,8 +411,30 @@ def verify_release_hashes(release: Path) -> None:
         raise InstallError(f"invalid release digest manifest: {exc}") from exc
 
 
+def selected_auth_card(lay: Layout, auth_card: Path | None) -> Path | None:
+    if auth_card is not None:
+        return auth_card
+    release = active_release(lay)
+    if release is not None and exists(release / LOCAL_AUTH_CARD_MARKER):
+        verify_release_hashes(release)
+        return release / LOCAL_AUTH_CARD
+    return None
+
+
+def read_auth_card(path: Path) -> bytes:
+    if path.name != "AuthCard.qml" or path.is_symlink() or not path.is_file():
+        raise InstallError(f"expected an auth-cards component named AuthCard.qml: {path}")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise InstallError(f"cannot read the auth-cards component {path}: {exc}") from exc
+    if not data.strip():
+        raise InstallError(f"empty auth-cards component: {path}")
+    return data
+
+
 def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path | None = None,
-                  privilege_bundle: Path | None = None) -> Path:
+                  privilege_bundle: Path | None = None, auth_card: Path | None = None) -> Path:
     """Copy, byte-compile and verify the release in a staging dir, then rename it into place."""
     lay.releases.mkdir(parents=True, exist_ok=True)
     stage = lay.releases / f".stage-{version}-{os.getpid()}"
@@ -436,6 +462,9 @@ def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path 
                 target = stage / destination
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(stage / origin, target)
+        if (card := selected_auth_card(lay, auth_card)) is not None:
+            (stage / LOCAL_AUTH_CARD).write_bytes(read_auth_card(card))
+            (stage / LOCAL_AUTH_CARD_MARKER).touch()
         (stage / "VERSION").write_text(version + "\n")
         (stage / "INSTALL.json").write_text(ReleaseSpec.current(seat=seat_bundle is not None).dump())
         if seat_bundle is not None:
@@ -900,6 +929,7 @@ def restart_shell(out: Callable[[str], None]) -> None:
 
 def build(version: str, *, home: Path | None = None, source: Path = REPO,
           seat_bundle: Path | None = None, privilege_bundle: Path | None = None,
+          auth_card: Path | None = None,
           out: Callable[[str], None] = print) -> Path:
     """Stage a release without current, installed launchers, configuration or shell changes."""
     lay = Layout(home or Path.home())
@@ -911,13 +941,13 @@ def build(version: str, *, home: Path | None = None, source: Path = REPO,
         raise InstallError("cannot rebuild the active release; choose a new version")
     out(f"Building inactive release {version} in {lay.releases}")
     release = build_release(lay, version, source, seat_bundle=seat_bundle,
-                            privilege_bundle=privilege_bundle)
+                            privilege_bundle=privilege_bundle, auth_card=auth_card)
     out(f"Inactive release: {release}")
     return release
 
 
 def install(version: str, *, home: Path | None = None, source: Path = REPO,
-            seat_bundle: Path | None = None,
+            seat_bundle: Path | None = None, auth_card: Path | None = None,
             session_env: bool = False, ssh_config: bool = False, compare: bool = False,
             ask: Callable[[str], bool] = _yes, restart: bool = False,
             out: Callable[[str], None] = print) -> None:
@@ -932,7 +962,7 @@ def install(version: str, *, home: Path | None = None, source: Path = REPO,
                         *(lay.home / t for t in HOME_TEMPLATES),
                         *([(lay.home / ENV_FILE).parent] if session_env else [])])
     out(f"Building release {version} in {lay.releases}")
-    release = build_release(lay, version, source, seat_bundle=seat_bundle)
+    release = build_release(lay, version, source, seat_bundle=seat_bundle, auth_card=auth_card)
     if compare:
         compare_yk_has_cred(lay, inst.m, release, out)
         if not ask(f"Activate release {version}?"):
@@ -1390,10 +1420,15 @@ def main(argv: list[str]) -> int:
     b.add_argument("--seat-agent-bundle", type=Path)
     b.add_argument("--privilege-bundle", type=Path,
                    help="strict inactive privilege bundle; it cannot activate routing")
+    for command in (i, b):
+        command.add_argument("--auth-card", type=Path, metavar="PATH",
+                             help="AuthCard.qml from auth-cards for local polkit")
     args = p.parse_args(argv)
     for flag in ("dry_run", "check", "trial"):
         if getattr(args, flag, False) and not args.system:
             p.error(f"--{flag.replace('_', '-')} needs --system")
+    if args.cmd == "install" and args.system and args.auth_card is not None:
+        p.error("--auth-card needs a user release")
     try:
         if args.cmd == "install" and args.system:
             if args.check:
@@ -1411,12 +1446,16 @@ def main(argv: list[str]) -> int:
             if dirty and not args.allow_dirty:
                 raise InstallError(f"the working tree has uncommitted changes ({version}); "
                                    "commit them or pass --allow-dirty")
+            auth_card = selected_auth_card(Layout(Path.home()), args.auth_card)
+            if auth_card is not None:
+                digest = hashlib.sha256(read_auth_card(auth_card)).hexdigest()[:12]
+                version += f"-card-{digest}"
             if args.cmd == "build":
                 build(version, seat_bundle=args.seat_agent_bundle,
-                      privilege_bundle=args.privilege_bundle)
+                      privilege_bundle=args.privilege_bundle, auth_card=auth_card)
             else:
                 install(version, session_env=args.session_env, ssh_config=args.ssh_config,
-                        seat_bundle=args.seat_agent_bundle,
+                        seat_bundle=args.seat_agent_bundle, auth_card=auth_card,
                         compare=args.compare_yk_has_cred, restart=not args.no_restart)
         elif args.cmd == "uninstall":
             uninstall(ssh_config_only=args.ssh_config, restart=not args.no_restart and not args.ssh_config,
