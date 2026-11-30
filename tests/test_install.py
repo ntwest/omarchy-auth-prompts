@@ -163,6 +163,16 @@ def test_shared_auth_card_is_copied_to_each_release_and_installed_plugin(home: P
     assert all(not (old / path).exists() for path in shared_paths)
 
 
+def test_local_cards_build_without_the_legacy_seat_plugin(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(install.PLUGINS, "ntw.privilege-seat")
+    release = install.build("local-cards", home=home, out=Out())
+    expected = (release / "auth-ui/AuthCard.qml").read_bytes()
+    for plugin in ("ntw.polkit", "ntw.ssh-askpass"):
+        directory, _names = install.PLUGINS[plugin]
+        assert (release / directory / "AuthUi/AuthCard.qml").read_bytes() == expected
+    assert not (release / "ssh-askpass/privilege-plugin/AuthUi/AuthCard.qml").exists()
+
+
 def test_launcher_runs_the_current_release(home: Path) -> None:
     install.install("t1", home=home, out=Out())
     lay = install.Layout(home)
@@ -1091,8 +1101,7 @@ def test_cli_build_never_calls_install(home: Path, tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(install, "build", stage)
     monkeypatch.setattr(install, "install", forbidden)
     seat_bundle = tmp_path / "seat"
-    privilege_bundle = tmp_path / "privilege"
-    args = ["build", "--seat-agent-bundle", str(seat_bundle), "--privilege-bundle", str(privilege_bundle)]
+    args = ["build", "--seat-agent-bundle", str(seat_bundle)]
     card = None
     version = "clean"
     if with_auth_card:
@@ -1101,8 +1110,7 @@ def test_cli_build_never_calls_install(home: Path, tmp_path: Path, monkeypatch: 
         args.extend(["--auth-card", str(card)])
         version += f"-card-{hashlib.sha256(card.read_bytes()).hexdigest()[:12]}"
     assert install.main(args) == 0
-    assert calls == [(version, {"seat_bundle": seat_bundle, "privilege_bundle": privilege_bundle,
-                                "auth_card": card})]
+    assert calls == [(version, {"seat_bundle": seat_bundle, "auth_card": card})]
 
 
 def test_seat_recipe_is_independent_of_checkout_path(tmp_path: Path, seat_bundle: Path) -> None:

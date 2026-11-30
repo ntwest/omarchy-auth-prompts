@@ -708,34 +708,10 @@ def test_stage_copies_validated_manifest_bytes_after_source_swaps(
     assert (staged.destination / "manifest.json").read_bytes() == validated_manifest
 
 
-def test_build_stages_privilege_bundle_without_current_ssh_or_plugin_changes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bundle = _bundle(tmp_path)
-    _trust_fixture(monkeypatch, bundle)
-    home = tmp_path / "home"
-    source = Path(install.__file__).resolve().parent
-    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_TEST", "1")
-    monkeypatch.setenv("HOME", str(home))
-
-    release = install.build(
-        "inactive-v1",
-        home=home,
-        source=source,
-        privilege_bundle=bundle,
-        out=lambda _line: None,
-    )
-
-    layout = install.Layout(home)
-    assert release == layout.releases / "inactive-v1"
-    assert not layout.current.exists()
-    assert not layout.bin.exists()
-    assert not layout.plugins.exists()
-    assert not (home / ".ssh").exists()
-    assert (release / "privilege/inactive/manifest.json").is_file()
-    assert (release / "bin/privilege-seat").is_file()
-    assert install.LAUNCHERS["privilege-seat"] == "bin/privilege-seat"
+def test_build_refuses_retired_privilege_bundle(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as error:
+        install.main(["build", "--privilege-bundle", str(tmp_path / "candidate")])
+    assert error.value.code == 2
 
 
 def test_activation_bundle_requires_each_production_role_before_any_root_lifecycle(
