@@ -23,7 +23,11 @@ repo records its installed state and points here.
 | `omarchy-basement` | Basement server (Jellyfin, Immich) and command target | [`machines/office-tower-omarchy.md`](machines/office-tower-omarchy.md) |
 | `omarchy-asus-l203m` | Approval seat and target | [`machines/omarchy-asus-l203m.md`](machines/omarchy-asus-l203m.md) |
 
-## Reuse SSH for separate command approvals
+On November 29 all four machines completed the broker cutover. The
+[retirement plan](docs/plans/2026-11-29-legacy-privilege-retirement.md) records the verified
+approval routes and the checks that precede removal of the old code from this repository.
+
+## Legacy SSH connection commands
 
 Use `privilege-connection` to keep one checked SSH login open as the ordinary user `ntw`. Authenticate SSH once, then approve each remote privileged command separately.
 
