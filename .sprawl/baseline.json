@@ -1636,14 +1636,8 @@
       "install.py::_check_apply": {
         "value": 16
       },
-      "install.py::build_release": {
-        "value": 16
-      },
       "install.py::compare_yk_has_cred": {
         "value": 16
-      },
-      "install.py::main": {
-        "value": 21
       },
       "install.py::retire": {
         "value": 20
@@ -3699,9 +3693,6 @@
     "smell-changelog-comment": {},
     "smell-cognitive-complexity": {
       "install.py::_check_apply": {
-        "value": 1
-      },
-      "install.py::build_release": {
         "value": 1
       },
       "install.py::compare_yk_has_cred": {
