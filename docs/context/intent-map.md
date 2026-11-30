@@ -73,9 +73,7 @@ The wording for a key timeout and for a second key's PIN needs a confirmed requi
 
 ## Documentation governance
 
-Docgraph coverage of this repo is incomplete because default discovery skips parts of `plans/` and `machines/`.
-
-There is no `docgraph.toml`.
+The [Agentic Docs configuration](../../agentic-docs.toml) keeps the existing discovery scope, which skips parts of `plans/` and `machines/`.
 
 The 2026-11-14 check reported 13 stale warnings and no errors before that cleanup.
 

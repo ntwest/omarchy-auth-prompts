@@ -16,3 +16,5 @@ way back.
   `omarchy-restart-shell`, with no `pkexec` in flight (the polkit agent restarts too).
 - Machine-specific state (what is installed where, PAM files as installed) goes in
   `machines/<host>.md`.
+
+Read [AGENTIC-DOCS.md](AGENTIC-DOCS.md) for repository documentation retrieval and checks.

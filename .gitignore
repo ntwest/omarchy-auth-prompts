@@ -11,3 +11,5 @@ __pycache__/
 
 # Disposable guest images, package extracts, serial logs and native build output.
 .privilege-build/
+/.docgraph/
+/.agentic-docs/
