@@ -17,12 +17,6 @@ export HOME=$tmp/home; mkdir "$HOME"
 export OMARCHY_AUTH_PROMPTS_TEST=1 OMARCHY_AUTH_PROMPTS_RUNTIME=$tmp/run/omarchy-auth-prompts
 export OMARCHY_AUTH_PROMPTS_STATE=$tmp/state
 unset OMARCHY_AUTH_PROMPTS_NOTIFY OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN OMARCHY_AUTH_TURN_LOG
-unset OMARCHY_PRIVILEGE_TEST_ROUTER OMARCHY_PRIVILEGE_TEST_DISPATCHER OMARCHY_PRIVILEGE_TEST_SSH_DISPATCHER
-# Keep wrapper behavior tests independent of this machine's installed privilege state.
-# Lifecycle decisions are covered by tests/test_privilege_maintenance.py fixtures.
-printf '#!/bin/sh\nprintf "local\\n"\n' > "$tmp/local-router"
-chmod +x "$tmp/local-router"
-export OMARCHY_PRIVILEGE_TEST_ROUTER=$tmp/local-router
 fails=0
 check() { if [[ $2 == "$3" ]]; then echo "ok   $1"; else echo "FAIL $1: expected '$3', got '$2'"; fails=$((fails+1)); fi; }
 
@@ -32,6 +26,9 @@ cat > "$tmp/pkexec" <<'F'
 echo "start $* $(date +%s.%N)" >> "$FAKE_LOG"
 if [[ -n ${FAKE_ENV_LOG:-} ]]; then
   printf '%s' "${OMARCHY_AUTH_AGENT_CONTEXT-absent}" > "$FAKE_ENV_LOG"
+fi
+if [[ -n ${FAKE_ARGV_LOG:-} ]]; then
+  printf '%s\0' "$@" >> "$FAKE_ARGV_LOG"
 fi
 sleep "${FAKE_SLEEP:-0}"
 echo "end $* $(date +%s.%N)" >> "$FAKE_LOG"
@@ -126,7 +123,6 @@ grep -q "^start clicked" "$tmp/log"; check "a cancelled wait never runs pkexec" 
 kill $holder 2>/dev/null; wait $holder 2>/dev/null
 
 # 7. auth-turn missing: the plain flock still serialises.
-# These copied standalone wrappers have no adjacent release lib; use the test-only classifier.
 : > "$tmp/log"
 mkdir "$tmp/solo"; cp "$tool" "$tmp/solo/pkexec-queued"
 FAKE_SLEEP=1 "$tmp/solo/pkexec-queued" fb-first 2>/dev/null & p1=$!
@@ -210,84 +206,12 @@ chmod +x "$tmp/nomark/auth-turn"
 check "mark failure still runs pkexec" "$rc" 0
 grep -q "^start unmarked" "$tmp/log"; check "pkexec ran after the mark failure" "$?" 0
 grep -qx "release 5" "$tmp/nomark/calls"; check "mark failure releases the entry" "$?" 0
-# 13. The optional privilege feature classifies before taking the ordinary local turn.  The
-# router test seam exists only under OMARCHY_AUTH_PROMPTS_TEST: production reads the root-owned
-# installed/mode state itself.  Its four outputs are local, remote, refuse, and an invalid
-# output (which must also refuse).  A remote route uses a dedicated dispatcher; it never runs
-# local pkexec as a fallback.
-cat > "$tmp/privilege-router" <<'F'
-#!/bin/bash
-set -u
-echo "$*" >> "$ROUTE_LOG"
-case "${ROUTER_REPLY:?}" in
-  local|remote|refuse) printf '%s\n' "$ROUTER_REPLY" ;;
-  *) printf '%s\n' "$ROUTER_REPLY" ;;
-esac
-F
-chmod +x "$tmp/privilege-router"
-cat > "$tmp/privilege-dispatch" <<'F'
-#!/bin/bash
-set -u
-echo "$*" >> "$REMOTE_LOG"
-exit "${REMOTE_RC:-0}"
-F
-chmod +x "$tmp/privilege-dispatch"
-export ROUTE_LOG=$tmp/route-log REMOTE_LOG=$tmp/remote-log
-
-# A local routing decision preserves the exact local wrapper behavior.
-: > "$tmp/log"
-"$tool" legacy-local 2>/dev/null; rc=$?
-check "local classification stays local" "$rc" 0
-grep -q "^start legacy-local" "$tmp/log"; check "local classification runs pkexec" "$?" 0
-
-# Explicitly closed/disabled scope likewise remains local, but the installed router must be
-# consulted rather than inferred from a user-provided route name.
-: > "$tmp/log"; : > "$ROUTE_LOG"
-OMARCHY_PRIVILEGE_TEST_ROUTER=$tmp/privilege-router ROUTER_REPLY=local "$tool" disabled-local 2>/dev/null; rc=$?
-check "explicitly disabled stays local" "$rc" 0
-grep -q '^classify ' "$ROUTE_LOG"; check "disabled uses installed classifier" "$?" 0
-grep -q "^start disabled-local" "$tmp/log"; check "disabled runs pkexec" "$?" 0
-
-# A verified remote scope goes only to the dedicated dispatcher and never reaches the local
-# command.  The dispatcher is a deterministic test stub, not SSH or a broker process.
-: > "$tmp/log"; : > "$ROUTE_LOG"; : > "$REMOTE_LOG"
-OMARCHY_PRIVILEGE_TEST_ROUTER=$tmp/privilege-router OMARCHY_PRIVILEGE_TEST_DISPATCHER=$tmp/privilege-dispatch ROUTER_REPLY=remote "$tool" scoped-remote 2>/dev/null; rc=$?
-check "scoped remote dispatches" "$rc" 0
-grep -q '^classify ' "$ROUTE_LOG"; check "remote scope classified" "$?" 0
-grep -q "^scoped-remote" "$REMOTE_LOG"; check "remote scope reaches dispatcher" "$?" 0
-grep -q "^start scoped-remote" "$tmp/log"; check "remote scope never runs local pkexec" "$?" 1
-
-# A hinted ordinary SSH request uses its own on-demand adapter. Neither local polkit nor
-# the already-scoped dispatcher can replace that adapter when it fails.
-cat > "$tmp/ssh-dispatch" <<'F'
-#!/bin/bash
-set -u
-{
-  printf 'argc=%s\n' "$#"
-  printf 'arg=<%s>\n' "$@"
-} >> "$SSH_ENTRY_LOG"
-exit "${SSH_ENTRY_RC:-0}"
-F
-chmod +x "$tmp/ssh-dispatch"
-export SSH_ENTRY_LOG=$tmp/ssh-entry-log
-for expected in 0 69; do
-  : > "$tmp/log"; : > "$REMOTE_LOG"; : > "$SSH_ENTRY_LOG"
-  OMARCHY_PRIVILEGE_TEST_ROUTER=$tmp/privilege-router OMARCHY_PRIVILEGE_TEST_SSH_DISPATCHER=$tmp/ssh-dispatch OMARCHY_PRIVILEGE_TEST_DISPATCHER=$tmp/privilege-dispatch ROUTER_REPLY=ssh SSH_ENTRY_RC=$expected "$tool" ssh-on-demand "two words" 2>/dev/null; rc=$?
-  check "SSH entry preserves adapter exit $expected" "$rc" "$expected"
-  check "SSH entry preserves separate arguments" "$(cat "$SSH_ENTRY_LOG")" $'argc=2\narg=<ssh-on-demand>\narg=<two words>'
-  check "SSH entry never runs local pkexec" "$(wc -c < "$tmp/log")" 0
-  check "SSH entry never uses scoped dispatcher" "$(wc -c < "$REMOTE_LOG")" 0
-done
-
-# Any enabled-but-unavailable, malformed, rollback, unknown scoped, or invalid classification
-# is refusal.  No case is allowed to fall through to the ordinary local wrapper.
-for state in refuse malformed enabled-unavailable rollback unknown-scoped; do
-  : > "$tmp/log"; : > "$ROUTE_LOG"; : > "$REMOTE_LOG"
-  OMARCHY_PRIVILEGE_TEST_ROUTER=$tmp/privilege-router OMARCHY_PRIVILEGE_TEST_DISPATCHER=$tmp/privilege-dispatch ROUTER_REPLY=$state "$tool" "refuse-$state" 2>/dev/null; rc=$?
-  check "${state} classification refuses" "$((rc != 0))" 1
-  grep -q '^classify ' "$ROUTE_LOG"; check "${state} consults classifier" "$?" 0
-  grep -q "^start refuse-$state" "$tmp/log"; check "${state} never runs local pkexec" "$?" 1
-  grep -q "^refuse-$state" "$REMOTE_LOG"; check "${state} never dispatches remotely" "$?" 1
-done
+# A forwarded session uses the same queue even when legacy session hints remain.
+printf '%s\0' /usr/bin/true "two words" "" --option > "$tmp/expected-argv"
+SSH_CONNECTION="127.0.0.1 12345 127.0.0.1 22" SSH_AUTH_SOCK="$tmp/forwarded.sock" \
+  OMARCHY_PRIVILEGE_SSH_SESSION=stale FAKE_RC=126 FAKE_ARGV_LOG="$tmp/argv" \
+  "$tmp/solo/pkexec-queued" /usr/bin/true "two words" "" --option; rc=$?
+check "pkexec refusal reaches SSH caller" "$rc" 126
+cmp -s "$tmp/expected-argv" "$tmp/argv"; check "pkexec receives exact argv once" "$?" 0
 
 echo; [[ $fails == 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }

@@ -168,10 +168,8 @@ def lab(tmp_path: Path) -> Iterator[Lab]:
         f"Host lab jump\n  HostName 127.0.0.1\n  Port {port}\n  User {getpass.getuser()}\n"
         f"  IdentityFile {tmp_path / 'user'}\n  IdentitiesOnly yes\n  StrictHostKeyChecking no\n"
         f"  UserKnownHostsFile {tmp_path / 'known_hosts'}\n  BatchMode no\n")
-    router = stub(tmp_path / "privilege-router", "#!/bin/sh\nprintf 'local\\n'\n")
     env = {**os.environ,
            "OMARCHY_AUTH_PROMPTS_TEST": "1",
-           "OMARCHY_PRIVILEGE_TEST_ROUTER": router,
            "OMARCHY_AUTH_TURN_LOG": str(tmp_path / "gate.log"), "OMARCHY_AUTH_TURN_GRACE": "3",
            "OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN": stub(tmp_path / "fido2-token", "#!/bin/sh\necho 'pin retries: 8'\n"),
            "OMARCHY_AUTH_PROMPTS_NOTIFY": stub(tmp_path / "notify", f"#!/bin/sh\necho \"$@\" >> {tmp_path / 'notified'}\n")}
