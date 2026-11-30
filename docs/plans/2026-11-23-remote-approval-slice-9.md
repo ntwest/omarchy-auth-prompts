@@ -13,7 +13,7 @@ reason when it steps aside.
 **Tech Stack:** Rust 2024 workspace at `/mnt/work/projects/remote-approval` (`just check-all`),
 serde_json for Hyprland's reply.
 
-**Spec:** `/mnt/work/projects/omarchy-auth-prompts/docs/superpowers/specs/2026-11-22-remote-approval-design.md`,
+**Spec:** `/mnt/work/projects/omarchy-auth-prompts/docs/specs/2026-11-22-remote-approval-design.md`,
 "Choosing the seat": step 0 (second bullet), step 5, and "B's own seat never joins".
 
 ## Global Constraints

@@ -80,9 +80,9 @@ This session did not recheck Hyprland, the other machines' root privilege binari
 
 ## Pointers
 
-- `/mnt/work/projects/omarchy-auth-prompts/docs/superpowers/plans/2026-11-24-seat-key-service.md`
-- `/mnt/work/projects/omarchy-auth-prompts/docs/superpowers/specs/2026-11-24-seat-key-service-design.md`
-- `/mnt/work/projects/omarchy-auth-prompts/docs/superpowers/plans/2026-11-23-remote-approval-slices-5-6.md`
+- `/mnt/work/projects/omarchy-auth-prompts/docs/plans/2026-11-24-seat-key-service.md`
+- `/mnt/work/projects/omarchy-auth-prompts/docs/specs/2026-11-24-seat-key-service-design.md`
+- `/mnt/work/projects/omarchy-auth-prompts/docs/plans/2026-11-23-remote-approval-slices-5-6.md`
 - `/mnt/work/projects/omarchy-auth-prompts/.superpowers/sdd/2026-11-24-seat-key-service/progress.md`
 - `/mnt/work/projects/omarchy-auth-prompts/docs/context/current-state.md`
 - `/mnt/work/projects/omarchy-auth-prompts/docs/context/intent-map.md`

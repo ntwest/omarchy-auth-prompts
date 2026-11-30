@@ -4,8 +4,8 @@ Status: **being built (2026-10-10).** The design and the build are elsewhere; **
 "How FIDO2 unlock works", "Blockers" and "Plan sketch" sections below are history (2026-09), kept
 for the reasoning, and are superseded where they differ:**
 
-- Build plan: [`docs/superpowers/plans/2026-10-10-m4-boot-unlock.md`](../docs/superpowers/plans/2026-10-10-m4-boot-unlock.md)
-  (phases 0–5); spec: [`docs/superpowers/specs/2026-10-09-m4-boot-unlock-design.md`](../docs/superpowers/specs/2026-10-09-m4-boot-unlock-design.md).
+- Build plan: [`docs/plans/2026-10-10-m4-boot-unlock.md`](../docs/plans/2026-10-10-m4-boot-unlock.md)
+  (phases 0–5); spec: [`docs/specs/2026-10-09-m4-boot-unlock-design.md`](../docs/specs/2026-10-09-m4-boot-unlock-design.md).
 - Behaviour and rollout: machine-configuration-omarchy-main `docs/plans/2026-10-09-systemd-boot-unlock.md`.
 - Our own unlock service replaces systemd's FIDO2 attempt: PIN slots on both keys, Enter at the
   PIN prompt (or P during the touch wait) for the password, remote unlock with the key at the

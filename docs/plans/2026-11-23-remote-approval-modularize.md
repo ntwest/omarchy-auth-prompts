@@ -15,7 +15,7 @@ Test fakes move into `testkit` features. Each task keeps `just check-all` green.
 
 **Tech Stack:** Rust 2024 workspace `/mnt/work/projects/remote-approval` (`just check-all`).
 
-**Spec:** `/mnt/work/projects/omarchy-auth-prompts/docs/superpowers/specs/2026-11-22-remote-approval-design.md`.
+**Spec:** `/mnt/work/projects/omarchy-auth-prompts/docs/specs/2026-11-22-remote-approval-design.md`.
 Inputs: the architecture review and the duplication scan of 2026-11-23 (this session).
 
 ## Global Constraints

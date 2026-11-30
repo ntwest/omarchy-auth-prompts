@@ -15,7 +15,7 @@ The owner asked for that choice on 2026-11-18. Ordinary SSH and local pkexec are
 ## Agent Index
 
 - Read when: changing whether remote root approval requires a PIN, the approval signer flags, or the approval verifier flags.
-- Evidence: [approval helper](../../../privilege/crypto/approval-helper.c), [offline verifier](../../../privilege/native/offline_verifier.cpp), [seat hardware signer](../../../privilege/native/seat_hardware_signer.cpp), [shell setting readers](../../../lib/system_checks.py), and [crypto flag tests](../../../tests/test_privilege_crypto.py).
+- Evidence: [approval helper](../../privilege/crypto/approval-helper.c), [offline verifier](../../privilege/native/offline_verifier.cpp), [seat hardware signer](../../privilege/native/seat_hardware_signer.cpp), [shell setting readers](../../lib/system_checks.py), and [crypto flag tests](../../tests/test_privilege_crypto.py).
 - Remaining work: the owner accepted this design. Tasks 1–4 are implemented on `plan/approval-verification`. Nothing is installed or enrolled. Do not retire this spec. Live enrollment and a per-machine setting change still wait for a separate ask.
 - Boundary: the proof is source and tests with generated keys. Live enrollment, install, and a per-machine setting change wait for a separate ask.
 
@@ -31,7 +31,7 @@ The first delivery is a proof in source and tests. It uses generated keys. It do
 
 ## Why the current approval key cannot sign with touch only
 
-Each current approval credential was created with `verify-required`. OpenSSH then sets the authenticator so that credential will not sign until the PIN is entered. The signer flag in [approval-helper.c](../../../privilege/crypto/approval-helper.c) cannot remove that requirement.
+Each current approval credential was created with `verify-required`. OpenSSH then sets the authenticator so that credential will not sign until the PIN is entered. The signer flag in [approval-helper.c](../../privilege/crypto/approval-helper.c) cannot remove that requirement.
 
 The login keys `ssh:ntw-touch` are a different application. The verifier requires `ssh:ntw`. Those login keys stay login keys.
 
@@ -97,21 +97,21 @@ On the target, `[privilege]` in `/home/ntw/.config/omarchy/shell.toml` gains one
 
 The only touch value is the exact string `touch`. The string `pin`, a missing key, a missing file, malformed TOML, and any other value mean PIN plus touch.
 
-The reader is new. It does not go through `security_key_pin_setting` in [lib/system_checks.py](../../../lib/system_checks.py). That function remains the local polkit reader.
+The reader is new. It does not go through `security_key_pin_setting` in [lib/system_checks.py](../../lib/system_checks.py). That function remains the local polkit reader.
 
 ## What the verifier accepts
 
-[approval-helper.c](../../../privilege/crypto/approval-helper.c) checks approval purposes 4, 7, and 9 in one place. The signature has to be a security key whose application is `ssh:ntw`. Both modes require the user-presence flag. A signature with no touch is refused in both modes.
+[approval-helper.c](../../privilege/crypto/approval-helper.c) checks approval purposes 4, 7, and 9 in one place. The signature has to be a security key whose application is `ssh:ntw`. Both modes require the user-presence flag. A signature with no touch is refused in both modes.
 
 PIN mode also requires the user-verification flag. That is today's check. The helper's current five-argument verify command stays PIN mode. An explicit `--verification pin` is the same rule.
 
 Touch mode allows the user-verification flag to be present or absent. `--verification touch` selects it. Any other verification argument fails.
 
-[offline_verifier.cpp](../../../privilege/native/offline_verifier.cpp) is the production caller that spawns `privilege-verify` with role `approval`. It passes `touch` only when the target file says `touch`. Every other read result omits the new argument or passes `pin`.
+[offline_verifier.cpp](../../privilege/native/offline_verifier.cpp) is the production caller that spawns `privilege-verify` with role `approval`. It passes `touch` only when the target file says `touch`. Every other read result omits the new argument or passes `pin`.
 
 ## What the seat signs
 
-[seat_hardware_signer.cpp](../../../privilege/native/seat_hardware_signer.cpp) loads one root-owned handle file per enrolled public key from `/etc/omarchy-privilege/handles/<label>`.
+[seat_hardware_signer.cpp](../../privilege/native/seat_hardware_signer.cpp) loads one root-owned handle file per enrolled public key from `/etc/omarchy-privilege/handles/<label>`.
 
 Each enrolled approval public key has a class, `pin` or `touch`. A key with no class is `pin`, so current enrollment keeps working.
 
@@ -139,13 +139,13 @@ The existing PIN files `id_ed25519_sk_ntw_0406`, `_0407`, and `_0408` stay the c
 
 PIN mode keeps the current PIN-and-touch card.
 
-`sign_approval` in [root_seat_admission_controller.cpp](../../../privilege/native/root_seat_admission_controller.cpp) claims the PIN before any handle try. A second card summon is ignored, and the touch phase cannot submit a PIN. A missing touch credential and a missed touch share helper stage 7, error -4.
+`sign_approval` in [root_seat_admission_controller.cpp](../../privilege/native/root_seat_admission_controller.cpp) claims the PIN before any handle try. A second card summon is ignored, and the touch phase cannot submit a PIN. A missing touch credential and a missed touch share helper stage 7, error -4.
 
 The seat claims the PIN only after the touch try returns that helper result, and the open card moves from touch to a PIN submit. A missed touch takes the same fallback for this proof. Separating a missed touch from a missing credential is later work.
 
 ## How the proof is tested
 
-The flag matrix in [tests/test_privilege_crypto.py](../../../tests/test_privilege_crypto.py) already rejects touch without PIN, PIN without touch, and neither, and it accepts touch plus PIN. Extend that matrix for both modes and for approval purposes 4, 7, and 9.
+The flag matrix in [tests/test_privilege_crypto.py](../../tests/test_privilege_crypto.py) already rejects touch without PIN, PIN without touch, and neither, and it accepts touch plus PIN. Extend that matrix for both modes and for approval purposes 4, 7, and 9.
 
 PIN mode keeps those results. Touch mode accepts touch with no PIN, accepts touch plus PIN, and rejects a signature with no touch.
 
@@ -165,19 +165,19 @@ The intended live order is: install the new seat and the new verifier together, 
 
 ## Where the key list lives
 
-The public keys, fingerprints, labels, and class live in the root enrollment the caller supplies. [lib/privilege_enrollment_builder.py](../../../lib/privilege_enrollment_builder.py) renders that document. It does not discover keys on its own.
+The public keys, fingerprints, labels, and class live in the root enrollment the caller supplies. [lib/privilege_enrollment_builder.py](../../lib/privilege_enrollment_builder.py) renders that document. It does not discover keys on its own.
 
 The owner confirmed on 2026-11-18 that this list is configuration. A touch setting names both classes from that list. `seat_key_choice` stays off. The touch setting is what causes the v4 challenge, not the key-choice flag.
 
-Today the document is not the whole check. `valid_displayed_key_label` in [broker.cpp](../../../privilege/native/broker.cpp) accepts only `0406`, `0407`, and `0408`, and `displayed_keys_are_valid` rejects more than three displayed keys. The same trio is repeated for a single selected label in [seat_context_socket.cpp](../../../privilege/native/seat_context_socket.cpp), and in `lib/privilege_popup.py`, `lib/privilege_popup_verifier.py`, `lib/privilege_popup_card_wire.py`, `lib/privilege_entry_transport.py`, `lib/privilege_cli.py`, `lib/privilege_ssh_client.py`, `lib/privilege_connection_cli.py`, and `lib/privilege_status_runtime.py`. The enrollment builder's `KeyLabel` type and `_REQUIRED_OWNER_KEY_LABELS` are the same trio, with `0406` and `0407` required.
+Today the document is not the whole check. `valid_displayed_key_label` in [broker.cpp](../../privilege/native/broker.cpp) accepts only `0406`, `0407`, and `0408`, and `displayed_keys_are_valid` rejects more than three displayed keys. The same trio is repeated for a single selected label in [seat_context_socket.cpp](../../privilege/native/seat_context_socket.cpp), and in `lib/privilege_popup.py`, `lib/privilege_popup_verifier.py`, `lib/privilege_popup_card_wire.py`, `lib/privilege_entry_transport.py`, `lib/privilege_cli.py`, `lib/privilege_ssh_client.py`, `lib/privilege_connection_cli.py`, and `lib/privilege_status_runtime.py`. The enrollment builder's `KeyLabel` type and `_REQUIRED_OWNER_KEY_LABELS` are the same trio, with `0406` and `0407` required.
 
-A list of several labels on the v4 path already uses `valid_key_label`: letters, digits, `_`, and `-`, at most 16 bytes, at most `maximum_allowed_keys` (8) in [privilege/native/types.hpp](../../../privilege/native/types.hpp).
+A list of several labels on the v4 path already uses `valid_key_label`: letters, digits, `_`, and `-`, at most 16 bytes, at most `maximum_allowed_keys` (8) in [privilege/native/types.hpp](../../privilege/native/types.hpp).
 
 This proof makes every approval-path check follow the enrolled list and `valid_key_label`. It removes the compiled-in trio and the cap of three. Eight remains the protocol maximum. Each route's allowed-key count stays equal to the displayed-key count, which is the current rule in `displayed_keys_are_valid`. The class is a field on the enrolled key. The label text does not imply the class. A key with no class is `pin`.
 
 The handle file name is the enrolled label. Test fixtures may keep the example label `0406`. That sample data is not an allowlist.
 
-Challenge frames reject trailing bytes, in [lib/privilege_protocol.py](../../../lib/privilege_protocol.py) and [lib/privilege_protocol_v2.py](../../../lib/privilege_protocol_v2.py). Seat admission frames do the same in [lib/privilege_seat_admission_wire.py](../../../lib/privilege_seat_admission_wire.py). The mode is carried by which challenge the target sends. It is not appended to a frame an old seat already parses.
+Challenge frames reject trailing bytes, in [lib/privilege_protocol.py](../../lib/privilege_protocol.py) and [lib/privilege_protocol_v2.py](../../lib/privilege_protocol_v2.py). Seat admission frames do the same in [lib/privilege_seat_admission_wire.py](../../lib/privilege_seat_admission_wire.py). The mode is carried by which challenge the target sends. It is not appended to a frame an old seat already parses.
 
 ## Calls left to the builder
 

@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust workspace at `/mnt/work/projects/remote-approval` (crates `approval-msg` and `trust` exist). `zbus` 5 (blocking API) for D-Bus, `serde_json` for the spool record, `rustix` for pidfd and peer credentials. No async runtime in `approve-pam`.
 
-**Spec:** `/mnt/work/projects/omarchy-auth-prompts/docs/superpowers/specs/2026-11-22-remote-approval-design.md`, especially "How it works", "Sessions with no polkit agent", "Spike results", "Limits and deadlines" and "Install". Spike evidence: `/mnt/scratch/omarchy-auth-prompts/remote-approval-spike/findings.md`.
+**Spec:** `/mnt/work/projects/omarchy-auth-prompts/docs/specs/2026-11-22-remote-approval-design.md`, especially "How it works", "Sessions with no polkit agent", "Spike results", "Limits and deadlines" and "Install". Spike evidence: `/mnt/scratch/omarchy-auth-prompts/remote-approval-spike/findings.md`.
 
 **Scope:** Build-order slice 3, plus `session-agent`, which the spike made a prerequisite. Slice 4 (`seat-agent-proxy`, `auth-cards`, the seat's queue turn, `remote-approval-install`) gets its own plan after this one, because how the proxy coexists with the seat's frozen ssh watchdog is still open.
 
