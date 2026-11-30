@@ -1,6 +1,6 @@
 # Legacy privilege retirement implementation plan
 
-The four targets have retired the broker. The repository still ships it. Fix `pkexec-queued` first, prove Herdr and its reconnect service with system OpenSSH, then retire the user launchers and remove the old implementation. The November 29 host work is the starting point. All checkboxes below are future work.
+The four targets have retired the broker. The repository still ships it. Fix `pkexec-queued` first, prove Herdr and its reconnect service with system OpenSSH, then retire the user launchers and remove the old implementation. The November 29 host work is the starting point. Checked items have verification evidence below.
 
 > For implementation, use the executing-plans workflow and track the steps below. This draft authorizes no host changes.
 
@@ -9,6 +9,18 @@ The four targets have retired the broker. The repository still ships it. Fix `pk
 **Ownership.** This repository owns the local queue, polkit companion, installer and local card integration. `auth-cards` supplies the presentation. `remote-approval` owns `approve-pam`, the SSH session agent, seat key service and its two sockets. Machine configuration owns SSH aliases, the Herdr keeper, rollout and monitoring. Read the [local polkit decision](../adr/0001-local-polkit-shares-auth-card.md) and [seat key service design](../specs/2026-11-24-seat-key-service-design.md) for their interfaces.
 
 **Scope budget.** Add no packages, services or runtime dependencies. Reuse system OpenSSH, polkit, the existing approval services and the current installer. Remove a helper after its last caller has moved.
+
+## November 30 verification on main and Legion
+
+- Commit `8166864` removes the broker dispatch from the queued wrapper. The release on Legion used for the live check still had the earlier wrapper. The repository tests exercised the new one.
+- System OpenSSH authenticated the isolated Herdr session to Legion. Main signed the fresh login and Herdr reused its master. The separate ordinary Legion master stayed open throughout.
+- With automatic seat selection, a command in the remote pane reached local polkit and was cancelled. With an explicit two-minute pane choice for main, the labelled command printed UID 0 and Legion logged `verified by main`. Clearing the temporary choice returned the pane to automatic selection.
+- The reference keeper change lives on `retire/keeper-ssh` in machine configuration at `10a192a`. Its one-pass launcher established a fresh master, wrote the reconnect stamp and reported `ok` on the second pass. A Herdr client attached through that master. The installed service stayed inactive. The test used a private runtime and endpoint list.
+- **Herdr pane choices need a session identifier.** The default and test sessions on Legion both assigned `w1:p1`. The seat selector also pruned the default session’s `w2:p1` choice while listing only the test session. That choice had expired. Track session and pane together in the writer, requester and cleanup code. Test two sessions sharing a pane ID and verify that showing or clearing one session preserves the other’s choices. Use existing panes in the default session for subsequent pane-choice checks until this is fixed.
+- Asus still has six active SSH configuration rules that invoke `yk-has-cred`. The owner Git launcher in shared knowledge also invokes it. Keep the helper in the release until these callers have been migrated or explicitly retained.
+- The release builder now stages shared cards for each configured plugin independently. Removing the legacy seat plugin from the fixture leaves both polkit and password askpass with their cards. The builder also rejects the retired `--privilege-bundle` option before staging a release.
+- Keep `privilege/lab/reviewed-artifacts.lock.json` with the legacy candidate builder until its last consumer goes. The native gate and crypto scripts also use lab sources. Removing this directory on its own would break those commands.
+- Journal evidence and the reconnect stamp are under `/mnt/scratch/omarchy-auth-prompts/2026-11-30-herdr-legion-WvU8iB/` with a verified `SHA256SUMS`.
 
 ## November 29 baseline
 
@@ -37,9 +49,9 @@ November 29 inventory, including the coordinator’s final comparison with maste
 
 ## 1. Make pkexec-queued a queue for system pkexec
 
-- [ ] In `tests/test-pkexec-queued.sh`, replace the router/dispatcher stub contract with a sandboxed queue test. Run with no broker modules or state, then with a stale `OMARCHY_PRIVILEGE_SSH_SESSION`, `SSH_CONNECTION` and a forwarded socket variable. Assert the fake pkexec receives the exact argv once (including spaces, empty arguments and options) and its status reaches the caller. Run the old wrapper against that expectation to reproduce the dependency.
-- [ ] Remove classification, SSH dispatch, broker dispatch and their test hooks from `bin/pkexec-queued`. After the shared turn and flock, exec system pkexec with the caller’s argv. Preserve test-only stub isolation, the 0600 lock and inode repair, inherited descriptor and caller umask, agent-context clearing, broken-turn lock fallback, cancellation 130 and timeout 75. Neither case runs the command. Keep prompt selection with polkit and PAM on the machine running pkexec.
-- [ ] Run `make test-shell`. Cover overlap with another queued caller, a live polkit request and an SSH turn. Check refusal and cancellation, then a successful next caller. Keep the local `pam_u2f` fallback and the replacement’s explicit-refusal handling in place. Old broker dispatch and exit 69 are no longer wrapper contracts.
+- [x] In `tests/test-pkexec-queued.sh`, replace the router/dispatcher stub contract with a sandboxed queue test. Run with no broker modules or state, then with a stale `OMARCHY_PRIVILEGE_SSH_SESSION`, `SSH_CONNECTION` and a forwarded socket variable. Assert the fake pkexec receives the exact argv once (including spaces, empty arguments and options) and its status reaches the caller. Run the old wrapper against that expectation to reproduce the dependency.
+- [x] Remove classification, SSH dispatch, broker dispatch and their test hooks from `bin/pkexec-queued`. After the shared turn and flock, exec system pkexec with the caller’s argv. Preserve test-only stub isolation, the 0600 lock and inode repair, inherited descriptor and caller umask, agent-context clearing, broken-turn lock fallback, cancellation 130 and timeout 75. Neither case runs the command. Keep prompt selection with polkit and PAM on the machine running pkexec.
+- [x] Run `make test-shell`. Cover overlap with another queued caller, a live polkit request and an SSH turn. Check refusal and cancellation, then a successful next caller. Keep the local `pam_u2f` fallback and the replacement’s explicit-refusal handling in place. Old broker dispatch and exit 69 are no longer wrapper contracts.
 
 ## 2. Prove Herdr attach and keeper reconnect separately
 
