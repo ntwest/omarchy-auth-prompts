@@ -2581,6 +2581,11 @@ def test_system_backend_approves_the_fixed_policy_teardown(
     module = _module()
     calls: list[tuple[str, ...]] = []
 
+    checked_paths: list[Path] = []
+
+    def record_check(_self: _SystemBackend, path: Path) -> None:
+        checked_paths.append(path)
+
     def fake_run(
         args: Sequence[str], **kwargs: object
     ) -> subprocess.CompletedProcess[str]:
@@ -2588,6 +2593,7 @@ def test_system_backend_approves_the_fixed_policy_teardown(
         calls.append(tuple(args))
         return subprocess.CompletedProcess(args, 0, "", "")
 
+    monkeypatch.setattr(module.SystemBackend, "secure_regular", record_check)
     monkeypatch.setattr(module.subprocess, "run", fake_run)
     backend = module.SystemBackend()
 
@@ -2595,3 +2601,4 @@ def test_system_backend_approves_the_fixed_policy_teardown(
     assert calls == [("/usr/lib/omarchy-privilege/policy-transition", "teardown")]
     with pytest.raises(module.LifecycleError, match="not approved"):
         backend.run(("/usr/lib/omarchy-privilege/policy-transition", "maintenance"))
+    assert checked_paths == [Path("/usr/lib/omarchy-privilege/policy-transition")]
