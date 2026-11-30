@@ -85,7 +85,9 @@ def runtime_length(lab: Lab, monkeypatch: pytest.MonkeyPatch, size: int) -> Path
 
 @pytest.fixture
 def lab(monkeypatch: pytest.MonkeyPatch) -> Iterator[Lab]:
-    with tempfile.TemporaryDirectory(prefix='session-') as directory:
+    # The lab deliberately exercises the kernel's 107-byte Unix-socket path limit.
+    short_parent = "/tmp" if os.environ.get("AUTH_PROMPTS_TEST_SCRATCH") else None
+    with tempfile.TemporaryDirectory(prefix='session-', dir=short_parent) as directory:
         path = Path(directory)
         (path / '.nobackup').touch()
         (path / 'rt').mkdir(mode=0o700)
@@ -347,7 +349,8 @@ def test_lock_wait_is_cancellable(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         raise AssertionError("cancelled lock wait must not reach authentication tools")
 
     monkeypatch.setattr(seat_session.settings, "tool", unexpected_tool)
-    with tempfile.TemporaryDirectory(prefix="session-lock-") as directory:
+    short_parent = "/tmp" if os.environ.get("AUTH_PROMPTS_TEST_SCRATCH") else None
+    with tempfile.TemporaryDirectory(prefix="session-lock-", dir=short_parent) as directory:
         root = Path(directory)
         (root / ".nobackup").touch()
         lock = root / '.opening.lock'

@@ -202,10 +202,10 @@ def _holding_listener(path: Path, *, kind: str) -> Generator[subprocess.Popen[st
 
 
 def test_observer_proves_child_owns_a_real_whole_file_ofd_lock(
-    observer: _Observer, tmp_path: Path
+    observer: _Observer, host_tmp_path: Path
 ) -> None:
     """A missing OFD lock check would accept metadata without the store owner."""
-    lock_path = tmp_path / "outcomes.lock"
+    lock_path = host_tmp_path / "outcomes.lock"
     lock_path.touch()
 
     with _holding_lock(lock_path, kind="ofd") as holder:
@@ -229,14 +229,14 @@ def test_observer_proves_child_owns_a_real_whole_file_ofd_lock(
 )
 def test_observer_refuses_a_nonexclusive_or_non_ofd_lock(
     observer: _Observer,
-    tmp_path: Path,
+    host_tmp_path: Path,
     kind: str,
     start: int,
     length: int,
     expected: str,
 ) -> None:
     """Relaxing the exact OFD whole-file predicate would accept the wrong lock."""
-    lock_path = tmp_path / "outcomes.lock"
+    lock_path = host_tmp_path / "outcomes.lock"
     lock_path.touch()
 
     with (
@@ -286,10 +286,10 @@ def test_observer_refuses_a_parent_lock_held_outside_the_broker(
 
 
 def test_observer_binds_listener_to_child_seqpacket_socket(
-    observer: _Observer, tmp_path: Path
+    observer: _Observer, host_tmp_path: Path
 ) -> None:
     """A pathname-only socket check would accept a socket not owned by the broker."""
-    socket_path = tmp_path / "broker.sock"
+    socket_path = host_tmp_path / "broker.sock"
 
     with _holding_listener(socket_path, kind="seqpacket") as holder:
         evidence = observer.observe_seqpacket_listener(holder.pid, socket_path)
@@ -300,10 +300,10 @@ def test_observer_binds_listener_to_child_seqpacket_socket(
 
 
 def test_observer_refuses_stream_listener_for_seqpacket_contract(
-    observer: _Observer, tmp_path: Path
+    observer: _Observer, host_tmp_path: Path
 ) -> None:
     """Accepting SOCK_STREAM would weaken the Broker's actual socket contract."""
-    socket_path = tmp_path / "broker.sock"
+    socket_path = host_tmp_path / "broker.sock"
 
     with (
         _holding_listener(socket_path, kind="stream") as holder,

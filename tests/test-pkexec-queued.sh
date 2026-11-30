@@ -6,7 +6,13 @@ set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 tool=$here/bin/pkexec-queued
 at=$here/bin/auth-turn
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+# The queue inspects /proc/locks for the runtime lock's device and inode.
+if [[ -n ${AUTH_PROMPTS_TEST_SCRATCH:-} ]]; then
+    tmp=$(mktemp -d /tmp/x.XXXXXX) || exit
+else
+    tmp=$(mktemp -d) || exit
+fi
+trap 'rm -rf "$tmp"' EXIT
 export HOME=$tmp/home; mkdir "$HOME"
 export OMARCHY_AUTH_PROMPTS_TEST=1 OMARCHY_AUTH_PROMPTS_RUNTIME=$tmp/run/omarchy-auth-prompts
 export OMARCHY_AUTH_PROMPTS_STATE=$tmp/state

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Reclaim this project's marked runs without waiting on active builds.
+set -euo pipefail
+
+if [[ ! -v BUILD_SCRATCH_ROOT ]]; then
+	exit 0
+fi
+if [[ -z $BUILD_SCRATCH_ROOT ]] || ! root=$(CDPATH='' cd -- "$BUILD_SCRATCH_ROOT" 2>/dev/null && pwd -P); then
+	printf 'build scratch: BUILD_SCRATCH_ROOT is not an accessible directory: %s\n' "${BUILD_SCRATCH_ROOT:-<empty>}" >&2
+	exit 1
+fi
+
+for run in "$root"/x.*; do
+	marker="$run/.omarchy-auth-prompts-build-scratch"
+	[[ ! -L $run && -d $run && -O $run && ! -L $marker && -f $marker ]] || continue
+	(
+		if ! { exec {lock_fd}<"$run"; } 2>/dev/null; then
+			[[ ! -e $run ]] && exit 0
+			printf 'build scratch: cannot open %s\n' "$run" >&2
+			exit 1
+		fi
+		if flock --exclusive --nonblock --conflict-exit-code 75 "$lock_fd"; then
+			# A concurrent cleanup may already have unlinked this directory.
+			if [[ ! -L $run && /dev/fd/$lock_fd -ef $run && ! -L $marker && -f $marker ]]; then
+				rm -rf --one-file-system -- "$run"
+			fi
+		else
+			status=$?
+			[[ $status == 75 ]] || exit "$status"
+		fi
+	)
+done

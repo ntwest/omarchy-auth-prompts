@@ -82,6 +82,11 @@ make gate   # ruff + basedpyright, both strict (the writing-python baseline)
 make test   # pytest, polkit-dialog/test-model.js, tests/test-pkexec-queued.sh
 ```
 
+Add `BUILD_SCRATCH_ROOT=/mnt/build-scratch` to the Git-ignored `.env.just` to put
+temporary files on the local SSD when running `just test` or `just build`.
+Without an override these recipes use `TMPDIR`, falling back to `/tmp`.
+`just clean` uses the same root and removes completed runs marked by this project.
+
 In the gate: `lib/`, `install.py`, the `bin/*` entry points (`auth-turn`, `omarchy-ssh-askpass`,
 `yk-has-cred`), `tools/`, `polkit-dialog/fido_locks.py`, `security-key-status.py`,
 `pam-u2f-trace.py`, `tests/`.

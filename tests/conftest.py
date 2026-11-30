@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from types import ModuleType
 
 HERE = Path(__file__).resolve().parent
@@ -46,6 +48,18 @@ TEST_VARS = (
     "OMARCHY_AUTH_PROMPTS_PACMAN_LOCAL", "OMARCHY_AUTH_PROMPTS_POLKIT_HELPER",
     "OMARCHY_AUTH_PROMPTS_SYSTEM_ROOT",
 )
+
+
+@pytest.fixture
+def host_tmp_path(tmp_path: Path) -> Iterator[Path]:
+    """Use /tmp for tests that need short socket paths or host filesystem behavior."""
+    if not os.environ.get("AUTH_PROMPTS_TEST_SCRATCH"):
+        yield tmp_path
+        return
+    with tempfile.TemporaryDirectory(prefix="x.", dir="/tmp") as directory:
+        path = Path(directory)
+        (path / ".nobackup").touch()
+        yield path
 
 
 @pytest.fixture(autouse=True)

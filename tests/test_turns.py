@@ -64,8 +64,8 @@ def test_reused_pid_is_dead(tmp_path: Path) -> None:
     assert tl.live() == []
 
 
-def test_locked_pkexec_entry_needs_a_holder(tmp_path: Path) -> None:
-    tl = turns.TurnList(tmp_path / "q")
+def test_locked_pkexec_entry_needs_a_holder(host_tmp_path: Path) -> None:
+    tl = turns.TurnList(host_tmp_path / "q")
     e = tl.register("pkexec", me(), "pkexec true", "y")
     tl.update(e["seq"], state="locked")
     assert tl.live() == []                       # locked, nobody holds pkexec.lock: stale

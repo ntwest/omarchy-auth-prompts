@@ -54,15 +54,15 @@ def _module() -> _IdentityModule:
     return module
 
 
-def _root(tmp_path: Path) -> Path:
-    root = tmp_path / "bootstrap"
+def _root(host_tmp_path: Path) -> Path:
+    root = host_tmp_path / "bootstrap"
     root.mkdir(mode=0o700)
     return root
 
 
-def test_prepare_creates_a_stable_software_ed25519_identity(tmp_path: Path) -> None:
+def test_prepare_creates_a_stable_software_ed25519_identity(host_tmp_path: Path) -> None:
     module = _module()
-    root = _root(tmp_path)
+    root = _root(host_tmp_path)
 
     first = module.prepare(
         "main",
@@ -92,10 +92,10 @@ def test_prepare_creates_a_stable_software_ed25519_identity(tmp_path: Path) -> N
 
 
 def test_prepare_refuses_a_nonroot_identity_operation_before_writing(
-    tmp_path: Path,
+    host_tmp_path: Path,
 ) -> None:
     module = _module()
-    root = _root(tmp_path)
+    root = _root(host_tmp_path)
 
     with pytest.raises(module.IdentityPreparationError, match="real and effective UID"):
         module.prepare(
@@ -109,10 +109,10 @@ def test_prepare_refuses_a_nonroot_identity_operation_before_writing(
 
 
 def test_prepare_refuses_a_hostname_that_does_not_match_the_machine(
-    tmp_path: Path,
+    host_tmp_path: Path,
 ) -> None:
     module = _module()
-    root = _root(tmp_path)
+    root = _root(host_tmp_path)
 
     with pytest.raises(module.IdentityPreparationError, match="hostname"):
         module.prepare(
@@ -125,10 +125,10 @@ def test_prepare_refuses_a_hostname_that_does_not_match_the_machine(
     assert not list(root.iterdir())
 
 
-def test_prepare_refuses_a_symlinked_machine_directory(tmp_path: Path) -> None:
+def test_prepare_refuses_a_symlinked_machine_directory(host_tmp_path: Path) -> None:
     module = _module()
-    root = _root(tmp_path)
-    outside = tmp_path / "outside"
+    root = _root(host_tmp_path)
+    outside = host_tmp_path / "outside"
     outside.mkdir(mode=0o700)
     (root / "main").symlink_to(outside, target_is_directory=True)
 
@@ -145,13 +145,13 @@ def test_prepare_refuses_a_symlinked_machine_directory(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("symlink", [False, True])
 def test_prepare_refuses_an_unsafe_ancestor_before_creating_identity(
-    tmp_path: Path, symlink: bool
+    host_tmp_path: Path, symlink: bool
 ) -> None:
     module = _module()
-    unsafe = tmp_path / "unsafe"
+    unsafe = host_tmp_path / "unsafe"
     unsafe.mkdir(mode=0o700)
     if symlink:
-        linked = tmp_path / "linked"
+        linked = host_tmp_path / "linked"
         linked.symlink_to(unsafe, target_is_directory=True)
         ancestor = linked
     else:
@@ -173,10 +173,10 @@ def test_prepare_refuses_an_unsafe_ancestor_before_creating_identity(
 
 
 def test_prepare_rolls_back_a_private_key_when_public_publication_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    host_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     module = _module()
-    root = _root(tmp_path)
+    root = _root(host_tmp_path)
     original_link = os.link
     calls = 0
 
@@ -209,10 +209,10 @@ def test_prepare_rolls_back_a_private_key_when_public_publication_fails(
 
 
 def test_prepare_refuses_a_public_file_that_differs_from_the_existing_key(
-    tmp_path: Path,
+    host_tmp_path: Path,
 ) -> None:
     module = _module()
-    root = _root(tmp_path)
+    root = _root(host_tmp_path)
     facts = module.prepare(
         "basement",
         root_path=root,
@@ -235,12 +235,12 @@ def test_prepare_refuses_a_public_file_that_differs_from_the_existing_key(
     assert facts.read_text(encoding="ascii")
 
 
-def test_prepare_accepts_the_asus_hostname(tmp_path: Path) -> None:
+def test_prepare_accepts_the_asus_hostname(host_tmp_path: Path) -> None:
     module = _module()
 
     facts = module.prepare(
         "asus",
-        root_path=_root(tmp_path),
+        root_path=_root(host_tmp_path),
         required_uid=os.getuid(),
         hostname="omarchy-asus-l203m",
     )
@@ -249,10 +249,10 @@ def test_prepare_accepts_the_asus_hostname(tmp_path: Path) -> None:
 
 
 def test_main_prints_public_facts_instead_of_a_root_only_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    host_tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     module = _module()
-    facts = tmp_path / "identity.json"
+    facts = host_tmp_path / "identity.json"
     facts.write_text('{"machine_id":"main"}\n', encoding="ascii")
 
     def prepared(machine: str) -> Path:

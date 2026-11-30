@@ -440,16 +440,16 @@ def test_private_route_plan_binds_the_enrolled_role_pin_to_its_transport(
 
 
 def test_private_route_plan_uses_only_the_existing_nonforwarding_ssh_builder(
-    tmp_path: Path,
+    host_tmp_path: Path,
 ) -> None:
-    loaded = _write_enrollment(tmp_path / "enrollment.json")
+    loaded = _write_enrollment(host_tmp_path / "enrollment.json")
     selected = loaded.select_by_key_label(
         requester="main", target="basement", seat="laptop", key_label="0406"
     )
     plan = client.PrivateRoutePlan.from_selected_route(selected)
     lease = privilege_ssh.PrivilegeSshLease.open(
         paths=privilege_ssh.PrivilegeSshPaths.for_runtime(
-            tmp_path / "runtime" / "private"
+            host_tmp_path / "runtime" / "private"
         ),
         host=selected.host,
         now=10.0,
@@ -470,9 +470,9 @@ def test_private_route_plan_uses_only_the_existing_nonforwarding_ssh_builder(
 
 
 def test_private_route_plan_refuses_a_lease_for_another_enrolled_target(
-    tmp_path: Path,
+    host_tmp_path: Path,
 ) -> None:
-    loaded = _write_enrollment(tmp_path / "enrollment.json")
+    loaded = _write_enrollment(host_tmp_path / "enrollment.json")
     selected = loaded.select_by_key_label(
         requester="main", target="basement", seat="laptop", key_label="0406"
     )
@@ -482,7 +482,7 @@ def test_private_route_plan_refuses_a_lease_for_another_enrolled_target(
     plan = client.PrivateRoutePlan.from_selected_route(selected)
     lease = privilege_ssh.PrivilegeSshLease.open(
         paths=privilege_ssh.PrivilegeSshPaths.for_runtime(
-            tmp_path / "runtime" / "other"
+            host_tmp_path / "runtime" / "other"
         ),
         host=other.host,
         now=10.0,
