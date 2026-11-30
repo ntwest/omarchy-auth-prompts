@@ -28,7 +28,7 @@ The 25 November review did not check those UUIDs again.
 
 The proposal names two keys: the YubiKey 5 NFC, serial REDACTED-NFC-A, and the YubiKey 5C Nano, serial REDACTED-NANO-C.
 
-The [14 November enrollment record](../../proof/2026-11-14-yubikey-0408-enrollment.md) names a third key, the YubiKey 5 Nano, serial REDACTED-NANO-A, with connector name USB-A.
+The [14 November enrollment record](../proof/2026-11-14-yubikey-0408-enrollment.md) names a third key, the YubiKey 5 Nano, serial REDACTED-NANO-A, with connector name USB-A.
 
 This proposal's key list leaves that key out.
 
@@ -62,7 +62,7 @@ This copy leaves the lock-screen request, the 9 October boot-unlock design, and 
 
 **Tech Stack:** Quickshell/QML, PAM/pam_u2f, Python auth-turn tooling, Rust/libfido2/libcryptsetup for the proposed M4 boot components, Plymouth, mkinitcpio and Limine.
 
-**Spec:** [M4 design](../specs/2026-10-09-m4-boot-unlock-design.md), [M4 build plan](2026-10-10-m4-boot-unlock.md), [screen-lock request](../../../plans/lock-screen.md), and the proposed scope and UX below. USB precedence and a local-first rollout must be reconciled with the older M4 documents before implementation.
+**Spec:** [M4 design](../specs/2026-10-09-m4-boot-unlock-design.md), [M4 build plan](2026-10-10-m4-boot-unlock.md), [screen-lock request](../../plans/lock-screen.md), and the proposed scope and UX below. USB precedence and a local-first rollout must be reconciled with the older M4 documents before implementation.
 
 ## Agent Index
 

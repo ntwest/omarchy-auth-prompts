@@ -52,7 +52,7 @@ Read the [protocol and operating commands](docs/architecture/remote-privilege.md
 
 ## What is here
 
-Proposed work: [screen unlock and USB/YubiKey boot unlock](docs/superpowers/plans/2026-10-25-screen-and-boot-unlock.md), drafted 2026-10-25 and reviewed 2026-11-25. The proposal is plan-only. It does not authorize an auth rollout.
+Proposed work: [screen unlock and USB/YubiKey boot unlock](docs/plans/2026-10-25-screen-and-boot-unlock.md), drafted 2026-10-25 and reviewed 2026-11-25. The proposal is plan-only. It does not authorize an auth rollout.
 
 | Path | What |
 |---|---|

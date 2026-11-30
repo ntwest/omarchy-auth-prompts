@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust workspace `/mnt/work/projects/remote-approval` (73 tests green at `f8e5e1a`). New repo `/mnt/work/projects/auth-cards` (QML, an Omarchy shell `panel` plugin, `keepLoaded`; JS model tests run with `node`, like `ssh-askpass/plugin/test-model.js` in omarchy-auth-prompts).
 
-**Spec:** `/mnt/work/projects/omarchy-auth-prompts/docs/superpowers/specs/2026-11-22-remote-approval-design.md`: "How it works" step 8, "What the card shows", "Classifying signing requests", "Limits and deadlines", "Choosing the seat" step 0, "Locked seats", "Modules", "Install", "Spike results". Prior art: `/mnt/scratch/omarchy-auth-prompts/prior-art-scan/report.md` (3c, 4). Slice 3 evidence: `/mnt/scratch/omarchy-auth-prompts/remote-approval-slice3/findings.md`.
+**Spec:** `/mnt/work/projects/omarchy-auth-prompts/docs/specs/2026-11-22-remote-approval-design.md`: "How it works" step 8, "What the card shows", "Classifying signing requests", "Limits and deadlines", "Choosing the seat" step 0, "Locked seats", "Modules", "Install", "Spike results". Prior art: `/mnt/scratch/omarchy-auth-prompts/prior-art-scan/report.md` (3c, 4). Slice 3 evidence: `/mnt/scratch/omarchy-auth-prompts/remote-approval-slice3/findings.md`.
 
 **Scope:** Build-order slice 4. The desktop step-aside rule (owner decision 2026-11-23) moves to the slice that adds automatic seat sources: until then the only seat source is the explicit seat file, and an explicit choice overrides step 0, so the rule could never fire. Login classification (onward SSH), races, seat choice expiry, herdr sources and Cancelled-versus-cannot-answer stay in later slices.
 

@@ -62,7 +62,7 @@ Details: [ordinary SSH architecture](architecture/ordinary-ssh.md).
 
 ## Boot unlock cannot depend on the desktop
 
-M4 plans a Rust key helper and boot coordinator, a Plymouth interface, initramfs integration and a remote-unlock client. They must work before the user session exists. Only phase 0 is done. Sources: the [M4 design](superpowers/specs/2026-10-09-m4-boot-unlock-design.md), the [M4 plan](superpowers/plans/2026-10-10-m4-boot-unlock.md) and the machine boot plan (`/mnt/work/projects/machine-configuration-omarchy-main/docs/plans/2026-10-09-systemd-boot-unlock.md`).
+M4 plans a Rust key helper and boot coordinator, a Plymouth interface, initramfs integration and a remote-unlock client. They must work before the user session exists. Only phase 0 is done. Sources: the [M4 design](specs/2026-10-09-m4-boot-unlock-design.md), the [M4 plan](plans/2026-10-10-m4-boot-unlock.md) and the machine boot plan (`/mnt/work/projects/machine-configuration-omarchy-main/docs/plans/2026-10-09-systemd-boot-unlock.md`).
 
 ## Adjacent projects own rollout and reconnect behavior
 

@@ -8,7 +8,7 @@
 
 **Tech Stack:** Bash, polkit JavaScript rules and stock OpenSSH tools for the spike. Rust stable (cargo 1.99.1 on main), `ssh-key` and `ed25519-dalek` crates for Part B.
 
-**Spec:** `docs/superpowers/specs/2026-11-22-remote-approval-design.md` in the omarchy-auth-prompts repo. Read it before any task.
+**Spec:** `docs/specs/2026-11-22-remote-approval-design.md` in the omarchy-auth-prompts repo. Read it before any task.
 
 **Scope:** This plan covers build-order slices 1 (spike) and 2 (`approval-msg`, `trust`). Slices 3 to 10 get their own plan after the spike, because its answers decide how the requester, session-agent and herdr pieces are built.
 
@@ -98,13 +98,13 @@ All spike files live in `/mnt/scratch/omarchy-auth-prompts/remote-approval-spike
 ### Task 2: Fold the spike results into the spec
 
 **Files:**
-- Modify: `docs/superpowers/specs/2026-11-22-remote-approval-design.md` (omarchy-auth-prompts)
+- Modify: `docs/specs/2026-11-22-remote-approval-design.md` (omarchy-auth-prompts)
 
 - [ ] **Step 1:** Add a "Spike results (date)" section citing `findings.md`. Update the sections each answer affects: "How it works" steps 2 and 4, "Sessions with no polkit agent", seat sources 4 and 5, and the `session-agent` row.
 - [ ] **Step 2:** If an answer breaks the design, stop and bring it to the owner before planning slices 3 and 4.
 - [ ] **Step 3:** Commit, only once the owner has said to commit in this repo:
 ```bash
-git add docs/superpowers/specs/2026-11-22-remote-approval-design.md
+git add docs/specs/2026-11-22-remote-approval-design.md
 git commit -m "docs(remote-approval): record spike results"
 ```
 

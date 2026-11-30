@@ -16,7 +16,7 @@ crate parses `seat.toml` and `target.toml`; the installer generates everything e
 library, linked), `ssh-key` 0.6.7, `rustix`, `toml` + `serde`; QML/JS for the card plugin
 (`/mnt/work/projects/auth-cards`).
 
-**Spec:** `/mnt/work/projects/omarchy-auth-prompts/docs/superpowers/specs/2026-11-24-seat-key-service-design.md`
+**Spec:** `/mnt/work/projects/omarchy-auth-prompts/docs/specs/2026-11-24-seat-key-service-design.md`
 (at 691d37b). Also read its parent, `2026-11-22-remote-approval-design.md`, for the proxy as built.
 
 ## Global Constraints

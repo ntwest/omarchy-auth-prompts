@@ -6,7 +6,7 @@
 
 **Architecture:** Rust for everything that runs in the boot image or talks to the key directly (`boot/`: the `keys` library, `auth-prompts-fido2`, later the unlock coordinator); stdlib Python for the host glue (`remote-unlock`, the existing login code), which calls the Rust helper for every key operation.
 
-**Spec:** `docs/superpowers/specs/2026-10-09-m4-boot-unlock-design.md`. **Behaviour and rollout:** machine-configuration-omarchy-main `docs/plans/2026-10-09-systemd-boot-unlock.md` (the machine plan; it wins on behaviour).
+**Spec:** `docs/specs/2026-10-09-m4-boot-unlock-design.md`. **Behaviour and rollout:** machine-configuration-omarchy-main `docs/plans/2026-10-09-systemd-boot-unlock.md` (the machine plan; it wins on behaviour).
 
 **Branch:** work on `m4-boot-unlock` (worktree `/mnt/workspace/workspaces/omarchy-auth-prompts-m4`), merged into **`master`** at the end of each phase (the default branch was renamed from `main` on 2026-10-10, here and on GitHub).
 

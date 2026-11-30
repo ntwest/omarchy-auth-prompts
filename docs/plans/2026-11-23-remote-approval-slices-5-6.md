@@ -16,7 +16,7 @@ approval that used a choice in a root-owned directory, which restarts that choic
 **Tech Stack:** Rust 2024 workspace at `/mnt/work/projects/remote-approval` (`just check-all`:
 fmt, clippy pedantic, tests), rustix, zbus (logind, already used by `socket-resolver`).
 
-**Spec:** `/mnt/work/projects/omarchy-auth-prompts/docs/superpowers/specs/2026-11-22-remote-approval-design.md`,
+**Spec:** `/mnt/work/projects/omarchy-auth-prompts/docs/specs/2026-11-22-remote-approval-design.md`,
 sections "Choosing the seat" and "Build order" (slices 5 and 6).
 
 ## Global Constraints

@@ -21,7 +21,7 @@ login gets its own card and touch.
 
 **Tech Stack:** Rust 2024 workspace `/mnt/work/projects/remote-approval` (`just check-all`).
 
-**Spec:** `/mnt/work/projects/omarchy-auth-prompts/docs/superpowers/specs/2026-11-22-remote-approval-design.md`
+**Spec:** `/mnt/work/projects/omarchy-auth-prompts/docs/specs/2026-11-22-remote-approval-design.md`
 ("Choosing the seat" step 5 and the race; "Classifying signing requests"; "Limits and deadlines";
 "Logging").
 
