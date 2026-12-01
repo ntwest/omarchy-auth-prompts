@@ -26,8 +26,10 @@ The shell is restarted only when no authentication prompt is live.
 Releases no longer ship the retired privilege broker, its SSH wrapper, the old seat signer,
 yk-has-cred or yk-ssh: remote approval and seat SSH logins belong to remote-approval. Activating a
 newer release removes those launchers and the ntw.privilege-seat plugin from an older one.
-Use --auth-card PATH with either command to package AuthCard.qml from auth-cards for local polkit.
-Later releases keep using the active release's component until an explicit replacement is supplied.
+The authentication card comes only from the sibling auth-cards repository: pass --auth-card PATH
+(auth-cards/plugin/AuthCard.qml) to either command; it is packaged into both the polkit and the
+ssh-askpass plugin. Later releases keep using the active release's card until a new one is supplied.
+The release version always ends in -card-<digest of the card>.
 
 The release holds a copy of this file and ~/.local/bin/omarchy-auth-prompts runs it, so status,
 uninstall and rollback work without the checkout; `install` runs only from a checkout.
@@ -122,7 +124,6 @@ RELEASE_FILES: list[str] = [
     "polkit-dialog/PolkitAgent.qml",
     "polkit-dialog/PolkitModel.js",
     "polkit-dialog/manifest.json",
-    "auth-ui/AuthCard.qml",
     "bin/pkexec-queued",
     "bin/auth-turn",
     "bin/omarchy-ssh-askpass",
@@ -134,11 +135,12 @@ RELEASE_FILES: list[str] = [
     "ssh-askpass/plugin/manifest.json",
     "ssh-askpass/plugin/AskpassModel.js",
 ]
-# Copy the shared card into each plugin inside an immutable release.
-PLUGIN_SHARED: dict[str, str] = {
-    LOCAL_AUTH_CARD: "auth-ui/AuthCard.qml",
-    "ssh-askpass/plugin/AuthUi/AuthCard.qml": "auth-ui/AuthCard.qml",
-}
+# The auth-cards card is copied into each plugin inside an immutable release.
+SSH_AUTH_CARD = "ssh-askpass/plugin/AuthUi/AuthCard.qml"
+PACKAGED_AUTH_CARDS = (LOCAL_AUTH_CARD, SSH_AUTH_CARD)
+NO_AUTH_CARD_MESSAGE = ("no authentication card: pass --auth-card /path/to/auth-cards/plugin/AuthCard.qml "
+                        "(the active release has none to carry forward). On a host without an auth-cards "
+                        "checkout, first copy plugin/AuthCard.qml from main's auth-cards checkout to the host")
 # ~/.local/bin/<name> -> the release program it runs.
 LAUNCHERS: dict[str, str] = {
     "pkexec-queued": "bin/pkexec-queued",
@@ -354,14 +356,16 @@ def verify_release_hashes(release: Path) -> None:
         raise InstallError(f"invalid release digest manifest: {exc}") from exc
 
 
-def selected_auth_card(lay: Layout, auth_card: Path | None) -> Path | None:
+def selected_auth_card(lay: Layout, auth_card: Path | None) -> Path:
+    """The explicit card, else the active release's. Only the polkit copy is carried forward: a
+    release with the marker holds the auth-cards card there (its askpass copy may be older)."""
     if auth_card is not None:
         return auth_card
     release = active_release(lay)
     if release is not None and exists(release / LOCAL_AUTH_CARD_MARKER):
         verify_release_hashes(release)
         return release / LOCAL_AUTH_CARD
-    return None
+    raise InstallError(NO_AUTH_CARD_MESSAGE)
 
 
 def read_auth_card(path: Path) -> bytes:
@@ -393,13 +397,6 @@ def _copy_release_sources(stage: Path, source: Path) -> None:
             dst = stage / src.relative_to(source)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
-    for directory, names in PLUGINS.values():
-        for name in names:
-            destination = f"{directory}/{name}"
-            if origin := PLUGIN_SHARED.get(destination):
-                target = stage / destination
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(stage / origin, target)
 
 
 def build_release(lay: Layout, version: str, inputs: ReleaseInputs) -> Path:
@@ -412,9 +409,11 @@ def build_release(lay: Layout, version: str, inputs: ReleaseInputs) -> Path:
         stage.mkdir()
         (stage / ".nobackup").touch()
         _copy_release_sources(stage, inputs.source)
-        if (card := selected_auth_card(lay, inputs.auth_card)) is not None:
-            (stage / LOCAL_AUTH_CARD).write_bytes(read_auth_card(card))
-            (stage / LOCAL_AUTH_CARD_MARKER).touch()
+        card = read_auth_card(selected_auth_card(lay, inputs.auth_card))
+        for packaged in PACKAGED_AUTH_CARDS:
+            (stage / packaged).parent.mkdir(parents=True, exist_ok=True)
+            (stage / packaged).write_bytes(card)
+        (stage / LOCAL_AUTH_CARD_MARKER).touch()
         (stage / "VERSION").write_text(version + "\n")
         (stage / "INSTALL.json").write_text(ReleaseSpec.current().dump())
         done = subprocess.run([PYTHON, "-I", "-m", "compileall", "-q", str(stage)],
@@ -1304,7 +1303,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     b.add_argument("--allow-dirty", action="store_true")
     for command in (i, b):
         command.add_argument("--auth-card", type=Path, metavar="PATH",
-                             help="AuthCard.qml from auth-cards for local polkit")
+                             help="auth-cards/plugin/AuthCard.qml (default: the active release's card)")
     args = p.parse_args(argv)
     for flag in ("dry_run", "check", "trial"):
         if getattr(args, flag, False) and not args.system:
@@ -1322,9 +1321,8 @@ def _run_release_command(args: argparse.Namespace) -> None:
         raise InstallError(f"the working tree has uncommitted changes ({version}); "
                            "commit them or pass --allow-dirty")
     auth_card = selected_auth_card(Layout(Path.home()), args.auth_card)
-    if auth_card is not None:
-        digest = hashlib.sha256(read_auth_card(auth_card)).hexdigest()[:12]
-        version += f"-card-{digest}"
+    digest = hashlib.sha256(read_auth_card(auth_card)).hexdigest()[:12]
+    version += f"-card-{digest}"
     if args.cmd == "build":
         build(version, auth_card=auth_card)
     else:

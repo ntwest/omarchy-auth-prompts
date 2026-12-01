@@ -73,6 +73,35 @@ def isolated_test_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+FIXTURE_AUTH_CARD = b"import QtQuick\nItem { property string fixture: \"installer-mechanics\" }\n"
+
+
+@pytest.fixture(autouse=True)
+def fallback_auth_card(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory,
+                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """Installer tests need card bytes, but the card lives in auth-cards. Where nothing was selected
+    (no --auth-card, no active release to carry from) hand the installer a small stand-in card.
+    Mark a test no_default_card to see the real "no card" refusal."""
+    if "no_default_card" in request.keywords:
+        return
+    import install
+
+    directory = tmp_path_factory.mktemp("fixture-card")
+    card = directory / "AuthCard.qml"
+    card.write_bytes(FIXTURE_AUTH_CARD)
+    real = install.selected_auth_card
+
+    def selected(lay: install.Layout, auth_card: Path | None) -> Path:
+        try:
+            return real(lay, auth_card)
+        except install.InstallError as exc:
+            if install.NO_AUTH_CARD_MESSAGE not in str(exc):
+                raise
+            return card
+
+    monkeypatch.setattr(install, "selected_auth_card", selected)
+
+
 def load_script(name: str) -> ModuleType:
     """Import a hyphenated script from polkit-dialog/ as a module."""
     path = DIALOG / name

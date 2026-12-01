@@ -148,7 +148,7 @@ Rules that bind every crate are in remote-approval's AGENTS.md. One crate, one j
 
 auth-cards is one Omarchy shell panel plugin, id `remote-approval.auth-cards`, plus the display protocol. The plugin directory holds `shell.qml`, `Card.qml`, `AuthCard.qml`, `CardModel.js`, and `manifest.json`. The protocol file is `protocol/card-v1.schema.json`. Shared fixtures are `protocol/examples/`.
 
-The local polkit controller can also use `AuthCard.qml` from this repository. The user release installer packages it with the local plugin when given `--auth-card`. The local controller continues to use its polkit connection. [Local polkit card decision](../adr/0001-local-polkit-shares-auth-card.md)
+The local polkit controller and the ssh-askpass plugin use `plugin/AuthCard.qml` from auth-cards, which is the only copy of the card. The user release installer packages it into both plugins and requires `--auth-card` unless the active release can supply it. The local controller continues to use its polkit connection. [Local polkit card decision](../adr/0001-local-polkit-shares-auth-card.md)
 
 The plugin is `keepLoaded`. Saving a file does not reach the running shell. A shell restart applies it, and only when no `pkexec` is in flight. Enter approves. Escape cancels. Replies go to a FIFO the caller created, written from a child with a five-second timeout. The caller never creates a regular file for that reply. Those rules are in auth-cards' AGENTS.md.
 

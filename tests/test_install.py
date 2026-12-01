@@ -97,49 +97,6 @@ def test_install_builds_a_release_launchers_and_plugin_copies(home: Path) -> Non
     assert not list(lay.releases.glob(".stage-*"))
 
 
-def test_shared_auth_card_is_copied_to_each_release_and_installed_plugin(home: Path,
-                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
-    """A later shared-card install must not alter a release built before the card inventory."""
-    shared_paths = (
-        "auth-ui/AuthCard.qml",
-        "polkit-dialog/AuthUi/AuthCard.qml",
-        "ssh-askpass/plugin/AuthUi/AuthCard.qml",
-    )
-    with monkeypatch.context() as old_release:
-        old_release.setattr(install, "RELEASE_FILES", [
-            path for path in install.RELEASE_FILES if path != "auth-ui/AuthCard.qml"
-        ])
-        old_release.setattr(install, "PLUGIN_SHARED", {
-            destination: origin for destination, origin in install.PLUGIN_SHARED.items()
-            if "AuthUi/" not in destination
-        })
-        old_release.setattr(install, "PLUGINS", {
-            plugin: (directory, [name for name in names if name != "AuthUi/AuthCard.qml"])
-            for plugin, (directory, names) in install.PLUGINS.items()
-        })
-        old = install.build("old", home=home, out=Out())
-    old_manifest = (old / "RELEASE.json").read_bytes()
-    assert all(not (old / path).exists() for path in shared_paths)
-
-    install.install("current", home=home, out=Out())
-    lay = install.Layout(home)
-    current = lay.releases / "current"
-    canonical = (current / "auth-ui/AuthCard.qml").read_bytes()
-    assert canonical
-    for path in shared_paths:
-        copied = current / path
-        assert copied.is_file()
-        assert not copied.is_symlink()
-        assert copied.read_bytes() == canonical
-    for plugin in install.PLUGINS:
-        copied = lay.plugins / plugin / "AuthUi/AuthCard.qml"
-        assert copied.is_file()
-        assert not copied.is_symlink()
-        assert copied.read_bytes() == canonical
-    assert (old / "RELEASE.json").read_bytes() == old_manifest
-    assert all(not (old / path).exists() for path in shared_paths)
-
-
 def test_launcher_runs_the_current_release(home: Path) -> None:
     install.install("t1", home=home, out=Out())
     lay = install.Layout(home)
@@ -150,17 +107,135 @@ def test_launcher_runs_the_current_release(home: Path) -> None:
     assert done.stdout == "t1 a b c\n"
 
 
-def test_local_polkit_can_use_the_auth_cards_component(home: Path, tmp_path: Path) -> None:
+def test_the_selected_card_is_copied_to_each_plugin_of_the_release_and_installed(home: Path,
+                                                                                  tmp_path: Path) -> None:
     card = tmp_path / "AuthCard.qml"
-    card.write_bytes((install.REPO / "auth-ui/AuthCard.qml").read_bytes() + b"\n// shared source\n")
-    install.install("before", home=home, out=Out())
-    install.install("shared", home=home, auth_card=card, out=Out())
+    card.write_bytes(b"import QtQuick\nItem { property string source: \"auth-cards\" }\n")
+    release = install.build("one", home=home, auth_card=card, out=Out())
+    assert not (install.REPO / "auth-ui").exists()
+    for path in install.PACKAGED_AUTH_CARDS:
+        copied = release / path
+        assert copied.is_file()
+        assert not copied.is_symlink()
+        assert copied.read_bytes() == card.read_bytes()
+        assert path in json.loads((release / "RELEASE.json").read_text())
+    assert (release / install.LOCAL_AUTH_CARD_MARKER).is_file()
 
+    install.install("two", home=home, auth_card=card, out=Out())
+    lay = install.Layout(home)
+    for plugin in install.PLUGINS:
+        copied = lay.plugins / plugin / "AuthUi/AuthCard.qml"
+        assert copied.is_file()
+        assert not copied.is_symlink()
+        assert copied.read_bytes() == card.read_bytes()
+    assert install.status(home=home)["drift"] == []
+
+
+@pytest.mark.no_default_card
+def test_a_build_without_a_card_or_an_active_release_says_where_to_get_one(home: Path) -> None:
+    with pytest.raises(install.InstallError, match=r"--auth-card /path/to/auth-cards/plugin/AuthCard\.qml"):
+        install.build("none", home=home, out=Out())
+    with pytest.raises(install.InstallError, match="--auth-card"):
+        install.install("none", home=home, out=Out())
+    assert not (install.Layout(home).releases / "none").exists()
+
+
+@pytest.mark.no_default_card
+def test_the_cli_refuses_without_a_card_before_choosing_a_version(home: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                  capsys: pytest.CaptureFixture[str]) -> None:
+    def clean(source: Path) -> tuple[str, bool]:
+        return "clean", False
+
+    monkeypatch.setattr(install, "source_version", clean)
+    assert install.main(["build"]) != 0
+    assert "--auth-card /path/to/auth-cards/plugin/AuthCard.qml" in capsys.readouterr().err
+
+
+@pytest.mark.no_default_card
+def test_a_card_is_carried_forward_from_a_release_installed_before_this_change(home: Path,
+                                                                                tmp_path: Path) -> None:
+    """Today's releases have the marker and the card at the polkit path; their askpass copy is the
+    old in-repo card and must not be carried."""
+    card = tmp_path / "AuthCard.qml"
+    card.write_bytes(b"import QtQuick\nItem { property string source: \"auth-cards\" }\n")
+    install.install("old", home=home, auth_card=card, out=Out())
+    old = install.Layout(home).releases / "old"
+    stale = b"// the old in-repo card\n"
+    (old / install.SSH_AUTH_CARD).write_bytes(stale)
+    (old / "RELEASE.json").write_text(json.dumps(install.release_hashes(old)))
+    install.install("new", home=home, out=Out())
+    lay = install.Layout(home)
+    for path in install.PACKAGED_AUTH_CARDS:
+        assert (lay.releases / "new" / path).read_bytes() == card.read_bytes()
+    assert install.status(home=home)["drift"] == []
+
+
+@pytest.mark.no_default_card
+def test_upgrade_from_a_release_in_todays_real_layout(home: Path, tmp_path: Path) -> None:
+    """Built by hand as today's releases are: the in-repo card at auth-ui/ and (stale) in the askpass
+    plugin, the auth-cards card plus the marker at the polkit path."""
+    card = tmp_path / "AuthCard.qml"
+    card.write_bytes(b"import QtQuick\nItem { property string source: \"auth-cards\" }\n")
+    stale = b"// the old in-repo card\n"
+    lay = install.Layout(home)
+    old = install.build("old", home=home, auth_card=card, out=Out())
+    (old / "auth-ui").mkdir()
+    (old / "auth-ui/AuthCard.qml").write_bytes(stale)
+    (old / install.SSH_AUTH_CARD).write_bytes(stale)
+    (old / "RELEASE.json").write_text(json.dumps(install.release_hashes(old), sort_keys=True, indent=1) + "\n")
+    assert "auth-ui/AuthCard.qml" in json.loads((old / "RELEASE.json").read_text())
+    spec = json.loads((old / "INSTALL.json").read_text())
+    assert "AuthUi/AuthCard.qml" in spec["plugins"]["ntw.polkit"][1]
+    inst = install.Installer(lay, install.load_manifest(lay) or install.new_manifest(), Out())
+    inst.activate("old")
+    askpass = lay.plugins / "ntw.ssh-askpass/AuthUi/AuthCard.qml"
+    polkit = lay.plugins / "ntw.polkit/AuthUi/AuthCard.qml"
+    assert askpass.read_bytes() == stale
+    assert install.status(home=home)["drift"] == []
+
+    install.install("new", home=home, out=Out())
+    new = lay.releases / "new"
+    for path in install.PACKAGED_AUTH_CARDS:
+        assert (new / path).read_bytes() == card.read_bytes()
+    assert polkit.read_bytes() == askpass.read_bytes() == card.read_bytes()
+    assert not (new / "auth-ui").exists()
+    assert not list(lay.plugins.rglob("auth-ui"))
+    assert install.status(home=home)["drift"] == []
+
+    install.rollback(home=home, out=Out())
+    assert lay.current.read_text() == "old\n"
+    assert askpass.read_bytes() == stale
+    assert polkit.read_bytes() == card.read_bytes()
+    assert install.status(home=home)["drift"] == []
+    install.uninstall(home=home, out=Out())
+    assert not (home / ".local/share/omarchy-auth-prompts").exists()
+
+
+@pytest.mark.no_default_card
+def test_a_release_without_the_marker_is_not_a_card_source(home: Path, tmp_path: Path) -> None:
+    card = tmp_path / "AuthCard.qml"
+    card.write_bytes(b"import QtQuick\nItem {}\n")
+    install.install("old", home=home, auth_card=card, out=Out())
+    old = install.Layout(home).releases / "old"
+    (old / install.LOCAL_AUTH_CARD_MARKER).unlink()
+    (old / "RELEASE.json").write_text(json.dumps(install.release_hashes(old)))
+    with pytest.raises(install.InstallError, match="--auth-card"):
+        install.build("next", home=home, out=Out())
+
+
+def test_the_selected_card_is_installed_and_survives_the_source_going_away(home: Path, tmp_path: Path) -> None:
+    card = tmp_path / "AuthCard.qml"
+    card.write_bytes(b"import QtQuick\nItem { property int n: 1 }\n")
+    install.install("before", home=home, out=Out())
     lay = install.Layout(home)
     installed = lay.plugins / "ntw.polkit/AuthUi/AuthCard.qml"
+    before = installed.read_bytes()
+    assert before != card.read_bytes()
+    install.install("shared", home=home, auth_card=card, out=Out())
+
     staged = lay.releases / "shared/polkit-dialog/AuthUi/AuthCard.qml"
     assert installed.read_bytes() == staged.read_bytes() == card.read_bytes()
-    assert (lay.plugins / "ntw.ssh-askpass/AuthUi/AuthCard.qml").read_bytes() != card.read_bytes()
+    assert (lay.plugins / "ntw.ssh-askpass/AuthUi/AuthCard.qml").read_bytes() == card.read_bytes()
     card.unlink()
     install.verify_release_hashes(lay.releases / "shared")
     install.install("next", home=home, out=Out())
@@ -168,7 +243,7 @@ def test_local_polkit_can_use_the_auth_cards_component(home: Path, tmp_path: Pat
     install.rollback(home=home, out=Out())
     assert installed.read_bytes() == staged.read_bytes()
     install.rollback(home=home, out=Out())
-    assert installed.read_bytes() == (install.REPO / "auth-ui/AuthCard.qml").read_bytes()
+    assert installed.read_bytes() == before
 
 
 def test_local_polkit_rejects_a_missing_auth_card_before_activation(home: Path, tmp_path: Path) -> None:
@@ -180,7 +255,7 @@ def test_local_polkit_rejects_a_missing_auth_card_before_activation(home: Path, 
 
 def test_local_polkit_does_not_carry_a_modified_release_card_forward(home: Path, tmp_path: Path) -> None:
     card = tmp_path / "AuthCard.qml"
-    card.write_bytes((install.REPO / "auth-ui/AuthCard.qml").read_bytes())
+    card.write_bytes(b"import QtQuick\nItem {}\n")
     install.install("shared", home=home, auth_card=card, out=Out())
     release = install.Layout(home).releases / "shared"
     (release / install.LOCAL_AUTH_CARD).write_text("// changed after installation\n")
@@ -417,7 +492,11 @@ def test_guard_refuses_the_real_home_in_test_mode() -> None:
         install.guard_home(real)                    # checks only; touches nothing
 
 
-def test_cli_refuses_a_dirty_tree(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_refuses_a_dirty_tree(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+                                  tmp_path: Path) -> None:
+    card = tmp_path / "AuthCard.qml"
+    card.write_bytes(b"import QtQuick\nItem {}\n")
+    suffix = f"-card-{hashlib.sha256(card.read_bytes()).hexdigest()[:12]}"
     def dirty(source: Path) -> tuple[str, bool]:
         return "abc1234-dirty", True
 
@@ -430,8 +509,8 @@ def test_cli_refuses_a_dirty_tree(monkeypatch: pytest.MonkeyPatch, capsys: pytes
     monkeypatch.setattr(install, "install", record)
     assert install.main(["install"]) == 1
     assert "uncommitted changes" in capsys.readouterr().err
-    assert install.main(["install", "--allow-dirty"]) == 0
-    assert calls == ["abc1234-dirty"]
+    assert install.main(["install", "--allow-dirty", "--auth-card", str(card)]) == 0
+    assert calls == ["abc1234-dirty" + suffix]
 
 
 def test_cli_status_and_uninstall(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -687,8 +766,10 @@ def test_installer_runs_as_a_program(home: Path) -> None:
     assert '"installed": false' in done.stdout
 
 
-def test_installer_program_install_then_uninstall(home: Path) -> None:
-    done = _installer("install", "--allow-dirty", "--no-restart")
+def test_installer_program_install_then_uninstall(home: Path, tmp_path: Path) -> None:
+    card = tmp_path / "AuthCard.qml"
+    card.write_bytes(b"import QtQuick\nItem {}\n")
+    done = _installer("install", "--allow-dirty", "--no-restart", "--auth-card", str(card))
     assert done.returncode == 0, done.stderr
     lay = install.Layout(home)
     for name in install.LAUNCHERS:
@@ -776,9 +857,7 @@ def test_build_preserves_active_manifest_and_refuses_active_replacement(home: Pa
     assert lay.manifest.read_bytes() == manifest
 
 
-@pytest.mark.parametrize("with_auth_card", [False, True])
-def test_cli_build_never_calls_install(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                       with_auth_card: bool) -> None:
+def test_cli_build_never_calls_install(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, dict[str, object]]] = []
 
     def stage(version: str, **kwargs: object) -> Path:
@@ -794,15 +873,10 @@ def test_cli_build_never_calls_install(home: Path, tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(install, "source_version", clean)
     monkeypatch.setattr(install, "build", stage)
     monkeypatch.setattr(install, "install", forbidden)
-    args = ["build"]
-    card = None
-    version = "clean"
-    if with_auth_card:
-        card = tmp_path / "AuthCard.qml"
-        card.write_bytes(b"import QtQuick\nItem {}\n")
-        args.extend(["--auth-card", str(card)])
-        version += f"-card-{hashlib.sha256(card.read_bytes()).hexdigest()[:12]}"
-    assert install.main(args) == 0
+    card = tmp_path / "AuthCard.qml"
+    card.write_bytes(b"import QtQuick\nItem {}\n")
+    version = f"clean-card-{hashlib.sha256(card.read_bytes()).hexdigest()[:12]}"
+    assert install.main(["build", "--auth-card", str(card)]) == 0
     assert calls == [(version, {"auth_card": card})]
 
 

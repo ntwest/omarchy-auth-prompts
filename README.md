@@ -39,7 +39,7 @@ Proposed work: [screen unlock and USB/YubiKey boot unlock](docs/plans/2026-10-25
 | `plans/` | Design notes and investigations (device contention, the dialog, remote SSH auth, LUKS, ...) |
 | `skills/security-keys/` | The agent skill: rules for working near a pending authentication |
 | [`install-yubikey-auth.sh`](install-yubikey-auth.sh) | pam_u2f setup for polkit and sudo |
-| [`install.py`](install.py) | Release install for this user: `make install` / `make uninstall`. Nothing installed points into the repo; `uninstall` restores what it replaced |
+| [`install.py`](install.py) | Release install for this user: `make install ARGS="--auth-card /mnt/work/projects/auth-cards/plugin/AuthCard.qml"` / `make uninstall`. The card comes only from the auth-cards repository (no copy here); later installs carry it forward from the active release. A host with no auth-cards checkout (basement, the laptops) first needs `plugin/AuthCard.qml` copied over from main's checkout; pass that copy with `--auth-card`. Nothing installed points into the repo; `uninstall` restores what it replaced |
 | `lib/` | The turn list (`turns.py`), the ssh gate (`gate.py`), the watchdog that holds and releases an ssh's turn, and the Python askpass (`askpass.py`), with their helpers |
 | `ssh/` | `omarchy-auth-prompts.conf.in`, the `Match exec` block installed as `~/.ssh/omarchy-auth-prompts.conf` |
 | `bin/` | Entry points: `auth-turn`, `omarchy-ssh-askpass` and `pkexec-queued` (`pkexec` through the turn list; works around Quickshell 0.3.1 dropping overlapping polkit requests). Tests: `tests/test-pkexec-queued.sh` |
@@ -170,7 +170,7 @@ can approve the wrong request, and concurrent access wedges the FIDO applet for 
 ### Install, test mode, uninstall
 
 ```bash
-make install ARGS="--ssh-config --session-env"   # = /usr/bin/python3 -I install.py install ...
+make install ARGS="--ssh-config --session-env --auth-card /mnt/work/projects/auth-cards/plugin/AuthCard.qml"   # = /usr/bin/python3 -I install.py install ...
 /usr/bin/python3 -I install.py status      # drift check
 make uninstall               # puts back the symlinks, scripts and plugin copies it replaced
 ```

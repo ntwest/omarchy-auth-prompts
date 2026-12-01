@@ -11,7 +11,7 @@ gate: ## Lint + typecheck (strict)
 	uvx basedpyright
 
 test: export OMARCHY_AUTH_PROMPTS_TEST := 1
-test: test-py test-js test-shell test-ui ## All tests in test mode (`make -j test`: all three at once)
+test: test-py test-js test-shell ## All tests in test mode (`make -j test`: all three at once)
 
 test-py: export OMARCHY_AUTH_PROMPTS_TEST := 1
 PYTEST_WORKERS ?= 4
@@ -46,13 +46,8 @@ test-serial: test-js test-shell ## Like test, but pytest in one process (for deb
 install: ## Install the committed tree as a release (ARGS="--session-env" etc.)
 	/usr/bin/python3 -I install.py install $(ARGS)
 
-build: ## Stage a committed inactive release (ARGS="--auth-card /absolute/AuthCard.qml")
+build: ## Stage a committed inactive release (ARGS="--auth-card /mnt/work/projects/auth-cards/plugin/AuthCard.qml")
 	/usr/bin/python3 -I install.py build $(ARGS)
 
 uninstall: ## Remove the installed release and restore what it replaced
 	/usr/bin/python3 -I install.py uninstall
-
-.PHONY: test-ui
-QML_TEST_RUNNER ?= /usr/lib/qt6/bin/qmltestrunner
-test-ui: ## Shared authentication card keyboard, masking and lifecycle tests
-	QT_FORCE_STDERR_LOGGING=1 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software $(QML_TEST_RUNNER) -input tests/fixtures/auth-card -import tests/fixtures/qml-stubs

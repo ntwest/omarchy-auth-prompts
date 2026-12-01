@@ -16,6 +16,7 @@ package = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["no_default_card: run without the conftest fallback authentication card"]
 
 # ---- strict gate: adopts the writing-python plugin's strict-config.toml ----
 [tool.ruff]

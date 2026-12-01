@@ -8,7 +8,7 @@ last_verified: 2026-12-01
 
 # Shared authentication card
 
-Local Polkit and SSH askpass use one compact card. The remote-approval seat reuses it for remote root requests; the delegated-SSH and remote-root adapters that lived here were removed on 2026-12-01. The canonical [AuthCard.qml](../../auth-ui/AuthCard.qml) owns presentation. Each release packages identical regular-file copies for the isolated plugins. Existing adapters retain request validation, credential submission, cancellation, expiry and authentication state.
+Local Polkit and SSH askpass use one compact card. The remote-approval seat reuses it for remote root requests; the delegated-SSH and remote-root adapters that lived here were removed on 2026-12-01. The card is `plugin/AuthCard.qml` in the sibling auth-cards repository (`/mnt/work/projects/auth-cards`), the only source of the card; this repository holds no copy. The installer needs `--auth-card PATH` (or an active release to carry the card from) and packages identical regular-file copies into the polkit and ssh-askpass plugins. A host without an auth-cards checkout (basement, whose release has no marker, and the laptops, which install from a git bundle) first copies `plugin/AuthCard.qml` from main's checkout, then passes that copy with `--auth-card`. The release version ends in `-card-<digest>`. Existing adapters retain request validation, credential submission, cancellation, expiry and authentication state.
 
 ## Short summary and keyboard controls
 
@@ -24,7 +24,7 @@ Details is a button that expands the same window downward and may widen it. The 
 
 Each time a polkit card appears, it ignores keys for 400 milliseconds and then clears its field. A card that takes the keyboard while the user types elsewhere must not take an Escape, which would cancel the request, or a password's first letters. While the guard is on, Enter and Escape do nothing and the field is read-only. The SSH and root cards do not use the guard.
 
-Evidence: [canonical card](../../auth-ui/AuthCard.qml) `inputGuard`, [Polkit adapter](../../polkit-dialog/PolkitAgent.qml) and `inputGuardMs` in [PolkitModel.js](../../polkit-dialog/PolkitModel.js). Verified 2026-11-14 by source inspection.
+Evidence: the auth-cards card (`plugin/AuthCard.qml` in the auth-cards repository) `inputGuard`, [Polkit adapter](../../polkit-dialog/PolkitAgent.qml) and `inputGuardMs` in [PolkitModel.js](../../polkit-dialog/PolkitModel.js). Verified 2026-11-14 by source inspection.
 
 ## Tries lines warn before a PIN blocks
 
@@ -73,7 +73,7 @@ Main and Legion completed real SSH and local approval demonstrations. The later 
 
 ## Evidence
 
-- Code: [canonical card](../../auth-ui/AuthCard.qml), [Polkit adapter](../../polkit-dialog/PolkitAgent.qml), [SSH adapter](../../ssh-askpass/plugin/shell.qml), and [agent context](../../lib/agent_context.py).
-- Tests: [Qt card behavior](../../tests/fixtures/auth-card/tst_auth_card.qml), [presentation models](../../tests/test-auth-presentation.js), and [agent context](../../tests/test_agent_context.py).
+- Code: the auth-cards card (`plugin/AuthCard.qml` in the auth-cards repository), [Polkit adapter](../../polkit-dialog/PolkitAgent.qml), [SSH adapter](../../ssh-askpass/plugin/shell.qml), and [agent context](../../lib/agent_context.py).
+- Tests: the card's Qt behavior tests live in auth-cards (`just check` there); here, [presentation models](../../tests/test-auth-presentation.js), and [agent context](../../tests/test_agent_context.py).
 - Lifecycle: the completed UI plan was removed on 2026-11-14; current truth lives here.
 - Verified: November 6, 2026, from existing source, gate results and recorded live demonstrations. The input guard and tries-line sections were verified 2026-11-14 by source inspection. Broader acceptance remains in the [roadmap](../../plans/README.md).
