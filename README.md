@@ -61,14 +61,14 @@ Proposed work: [screen unlock and USB/YubiKey boot unlock](docs/plans/2026-10-25
 | Path | What |
 |---|---|
 | `polkit-dialog/` | `ntw.polkit`, a clone of Omarchy's `omarchy.polkit` shell plugin: YubiKey touch/PIN states, orphan and contention detection, optional reversed label. Plus the helpers it ships with (`security-key-status.py`, `fido_locks.py`, `pam-u2f-trace.py`) and the root-side guards (`fido-wait-free`, `fido-contention-watch`) |
-| `ssh-askpass/` | `ntw.ssh-askpass` shell plugin, `omarchy-ssh-askpass` and `yk-ssh`: YubiKey PIN and touch prompts for ssh in a polkit-style dialog, so a session without a terminal can open a YubiKey login |
+| `ssh-askpass/` | `ntw.ssh-askpass` shell plugin and `omarchy-ssh-askpass`: password, passphrase and security-key prompts for ssh in a polkit-style dialog. `yk-ssh` stays in the source tree only; releases no longer ship it |
 | `plans/` | Design notes and investigations (device contention, the dialog, remote SSH auth, LUKS, ...) |
 | `skills/security-keys/` | The agent skill: rules for working near a pending authentication |
 | [`install-yubikey-auth.sh`](install-yubikey-auth.sh) | pam_u2f setup for polkit and sudo |
 | [`install.py`](install.py) | Release install for this user: `make install` / `make uninstall`. Nothing installed points into the repo; `uninstall` restores what it replaced |
 | `lib/` | The turn list (`turns.py`), the ssh gate (`gate.py`), the watchdog that holds and releases an ssh's turn, and the Python askpass (`askpass.py`), with their helpers |
 | `ssh/` | `omarchy-auth-prompts.conf.in`, the `Match exec` block installed as `~/.ssh/omarchy-auth-prompts.conf` |
-| `bin/` | Entry points: `auth-turn`, `omarchy-ssh-askpass`, `yk-has-cred`, and `pkexec-queued` (`pkexec` through the turn list; works around Quickshell 0.3.1 dropping overlapping polkit requests). Tests: `tests/test-pkexec-queued.sh` |
+| `bin/` | Entry points: `auth-turn`, `omarchy-ssh-askpass` and `pkexec-queued` (`pkexec` through the turn list; works around Quickshell 0.3.1 dropping overlapping polkit requests). Tests: `tests/test-pkexec-queued.sh` |
 | `tools/` | `contact_sheet.py`: every dialog state rendered on a plain backdrop (see below) |
 | `handoffs/` | Tasks for other agents, e.g. the local Quickshell patch (nothing sent upstream) |
 
@@ -92,7 +92,7 @@ Without an override these recipes use `TMPDIR`, falling back to `/tmp`.
 `just clean` uses the same root and removes completed runs marked by this project.
 
 In the gate: `lib/`, `install.py`, the `bin/*` entry points (`auth-turn`, `omarchy-ssh-askpass`,
-`yk-has-cred`), `tools/`, `polkit-dialog/fido_locks.py`, `security-key-status.py`,
+and the retired `yk-has-cred` until its source is removed), `tools/`, `polkit-dialog/fido_locks.py`, `security-key-status.py`,
 `pam-u2f-trace.py`, `tests/`.
 Left out on purpose: `fido-wait-free.py` (replaced by the PAM turn waiter in project C; the old
 tower's installed copy keeps working), `fido-contention-watch.py` (root service, not ported),
@@ -122,26 +122,12 @@ survive reboot; desktop prompts need a logged-in graphical session. Fresh logins
 passed in all four requested directions and main ↔ Legion passed after swapping
 keys. A post-reboot login test has not been run.
 
-### Which key ssh offers: model ID and serial
+### Which key ssh offers
 
-`yk-has-cred` picks the key file whose YubiKey is plugged in. It reads
-`~/.ssh/yubikey-aaguids`, one line per key file:
-
-```text
-<aaguid> <keyfile> [serial]
-d7781e5de35346aaafe23ca49f13332a ~/.ssh/id_ed25519_sk_ntw_touch_0407 REDACTED-NFC-A
-ff4dac45ede84ec2acedcf66103f4335 ~/.ssh/id_ed25519_sk_ntw_touch_0406 REDACTED-NANO-C
-```
-
-The AAGUID is a model ID, so it cannot tell two keys of the same model apart. The serial
-can. `yk-has-cred` reads it with Yubico's GET DEVICE INFO command over the FIDO interface,
-under the same libfido2 lock, with no PIN, no touch and no `ykman`. A line with a serial
-matches only that key. A line without one matches on model ID alone, as before. A key whose
-serial cannot be read, such as a non-Yubico key, also falls back to model ID. A key whose
-serial is readable but different is rejected. Added 2026-11-13 in `ded8da1`.
-
-To add a key, read its AAGUID with `fido2-token -I /dev/hidrawN` and its serial with
-`ykman list --serials`, then add a line on every client.
+Seat SSH logins offer named public key files such as `~/.ssh/id_ed25519_sk_touch_ntw-nfc-a.pub`
+through the `remote-approval` key service, which signs with whichever listed YubiKey is plugged in.
+The `yk-has-cred` helper that probed the key and `~/.ssh/yubikey-aaguids` are retired: no SSH
+config calls it since 2026-12-01, and releases no longer ship it.
 
 ## Retired: seat-signing sessions and the privilege broker
 
@@ -193,8 +179,8 @@ can approve the wrong request, and concurrent access wedges the FIDO applet for 
 - **Session `SSH_ASKPASS`.** `--session-env` writes `~/.config/uwsm/env.d/50-omarchy-auth-prompts`
   (`export SSH_ASKPASS=~/.local/bin/omarchy-ssh-askpass`), taking effect at the next login, so ssh
   started without a terminal asks in the dialog.
-- **Testing a fresh login.** `-o ControlPath=none` does not bypass `yk-has-cred`'s socket check
-  (it reads the socket path itself); stop the master with `ssh -O exit old-tower` instead.
+- **Testing a fresh login.** Stop the master with `ssh -O exit <host>` first, or use
+  `-o ControlMaster=no -o ControlPath=none` for a one-off login that ignores it.
 - **Typing into the PIN card.** It wants the YubiKey PIN, not the account password: a wrong one
   costs a PIN try (three in a row need a replug). ssh asks once per key per login, and a wrong PIN
   fails the login. The card shows the tries left.
