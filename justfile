@@ -2,8 +2,8 @@ set dotenv-filename := ".env.just"
 
 export BUILD_SCRATCH_ROOT := env("BUILD_SCRATCH_ROOT", env("TMPDIR", "/tmp"))
 
-sprawl *ARGS:
-    sprawl check {{ARGS}}
+agent-practice-sprawl *ARGS:
+    agent-practice-sprawl check {{ARGS}}
 
 # Use BUILD_SCRATCH_ROOT, falling back to TMPDIR or /tmp.
 [positional-arguments]
@@ -28,6 +28,6 @@ gate:
 docs-check:
     agent-practice-docs check --strict --summary --repo .
 
-check: gate test docs-check (sprawl "--no-update")
+check: gate test docs-check (agent-practice-sprawl "--no-update")
 
 ci: check
