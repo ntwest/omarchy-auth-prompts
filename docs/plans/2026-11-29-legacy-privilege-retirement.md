@@ -1,3 +1,11 @@
+---
+kind: plan
+status: active
+owner: ntw
+created: 2026-11-29
+last_verified: 2026-12-01
+---
+
 # Legacy privilege retirement implementation plan
 
 The four targets have retired the broker. The repository still ships it. Fix `pkexec-queued` first, prove Herdr and its reconnect service with system OpenSSH, then retire the user launchers and remove the old implementation. The November 29 host work is the starting point. Checked items have verification evidence below.
