@@ -49,7 +49,7 @@ test-serial: test-js test-shell ## Like test, but pytest in one process (for deb
 install: ## Install the committed tree as a release (ARGS="--session-env" etc.)
 	/usr/bin/python3 -I install.py install $(ARGS)
 
-build: ## Stage a committed inactive release (ARGS="--seat-agent-bundle /absolute/bundle")
+build: ## Stage a committed inactive release (ARGS="--auth-card /absolute/AuthCard.qml")
 	/usr/bin/python3 -I install.py build $(ARGS)
 
 uninstall: ## Remove the installed release and restore what it replaced

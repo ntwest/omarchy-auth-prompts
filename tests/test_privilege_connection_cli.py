@@ -3,15 +3,10 @@
 from __future__ import annotations
 
 import json
-import os
-import subprocess
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import privilege_connection_cli as cli
 import pytest
-
-import install
 
 
 @dataclass
@@ -195,26 +190,6 @@ def test_runtime_failure_never_prints_a_connected_claim(
     output = capsys.readouterr()
     assert output.out == ""
     assert "connection identity changed" in output.err
-
-
-def test_release_packages_a_versioned_connection_launcher() -> None:
-    assert install.LAUNCHERS.get("privilege-connection") == "bin/privilege-connection"
-    release = install.build(
-        "connection-test", home=Path(os.environ["HOME"]), out=lambda _line: None
-    )
-    assert (release / "lib/privilege_connection.py").is_file()
-    assert (release / "lib/privilege_borrowed_ssh.py").is_file()
-    program = release / "bin/privilege-connection"
-    result = subprocess.run(
-        ("/usr/bin/python3", "-I", str(program), "--version"),
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-
-    assert result.returncode == 0
-    assert result.stdout.strip() == "connection-test"
 
 
 def test_disconnect_reports_unavailable_as_failure() -> None:

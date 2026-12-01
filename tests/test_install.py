@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
 import pwd
-import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -97,28 +97,6 @@ def test_install_builds_a_release_launchers_and_plugin_copies(home: Path) -> Non
     assert not list(lay.releases.glob(".stage-*"))
 
 
-def test_ssh_entry_launchers_restore_a_preexisting_user_ssh(home: Path) -> None:
-    assert install.LAUNCHERS["ssh"] == "bin/privilege-ssh"
-    assert install.LAUNCHERS["privilege-ssh-entry"] == "bin/privilege-ssh-entry"
-    lay = install.Layout(home)
-    lay.bin.mkdir(parents=True)
-    prior = b"#!/bin/sh\n# existing user SSH command\nexec /usr/bin/ssh \"$@\"\n"
-    (lay.bin / "ssh").write_bytes(prior)
-    (lay.bin / "ssh").chmod(0o700)
-
-    install.install("ssh-entry", home=home, out=Out())
-    release = lay.releases / "ssh-entry"
-    install.verify_release_hashes(release)
-    assert (release / "bin/privilege-ssh").is_file()
-    assert (release / "bin/privilege-ssh-entry").is_file()
-    assert "bin/privilege-ssh" in (lay.bin / "ssh").read_text()
-    assert "bin/privilege-ssh-entry" in (lay.bin / "privilege-ssh-entry").read_text()
-
-    assert install.uninstall(home=home, out=Out()) == []
-    assert (lay.bin / "ssh").read_bytes() == prior
-    assert (lay.bin / "ssh").stat().st_mode & 0o777 == 0o700
-
-
 def test_shared_auth_card_is_copied_to_each_release_and_installed_plugin(home: Path,
                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
     """A later shared-card install must not alter a release built before the card inventory."""
@@ -126,14 +104,13 @@ def test_shared_auth_card_is_copied_to_each_release_and_installed_plugin(home: P
         "auth-ui/AuthCard.qml",
         "polkit-dialog/AuthUi/AuthCard.qml",
         "ssh-askpass/plugin/AuthUi/AuthCard.qml",
-        "ssh-askpass/privilege-plugin/AuthUi/AuthCard.qml",
     )
     with monkeypatch.context() as old_release:
         old_release.setattr(install, "RELEASE_FILES", [
             path for path in install.RELEASE_FILES if path != "auth-ui/AuthCard.qml"
         ])
-        old_release.setattr(install, "PRIVILEGE_PLUGIN_SHARED", {
-            destination: origin for destination, origin in install.PRIVILEGE_PLUGIN_SHARED.items()
+        old_release.setattr(install, "PLUGIN_SHARED", {
+            destination: origin for destination, origin in install.PLUGIN_SHARED.items()
             if "AuthUi/" not in destination
         })
         old_release.setattr(install, "PLUGINS", {
@@ -161,16 +138,6 @@ def test_shared_auth_card_is_copied_to_each_release_and_installed_plugin(home: P
         assert copied.read_bytes() == canonical
     assert (old / "RELEASE.json").read_bytes() == old_manifest
     assert all(not (old / path).exists() for path in shared_paths)
-
-
-def test_local_cards_build_without_the_legacy_seat_plugin(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delitem(install.PLUGINS, "ntw.privilege-seat")
-    release = install.build("local-cards", home=home, out=Out())
-    expected = (release / "auth-ui/AuthCard.qml").read_bytes()
-    for plugin in ("ntw.polkit", "ntw.ssh-askpass"):
-        directory, _names = install.PLUGINS[plugin]
-        assert (release / directory / "AuthUi/AuthCard.qml").read_bytes() == expected
-    assert not (release / "ssh-askpass/privilege-plugin/AuthUi/AuthCard.qml").exists()
 
 
 def test_launcher_runs_the_current_release(home: Path) -> None:
@@ -219,16 +186,6 @@ def test_local_polkit_does_not_carry_a_modified_release_card_forward(home: Path,
     (release / install.LOCAL_AUTH_CARD).write_text("// changed after installation\n")
     with pytest.raises(install.InstallError, match="release digest mismatch"):
         install.build("next", home=home, out=Out())
-
-
-def test_installed_privilege_seat_launcher_reports_its_staged_version(home: Path) -> None:
-    install.install("t1", home=home, out=Out())
-    launcher = install.Layout(home).bin / "privilege-seat"
-    done = subprocess.run([str(launcher), "--version"], capture_output=True, text=True,
-                          timeout=10, check=False)
-    assert done.returncode == 0, done.stderr
-    assert done.stdout == "t1\n"
-    assert done.stderr == ""
 
 
 def python_source(tmp_path: Path, printed: str | None) -> Path:
@@ -592,39 +549,6 @@ def test_include_into_a_new_config_file(home: Path) -> None:
     assert not cfg.exists()
 
 
-def test_compare_yk_has_cred_before_activation(home: Path) -> None:
-    bindir = home / ".local/bin"
-    bindir.mkdir(parents=True)
-    old = bindir / "yk-has-cred"
-    old.write_text('#!/bin/sh\ncase $1 in *yk2) exit 0 ;; esac\nexit 1\n')
-    old.chmod(0o755)
-    amap = home / ".ssh/yubikey-aaguids"
-    amap.parent.mkdir(mode=0o700)
-    amap.write_text("# map\nff4dac45ede84ec2acedcf66103f4335 ~/.ssh/id_ed25519_sk_yk1\n"
-                    "d7781e5de35346aaafe23ca49f13332a ~/.ssh/id_ed25519_sk_yk2\n")
-    questions: list[str] = []
-
-    def no(question: str) -> bool:
-        questions.append(question)
-        return False
-
-    out = Out()
-    with pytest.raises(install.InstallError, match="not activated"):
-        install.install("t1", home=home, out=out, compare=True, ask=no)
-    assert questions == ["Activate release t1?"]
-    assert not install.Layout(home).current.exists()
-    assert old.read_text().startswith("#!/bin/sh\ncase")                  # untouched
-    rows = [line for line in out.lines if "id_ed25519_sk_yk" in line]
-    assert len(rows) == 2
-    assert rows[1].split()[1] == "offered"                               # the old one, for yk2
-
-    def yes(question: str) -> bool:
-        return True
-
-    install.install("t1", home=home, out=Out(), compare=True, ask=yes)
-    assert install.Layout(home).current.read_text() == "t1\n"
-
-
 def test_shell_restart_only_when_no_prompt_is_live(home: Path, tmp_path: Path,
                                                    monkeypatch: pytest.MonkeyPatch) -> None:
     calls = tmp_path / "restarts"
@@ -677,19 +601,6 @@ def test_cli_uninstall_ssh_config_only(home: Path) -> None:
     assert not (home / ".local/bin/auth-turn").exists()
 
 
-def _compare_setup(home: Path) -> Path:
-    bindir = home / ".local/bin"
-    bindir.mkdir(parents=True)
-    log = home / "old-calls"
-    old = bindir / "yk-has-cred"
-    old.write_text(f"#!/bin/sh\necho \"$1\" >> {log}\nexit 0\n")
-    old.chmod(0o755)
-    amap = home / ".ssh/yubikey-aaguids"
-    amap.parent.mkdir(mode=0o700)
-    amap.write_text("ff4dac45ede84ec2acedcf66103f4335 ~/.ssh/id_ed25519_sk_yk1\n")
-    return log
-
-
 def _named_sleeper(tmp_path: Path, name: str) -> subprocess.Popen[bytes]:
     d = tmp_path / f"bin-{name}"
     d.mkdir()
@@ -717,53 +628,6 @@ def _wait_for(pid: int, comm: str | None = None) -> None:
         if data and (comm is None or data == comm[:15]):
             return
         subprocess.run(["sleep", "0.05"], check=True)
-
-
-@pytest.mark.parametrize("busy_kind", ["pkexec", "askpass-process", "card", "turn", "sk-helper"])
-def test_compare_refuses_while_an_authentication_is_pending(
-        home: Path, tmp_path: Path, busy_kind: str) -> None:
-    log = _compare_setup(home)
-    child: subprocess.Popen[bytes] | None = None
-    card_fd = -1
-    try:
-        if busy_kind == "pkexec":
-            child = _named_sleeper(tmp_path, "pkexec")
-            _wait_for(child.pid, "pkexec")
-        elif busy_kind == "askpass-process":
-            child = _fake_askpass(tmp_path)
-            _wait_for(child.pid)
-        elif busy_kind == "card":
-            card = tmp_path / "rt/ssh-askpass/r.0a1b2c3d4e5f"
-            card.parent.mkdir(parents=True)
-            os.mkfifo(card)
-            card_fd = os.open(card, os.O_RDWR)
-        elif busy_kind == "turn":
-            import turns
-            turns.TurnList().register("ssh", os.getpid(), "lab", "me")
-        else:
-            child = _named_sleeper(tmp_path, "ssh-sk-helper")
-            _wait_for(child.pid, "ssh-sk-helper")
-        out = Out()
-        with pytest.raises(install.InstallError, match="finish the open authentication prompt first"):
-            install.install("t1", home=home, out=out, compare=True, ask=lambda q: True)
-        assert not log.exists()
-        assert not any("Reading the security keys" in x for x in out.lines)
-        assert not install.Layout(home).current.exists()
-    finally:
-        if card_fd >= 0:
-            os.close(card_fd)
-        if child is not None:
-            child.kill()
-            child.wait()
-
-
-def test_compare_runs_both_when_nothing_is_pending(home: Path) -> None:
-    log = _compare_setup(home)
-    out = Out()
-    install.install("t1", home=home, out=out, compare=True, ask=lambda q: True)
-    assert "Reading the security keys now (old and new yk-has-cred)..." in out.lines
-    assert log.read_text().strip() == f"{home}/.ssh/id_ed25519_sk_yk1"
-    assert any("id_ed25519_sk_yk1" in x and "offered" in x for x in out.lines)
 
 
 def test_removing_the_include_is_byte_exact_with_latin1_and_crlf(home: Path) -> None:
@@ -888,170 +752,9 @@ def test_the_installed_launcher_runs_status_and_uninstall_without_a_checkout(hom
     assert snapshot(home) == before
 
 
-@pytest.fixture
-def seat_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Fake executable artifacts; external validation is stubbed, never start an agent."""
-    bundle = tmp_path / "production"
-    bundle.mkdir()
-    for name in ("omarchy-seat-agent", "ssh-sk-helper"):
-        (bundle / name).write_text("#!/bin/sh\nexit 99\n")
-        (bundle / name).chmod(0o755)
-    shutil.copy2(install.REPO / "ssh/seat-agent/start.py", bundle / "run-seat-agent")
-    (bundle / "run-seat-agent").chmod(0o755)
-    pins = dict(line.split("=", 1) for line in (install.REPO / "ssh/seat-agent/upstream.lock").read_text().splitlines()
-                if line and not line.startswith("#"))
-    inputs = [install.REPO / "ssh/seat-agent" / name for name in
-              ("build.sh", "upstream.lock", "start.py", "context.patch")]
-    recipe = "production\n" + "".join(f"{install.sha256(path)}  ssh/seat-agent/{path.name}\n" for path in inputs)
-    metadata = {"schema": 1, "mode": "production", "version": pins["VERSION"],
-                "source_tree_sha256": pins["SOURCE_TREE_SHA256"], "archive_sha256": pins["ARCHIVE_SHA256"],
-                "recipe_sha256": hashlib.sha256(recipe.encode()).hexdigest(),
-                "patches": {"context.patch": install.sha256(inputs[-1])},
-                "artifacts": {name: install.sha256(bundle / name) for name in
-                              ("omarchy-seat-agent", "ssh-sk-helper", "run-seat-agent")}}
-    (bundle / "manifest.json").write_text(json.dumps(metadata))
-    _seat_hashes(bundle)
-    def validate_wrapper(path: Path) -> None:
-        assert path.name == "run-seat-agent"
-    monkeypatch.setattr(install, "validate_seat_wrapper", validate_wrapper)
-    return bundle
-
-
-def _seat_hashes(bundle: Path) -> None:
-    names = ("omarchy-seat-agent", "ssh-sk-helper", "run-seat-agent", "manifest.json")
-    (bundle / "artifacts.sha256").write_text("".join(
-        f"{install.sha256(bundle / name)}  {name}\n" for name in names if (bundle / name).exists()))
-
-
-@pytest.mark.parametrize("damage", ["missing", "digest", "pin", "proof", "recipe", "patch", "wrapper", "symlink", "boolean-schema", "duplicate"])
-def test_seat_build_refuses_invalid_artifacts(home: Path, seat_bundle: Path, damage: str) -> None:
-    if damage == "missing":
-        (seat_bundle / "ssh-sk-helper").unlink()
-    elif damage == "digest":
-        (seat_bundle / "omarchy-seat-agent").write_text("changed")
-    elif damage == "wrapper":
-        (seat_bundle / "run-seat-agent").write_text("#!/bin/sh\nexit 0\n")
-        _seat_hashes(seat_bundle)
-    elif damage == "symlink":
-        (seat_bundle / "ssh-sk-helper").unlink()
-        (seat_bundle / "ssh-sk-helper").symlink_to(seat_bundle / "omarchy-seat-agent")
-    else:
-        metadata = json.loads((seat_bundle / "manifest.json").read_text())
-        if damage == "pin":
-            metadata["source_tree_sha256"] = "0" * 64
-        elif damage == "proof":
-            metadata["mode"] = "proof"
-        elif damage == "recipe":
-            metadata["recipe_sha256"] = "0" * 64
-        elif damage == "patch":
-            metadata["patches"]["test-provider.patch"] = "0" * 64
-        elif damage == "boolean-schema":
-            metadata["schema"] = True
-        encoded = json.dumps(metadata)
-        if damage == "duplicate":
-            encoded = encoded.replace('"schema": 1', '"schema": 2, "schema": 1')
-        (seat_bundle / "manifest.json").write_text(encoded)
-        _seat_hashes(seat_bundle)
-    with pytest.raises(install.InstallError):
-        install.build("seat", home=home, seat_bundle=seat_bundle, out=Out())
-    assert not install.Layout(home).current.exists()
-    assert not install.Layout(home).bin.exists()
-
-
-def test_session_launcher_is_feature_only(home: Path) -> None:
-    feature_spec = install.ReleaseSpec.current(seat=True)
-    ordinary_spec = install.ReleaseSpec.current()
-    assert feature_spec.launchers["ssh-seat-session"] == "bin/ssh-seat-session"
-    assert "ssh-seat-session" not in ordinary_spec.launchers
-    release = install.build("ordinary", home=home, out=Out())
-    assert not any(name in ordinary_spec.launchers for name in install.SEAT_LAUNCHERS)
-    assert all(not (release / path).exists() for path in install.SEAT_LAUNCHERS.values())
-
-
-def test_seat_build_only_hashes_all_runtime_files(home: Path, seat_bundle: Path) -> None:
-    cfg = home / ".ssh/config"
-    cfg.parent.mkdir()
-    cfg.write_text(USER_CONFIG)
-    release = install.build("seat", home=home, seat_bundle=seat_bundle, out=Out())
-    lay = install.Layout(home)
-    assert not lay.current.exists()
-    assert not lay.manifest.exists()
-    assert not lay.bin.exists()
-    assert cfg.read_text() == USER_CONFIG
-    spec = install.ReleaseSpec.load(release)
-    assert spec.launchers["ssh-seat-job"] == "bin/ssh-seat-job"
-    assert spec.launchers["ssh-seat-remote"] == "bin/ssh-seat-remote"
-    assert spec.launchers["ssh-seat-session"] == "bin/ssh-seat-session"
-    hashes = json.loads((release / "RELEASE.json").read_text())
-    assert hashes == install.release_hashes(release)
-    assert any(name.endswith(".pyc") for name in hashes)
-    for name in (*install.SEAT_LAUNCHERS.values(), *install.SEAT_MODULES,
-                 *("ssh/seat-agent/" + name for name in install.SEAT_INPUTS),
-                 *("ssh/seat-agent/production/" + name for name in install.SEAT_ARTIFACTS)):
-        assert hashes[name] == install.sha256(release / name)
-    assert not any("test-provider" in name or "sk-dummy" in name for name in hashes)
-    assert "ForwardAgent" not in (release / "ssh/omarchy-auth-prompts.conf.in").read_text()
-
-
-def test_seat_bundle_validation_rejects_incompatible_openssh(home: Path, seat_bundle: Path,
-                                                           monkeypatch: pytest.MonkeyPatch) -> None:
-    def incompatible(path: Path) -> None:
-        raise install.InstallError("installed OpenSSH must match reviewed 10.6p1")
-    monkeypatch.setattr(install, "validate_seat_wrapper", incompatible)
-    with pytest.raises(install.InstallError, match="OpenSSH"):
-        install.build("seat", home=home, seat_bundle=seat_bundle, out=Out())
-    assert not install.Layout(home).current.exists()
-
-
-def test_seat_rollback_removes_feature_launchers_and_preserves_ssh(home: Path, seat_bundle: Path) -> None:
-    cfg = home / ".ssh/config"
-    cfg.parent.mkdir()
-    cfg.write_text(USER_CONFIG)
-    install.install("ordinary", home=home, out=Out())
-    assert not (install.Layout(home).bin / "ssh-seat-job").exists()
-    install.install("seat", home=home, seat_bundle=seat_bundle, out=Out())
-    assert (install.Layout(home).bin / "ssh-seat-remote").exists()
-    install.rollback(home=home, out=Out())
-    assert install.Layout(home).current.read_text() == "ordinary\n"
-    assert not (install.Layout(home).bin / "ssh-seat-job").exists()
-    assert not (install.Layout(home).bin / "ssh-seat-remote").exists()
-    assert not (install.Layout(home).bin / "ssh-seat-session").exists()
-    assert (install.Layout(home).bin / "auth-turn").exists()
-    assert cfg.read_text() == USER_CONFIG
-
-
-def test_seat_rollback_restores_previous_feature_files(home: Path, seat_bundle: Path) -> None:
-    cfg = home / ".ssh/config"
-    cfg.parent.mkdir()
-    cfg.write_text(USER_CONFIG)
-    previous = install.build("previous-seat", home=home, seat_bundle=seat_bundle, out=Out())
-    spec = install.ReleaseSpec.load(previous)
-    del spec.launchers["ssh-seat-session"]
-    (previous / "INSTALL.json").write_text(spec.dump())
-    plugin = previous / "ssh-askpass/plugin/shell.qml"
-    plugin.write_text(plugin.read_text() + "\n// previous feature release\n")
-    (previous / "RELEASE.json").write_text(json.dumps(install.release_hashes(previous)))
-    lay = install.Layout(home)
-    install.Installer(lay, install.new_manifest(), Out()).activate("previous-seat")
-    previous_manifest = install.load_manifest(lay)
-    assert previous_manifest is not None
-    old_files = {path: Path(path).read_bytes() for path in previous_manifest["files"]}
-    install.install("seat", home=home, seat_bundle=seat_bundle, out=Out())
-    assert (lay.bin / "ssh-seat-session").is_file()
-    install.rollback(home=home, out=Out())
-    assert lay.current.read_text() == "previous-seat\n"
-    assert not (lay.bin / "ssh-seat-session").exists()
-    restored_manifest = install.load_manifest(lay)
-    assert restored_manifest is not None
-    assert {path: Path(path).read_bytes() for path in restored_manifest["files"]} == old_files
-    assert cfg.read_text() == USER_CONFIG
-
-
-@pytest.mark.parametrize("name", ["lib/seat_policy.py", "lib/seat_session.py", "lib/seat_job_runtime.py",
-                                  "lib/seat_pin.py", "bin/ssh-seat-session",
-                                  "ssh/seat-agent/production/omarchy-seat-agent"])
-def test_release_tampering_refused_before_activation(home: Path, seat_bundle: Path, name: str) -> None:
-    release = install.build("seat", home=home, seat_bundle=seat_bundle, out=Out())
+@pytest.mark.parametrize("name", ["lib/seat_policy.py", "lib/seat_pin.py", "lib/turns.py", "bin/pkexec-queued"])
+def test_release_tampering_refused_before_activation(home: Path, name: str) -> None:
+    release = install.build("seat", home=home, out=Out())
     (release / name).write_text("changed\n")
     lay = install.Layout(home)
     with pytest.raises(install.InstallError, match="release digest"):
@@ -1060,26 +763,17 @@ def test_release_tampering_refused_before_activation(home: Path, seat_bundle: Pa
     assert not lay.current.exists()
 
 
-def test_build_preserves_active_manifest_and_refuses_active_replacement(home: Path, seat_bundle: Path) -> None:
+def test_build_preserves_active_manifest_and_refuses_active_replacement(home: Path) -> None:
     install.install("ordinary", home=home, out=Out())
     lay = install.Layout(home)
     manifest = lay.manifest.read_bytes()
     current = lay.current.read_bytes()
-    install.build("candidate", home=home, seat_bundle=seat_bundle, out=Out())
+    install.build("candidate", home=home, out=Out())
     assert lay.manifest.read_bytes() == manifest
     assert lay.current.read_bytes() == current
     with pytest.raises(install.InstallError, match="active release"):
         install.build("ordinary", home=home, out=Out())
     assert lay.manifest.read_bytes() == manifest
-
-
-def test_seat_activation_refuses_missing_hash_manifest(home: Path, seat_bundle: Path) -> None:
-    release = install.build("seat", home=home, seat_bundle=seat_bundle, out=Out())
-    (release / "RELEASE.json").unlink()
-    lay = install.Layout(home)
-    with pytest.raises(install.InstallError, match="manifest is missing"):
-        install.Installer(lay, install.new_manifest(), Out()).activate("seat")
-    assert not lay.current.exists()
 
 
 @pytest.mark.parametrize("with_auth_card", [False, True])
@@ -1100,8 +794,7 @@ def test_cli_build_never_calls_install(home: Path, tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(install, "source_version", clean)
     monkeypatch.setattr(install, "build", stage)
     monkeypatch.setattr(install, "install", forbidden)
-    seat_bundle = tmp_path / "seat"
-    args = ["build", "--seat-agent-bundle", str(seat_bundle)]
+    args = ["build"]
     card = None
     version = "clean"
     if with_auth_card:
@@ -1110,37 +803,7 @@ def test_cli_build_never_calls_install(home: Path, tmp_path: Path, monkeypatch: 
         args.extend(["--auth-card", str(card)])
         version += f"-card-{hashlib.sha256(card.read_bytes()).hexdigest()[:12]}"
     assert install.main(args) == 0
-    assert calls == [(version, {"seat_bundle": seat_bundle, "auth_card": card})]
-
-
-def test_seat_recipe_is_independent_of_checkout_path(tmp_path: Path, seat_bundle: Path) -> None:
-    source = tmp_path / "another-checkout"
-    base = source / "ssh/seat-agent"
-    base.mkdir(parents=True)
-    for name in (*install.SEAT_INPUTS, "hook-protocol.json"):
-        shutil.copy2(install.REPO / "ssh/seat-agent" / name, base / name)
-    stage = tmp_path / "stage"
-    stage.mkdir()
-    install.stage_seat_bundle(stage, source, seat_bundle)
-    assert (stage / "ssh/seat-agent/production/manifest.json").read_bytes() == (seat_bundle / "manifest.json").read_bytes()
-
-
-@pytest.mark.parametrize("missing", ["seat_policy", "seat_agent_wire", "seat_job_runtime", "seat_session",
-                                     "seat_session_cli", "seat_session_protocol", "seat_session_runtime", "seat_pin"])
-def test_seat_release_requires_every_runtime_module(home: Path, tmp_path: Path, seat_bundle: Path,
-                                                   missing: str) -> None:
-    source = tmp_path / "incomplete-source"
-    patterns = [*install.RELEASE_FILES, *install.SEAT_LAUNCHERS.values(), "ssh/seat-agent/*"]
-    for pattern in patterns:
-        for original in install.REPO.glob(pattern):
-            if not original.is_file() or original == install.REPO / f"lib/{missing}.py":
-                continue
-            target = source / original.relative_to(install.REPO)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(original, target)
-    with pytest.raises(install.InstallError, match=f"lib/{missing}\\.py"):
-        install.build("seat", home=home, source=source, seat_bundle=seat_bundle, out=Out())
-    assert not install.Layout(home).current.exists()
+    assert calls == [(version, {"auth_card": card})]
 
 
 def _cache_fixture(release: Path) -> Path:
@@ -1249,20 +912,91 @@ def test_cache_drift_refused_before_any_staged_launcher_import(home: Path, monke
     assert not lay.manifest.exists()
 
 
-def test_seat_wrapper_exact_source_check_precedes_execution(home: Path, seat_bundle: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    marker = home / "wrapper-executed"
-    wrapper = seat_bundle / "run-seat-agent"
-    wrapper.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 0\n")
-    metadata = json.loads((seat_bundle / "manifest.json").read_text())
-    metadata["artifacts"]["run-seat-agent"] = install.sha256(wrapper)
-    (seat_bundle / "manifest.json").write_text(json.dumps(metadata))
-    _seat_hashes(seat_bundle)
-    validations: list[Path] = []
-    monkeypatch.setattr(install, "validate_seat_wrapper", validations.append)
-    install.Layout(home).releases.mkdir(parents=True)
-    before = snapshot(home)
-    with pytest.raises(install.InstallError, match="production wrapper differs from reviewed source"):
-        install.build("seat", home=home, seat_bundle=seat_bundle, out=Out())
-    assert validations == []
-    assert not marker.exists()
-    assert snapshot(home) == before
+RETIRED_LAUNCHERS = ("ssh", "privilege-ssh-entry", "privilege-connection", "privilege-refresh", "privilege-seat",
+                     "yk-has-cred", "yk-ssh")
+
+
+def test_release_ships_no_retired_payload(home: Path) -> None:
+    release = install.build("plain", home=home, out=Out())
+    spec = install.ReleaseSpec.load(release)
+    assert not set(RETIRED_LAUNCHERS) & spec.launchers.keys()
+    assert not install.RETIRED_SEAT_LAUNCHERS & spec.launchers.keys()
+    assert "ntw.privilege-seat" not in spec.plugins
+    shipped = set(install.release_hashes(release))
+    assert not [name for name in shipped if "privilege" in Path(name).name and not name.endswith(".qml")]
+    assert not [name for name in shipped if name.startswith(("bin/yk-", "bin/ssh-seat", "ssh/seat-agent",
+                                                              "ssh-askpass/yk-ssh", "ssh-askpass/privilege-plugin"))]
+
+
+def test_release_lib_list_is_exactly_what_the_retained_programs_import() -> None:
+    lib = {path.stem for path in (install.REPO / "lib").glob("*.py")}
+    seeds = [install.REPO / "install.py", *(install.REPO / rel for rel in install.LAUNCHERS.values()),
+             *(install.REPO / "polkit-dialog").glob("*.py"),
+             *(install.REPO / rel for rel in install.RELEASE_FILES if rel.startswith("bin/"))]
+
+    def imports(path: Path) -> set[str]:
+        if b"python3" not in path.read_bytes().split(b"\n", 1)[0] and path.suffix != ".py":
+            return set()
+        found: set[str] = set()
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                found |= {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                found.add(node.module.split(".")[0])
+        return found & lib
+
+    needed: set[str] = set()
+    todo = [name for seed in seeds for name in imports(seed)]
+    while todo:
+        name = todo.pop()
+        if name not in needed:
+            needed.add(name)
+            todo.extend(imports(install.REPO / "lib" / f"{name}.py"))
+    shipped = {Path(rel).stem for rel in install.RELEASE_FILES if rel.startswith("lib/")}
+    assert shipped == needed
+
+
+def test_upgrade_retires_old_launchers_and_plugin_and_restores_the_users_ssh(
+        home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lay = install.Layout(home)
+    lay.bin.mkdir(parents=True)
+    prior = b"#!/bin/sh\n# existing user SSH command\nexec /usr/bin/ssh \"$@\"\n"
+    (lay.bin / "ssh").write_bytes(prior)
+    (lay.bin / "ssh").chmod(0o700)
+    with monkeypatch.context() as old:
+        old.setitem(install.LAUNCHERS, "ssh", "bin/pkexec-queued")
+        old.setitem(install.LAUNCHERS, "yk-has-cred", "bin/pkexec-queued")
+        old.setitem(install.PLUGINS, "ntw.privilege-seat", ("polkit-dialog", ["manifest.json"]))
+        install.install("legacy", home=home, out=Out())
+    assert "bin/pkexec-queued" in (lay.bin / "ssh").read_text()
+    (lay.bin / "yk-has-cred").write_text((lay.bin / "yk-has-cred").read_text() + "# edited by hand\n")
+    assert (lay.plugins / "ntw.privilege-seat/manifest.json").is_file()
+
+    out = Out()
+    install.install("current", home=home, out=out)
+    assert (lay.bin / "ssh").read_bytes() == prior
+    assert (lay.bin / "ssh").stat().st_mode & 0o777 == 0o700
+    assert (lay.bin / "yk-has-cred").read_text().endswith("# edited by hand\n")
+    assert any("kept" in line and "yk-has-cred" in line for line in out.lines)
+    assert not (lay.plugins / "ntw.privilege-seat").exists()
+    assert (lay.bin / "pkexec-queued").is_file()
+    m = install.load_manifest(lay)
+    assert m is not None
+    assert not [f for f in m["files"] if f.endswith(("/ssh", "/yk-has-cred")) or "privilege-seat" in f]
+    install.install("current-again", home=home, out=Out())
+    assert install.status(home=home)["drift"] == []
+
+
+def test_activation_refuses_a_release_with_the_retired_seat_signer(home: Path) -> None:
+    install.install("current", home=home, out=Out())
+    lay = install.Layout(home)
+    old = install.build("old-seat", home=home, out=Out())
+    spec = install.ReleaseSpec.load(old)
+    spec.launchers["ssh-seat-job"] = "bin/pkexec-queued"
+    (old / "INSTALL.json").write_text(spec.dump())
+    (old / "RELEASE.json").write_text(json.dumps(install.release_hashes(old)))
+    before = snapshot(home / ".local/bin")
+    with pytest.raises(install.InstallError, match="retired seat signer"):
+        install.Installer(lay, install.load_manifest(lay) or install.new_manifest(), Out()).activate("old-seat")
+    assert lay.current.read_text() == "current\n"
+    assert snapshot(home / ".local/bin") == before

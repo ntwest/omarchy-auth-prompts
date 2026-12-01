@@ -1,13 +1,12 @@
 #!/usr/bin/python3 -I
 """Install omarchy-auth-prompts for this user, as a release: nothing installed points into the repo.
 
-  install.py install [--allow-dirty] [--session-env] [--ssh-config] [--compare-yk-has-cred]
-                     [--no-restart]
+  install.py install [--allow-dirty] [--session-env] [--ssh-config] [--no-restart]
   install.py install --system [--dry-run | --check | --trial]
   install.py uninstall [--ssh-config] [--no-restart]
   install.py uninstall --system [--trial]
   install.py rollback [--no-restart]
-  install.py build [--seat-agent-bundle PATH] [--allow-dirty]
+  install.py build [--allow-dirty]
   install.py status
 
 A release is a copy of the runtime files in ~/.local/share/omarchy-auth-prompts/releases/<version>/
@@ -20,14 +19,13 @@ there before; `rollback` re-activates the previous release.
 
 Opt-in steps: --session-env (SSH_ASKPASS for the session), --ssh-config (the Include line at the
 top of ~/.ssh/config, only after a dry run of the gate against the user's own config passes;
-`uninstall --ssh-config` takes it out again and changes nothing else), --compare-yk-has-cred
-(old and new yk-has-cred side by side, with the user present, before the release is activated).
+`uninstall --ssh-config` takes it out again and changes nothing else).
 The shell is restarted only when no authentication prompt is live.
 
 `build` stages a release without activation, installed launchers, config changes or restart.
-Both `build` and `install` accept an optional --seat-agent-bundle PATH to package the exact
-reviewed production signer and the ssh-seat-job/ssh-seat-remote/ssh-seat-session launchers. Ordinary releases
-need no agent bundle. No roster or default agent forwarding configuration is generated.
+Releases no longer ship the retired privilege broker, its SSH wrapper, the old seat signer,
+yk-has-cred or yk-ssh: remote approval and seat SSH logins belong to remote-approval. Activating a
+newer release removes those launchers and the ntw.privilege-seat plugin from an older one.
 Use --auth-card PATH with either command to package AuthCard.qml from auth-cards for local polkit.
 Later releases keep using the active release's component until an explicit replacement is supplied.
 
@@ -77,7 +75,6 @@ import procs  # noqa: E402
 import settings  # noqa: E402
 import system_apply  # noqa: E402
 import system_checks  # noqa: E402
-from turns import TurnList  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -89,7 +86,40 @@ LOCAL_AUTH_CARD_MARKER = "LOCAL_AUTH_CARD"
 # Release contents, as globs relative to the repo. Later tasks add their files here.
 RELEASE_FILES: list[str] = [
     "install.py",
-    "lib/*.py",
+    # The modules the retained programs import (checked by tests/test_install.py).
+    "lib/agent_context.py",
+    "lib/askpass.py",
+    "lib/auth_apply.py",
+    "lib/auth_turn_cli.py",
+    "lib/busy.py",
+    "lib/diagnostics.py",
+    "lib/events.py",
+    "lib/gate.py",
+    "lib/key_recovery.py",
+    "lib/keys.py",
+    "lib/keyuse.py",
+    "lib/keywatch.py",
+    "lib/names.py",
+    "lib/notices.py",
+    "lib/pam_edit.py",
+    "lib/pam_waiter.py",
+    "lib/polkit_session.py",
+    "lib/procs.py",
+    "lib/requester.py",
+    "lib/seat_context.py",
+    "lib/seat_pin.py",
+    "lib/seat_policy.py",
+    "lib/seat_request_details.py",
+    "lib/settings.py",
+    "lib/ssh_args.py",
+    "lib/sshkey.py",
+    "lib/system_apply.py",
+    "lib/system_checks.py",
+    "lib/textutil.py",
+    "lib/turns.py",
+    "lib/waiting.py",
+    "lib/watchdog.py",
+    "lib/wrong_pin.py",
     "polkit-dialog/fido_locks.py",
     "polkit-dialog/security-key-status.py",
     "polkit-dialog/pam-u2f-trace.py",
@@ -98,61 +128,31 @@ RELEASE_FILES: list[str] = [
     "polkit-dialog/manifest.json",
     "auth-ui/AuthCard.qml",
     "bin/pkexec-queued",
-    "bin/privilege-seat",
-    "bin/privilege-test-remote",
-    "bin/privilege-connection",
-    "bin/privilege-refresh",
-    "bin/privilege-ssh",
-    "bin/privilege-ssh-entry",
-    "bin/privilege-scoped-relay",
-    "bin/yk-has-cred",
     "bin/auth-turn",
     "bin/omarchy-ssh-askpass",
     "bin/auth-turn-pam",
     "bin/auth-prompts-apply",
     "bin/auth-prompts-pin-off",
     "ssh/omarchy-auth-prompts.conf.in",
-    "ssh-askpass/yk-ssh",
     "ssh-askpass/plugin/shell.qml",
     "ssh-askpass/plugin/manifest.json",
     "ssh-askpass/plugin/AskpassModel.js",
-    "ssh-askpass/plugin/PrivilegeCard.qml",
-    "ssh-askpass/plugin/PrivilegeModel.js",
-    "ssh-askpass/privilege-plugin/shell.qml",
-    "ssh-askpass/privilege-plugin/manifest.json",
-    "ssh-askpass/privilege-plugin/TransportModel.js",
 ]
-# Copy shared card/model sources into each plugin inside an immutable release.
-PRIVILEGE_PLUGIN_SHARED: dict[str, str] = {
-    "ssh-askpass/privilege-plugin/PrivilegeCard.qml": "ssh-askpass/plugin/PrivilegeCard.qml",
-    "ssh-askpass/privilege-plugin/PrivilegeModel.js": "ssh-askpass/plugin/PrivilegeModel.js",
+# Copy the shared card into each plugin inside an immutable release.
+PLUGIN_SHARED: dict[str, str] = {
     LOCAL_AUTH_CARD: "auth-ui/AuthCard.qml",
     "ssh-askpass/plugin/AuthUi/AuthCard.qml": "auth-ui/AuthCard.qml",
-    "ssh-askpass/privilege-plugin/AuthUi/AuthCard.qml": "auth-ui/AuthCard.qml",
 }
 # ~/.local/bin/<name> -> the release program it runs.
 LAUNCHERS: dict[str, str] = {
-    "ssh": "bin/privilege-ssh",
-    "privilege-ssh-entry": "bin/privilege-ssh-entry",
-    "privilege-connection": "bin/privilege-connection",
-    "privilege-refresh": "bin/privilege-refresh",
-    "privilege-seat": "bin/privilege-seat",
     "pkexec-queued": "bin/pkexec-queued",
-    "yk-has-cred": "bin/yk-has-cred",
     "auth-turn": "bin/auth-turn",
     "omarchy-ssh-askpass": "bin/omarchy-ssh-askpass",
-    "yk-ssh": "ssh-askpass/yk-ssh",
     "omarchy-auth-prompts": "install.py",
 }
-SEAT_LAUNCHERS: dict[str, str] = {"ssh-seat-job": "bin/ssh-seat-job", "ssh-seat-remote": "bin/ssh-seat-remote",
-                                  "ssh-seat-session": "bin/ssh-seat-session"}
-SEAT_MODULES = ("lib/diagnostics.py", "lib/seat_cli.py", "lib/seat_policy.py", "lib/seat_context.py",
-                "lib/seat_supervisor.py", "lib/seat_profiles.py", "lib/seat_remote.py",
-                "lib/seat_agent_wire.py", "lib/seat_job_runtime.py", "lib/seat_session.py",
-                "lib/seat_session_cli.py", "lib/seat_session_protocol.py", "lib/seat_session_runtime.py",
-                "lib/seat_pin.py")
-SEAT_INPUTS = ("build.sh", "upstream.lock", "start.py", "context.patch")
-SEAT_ARTIFACTS = ("omarchy-seat-agent", "ssh-sk-helper", "run-seat-agent", "manifest.json")
+# Launchers of the retired seat signer. A release that installs one is refused, so a rollback cannot
+# bring the old signer back.
+RETIRED_SEAT_LAUNCHERS = frozenset({"ssh-seat-job", "ssh-seat-remote", "ssh-seat-session"})
 # ~/.config/omarchy/plugins/<id> -> (release directory, files copied from it).
 PLUGINS: dict[str, tuple[str, list[str]]] = {
     "ntw.polkit": ("polkit-dialog", ["PolkitAgent.qml", "PolkitModel.js", "fido_locks.py",
@@ -160,9 +160,6 @@ PLUGINS: dict[str, tuple[str, list[str]]] = {
                                      "AuthUi/AuthCard.qml"]),
     "ntw.ssh-askpass": ("ssh-askpass/plugin", ["shell.qml", "manifest.json", "AskpassModel.js",
                                                    "AuthUi/AuthCard.qml"]),
-    "ntw.privilege-seat": ("ssh-askpass/privilege-plugin", ["shell.qml", "manifest.json",
-                                                      "TransportModel.js", "PrivilegeCard.qml",
-                                                      "PrivilegeModel.js", "AuthUi/AuthCard.qml"]),
 }
 _INSTALL_PATHS_JS = "// Written by install.py: the installed launchers.\nvar authTurn = \"{bin}/auth-turn\"\n"
 # Plugin files generated at install, "{bin}" replaced by ~/.local/bin: plugin id -> name -> text.
@@ -303,9 +300,8 @@ class ReleaseSpec:
     home_templates: dict[str, str]
 
     @classmethod
-    def current(cls, *, seat: bool = False) -> ReleaseSpec:
-        launchers = {**LAUNCHERS, **(SEAT_LAUNCHERS if seat else {})}
-        return cls(launchers, dict(PLUGINS), dict(PLUGIN_GENERATED), dict(HOME_TEMPLATES))
+    def current(cls) -> ReleaseSpec:
+        return cls(dict(LAUNCHERS), dict(PLUGINS), dict(PLUGIN_GENERATED), dict(HOME_TEMPLATES))
 
     def dump(self) -> str:
         return json.dumps({"launchers": self.launchers, "plugins": self.plugins,
@@ -330,14 +326,6 @@ def is_python(program: Path) -> bool:
         return b"python3" in fh.readline()
 
 
-def validate_seat_wrapper(wrapper: Path) -> None:
-    """Metadata/version checks only: --validate-only cannot start the agent or provider."""
-    done = subprocess.run([PYTHON, "-I", str(wrapper), "--validate-only"], capture_output=True,
-                          text=True, timeout=15, check=False, stdin=subprocess.DEVNULL)
-    if done.returncode != 0:
-        raise InstallError(f"seat bundle validation failed: {done.stdout}{done.stderr}")
-
-
 def unique_json(pairs: list[tuple[str, object]]) -> dict[str, object]:
     data: dict[str, object] = {}
     for name, value in pairs:
@@ -345,46 +333,6 @@ def unique_json(pairs: list[tuple[str, object]]) -> dict[str, object]:
             raise ValueError(f"duplicate JSON field: {name}")
         data[name] = value
     return data
-
-
-def stage_seat_bundle(stage: Path, source: Path, bundle: Path) -> None:
-    """Accept only the production builder's exact pinned recipe and artifact set."""
-    try:
-        base = source.resolve() / "ssh/seat-agent"
-        pins = dict(line.split("=", 1) for line in (base / "upstream.lock").read_text().splitlines()
-                    if line and not line.startswith("#"))
-        for name in (*SEAT_ARTIFACTS, "artifacts.sha256"):
-            path = bundle / name
-            if path.is_symlink() or not path.is_file():
-                raise InstallError(f"missing or unsafe production artifact: {name}")
-        hashes = {name: sha256(bundle / name) for name in SEAT_ARTIFACTS}
-        expected_hashes = "".join(f"{digest}  {name}\n" for name, digest in hashes.items())
-        if (bundle / "artifacts.sha256").read_text() != expected_hashes:
-            raise InstallError("production artifact digest mismatch")
-        recipe = "production\n" + "".join(f"{sha256(base / name)}  ssh/seat-agent/{name}\n" for name in SEAT_INPUTS)
-        expected = {"schema": 1, "mode": "production", "version": pins["VERSION"],
-                    "source_tree_sha256": pins["SOURCE_TREE_SHA256"], "archive_sha256": pins["ARCHIVE_SHA256"],
-                    "recipe_sha256": hashlib.sha256(recipe.encode()).hexdigest(),
-                    "patches": {"context.patch": sha256(base / "context.patch")},
-                    "artifacts": {name: hashes[name] for name in SEAT_ARTIFACTS if name != "manifest.json"}}
-        metadata: object = json.loads((bundle / "manifest.json").read_text(), object_pairs_hook=unique_json)
-        if json.dumps(metadata, sort_keys=True) != json.dumps(expected, sort_keys=True):
-            raise InstallError("incompatible production metadata, source pin or recipe")
-        if hashes["run-seat-agent"] != sha256(base / "start.py"):
-            raise InstallError("production wrapper differs from reviewed source")
-        if any(not os.access(bundle / name, os.X_OK) for name in SEAT_ARTIFACTS if name != "manifest.json"):
-            raise InstallError("production artifact is not executable")
-        target = stage / "ssh/seat-agent/production"
-        target.mkdir(parents=True)
-        for name in (*SEAT_ARTIFACTS, "artifacts.sha256"):
-            shutil.copy2(bundle / name, target / name)
-        if any(sha256(target / name) != digest for name, digest in hashes.items()):
-            raise InstallError("production artifact changed during staging")
-        for name in (*SEAT_INPUTS, "hook-protocol.json"):
-            shutil.copy2(base / name, target.parent / name)
-        validate_seat_wrapper(target / "run-seat-agent")
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-        raise InstallError(f"invalid production bundle: {exc}") from exc
 
 
 def release_hashes(release: Path) -> dict[str, str]:
@@ -435,16 +383,11 @@ def read_auth_card(path: Path) -> bytes:
 @dataclass(frozen=True)
 class ReleaseInputs:
     source: Path
-    seat_bundle: Path | None = None
     auth_card: Path | None = None
 
 
-def _copy_release_sources(stage: Path, source: Path, *, seat: bool) -> None:
-    patterns = list(RELEASE_FILES)
-    if seat:
-        patterns.extend(SEAT_LAUNCHERS.values())
-        patterns.extend(SEAT_MODULES)
-    for pattern in patterns:
+def _copy_release_sources(stage: Path, source: Path) -> None:
+    for pattern in RELEASE_FILES:
         matches = sorted(source.glob(pattern))
         if not matches:
             raise InstallError(f"missing from the source: {pattern}")
@@ -457,7 +400,7 @@ def _copy_release_sources(stage: Path, source: Path, *, seat: bool) -> None:
     for directory, names in PLUGINS.values():
         for name in names:
             destination = f"{directory}/{name}"
-            if origin := PRIVILEGE_PLUGIN_SHARED.get(destination):
+            if origin := PLUGIN_SHARED.get(destination):
                 target = stage / destination
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(stage / origin, target)
@@ -472,14 +415,12 @@ def build_release(lay: Layout, version: str, inputs: ReleaseInputs) -> Path:
     try:
         stage.mkdir()
         (stage / ".nobackup").touch()
-        _copy_release_sources(stage, inputs.source, seat=inputs.seat_bundle is not None)
+        _copy_release_sources(stage, inputs.source)
         if (card := selected_auth_card(lay, inputs.auth_card)) is not None:
             (stage / LOCAL_AUTH_CARD).write_bytes(read_auth_card(card))
             (stage / LOCAL_AUTH_CARD_MARKER).touch()
         (stage / "VERSION").write_text(version + "\n")
-        (stage / "INSTALL.json").write_text(ReleaseSpec.current(seat=inputs.seat_bundle is not None).dump())
-        if inputs.seat_bundle is not None:
-            stage_seat_bundle(stage, inputs.source, inputs.seat_bundle)
+        (stage / "INSTALL.json").write_text(ReleaseSpec.current().dump())
         done = subprocess.run([PYTHON, "-I", "-m", "compileall", "-q", str(stage)],
                               capture_output=True, text=True, check=False)
         if done.returncode != 0:
@@ -505,11 +446,6 @@ def verify(stage: Path, version: str) -> None:
     for name, rel in ReleaseSpec.load(stage).launchers.items():
         program = stage / rel
         if is_python(program):
-            if name in SEAT_LAUNCHERS:
-                # These private-job entry points have no version subcommand. Compile them
-                # without invoking job admission, profiles, transport or an agent.
-                compile(program.read_bytes(), str(program), "exec")
-                continue
             cmd = [str(program), "--version"]
             done = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False,
                                   stdin=subprocess.DEVNULL)
@@ -697,14 +633,13 @@ class Installer:
         release = self.lay.releases / version
         spec = ReleaseSpec.load(release)
         # Older releases predate this manifest; their existing rollback interface stays supported.
+        if retired := sorted(RETIRED_SEAT_LAUNCHERS & spec.launchers.keys()):
+            raise InstallError(f"release {version} installs the retired seat signer ({', '.join(retired)}); "
+                               "refusing to activate it")
         try:
             manifest = release / "RELEASE.json"
             if manifest.exists():
                 verify_release_hashes(release)
-            elif any(name in spec.launchers for name in SEAT_LAUNCHERS):
-                raise InstallError("seat release digest manifest is missing")
-            if any(name in spec.launchers for name in SEAT_LAUNCHERS):
-                validate_seat_wrapper(release / "ssh/seat-agent/production/run-seat-agent")
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise InstallError(f"invalid release digest manifest: {exc}") from exc
         if version not in self.m["releases"]:
@@ -757,7 +692,7 @@ def _ssh(args: list[str]) -> subprocess.CompletedProcess[str]:
 def gate_dry_run(lay: Layout, out: Callable[[str], None]) -> bool:
     """With the Include on top of the user's real config: ssh -G must work and resolve exactly the
     same settings as without it (the block never matches), and ssh -O check must finish. Neither
-    touches a key: the gate and yk-has-cred return at once for -G and -O."""
+    touches a key: the gate returns at once for -G and -O."""
     gate_conf = lay.home / ".ssh/omarchy-auth-prompts.conf"
     user_cfg = lay.home / ".ssh/config"
     if not gate_conf.is_file():
@@ -844,47 +779,6 @@ def remove_include(lay: Layout, m: Manifest, out: Callable[[str], None]) -> None
     save_manifest(lay, m)
 
 
-def _yes(question: str) -> bool:
-    try:
-        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
-    except EOFError:
-        return False
-
-
-def compare_yk_has_cred(lay: Layout, m: Manifest, release: Path, out: Callable[[str], None]) -> None:
-    """Run the old and the new yk-has-cred for every key file in ~/.ssh/yubikey-aaguids.
-
-    Each run reads the plugged-in keys with a locking fido2-token -I: the user must be present."""
-    current = lay.bin / "yk-has-cred"
-    old = Path(m["backups"].get(str(current), "")) if str(current) in m["files"] else current
-    new = release / "bin/yk-has-cred"
-    pending = shell_busy()
-    pending += [f"{e['kind']} turn {e['seq']} ({e['label']})" for e in TurnList().live()]
-    pending += [f"ssh-sk-helper (pid {p.pid})" for p in busy.sk_helpers(procs.scan(), os.getuid(), set())]
-    if pending:
-        raise InstallError(f"finish the open authentication prompt first: {', '.join(pending)}")
-    try:
-        lines = (lay.home / ".ssh/yubikey-aaguids").read_text().splitlines()
-    except OSError:
-        out("  no ~/.ssh/yubikey-aaguids: nothing to compare")
-        return
-    keyfiles = [w[1] for w in (x.split() for x in lines) if len(w) == 2 and not w[0].startswith("#")]
-    out("Reading the security keys now (old and new yk-has-cred)...")
-    out(f"  {'key file':<40} {'old':<10} new")
-    for keyfile in keyfiles:
-        path = str(lay.home / keyfile[2:]) if keyfile.startswith("~/") else keyfile
-        results: list[str] = []
-        for program in (old, new):
-            if not program.is_file():
-                results.append("missing")
-                continue
-            done = subprocess.run([str(program), path], capture_output=True, timeout=30, check=False,
-                                  stdin=subprocess.DEVNULL)
-            results.append("offered" if done.returncode == 0 else "skipped")
-        mark = "" if results[0] == results[1] else "   <- differs"
-        out(f"  {keyfile:<40} {results[0]:<10} {results[1]}{mark}")
-
-
 def _fifo_live(fifo: Path, grace: float) -> bool:
     try:
         fresh = time.time() - fifo.stat().st_mtime < grace
@@ -934,7 +828,6 @@ def restart_shell(out: Callable[[str], None]) -> None:
 
 
 def build(version: str, *, home: Path | None = None, source: Path = REPO,
-          seat_bundle: Path | None = None,
           auth_card: Path | None = None,
           out: Callable[[str], None] = print) -> Path:
     """Stage a release without current, installed launchers, configuration or shell changes."""
@@ -946,16 +839,15 @@ def build(version: str, *, home: Path | None = None, source: Path = REPO,
     if lay.current.exists() and lay.current.read_text().strip() == version:
         raise InstallError("cannot rebuild the active release; choose a new version")
     out(f"Building inactive release {version} in {lay.releases}")
-    inputs = ReleaseInputs(source, seat_bundle=seat_bundle, auth_card=auth_card)
+    inputs = ReleaseInputs(source, auth_card=auth_card)
     release = build_release(lay, version, inputs)
     out(f"Inactive release: {release}")
     return release
 
 
 def install(version: str, *, home: Path | None = None, source: Path = REPO,
-            seat_bundle: Path | None = None, auth_card: Path | None = None,
-            session_env: bool = False, ssh_config: bool = False, compare: bool = False,
-            ask: Callable[[str], bool] = _yes, restart: bool = False,
+            auth_card: Path | None = None,
+            session_env: bool = False, ssh_config: bool = False, restart: bool = False,
             out: Callable[[str], None] = print) -> None:
     lay = Layout(home or Path.home())
     guard_home(lay.home)
@@ -968,11 +860,7 @@ def install(version: str, *, home: Path | None = None, source: Path = REPO,
                         *(lay.home / t for t in HOME_TEMPLATES),
                         *([(lay.home / ENV_FILE).parent] if session_env else [])])
     out(f"Building release {version} in {lay.releases}")
-    release = build_release(lay, version, ReleaseInputs(source, seat_bundle=seat_bundle, auth_card=auth_card))
-    if compare:
-        compare_yk_has_cred(lay, inst.m, release, out)
-        if not ask(f"Activate release {version}?"):
-            raise InstallError(f"release {version} built but not activated")
+    build_release(lay, version, ReleaseInputs(source, auth_card=auth_card))
     inst.activate(version)
     out(f"Active release: {version}")
     if session_env:
@@ -1397,10 +1285,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     sub = p.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("install")
     i.add_argument("--allow-dirty", action="store_true")
-    i.add_argument("--seat-agent-bundle", type=Path, help="explicit reviewed production bundle (optional)")
     i.add_argument("--session-env", action="store_true")
     i.add_argument("--ssh-config", action="store_true")
-    i.add_argument("--compare-yk-has-cred", action="store_true")
     i.add_argument("--no-restart", action="store_true")
     i.add_argument("--system", action="store_true", help="the root PAM waiter (through pkexec-queued)")
     mode = i.add_mutually_exclusive_group()
@@ -1420,7 +1306,6 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     sub.add_parser("status")
     b = sub.add_parser("build", help="stage an inactive release; never install or restart")
     b.add_argument("--allow-dirty", action="store_true")
-    b.add_argument("--seat-agent-bundle", type=Path)
     for command in (i, b):
         command.add_argument("--auth-card", type=Path, metavar="PATH",
                              help="AuthCard.qml from auth-cards for local polkit")
@@ -1445,11 +1330,10 @@ def _run_release_command(args: argparse.Namespace) -> None:
         digest = hashlib.sha256(read_auth_card(auth_card)).hexdigest()[:12]
         version += f"-card-{digest}"
     if args.cmd == "build":
-        build(version, seat_bundle=args.seat_agent_bundle, auth_card=auth_card)
+        build(version, auth_card=auth_card)
     else:
         install(version, session_env=args.session_env, ssh_config=args.ssh_config,
-                seat_bundle=args.seat_agent_bundle, auth_card=auth_card,
-                compare=args.compare_yk_has_cred, restart=not args.no_restart)
+                auth_card=auth_card, restart=not args.no_restart)
 
 
 def main(argv: list[str]) -> int:

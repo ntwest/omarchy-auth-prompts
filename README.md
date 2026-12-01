@@ -143,53 +143,15 @@ serial is readable but different is rejected. Added 2026-11-13 in `ded8da1`.
 To add a key, read its AAGUID with `fido2-token -I /dev/hidrawN` and its serial with
 `ykman list --serials`, then add a line on every client.
 
-## Optional reusable seat-signing sessions
+## Retired: seat-signing sessions and the privilege broker
 
-The optional seat-signing feature reuses a private SSH connection to the requesting machine.
-After its initial authentication, each onward authentication needs one labelled PIN-and-approval
-card and one touch. Every job has a separate constrained signer and forwarded socket. Only `ntw`
-is supported; basement root keeps its existing source restriction and forwarding prohibitions.
-
-Feature releases add `ssh-seat-session`, `ssh-seat-job` and `ssh-seat-remote`. Ordinary releases
-install none of these launchers. Build a feature release with `install.py build --seat-agent-bundle`
-and the exact pinned production bundle. The installer verifies all release files, including Python
-caches, and validates the bundle without starting the production signer. Local bundle and UI
-checks precede opening authentication. A remote helper mismatch can be discovered only after
-that authentication; it refuses before any onward signing.
-
-Session lifetime defaults to 600 seconds and must remain finite. Reuse never renews it. A job
-expires at the earlier of its requested deadline and the session deadline. Its default budget is
-one issued signature; even a failed login can consume that signature. Each submitted PIN belongs
-to one request, can be consumed once, and expires within five seconds if unconsumed.
-
-```text
-ssh-seat-session open --on laptop --ttl 600s
-ssh-seat-session list
-ssh-seat-job --on laptop --to ntw@basement --label "Laptop to basement" --ttl 600s -- ssh-seat-remote basement hostname
-ssh-seat-session close --on laptop
-```
-
-A job announces an additional opening authentication when no compatible session exists. A lost
-master fails without silently authenticating again. These sessions never reuse or manage ordinary
-SSH or herdr ControlMasters. Lock, unknown lock state, session expiry or master loss cancels the
-affected jobs. Cancellation prevents future signatures and stops owned processes; it cannot
-revoke an already authenticated onward connection or guarantee that a detached destination
-command stops.
-
-The current four-machine user release is `20261107-ordinary-ssh-a754a36`. The
-[deployment architecture](docs/architecture/remote-privilege-deployment.md) records exact artifacts and accepted cases.
-
-The earlier seat-signing checkpoint used release `33dd196`.
-
-The three approval panels reported exact version 3 with `completeContext`, `requestCleanup` and
-`combinedApproval` true. That capability does not establish a complete local UI reload or delegated-signing acceptance.
-
-Follow the [live validation runbook](plans/ssh-seat-signing-live-validation.md) for the four routes,
-two successive jobs per destination, direct laptop baselines and transfer checks. Full physical acceptance remains pending.
-
-The [reuse design](plans/ssh-seat-signing-reuse-design.md) describes the connection and PIN handoff boundaries.
-
-The source refuses `BatchMode=yes` SSH without a live ControlMaster only when the SSH process owns a controlling terminal and its own `SSH_ASKPASS_REQUIRE` is not `force`. This keeps terminal keystrokes out of a PIN prompt. Detached SSH and calls that force Askpass queue normally. For terminal-owned BatchMode SSH, open the ordinary connection with plain SSH first; the BatchMode client can then use the live master. Herdr’s controlling-terminal handling remains separate owner work, and this gate never retries a connection. This behavior still awaits rollout. Enabling herdr integration or adding its requested connection-opening hotkey also remains separate work.
+Releases built after 2026-12-01 no longer ship the privilege broker, its `ssh` wrapper, the
+reusable seat-signing sessions (`ssh-seat-session`, `ssh-seat-job`, `ssh-seat-remote`),
+`yk-has-cred` or `yk-ssh`. Remote approval and seat SSH logins belong to `remote-approval`.
+Activating a newer release removes those launchers and the `ntw.privilege-seat` plugin, keeps any
+you edited by hand, and puts back a file a release had replaced. A rollback to a release with the
+seat-signing launchers is refused. The plan is
+[docs/plans/2026-11-29-legacy-privilege-retirement.md](docs/plans/2026-11-29-legacy-privilege-retirement.md).
 
 ## One turn for every prompt
 
@@ -256,8 +218,7 @@ make uninstall               # puts back the symlinks, scripts and plugin copies
 
 `install` needs a clean tree (`--allow-dirty` overrides), builds a release under
 `~/.local/share/omarchy-auth-prompts/`, backs up what it replaces, and restarts the shell only
-when no prompt is live. `--compare-yk-has-cred` prints the old and new `yk-has-cred` side by side
-first. Rolling back to a release older than the `omarchy-auth-prompts` launcher removes that
+when no prompt is live. Rolling back to a release older than the `omarchy-auth-prompts` launcher removes that
 launcher; use the checkout then.
 
 Tests run in test mode (`OMARCHY_AUTH_PROMPTS_TEST=1` plus a runtime override): temporary
