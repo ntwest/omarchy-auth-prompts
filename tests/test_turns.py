@@ -108,6 +108,28 @@ def test_safe_reads(tmp_path: Path) -> None:
     assert tl.snapshot() == []
 
 
+def test_an_entry_from_the_previous_release_keeps_working(tmp_path: Path) -> None:
+    """Turn files persist across an upgrade; the keys of the removed delegated path are ignored."""
+    tl = turns.TurnList(tmp_path / "q")
+    live = tl.register("ssh", me(), "root@h", "claude (pid 1)")
+    path = tl.dir / f"{live['seq']}.json"
+    raw = json.loads(path.read_text())
+    raw.update({"seat_context": "{}", "outer_context": "ctx", "outer_job": "job",
+                "destination": "ntw@host", "state": "active"})
+    path.write_text(json.dumps(raw))
+    entry = turns.read_entry(path)
+    assert entry is not None
+    assert (entry["seq"], entry["kind"], entry["state"]) == (live["seq"], "ssh", "active")
+    assert [e["seq"] for e in tl.live()] == [live["seq"]]
+    assert tl.request_cancel(live["seq"], entry["pid_start"]) is False  # no longer waiting
+    tl.update(live["seq"], pin_retries=2)
+    again = turns.read_entry(path)
+    assert again is not None
+    assert again.get("pin_retries") == 2
+    tl.remove(live["seq"])
+    assert tl.live() == []
+
+
 def test_seq_recovers_from_corruption(tmp_path: Path) -> None:
     tl = turns.TurnList(tmp_path / "q")
     a = tl.register("ssh", me(), "a", "y")

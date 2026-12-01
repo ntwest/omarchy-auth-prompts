@@ -142,21 +142,3 @@ def release_version() -> str:
         return (Path(__file__).resolve().parent.parent / "VERSION").read_text().strip() or "dev"
     except OSError:
         return "dev"
-
-
-def seat_roster() -> Path:
-    """Explicit owner configuration; test flag can never read the owner's roster."""
-    if test_flag():
-        value = (
-            os.environ.get("OMARCHY_AUTH_PROMPTS_SEAT_ROSTER", "")
-            if test_mode()
-            else ""
-        )
-        return (
-            Path(value)
-            if value.startswith("/")
-            else runtime_dir() / "no-such-seat-roster"
-        )
-    config = os.environ.get("XDG_CONFIG_HOME", "")
-    root = Path(config) if config.startswith("/") else Path.home() / ".config"
-    return root / "omarchy-auth-prompts/ssh-seats.json"

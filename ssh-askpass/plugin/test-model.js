@@ -114,61 +114,8 @@ check(m.cardMessages({pin: {text: "Last PIN attempt — another mistake blocks t
       [{text: "Last PIN attempt — another mistake blocks the key", level: "error"}], "last try is an error")
 check(m.cardMessages({pin: {text: "", level: "none"}, detail: "", queue: ""}), [], "nothing to say")
 check(m.placeholder("confirm", "", false), "Enter to approve · Escape to cancel", "explicit delegated confirmation")
-;["confirm", "pin", "touch", "retry", "wait"].forEach(function(phase) {
-  check(m.cardMessages({keyView: phase === "touch", seatDetails: "Laptop → ntw@Basement · Key: owner · Seat: Main · Job: ab · Expires: tomorrow"})[0],
-        {text: "Laptop → ntw@Basement · Key: owner · Seat: Main · Job: ab · Expires: tomorrow", level: "text"}, phase + " retains complete context")
-})
 check(m.cardMessages({requestingMachine: "Main"}), [{text: "Requesting machine: Main", level: "text"}], "ordinary outer requester")
-const seatLabel = "Main → ntw@Basement · Key: Owner 0406 · Seat: Laptop · Job: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa · Expires: 2026-10-22 12:00:00 EDT · Submitted description: hostname"
-check(typeof m.seatPresentation, "function", "seat presentation interface")
-check(typeof m.diagnosticMessages, "function", "diagnostic interface")
-const seatDiagnostics = [{text: "Job: " + "a".repeat(32), level: "metadata"}]
-check(m.diagnosticMessages({seatDetails: seatLabel}), seatDiagnostics, "exact Job is diagnostic")
-check(m.seatPresentation("legacy Job: " + "a".repeat(32)),
-  {primary: [{text: "legacy Job: " + "a".repeat(32), level: "text"}], diagnostics: []}, "no arbitrary ID parsing")
-check(m.diagnosticMessages({seatDetails: seatLabel + " · Job: fake"}), seatDiagnostics, "description cannot replace Job")
-check(m.diagnosticMessages({seatDetails: seatLabel.replace("Owner 0406", "Owner · 0406")}), [], "ambiguous grammar has no diagnostics")
-const longSeat = seatLabel.replace("Main", "M".repeat(80)).replace("hostname", "<b>literal</b> $(no) Job: fake")
-check(m.seatPresentation(longSeat).primary[0].text, "M".repeat(80) + " → ntw@Basement", "full machine name")
-check(m.seatPresentation(longSeat).primary[1].text, "Submitted description: <b>literal</b> $(no) Job: fake", "literal description")
-const seatLines = [
-  {text: "Main → ntw@Basement", level: "route"},
-  {text: "Submitted description: hostname", level: "description"},
-  {text: "Approve on Laptop · Key: Owner 0406", level: "text"},
-  {text: "Expires: 2026-10-22 12:00:00 EDT", level: "metadata"}
-]
-;["confirm", "pin", "touch", "retry", "wait"].forEach(function(phase) {
-  check(m.cardMessages({keyView: phase === "touch", seatDetails: seatLabel}), seatLines,
-        phase + " separates complete seat context into readable lines")
-})
-check(m.cardMessages({seatDetails: seatLabel + " · Job: misleading <b>text</b>"})[1],
-      {text: "Submitted description: hostname · Job: misleading <b>text</b>", level: "description"},
-      "description separators and markup stay literal description text")
-check(m.cardMessages({seatDetails: seatLabel.replace("Owner 0406", "Owner · 0406")}),
-      [{text: seatLabel.replace("Owner 0406", "Owner · 0406"), level: "text"}],
-      "ambiguous context keeps its full original text")
-check(m.closeMatches("aaaaaaaaaaaa", "aaaaaaaaaaaa"), true, "close own card")
-check(m.closeMatches("bbbbbbbbbbbb", "aaaaaaaaaaaa"), false, "stale cleanup preserves next card")
-check(m.closeMatches("", ""), false, "empty cleanup cannot close ordinary card")
-check(m.afterSubmit("pin", "touch", true), {view: "touch", ms: 0}, "labelled PIN handoff persists until notifier or terminal")
-check(m.afterSubmit("pin", "touch", false), {view: "touch", ms: 3000}, "ordinary PIN prediction remains bounded")
-check(m.cancelCommand("/release/bin/auth-turn", "12", "345"), ["/release/bin/auth-turn", "cancel", "--seq", "12", "--start", "345"], "handoff cancellation uses exact turn identity")
-;["", "0", "-1", "1;bad", "01", "9007199254740992"].forEach(function(value) {
-  check(m.cancelCommand("/release/bin/auth-turn", value, "345"), [], "unsafe cancellation seq refused " + value)
-  check(m.cancelCommand("/release/bin/auth-turn", "12", value), [], "unsafe cancellation start refused " + value)
-})
-check(m.cancelCommand("relative", "12", "345"), [], "only installed absolute launcher")
-
-check(m.placeholder("approve-pin", "", false), "PIN and approve SSH", "combined approval collects PIN")
-check(m.afterSubmit("approve-pin", "touch", true), {view: "touch", ms: 0}, "combined approval retains owned touch")
-check(m.showClear("approve-pin", false, "", true), false, "combined PIN is masked")
-
-for (const [key, seq, start] of [["aaaaaaaaaaaa", "12", "345"], ["bbbbbbbbbbbb", "13", "346"]]) {
-  check(m.closeMatches(key, key), true, "own exact close")
-  check(m.closeMatches(key, key === "aaaaaaaaaaaa" ? "bbbbbbbbbbbb" : "aaaaaaaaaaaa"), false, "successor survives stale close")
-  check(m.cancelCommand("/release/bin/auth-turn", seq, start), ["/release/bin/auth-turn", "cancel", "--seq", seq, "--start", start], "exact independent turn")
-  for (const invalid of ["", "x", "aaaaaaaaaaaa\n", null]) check(m.closeMatches(key, invalid), false, "malformed close")
-}
+check(m.afterSubmit("pin", "touch"), {view: "touch", ms: 3000}, "ordinary PIN prediction remains bounded")
 check(m.presentation({mode: "pin", kind: "ssh"}).promptLabel,
   "SSH login security-key PIN", "PIN prompt names SSH login")
 console.log(passed + " askpass model tests pass")

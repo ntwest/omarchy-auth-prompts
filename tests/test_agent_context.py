@@ -90,9 +90,9 @@ def test_stored_context_drops_unknown_fields(tmp_path: Path, fake: FakeSystem) -
 
 
 def test_optional_context_is_dropped_before_it_can_overflow_a_turn(tmp_path: Path, fake: FakeSystem) -> None:
-    raw = json.dumps({"agent": "a" * 512, "session": "s" * 512, "cwd": "/" + "c" * 1023,
-                      "reason": "r" * 512})
+    # Non-ASCII text is small as UTF-8 (under the raw limit) but grows when stored as JSON escapes.
+    raw = json.dumps({"agent": "\u00e9" * 250, "session": "\u00e9" * 250, "cwd": "/" + "\u00e9" * 249,
+                      "reason": "\u00e9" * 250})
     fake.process(700, "pkexec-queued", start_ticks=42, env={agent_context.ENVIRONMENT_VARIABLE: raw})
-    entry = turns.TurnList(tmp_path / "turns").register("pkexec", 700, "x" * 1800, "codex",
-                                                          outer_context="context", outer_job="job", destination="host")
+    entry = turns.TurnList(tmp_path / "turns").register("pkexec", 700, "x" * 1800, "codex")
     assert "agent_context" not in entry

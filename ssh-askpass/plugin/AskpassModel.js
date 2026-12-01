@@ -73,7 +73,6 @@ function questionFits(q, fits) {
 
 function placeholder(mode, prompt, serverPrompt, fits) {
   if (mode === "confirm") return "Enter to approve · Escape to cancel"
-  if (mode === "approve-pin") return "PIN and approve SSH"
   if (mode === "pin") return "Security key PIN"
   var q = question(prompt, serverPrompt)
   if (!serverPrompt && PASSPHRASE.test(q)) return "SSH passphrase"
@@ -87,7 +86,7 @@ function placeholder(mode, prompt, serverPrompt, fits) {
 }
 
 function promptDetail(mode, prompt, serverPrompt, fits) {
-  if (mode === "pin" || mode === "approve-pin") return ""
+  if (mode === "pin") return ""
   var lines = promptLines(prompt).slice(0, -1)
   var q = question(prompt, serverPrompt)
   var key = serverPrompt ? null : q.match(PASSPHRASE)
@@ -107,10 +106,8 @@ function showClear(mode, serverPrompt, prompt, clear) {
 // touch switches the card to the key; a security key's passphrase holds it ("wait") for the PIN
 // or touch; a PIN whose touch flag is unknown waits briefly for ssh's own touch notice, which
 // comes at once when a touch is needed. The next summon updates the card in place; with none
-// within `ms` (a wrong PIN, no touch needed) it closes. Labelled requests with an exact
-// cancellation identity persist until their replacement notifier or terminal cleanup.
-function afterSubmit(mode, next, persistent) {
-  if ((mode === "pin" || mode === "approve-pin") && next === "touch" && persistent === true) return {view: "touch", ms: 0}
+// within `ms` (a wrong PIN, no touch needed) it closes.
+function afterSubmit(mode, next) {
   if (mode === "pin" && next === "touch") return {view: "touch", ms: 3000}
   if (mode === "pin" && next === "maybe") return {view: "wait", ms: 1500}
   if (mode !== "pin" && next === "wait") return {view: "wait", ms: 3000}
@@ -155,38 +152,12 @@ function previewQueue(entries) {
   return Array.isArray(entries) ? nextLine(entries) : ""
 }
 
-// Reflow the existing context for display only. Ambiguous or older labels stay intact.
-function seatPresentation(details) {
-  var text = String(details)
-  var marker = " · Submitted description: "
-  var at = text.indexOf(marker)
-  var fields = at < 0 ? [] : text.substring(0, at).split(" · ")
-  if (fields.length !== 5 || !fields[0] ||
-      fields[1].indexOf("Key: ") !== 0 || fields[1].length <= 5 ||
-      fields[2].indexOf("Seat: ") !== 0 || fields[2].length <= 6 ||
-      !/^Job: [0-9a-f]{32}$/.test(fields[3]) ||
-      fields[4].indexOf("Expires: ") !== 0 || fields[4].length <= 9 ||
-      at + marker.length === text.length)
-    return {primary: [{text: text, level: "text"}], diagnostics: []}
-  return {primary: [
-    {text: fields[0], level: "route"},
-    {text: "Submitted description: " + text.substring(at + marker.length), level: "description"},
-    {text: "Approve on " + fields[2].substring(6) + " · " + fields[1], level: "text"},
-    {text: fields[4], level: "metadata"}
-  ], diagnostics: [{text: fields[3], level: "metadata"}]}
-}
-
-function diagnosticMessages(o) {
-  return o && o.seatDetails ? seatPresentation(o.seatDetails).diagnostics : []
-}
-
 // Primary context precedes state and next action. The icon square and input keep their sizes.
 // Descriptions have their own bounded viewport; diagnostics never enter these rows.
 function cardMessages(o) {
   o = o || {}
   var out = []
-  if (o.seatDetails) out = seatPresentation(o.seatDetails).primary
-  else if (o.requestingMachine) out.push({text: "Requesting machine: " + String(o.requestingMachine), level: "text"})
+  if (o.requestingMachine) out.push({text: "Requesting machine: " + String(o.requestingMachine), level: "text"})
   if (o.detail) out.push({text: String(o.detail), level: "text"})
   if (o.keyView && o.hint) out.push({text: String(o.hint), level: "muted"})
   if (o.keyView && o.finger && o.finger.level !== "none" && o.finger.text)
@@ -203,23 +174,8 @@ function replyPathOk(path) {
   return /^\/run\/user\/\d+\/omarchy-auth-prompts\/ssh-askpass\/r\.[0-9a-f]{12}$/.test(String(path || ""))
 }
 
-// Only the installed launcher and exact numeric turn identity can cancel a handoff.
-function cancelCommand(tool, seq, start) {
-  var values = [String(seq || ""), String(start || "")]
-  if (String(tool || "").charAt(0) !== "/" || values.some(function(value) {
-    return !/^[1-9][0-9]{0,15}$/.test(value) || Number(value) > 9007199254740991
-  })) return []
-  return [tool, "cancel", "--seq", values[0], "--start", values[1]]
-}
-
-function closeMatches(current, requested) {
-  return /^[0-9a-f]{12}$/.test(String(requested || "")) && current === requested
-}
-
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
-    cancelCommand: cancelCommand,
-    closeMatches: closeMatches,
     pinNote: pinNote,
     fingerNote: fingerNote,
     queueEntries: queueEntries,
@@ -231,8 +187,6 @@ if (typeof module !== "undefined" && module.exports) {
     promptDetail: promptDetail,
     afterSubmit: afterSubmit,
     cardMessages: cardMessages,
-    seatPresentation: seatPresentation,
-    diagnosticMessages: diagnosticMessages,
     keyHint: keyHint,
     longestLine: longestLine,
     previewOptions: previewOptions,
@@ -254,10 +208,9 @@ function presentation(options) {
   if (warnUnverified(o.verified === true, o.kind)) warnings.push("UNVERIFIED SSH PROMPT — the requesting SSH process could not be identified.")
   else if (!git && /^root@/.test(String(o.label || ""))) warnings.push("Root SSH login — this grants administrator access.")
   var pin = pinNote(o.pinRetries, o.keyCount)
-  if ((mode === "pin" || mode === "approve-pin") && (pin.level === "warn" || pin.level === "critical")) warnings.push(pin.text)
+  if (mode === "pin" && (pin.level === "warn" || pin.level === "critical")) warnings.push(pin.text)
   var details = []
   if (o.requestingMachine) details.push({text:"Requesting machine: " + o.requestingMachine})
-  if (o.seatDetails) details.push({text:"SSH approval context: " + o.seatDetails})
   if (o.prompt) details.push({text:"Original prompt: " + o.prompt})
   if (pin.text) details.push({text:pin.text})
   if (o.queueText) details.push({text:o.queueText})
@@ -268,7 +221,7 @@ function presentation(options) {
     var finger = fingerNote(o.uvRetries, o.keyCount)
     if (finger.level === "warn") warnings.push(finger.text)
   }
-  var promptLabel = mode === "pin" || mode === "approve-pin" ? "SSH login security-key PIN" : git ? (o.clear ? "Username" : "Password or access token") : o.serverPrompt ? "Server response" : placeholder(mode, o.prompt, false)
+  var promptLabel = mode === "pin" ? "SSH login security-key PIN" : git ? (o.clear ? "Username" : "Password or access token") : o.serverPrompt ? "Server response" : placeholder(mode, o.prompt, false)
   if (mode === "text") {
     if (hostQuestion) description = String(o.prompt || "")
     else if (o.serverPrompt) description = "Server asks: " + String(o.prompt || "")
@@ -278,7 +231,7 @@ function presentation(options) {
     warning:warnings.join("\n"), details:details, promptLabel:promptLabel,
     showInput:["touch","wait","confirm"].indexOf(mode) === -1 && !hostQuestion,
     showSubmit:["touch","wait"].indexOf(mode) === -1,
-    submitLabel:hostQuestion ? "Trust host" : mode === "confirm" || mode === "approve-pin" ? "Approve SSH" : git ? "Sign in" : "Continue",
+    submitLabel:hostQuestion ? "Trust host" : mode === "confirm" ? "Approve SSH" : git ? "Sign in" : "Continue",
     hostQuestion:hostQuestion}
 }
 if (typeof module !== "undefined" && module.exports) module.exports.presentation = presentation

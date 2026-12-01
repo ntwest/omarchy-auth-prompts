@@ -28,17 +28,6 @@ import keys
 import procs
 import settings
 import sshkey
-from seat_context import (
-    PromptContext,
-    delegated_identity,
-    lookup_context,
-    outer_identity,
-    pin_exchange,
-    prompt_ui_ready,
-    reply_fifo,
-)
-from seat_pin import MAX_PIN, wipe
-from seat_request_details import decode as decode_request_details
 from textutil import clean
 from turns import TurnList
 
@@ -60,28 +49,23 @@ IPC_TIMEOUT = 10  # seconds a shell call (summon, hide) may take
 MARKER_FRESH = 10  # seconds a PIN answer's marker counts for the touch notice after it
 SLICE = 0.1  # how often a waiting askpass looks for a caught signal
 
-type Mode = Literal["touch", "confirm", "approve-pin", "pin", "server", "text"]
+type Mode = Literal["touch", "confirm", "pin", "server", "text"]
 
 
 class RequestingProcess(TypedDict):
-    """Display-only local facts or a delegated helper's reported details."""
+    """Display-only facts about the local requesting process."""
 
     pid: NotRequired[int]
     start: NotRequired[int]
     program: NotRequired[str]
     requester: NotRequired[str]
     source: NotRequired[str]
-    reportedBy: NotRequired[str]
     agentContext: NotRequired[AgentContext]
 
 
 class Context(TypedDict):
     label: str
     requestingMachine: NotRequired[str]
-    seatDetails: NotRequired[str]
-    outerJob: NotRequired[str]
-    turnIdentity: NotRequired[tuple[int, int]]
-    seatRequest: NotRequired[PromptContext]
     verified: bool
     pinRetries: int
     keyCount: int
@@ -140,11 +124,8 @@ def context() -> Context:
     if "agent_context" in entry:
         requesting_process["agentContext"] = entry["agent_context"]
     return {
-        "label": entry.get("destination", entry["label"]),
+        "label": entry["label"],
         "verified": True,
-        "seatDetails": entry["label"] if "outer_context" in entry else "",
-        "outerJob": entry.get("outer_job", ""),
-        "turnIdentity": (entry["pid"], entry["pid_start"]),
         "requestingMachine": entry.get("requesting_machine", ""),
         "pinRetries": entry.get("pin_retries", -1) if one else -1,
         "keyCount": count,
@@ -154,64 +135,7 @@ def context() -> Context:
     }
 
 
-def seat_mode(prompt: str, hint: str) -> Mode | None:
-    if hint == "none":
-        return "touch"
-    if hint == "confirm":
-        return "confirm"
-    if re.fullmatch(
-        r"Enter PIN(?: and confirm user presence | )for (?:ED25519|ECDSA)-SK key SHA256:[A-Za-z0-9+/]+: ",
-        prompt,
-    ):
-        return "pin"
-    return None
-
-
-def seat_context(value: PromptContext) -> Context:
-    details = decode_request_details(value.remote_details)
-    requesting_process: RequestingProcess | None = None
-    if details is not None:
-        requesting_process = {}
-        if (
-            details.pid is not None
-            and details.start is not None
-            and details.program is not None
-        ):
-            requesting_process.update(
-                pid=details.pid,
-                start=details.start,
-                program=details.program,
-                requester=value.requester,
-                source=f"remote job reported by {value.requester}",
-                reportedBy=value.requester,
-            )
-        if details.agent_context is not None:
-            requesting_process["agentContext"] = details.agent_context
-    return {
-        "label": f"{value.user}@{value.destination}",
-        "verified": True,
-        "requestingMachine": value.requester,
-        "seatDetails": value.label(),
-        "seatRequest": value,
-        "pinRetries": -1,
-        "keyCount": 0,
-        "bio": False,
-        "uvRetries": -1,
-        "requestingProcess": requesting_process,
-    }
-
-
-def _reply_path(ctx: Context) -> Path:
-    value = ctx.get("seatRequest")
-    if value is not None:
-        return reply_fifo(delegated_identity(value))
-    identity = ctx.get("turnIdentity")
-    if identity is not None and ctx.get("seatDetails"):
-        return reply_fifo(outer_identity(ctx.get("outerJob", ""), *identity))
-    return settings.runtime_dir() / "ssh-askpass" / f"r.{os.urandom(6).hex()}"
-
-
-def _make_reply(ctx: Context) -> Path:
+def _make_reply() -> Path:
     root = settings.runtime_dir()
     directory = root / "ssh-askpass"
     for folder in (root, directory):
@@ -221,23 +145,9 @@ def _make_reply(ctx: Context) -> Path:
             raise PermissionError("askpass directory is not private")
         folder.chmod(0o700)
     (directory / ".nobackup").touch()
-    fifo = _reply_path(ctx)
+    fifo = directory / f"r.{os.urandom(6).hex()}"
     os.mkfifo(fifo, 0o600)  # Existing files and symlinks are refused, never replaced.
     return fifo
-
-
-def _cancel_seat(ctx: Context) -> None:
-    value = ctx.get("seatRequest")
-    identity = (
-        (value.agent_pid, value.agent_start)
-        if value is not None
-        else ctx.get("turnIdentity")
-    )
-    if identity is not None and ctx.get("seatDetails"):
-        turns = TurnList(lock_wait=0.1)
-        entry = turns.find_pid(*identity)
-        if entry is not None:
-            turns.request_cancel(entry["seq"], identity[1])
 
 
 def git_site(prompt: str, mode: Mode) -> str | None:
@@ -315,17 +225,6 @@ def payload(
 ) -> str:
     shown: str = "text" if mode == "server" else mode
     site = git_site(prompt, mode)
-    value = ctx.get("seatRequest")
-    identity = (
-        (value.agent_pid, value.agent_start)
-        if value is not None
-        else ctx.get("turnIdentity")
-    )
-    target = (
-        TurnList().find_pid(*identity)
-        if identity is not None and ctx.get("seatDetails")
-        else None
-    )
     return json.dumps(
         {
             "mode": shown,
@@ -333,20 +232,10 @@ def payload(
             "kind": "git" if site else "ssh",
             "label": site or clean(ctx["label"]),
             "requestingMachine": ctx.get("requestingMachine", ""),
-            "seatDetails": ctx.get("seatDetails", ""),
-            "requestKey": _reply_path(ctx).name.removeprefix("r.")
-            if ctx.get("seatDetails")
-            else "",
-            "cancelSeq": str(target["seq"]) if target is not None else "",
-            "cancelStart": str(target["pid_start"]) if target is not None else "",
             "verified": ctx["verified"],
             "serverPrompt": mode == "server",
             "clear": clear,
-            "next": "touch"
-            if mode in ("pin", "approve-pin") and "seatRequest" in ctx
-            else next_step(prompt)
-            if mode in ("pin", "text")
-            else "none",
+            "next": next_step(prompt) if mode in ("pin", "text") else "none",
             "pinRetries": ctx["pinRetries"],
             "keyCount": ctx["keyCount"],
             "bio": ctx["bio"],
@@ -375,23 +264,8 @@ def _ipc(args: list[str]) -> str:
         return ""
 
 
-def _hide(ctx: Context) -> None:
-    if ctx.get("seatDetails"):
-        _ipc(
-            [
-                "shell",
-                "summon",
-                PLUGIN,
-                json.dumps(
-                    {
-                        "action": "close",
-                        "requestKey": _reply_path(ctx).name.removeprefix("r."),
-                    }
-                ),
-            ]
-        )
-    else:
-        _ipc(["shell", "hide", PLUGIN])
+def _hide() -> None:
+    _ipc(["shell", "hide", PLUGIN])
 
 
 _caught: list[int] = []
@@ -414,7 +288,7 @@ def _touch(prompt: str, ctx: Context) -> int:
     # hold the card back briefly so that doomed try never flashes it. Right after a PIN answer the
     # notice is the real one: show it at once.
     marker = _parent_marker()
-    delay = 0 if "seatRequest" in ctx else settings.seconds("touch_delay")
+    delay = settings.seconds("touch_delay")
     try:
         if marker is not None and time.time() - marker.stat().st_mtime < MARKER_FRESH:
             delay = 0
@@ -427,39 +301,11 @@ def _touch(prompt: str, ctx: Context) -> int:
         time.sleep(SLICE)
     if _caught:
         return 0
-    fifo: Path | None = None
-    fd: int | None = None
-    try:
-        if ctx.get("seatDetails"):
-            fifo = _make_reply(ctx)
-            fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
-        ok = (
-            _ipc(
-                [
-                    "shell",
-                    "summon",
-                    PLUGIN,
-                    payload("touch", prompt, ctx, str(fifo) if fifo else ""),
-                ]
-            )
-            == "ok"
-        )
-        while ok and not _caught:
-            if fd is not None and select.select([fd], [], [], SLICE)[0]:
-                if os.read(fd, 4096):
-                    _cancel_seat(ctx)
-                    break
-            elif fd is None:
-                time.sleep(SLICE)
-        if not ok:
-            _cancel_seat(ctx)
-        _hide(ctx)
-        return 0 if _caught else 1
-    finally:
-        if fd is not None:
-            os.close(fd)
-        if fifo is not None:
-            fifo.unlink(missing_ok=True)
+    ok = _ipc(["shell", "summon", PLUGIN, payload("touch", prompt, ctx)]) == "ok"
+    while ok and not _caught:
+        time.sleep(SLICE)
+    _hide()
+    return 0 if _caught else 1
 
 
 def _read_answer(fd: int) -> str | None:
@@ -476,122 +322,25 @@ def _read_answer(fd: int) -> str | None:
     return buf.split(b"\n", 1)[0].decode(errors="replace")
 
 
-def _combined_approval(
-    prompt: str, ctx: Context, value: PromptContext, seq: int
-) -> int:
-    _install_handlers()
-    fifo = _make_reply(ctx)
-    answer = bytearray(MAX_PIN + 5)
-    used = 0
-    try:
-        if (
-            _ipc(
-                [
-                    "shell",
-                    "summon",
-                    PLUGIN,
-                    payload("approve-pin", prompt, ctx, str(fifo)),
-                ]
-            )
-            != "ok"
-        ):
-            return 1
-        fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
-        try:
-            deadline = min(
-                value.deadline, time.monotonic() + settings.seconds("askpass_reply")
-            )
-            while not _caught and time.monotonic() < deadline and used < len(answer):
-                if not select.select([fd], [], [], SLICE)[0]:
-                    continue
-                count = os.readv(fd, [memoryview(answer)[used:]])
-                used += count
-                if 10 in memoryview(answer)[:used]:
-                    break
-        finally:
-            os.close(fd)
-        if (
-            _caught
-            or used < 4
-            or not answer.startswith(b"OK:")
-            or answer[used - 1] != 10
-        ):
-            return 1
-        pin = bytearray(memoryview(answer)[3 : used - 1])
-        wipe(answer)
-        result = pin_exchange(value, os.environ.get("SSH_SEAT_CONTEXT", ""), seq, pin)
-        if result is None:
-            return 1
-        return 0
-    finally:
-        wipe(answer)
-        fifo.unlink(missing_ok=True)
-
-
-def _seat_pin(mode: Mode, prompt: str, ctx: Context, value: PromptContext) -> int:
-    entry = TurnList().find_pid(value.agent_pid, value.agent_start)
-    if entry is None:
-        return 1
-    if mode == "confirm":
-        result = _combined_approval(prompt, ctx, value, entry["seq"])
-    else:
-        pin = pin_exchange(value, os.environ.get("SSH_SEAT_CONTEXT", ""), entry["seq"])
-        result = 1
-        if pin is not None:
-            try:
-                # The native agent owns this pipe; no card or persistent PIN marker.
-                offset = 0
-                while offset < len(pin):
-                    count = os.write(1, memoryview(pin)[offset:])
-                    if count == 0:
-                        raise OSError("native PIN pipe closed")
-                    offset += count
-                os.write(1, b"\n")
-                result = 0
-            finally:
-                wipe(pin)
-    if result:
-        _cancel_seat(ctx)
-        _hide(ctx)
-    return result
-
-
 def main(argv: list[str]) -> int:
     if argv == ["--version"]:
         print(settings.release_version())
         return 0
     prompt = argv[0] if argv else ""
     mode = classify(prompt, os.environ.get("SSH_ASKPASS_PROMPT", ""))
-    if "SSH_SEAT_REQUEST" in os.environ or "SSH_SEAT_CONTEXT" in os.environ:
-        value = lookup_context(
-            os.environ.get("SSH_SEAT_REQUEST", ""),
-            os.environ.get("SSH_SEAT_CONTEXT", ""),
-        )
-        resolved = seat_mode(prompt, os.environ.get("SSH_ASKPASS_PROMPT", ""))
-        if value is None or resolved is None:
-            return 1
-        ctx = seat_context(value)
-        mode = resolved
-    else:
-        if mode == "confirm":
-            return 1
-        if mode == "pin" and pin_not_needed(prompt):
-            print(
-                "ssh-askpass: this security key needs no PIN; the touch was not made in time",
-                file=sys.stderr,
-            )
-            return 1
-        ctx = context()
-    if ctx.get("seatDetails") and not prompt_ui_ready():
-        _cancel_seat(ctx)
+    if mode == "confirm":
         return 1
-    value = ctx.get("seatRequest")
-    if value is not None and mode in ("confirm", "pin"):
-        return _seat_pin(mode, prompt, ctx, value)
+    if mode == "pin" and pin_not_needed(prompt):
+        print(
+            "ssh-askpass: this security key needs no PIN; the touch was not made in time",
+            file=sys.stderr,
+        )
+        return 1
+    ctx = context()
     if mode == "touch":
         return _touch(prompt, ctx)
     _install_handlers()
-    fifo = _make_reply(ctx)
+    fifo = _make_reply()
     line: str | None = None
     try:
         if (
@@ -614,14 +363,11 @@ def main(argv: list[str]) -> int:
             finally:
                 os.close(fd)
         if line is None or not line.startswith("OK:"):
-            _hide(ctx)  # failed summon, timeout or signal: never leave the card up
+            _hide()  # failed summon, timeout or signal: never leave the card up
     finally:
         fifo.unlink(missing_ok=True)
     if line is None or not line.startswith("OK:"):
-        _cancel_seat(ctx)
         return 1
-    if mode == "confirm":
-        return 0 if line == "OK:yes" else 1
     if mode == "pin" and (marker := _parent_marker()) is not None:
         with contextlib.suppress(OSError):  # only a hint for the touch card's timing
             for old in marker.parent.glob("pin.*"):  # left when no touch followed

@@ -30,7 +30,6 @@ assert.ok(unitCard.details.some(x=>x.text==='Polkit action: org.freedesktop.syst
 assert.equal(polkit.presentation({context:{action:''},mode:'key',messages:[]}).title,'Authorize')
 assert.equal(ssh.presentation({mode:'touch',verified:true,label:'ntw@Main'}).iconOnly,true)
 assert.equal(polkit.presentation({context:{action:'Install software'},mode:'password',messages:[]}).iconOnly,false)
-const quietSsh=ssh.presentation({mode:'touch',verified:true,label:'ntw@Main',seatDetails:'Long application-supplied SSH request description'})
+const quietSsh=ssh.presentation({mode:'touch',verified:true,label:'ntw@Main'})
 assert.equal(quietSsh.description,'')
 assert.equal(quietSsh.subtitle,'')
-assert.ok(quietSsh.details.some(x=>x.text.includes('Long application-supplied SSH request description')))

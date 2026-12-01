@@ -752,7 +752,7 @@ def test_the_installed_launcher_runs_status_and_uninstall_without_a_checkout(hom
     assert snapshot(home) == before
 
 
-@pytest.mark.parametrize("name", ["lib/seat_policy.py", "lib/seat_pin.py", "lib/turns.py", "bin/pkexec-queued"])
+@pytest.mark.parametrize("name", ["lib/askpass.py", "lib/turns.py", "bin/pkexec-queued"])
 def test_release_tampering_refused_before_activation(home: Path, name: str) -> None:
     release = install.build("seat", home=home, out=Out())
     (release / name).write_text("changed\n")

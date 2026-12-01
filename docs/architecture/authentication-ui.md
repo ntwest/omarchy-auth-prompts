@@ -48,11 +48,11 @@ Details shows available full action text, exact arguments, process attribution a
 
 Local attribution requires a current PID and start identity. Launching through another desktop process can change the visible ancestry. Test launchers must not be presented as proof that the original agent remains the requester.
 
-Delegated SSH can report its remote job PID, start identity and invocation before command execution. These appear as “Remote job process” and “Reported by” the requester machine. The approval seat does not independently verify the remote process table. A wrapper identifies its job, rather than an arbitrary SSH descendant. The normal `ssh-seat-remote` job retains PID and start identity while executing SSH.
+The card can still show a "Remote job process" and "Reported by" row when a caller supplies `reportedBy`. Delegated SSH was the only caller that did, and it was removed on 2026-12-01, so no current caller fills those rows.
 
 Applications may supply `OMARCHY_AUTH_AGENT_CONTEXT` JSON with bounded `agent`, `session`, `cwd` and `reason` text. Details labels these fields as provided by the requesting application. Missing, malformed or oversized metadata is discarded without blocking authentication. It is never an authorization input or a verified process fact.
 
-The turn captures local optional context before exec. The local wrapper removes the variable before running `pkexec`. Delegated jobs carry their optional display snapshot through the existing readiness handshake and bind it to that job's prompt. This is supported by local Polkit, SSH askpass and delegated SSH. The remote root protocol has not been extended to carry all agent fields.
+The turn captures local optional context before exec. The local wrapper removes the variable before running `pkexec`. Local Polkit and SSH askpass support it. The remote root protocol has not been extended to carry all agent fields.
 
 ## Prompts retain distinct meanings
 
@@ -73,7 +73,7 @@ Main and Legion completed real SSH and local approval demonstrations. The later 
 
 ## Evidence
 
-- Code: [canonical card](../../auth-ui/AuthCard.qml), [Polkit adapter](../../polkit-dialog/PolkitAgent.qml), [SSH adapter](../../ssh-askpass/plugin/shell.qml), [agent context](../../lib/agent_context.py), and [remote job context](../../lib/seat_request_details.py).
-- Tests: [Qt card behavior](../../tests/fixtures/auth-card/tst_auth_card.qml), [presentation models](../../tests/test-auth-presentation.js), [agent context](../../tests/test_agent_context.py), and [remote prompt context](../../tests/test_seat_prompt_context.py).
+- Code: [canonical card](../../auth-ui/AuthCard.qml), [Polkit adapter](../../polkit-dialog/PolkitAgent.qml), [SSH adapter](../../ssh-askpass/plugin/shell.qml), and [agent context](../../lib/agent_context.py).
+- Tests: [Qt card behavior](../../tests/fixtures/auth-card/tst_auth_card.qml), [presentation models](../../tests/test-auth-presentation.js), and [agent context](../../tests/test_agent_context.py).
 - Lifecycle: the completed UI plan was removed on 2026-11-14; current truth lives here.
 - Verified: November 6, 2026, from existing source, gate results and recorded live demonstrations. The input guard and tries-line sections were verified 2026-11-14 by source inspection. Broader acceptance remains in the [roadmap](../../plans/README.md).

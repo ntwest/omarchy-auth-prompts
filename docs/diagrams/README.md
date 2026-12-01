@@ -169,7 +169,7 @@ The constrained agent checks the binding again.
 
 The PIN handoff is not drawn.
 
-The PIN handoff lives in [lib/seat_pin.py](../../lib/seat_pin.py).
+The PIN handoff lives in lib/seat_pin.py, removed on 2026-12-01.
 
 They follow lib/seat_session.py, lib/seat_session_runtime.py, lib/seat_job_runtime.py, lib/seat_agent_wire.py, and lib/seat_remote.py.
 

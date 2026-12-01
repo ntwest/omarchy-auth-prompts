@@ -76,10 +76,6 @@ class Entry(TypedDict):
     checking: NotRequired[bool]             # the wrong-PIN check runs inside the turn
     token: NotRequired[str]                 # the waiting notification's fixed summary token
     requesting_machine: NotRequired[str]   # local machine, independent of onward context
-    outer_job: NotRequired[str]            # separates repeated outer process identities
-    outer_context: NotRequired[str]        # locally registered outer connection details
-    destination: NotRequired[str]          # short user@host for labelled outer cards
-    seat_context: NotRequired[str]         # immutable delegated PromptContext JSON; v1 compatible
     agent_context: NotRequired[AgentContext]  # optional requester-supplied display context
     cancel_requested: NotRequired[bool]     # `auth-turn cancel` (a notification click)
 
@@ -141,7 +137,7 @@ def _valid_v1(d: dict[str, object]) -> Entry | None:
     for key in ("pin_retries", "uv_retries"):
         if key in d and type(d[key]) is not int:
             return None
-    for key in ("pin_plug", "token", "requesting_machine", "seat_context", "outer_context", "outer_job", "destination"):
+    for key in ("pin_plug", "token", "requesting_machine"):
         if key in d and not isinstance(d[key], str):
             return None
     for key in ("checking", "cancel_requested", "bio"):
@@ -418,8 +414,7 @@ class TurnList:
         return current + 1
 
     def register(self, kind: Kind, pid: int, label: str, requester: str, *,
-                 requesting_machine: str = "", seat_context: str = "",
-                 outer_context: str = "", outer_job: str = "", destination: str = "",
+                 requesting_machine: str = "",
                  expected_start: int | None = None,
                  cleanup_owner: tuple[int, int] | None = None) -> Entry:
         proc = procs.stat(pid)
@@ -440,14 +435,6 @@ class TurnList:
                 entry["checking"] = True
             if requesting_machine:
                 entry["requesting_machine"] = clean(requesting_machine)
-            if outer_context:
-                entry["outer_context"] = outer_context
-                entry["outer_job"] = outer_job
-                entry["destination"] = clean(destination)
-                entry["label"] = clean(label, 1800)
-            if seat_context:
-                entry["seat_context"] = seat_context
-                entry["label"] = clean(label, 1800)
             encoded = json.dumps(entry)
             if len(encoded.encode()) > MAX_ENTRY_BYTES - 256 and "agent_context" in entry:
                 entry.pop("agent_context")
@@ -539,11 +526,10 @@ class TurnList:
             return entry
 
     def request_cancel(self, seq: int, start: int) -> bool:
-        """Request cancellation with PID/start checks. Ordinary entries must still be waiting;
-        labelled seat/outer entries also accept cancellation during their active prompt."""
+        """Request cancellation with PID/start checks. The entry must still be waiting."""
         with self.locked():
             entry = read_entry(self._path(seq))
-            if entry is None or entry["pid_start"] != start or (entry["state"] != "waiting" and not (entry["kind"] == "ssh" and ("seat_context" in entry or "outer_context" in entry))):
+            if entry is None or entry["pid_start"] != start or entry["state"] != "waiting":
                 return False
             if entry["kind"] == "polkit" and is_tombstone(entry):
                 return False

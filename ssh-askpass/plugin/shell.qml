@@ -25,13 +25,6 @@ import "AuthUi" as SharedAuth
 Item {
   id: root
 
-  IpcHandler {
-    target: "ssh-askpass-seat"
-    function status(): string {
-      return JSON.stringify({version: 3, completeContext: true, requestCleanup: true, combinedApproval: true})
-    }
-  }
-
   // Injected by the Omarchy plugin host.
   property var shell: null
   property var manifest: null
@@ -51,9 +44,7 @@ Item {
   property color background: Color.polkit.background
   property color foreground: Color.polkit.text
   readonly property color ordinaryAccent: selectAccent(preferredAccent, [Color.polkit.accent])
-  readonly property color remoteAccent: selectAccent(Color.pick("remote-privilege.accent", "#e6a23c"), [Color.polkit.accent, ordinaryAccent])
-  readonly property bool remoteApproval: seatDetails.length > 0
-  property color accent: remoteApproval ? remoteAccent : ordinaryAccent
+  property color accent: ordinaryAccent
   property var borderSpec: Border.surfaceSpec("ssh-askpass", "border", accent, Math.max(1, Style.space(2)), "border-alpha")
   property color scrim: Color.polkit.scrim
   readonly property int cornerRadius: Style.cornerRadius
@@ -71,11 +62,8 @@ Item {
   readonly property var presentation: AskpassModel.presentation({mode: mode, waiting: waiting,
     label: label, kind: kind, verified: verified, prompt: prompt, serverPrompt: serverPrompt,
     clear: clearPrompt, keyCount: keyCount, bio: bio, pinRetries: pinRetries,
-    uvRetries: uvRetries, seatDetails: seatDetails, requestingMachine: requestingMachine,
+    uvRetries: uvRetries, requestingMachine: requestingMachine,
     queueText: queueText})
-  property string seatDetails: ""
-  property string requestKey: ""
-  property var cancelArgs: []
   // The label came from the ssh's turn entry; false: "unverified host" and the warning box.
   property bool verified: false
   // A prompt the server sent (keyboard-interactive): shown as text, never in PIN mode.
@@ -131,7 +119,7 @@ Item {
   // Always shown (unlike polkit's optional hint): say what the touch is for.
   readonly property string touchHint: AskpassModel.keyHint(waiting, keyCount, bio)
   readonly property string sshAction: waiting ? "Waiting for SSH login" : touchMode ? touchHint :
-    mode === "confirm" ? "Press Enter to approve SSH" : mode === "approve-pin" ? "Enter PIN and approve SSH" :
+    mode === "confirm" ? "Press Enter to approve SSH" :
     mode === "pin" ? "Enter PIN to log in" : "Answer to log in"
   // Keep the action control below the complete route and approval context, like the remote
   // privilege card. The control still uses the polkit-sized key square or a wide input field.
@@ -147,11 +135,8 @@ Item {
   readonly property var messages: AskpassModel.cardMessages({keyView: keyView, hint: touchHint,
                                                               finger: fingerNoteShown ? fingerInfo : null,
                                                               pin: pinNoteShown ? pinInfo : null,
-                                                              detail: promptDetail, action: sshAction, queue: queueText, seatDetails: seatDetails, requestingMachine: requestingMachine})
+                                                              detail: promptDetail, action: sshAction, queue: queueText, requestingMachine: requestingMachine})
   readonly property var displayMessages: messages
-  readonly property var diagnostics: AskpassModel.diagnosticMessages({seatDetails: seatDetails})
-  property alias diagnosticsExpanded: authCard.detailsExpanded
-  onRequestKeyChanged: diagnosticsExpanded = false
 
 
   function glyphFromSetting(value, fallback) {
@@ -227,21 +212,14 @@ Item {
   function open(payloadJson) {
     var p = ({})
     try { p = JSON.parse(payloadJson || "{}") || ({}) } catch (e) { p = ({}) }
-    if (p.action === "close") {
-      if (AskpassModel.closeMatches(requestKey, p.requestKey)) dismiss(false)
-      return
-    }
-    requestKey = /^[0-9a-f]{12}$/.test(String(p.requestKey || "")) ? String(p.requestKey) : ""
     // A new request replaces any unanswered one; tell its askpass it was cancelled.
     if (opened && replyPath && !submitted) reply("CANCEL")
     var m = String(p.mode || "pin")
-    mode = ["pin", "text", "touch", "confirm", "approve-pin"].indexOf(m) === -1 ? "pin" : m
+    mode = ["pin", "text", "touch", "confirm"].indexOf(m) === -1 ? "pin" : m
     prompt = boundedLines(p.prompt, 1700)
     label = bounded(p.label, 120)
     requestingMachine = bounded(p.requestingMachine, 120)
     requestingProcess = p.requestingProcess || null
-    seatDetails = bounded(p.seatDetails, 1800)
-    cancelArgs = AskpassModel.cancelCommand(InstallPaths.authTurn, p.cancelSeq, p.cancelStart)
     verified = p.verified === true
     kind = p.kind === "git" ? "git" : "ssh"
     serverPrompt = p.serverPrompt === true
@@ -257,7 +235,6 @@ Item {
     labelStyleOverride = ["reverse", "plain"].indexOf(String(p.labelStyle || "")) === -1 ? "" : String(p.labelStyle)
     preview = p.preview === true
     previewOpts = AskpassModel.previewOptions(preview ? p : {})
-    if (seatDetails && !preview && cancelArgs.length === 0) return
     replyPath = preview ? "" : String(p.reply || "")
     if (!preview && (mode !== "touch" || replyPath) && !AskpassModel.replyPathOk(replyPath)) {
       console.warn("ntw.ssh-askpass: refusing reply path", replyPath)
@@ -284,11 +261,7 @@ Item {
     answerInput.text = ""
   }
 
-  function dismiss(cancelRequest) {
-    if (cancelRequest !== false && !preview && cancelArgs.length) {
-      var cancellation = cancelProcess.createObject(root, {command: ["timeout", "1"].concat(cancelArgs)})
-      if (cancellation) cancellation.running = true
-    }
+  function dismiss() {
     close()
     if (root.shell && typeof root.shell.hide === "function")
       root.shell.hide((root.manifest && root.manifest.id) || "ntw.ssh-askpass")
@@ -306,13 +279,12 @@ Item {
 
   function submitResponse() {
     if (touchMode || submitted || preview) return
-    if (mode === "approve-pin" && answerInput.text.length === 0) return
     submitted = true
     reply("OK:" + (mode === "confirm" ? "yes" : answerInput.text))
     answerInput.text = ""
-    var then = AskpassModel.afterSubmit(mode, nextPrompt, seatDetails !== "" && cancelArgs.length > 0)
+    var then = AskpassModel.afterSubmit(mode, nextPrompt)
     if (then.view === "close") {
-      dismiss(false)
+      dismiss()
       return
     }
     // No close and reopen: the next summon updates the card in place.
@@ -329,7 +301,7 @@ Item {
   Timer {
     id: handoffTimer
     interval: 3000
-    onTriggered: root.dismiss(false)
+    onTriggered: root.dismiss()
   }
 
   function refocus() {
@@ -348,12 +320,6 @@ Item {
       stdinEnabled = false
     }
     onExited: stdinEnabled = true
-  }
-
-  // Each request owns its cancellation command; another card need not wait for it to exit.
-  Component {
-    id: cancelProcess
-    Process { onExited: destroy() }
   }
 
   // The queue line: who waits behind this prompt, from the installed auth-turn (none from the repo).
@@ -416,8 +382,8 @@ Item {
       warning: root.presentation.warning
       detailRows: root.presentation.details
       requestingProcess: root.requestingProcess
-      processUnavailableText: root.remoteApproval ? "Remote process details unavailable" : "Requesting process: Unavailable"
-      requestIdentity: root.requestKey + ":" + root.replyPath
+      processUnavailableText: "Requesting process: Unavailable"
+      requestIdentity: root.replyPath
       promptLabel: root.presentation.promptLabel
       submitLabel: root.presentation.submitLabel
       submitOnEnter: true

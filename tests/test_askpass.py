@@ -136,9 +136,6 @@ def test_context_trusts_only_the_parent_ssh_entry(
         "bio": False,
         "uvRetries": -1,
         "requestingMachine": "",
-        "seatDetails": "",
-        "outerJob": "",
-        "turnIdentity": (700, 42),
         "requestingProcess": {
             "pid": 700,
             "start": 42,
@@ -177,63 +174,16 @@ def test_context_relays_snapshotted_agent_context(fake: FakeSystem) -> None:
     }
 
 
-def test_seat_context_labels_remote_job_details_as_reported() -> None:
-    from seat_context import PromptContext
-    from seat_request_details import RemoteRequestDetails
-
-    value = PromptContext(
-        "a" * 32,
-        "b" * 32,
-        123,
-        456,
-        "Main",
-        "Laptop",
-        "ntw",
-        "Main",
-        "Owner key",
-        "copy",
-        time.monotonic() + 60,
-        1,
-        RemoteRequestDetails(
-            321,
-            654,
-            "ssh-seat-remote",
-            {"agent": "Codex", "reason": "verify"},
-        ).encode(),
+def test_context_shows_the_requesting_machine(fake: FakeSystem) -> None:
+    fake.hidraw("hidraw2", bytes([0x06, 0xD0, 0xF1]))
+    fake.process(700, "ssh", start_ticks=42)
+    fake.process(os.getpid(), "omarchy-ssh-ask", ppid=700)
+    turns.TurnList().register(
+        "ssh", 700, "ntw@host", "codex", requesting_machine="Laptop"
     )
-    assert askpass.seat_context(value)["requestingProcess"] == {
-        "pid": 321,
-        "start": 654,
-        "program": "ssh-seat-remote",
-        "requester": "Laptop",
-        "source": "remote job reported by Laptop",
-        "reportedBy": "Laptop",
-        "agentContext": {"agent": "Codex", "reason": "verify"},
-    }
-
-
-def test_seat_context_keeps_agent_context_without_a_remote_process() -> None:
-    from seat_context import PromptContext
-    from seat_request_details import RemoteRequestDetails
-
-    value = PromptContext(
-        "a" * 32,
-        "b" * 32,
-        123,
-        456,
-        "Main",
-        "Laptop",
-        "ntw",
-        "Main",
-        "Owner key",
-        "copy",
-        time.monotonic() + 60,
-        1,
-        RemoteRequestDetails(agent_context={"agent": "Codex"}).encode(),
-    )
-    assert askpass.seat_context(value)["requestingProcess"] == {
-        "agentContext": {"agent": "Codex"}
-    }
+    ctx = askpass.context()
+    assert ctx.get("requestingMachine") == "Laptop"
+    assert json.loads(askpass.payload("pin", "", ctx))["requestingMachine"] == "Laptop"
 
 
 def test_payload_cleans_and_marks_server_prompts() -> None:
