@@ -1,6 +1,0 @@
-#!/usr/bin/bash
-# Fake-provider PIN prompt for guest key generation only.
-set -euo pipefail
-test "$(cat /etc/omarchy-privilege-lab-guest 2>/dev/null)" = omarchy-privilege-lab-v1
-test "$(cat /sys/class/dmi/id/product_name 2>/dev/null)" = PrivilegeLab
-printf '1234\n'

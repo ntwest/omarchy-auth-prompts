@@ -1,7 +1,6 @@
 const assert = require('node:assert/strict')
 const ssh = require('../ssh-askpass/plugin/AskpassModel.js')
 const polkit = require('../polkit-dialog/PolkitModel.js')
-const root = require('../ssh-askpass/plugin/PrivilegeModel.js')
 const host = ssh.presentation({mode:'text', verified:true, label:'ntw@Laptop', prompt:'Host fingerprint\nContinue connecting (yes/no/[fingerprint])?'})
 assert.equal(host.submitLabel, 'Trust host')
 assert.ok(!host.status.includes('log in'))
@@ -12,15 +11,8 @@ const local=polkit.presentation({context:polkit.localPresentation({message:'Inst
 assert.equal(local.status,'Scan your finger on the key')
 assert.equal(local.title,'Install software')
 assert.ok(!local.details.some(x=>x.text==='Account: Local administrator'))
-const payload={capability:root.CAPABILITY,verified:true,phase:'pin',requestId:'0123456789abcdef0123456789abcdef',requester:'Laptop',target:'Laptop',seat:'Main',requesterUser:'ntw',executionUser:'root',keyLabel:'0407',keyFingerprint:'SHA256:'+'A'.repeat(43),expiresInSeconds:90,expiresLabel:'Preview',argv:[Array.from(Buffer.from('/usr/bin/id')),Array.from(Buffer.from('-u'))],preview:true}
-assert.equal(root.presentation(payload).command,'/usr/bin/id -u')
-assert.ok(root.presentation(payload).details.some(x=>x.text.includes('0 [11 bytes]')))
-assert.equal(root.presentation({...payload,phase:'failed',expiresInSeconds:0}).phase,'expired')
-assert.equal(root.presentation({...payload,phase:'unknown'}).phase,'unknown')
 console.log('Shared auth presentation tests pass')
 
-const unusual = {...payload, argv:[Array.from(Buffer.from("line\nquote'\t"))]}
-assert.equal(root.presentation(unusual).command, "$'line\\nquote\\'\\t'")
 
 assert.equal(local.iconOnly, true)
 const longAction='Authentication is needed to run `/usr/bin/true\' as the super user'

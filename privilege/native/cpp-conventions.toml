@@ -1,4 +1,0 @@
-[gate]
-format = "./gate.sh format"
-lint = "./gate.sh lint"
-test = "./gate.sh test"

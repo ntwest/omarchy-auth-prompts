@@ -26,15 +26,6 @@ GATE_LOG_VAR = "OMARCHY_AUTH_TURN_LOG"
 
 # name: (production path, test-mode stub variable)
 TOOLS: dict[str, tuple[str, str]] = {
-    "seat-session": (str(Path(__file__).resolve().parent.parent / "bin/ssh-seat-session"),
-                     "OMARCHY_AUTH_PROMPTS_SEAT_SESSION"),
-    "seat-agent": (str(Path(__file__).resolve().parent.parent / "ssh/seat-agent/production/run-seat-agent"),
-                   "OMARCHY_AUTH_PROMPTS_SEAT_AGENT"),
-    "seat-ssh-add": ("/usr/bin/ssh-add", "OMARCHY_AUTH_PROMPTS_SEAT_SSH_ADD"),
-    "seat-remote": ("/home/ntw/.local/bin/ssh-seat-remote", "OMARCHY_AUTH_PROMPTS_SEAT_REMOTE"),
-    "seat-ssh": ("/usr/bin/ssh", "OMARCHY_AUTH_PROMPTS_SEAT_SSH"),
-    "seat-askpass": (str(Path(__file__).resolve().parent.parent / "bin/omarchy-ssh-askpass"),
-                     "OMARCHY_AUTH_PROMPTS_SEAT_ASKPASS"),
     "fido2-token": ("/usr/bin/fido2-token", "OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN"),
     "notify": ("/usr/share/omarchy/bin/omarchy-notification-send", "OMARCHY_AUTH_PROMPTS_NOTIFY"),
     "omarchy-shell": ("/usr/share/omarchy/bin/omarchy-shell", "OMARCHY_AUTH_PROMPTS_SHELL"),

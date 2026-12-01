@@ -1,7 +1,6 @@
 import QtQuick
 import QtTest
 import "../../../auth-ui" as SharedAuth
-import "../../../ssh-askpass/plugin" as RemoteUi
 
 TestCase {
     id: tests
@@ -21,16 +20,6 @@ TestCase {
             promptLabel: "PIN for key 0407"
             detailRows: [{text: "Requesting process: Unavailable", level: "metadata"}]
             requestIdentity: "first"
-        }
-    }
-    Component {
-        id: remoteFactory
-        RemoteUi.PrivilegeCard {
-            width: 540; height: implicitHeight
-            payload: ({capability:{version:3,completeContext:true,requestCleanup:true,combinedApproval:true,boundInvocation:true,boundReplySocket:true,signedEnvelope:true,ready:true},
-                verified:true,phase:"pin",requestId:"0123456789abcdef0123456789abcdef",requester:"Laptop",target:"Laptop",seat:"Main",
-                requesterUser:"ntw",executionUser:"root",keyLabel:"0407",keyFingerprint:"SHA256:"+"A".repeat(43),
-                expiresInSeconds:1,expiresLabel:"Test deadline",argv:[[47,98,105,110,47,116,114,117,101]],preview:false})
         }
     }
     SignalSpy { id: submits; signalName: "submitRequested" }
@@ -64,27 +53,6 @@ TestCase {
         verify(card.allDetails.some(function(row) { return row.text === "Authentication instruction: Touch your security key" }))
         card.requestingProcess = null
         compare(card.agentRows().length, 0)
-    }
-    function test_remote_touch_keeps_command_and_uses_icon() {
-        var remote = createTemporaryObject(remoteFactory, tests)
-        remote.payload = Object.assign({}, remote.payload, {phase:"touch", expiresInSeconds:90})
-        var shared = findChild(remote, "authCard")
-        verify(shared.iconOnly)
-        verify(shared.command.length > 0)
-        compare(shared.showInput, false)
-    }
-    function test_remote_v4_touch_uses_generic_text() {
-        var remote = createTemporaryObject(remoteFactory, tests)
-        var v4 = Object.assign({}, remote.payload, {keyLabel:"", keyLabels:["0406","0407"], expiresInSeconds:90})
-        remote.payload = Object.assign({}, v4, {phase:"pin"})
-        var shared = findChild(remote, "authCard")
-        compare(shared.promptLabel, "Seat approval security-key PIN")
-        remote.payload = Object.assign({}, v4, {phase:"touch"})
-        verify(shared.iconOnly)
-        verify(shared.command.length > 0)
-        compare(shared.status, "Touch your security key")
-        compare(shared.showInput, false)
-        verify(shared.allDetails.some(function(row) { return row.text === "Allowed keys: 0406, 0407" }))
     }
     function test_requester_summary_uses_process_identity() {
         card.requestKind = "pkexec"
@@ -208,59 +176,6 @@ TestCase {
         card.submitOnEnter = true
         keyClick(Qt.Key_Return)
         compare(submits.count, 1)
-    }
-    function test_remote_expiry_disables_and_clears_pin() {
-        var remote = createTemporaryObject(remoteFactory, tests)
-        verify(remote !== null)
-        remote.pinInput.text = "fixture-only"
-        remote.focusInput()
-        cancels.target = remote
-        verify(remote.canApprove)
-        tryCompare(remote, "pinPhase", false, 2000)
-        compare(remote.presentation.phase, "expired")
-        compare(remote.pinInput.text, "")
-        verify(!remote.canApprove)
-        keyClick(Qt.Key_Escape)
-        compare(cancels.count, 1)
-    }
-    function test_remote_touch_keeps_cancel_available_after_pin_submission() {
-        var remote = createTemporaryObject(remoteFactory, tests)
-        verify(remote !== null)
-        remote.payload = Object.assign({}, remote.payload, {expiresInSeconds:90})
-        remote.pinInput.text = "fixture-only"
-        remote.submit()
-        compare(remote.pinInput.text, "")
-
-        remote.payload = Object.assign({}, remote.payload, {phase:"touch"})
-        waitForRendering(remote)
-        verify(!remote.canApprove)
-        verify(remote.canCancel)
-        cancels.target = remote
-        remote.focusInput()
-        keyClick(Qt.Key_Escape)
-        compare(cancels.count, 1)
-    }
-    function test_remote_close_clears_pin_without_binding_errors() {
-        failOnWarning(/TypeError/)
-        var remote = createTemporaryObject(remoteFactory, tests)
-        verify(remote !== null)
-        var firstPayload = Object.assign({}, remote.payload, {expiresInSeconds:90})
-        remote.payload = firstPayload
-        remote.pinInput.text = "fixture-only"
-        verify(remote.canApprove)
-
-        remote.payload = ({})
-        waitForRendering(remote)
-        compare(remote.canApprove, false)
-        compare(remote.canCancel, false)
-        compare(remote.pinInput.text, "")
-
-        remote.payload = Object.assign({}, firstPayload,
-            {requestId:"fedcba9876543210fedcba9876543210"})
-        waitForRendering(remote)
-        verify(remote.canApprove)
-        compare(remote.pinInput.text, "")
-        compare(remote.lastRequestId, "fedcba9876543210fedcba9876543210")
     }
     function test_unknown_details_are_not_invented() {
         card.detailsExpanded = true

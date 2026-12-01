@@ -45,15 +45,6 @@ capabilities = ["subprocess"]
 consumers = []
 
 [[module]]
-name = "privilege"
-paths = ["privilege/**"]
-budget_lines = 158622
-reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
-owns = ""
-capabilities = ["crypto", "network", "subprocess", "system-bus"]
-consumers = []
-
-[[module]]
 name = "ssh"
 paths = ["ssh/**"]
 budget_lines = 195

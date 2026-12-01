@@ -64,7 +64,7 @@ def find_ssh(pid: int) -> procs.Proc | None:
 def resolve(argv: list[str]) -> dict[str, str]:
     """`ssh -G` with the ssh's own arguments (its -F, -o, -l, -p...): the final config, lower-case keys.
 
-    Safe to run from the gate: the gate and yk-has-cred exit at once for -G."""
+    Safe to run from the gate: the gate exits at once for -G."""
     try:
         done = subprocess.run([SSH, "-G", *argv[1:]], capture_output=True, text=True,
                               timeout=5, check=False, stdin=subprocess.DEVNULL)

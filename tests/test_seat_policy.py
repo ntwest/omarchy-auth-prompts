@@ -119,12 +119,11 @@ def test_roster_rejects_duplicate_alias_and_unpinned_key(tmp_path: Path) -> None
 def test_settings_never_fall_back_to_production(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    for name in ("seat-agent", "seat-ssh-add", "seat-ssh"):
-        assert settings.tool(name) is None
+    assert settings.tool("fido2-token") is None
     assert not settings.seat_roster().exists()
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_RUNTIME", "/run/user/1000/unsafe")
-    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_AGENT", "/test/stub")
-    assert settings.tool("seat-agent") is None
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN", "/test/stub")
+    assert settings.tool("fido2-token") is None
 
 
 def test_local_seat_identity_and_canonical_collisions(tmp_path: Path) -> None:
@@ -213,35 +212,3 @@ def test_validated_handle_is_an_immutable_loading_snapshot(tmp_path: Path) -> No
     assert isinstance(snapshot, bytes)
 
 
-def test_launch_explains_signature_budget_and_session_expiry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
-    import seat_cli
-    from seat_supervisor import SeatSupervisor
-
-    config = roster(tmp_path)
-    monkeypatch.setattr(seat_cli, "load_roster", lambda: config)
-    def local(self: object) -> None:
-        return None
-
-    def run(self: object, policy: object, command: object) -> int:
-        return 0
-
-    monkeypatch.setattr(type(config), "validate_local_seat", local)
-    monkeypatch.setattr(SeatSupervisor, "run", run)
-    import time
-
-    from seat_agent_wire import RequesterBinding
-    from seat_policy import SeatRoster
-    from seat_session import SessionLease, SessionManager
-    lease = SessionLease("a" * 32, tmp_path / "control", tmp_path / "mux", 1, 1,
-                         time.monotonic() + 600, "b" * 64, RequesterBinding(b"", config.resolve("laptop").fingerprint))
-    def find(self: SessionManager, current: SeatRoster, on: str) -> SessionLease:
-        return lease
-    monkeypatch.setattr(SessionManager, "find", find)
-    assert seat_cli.main(["--on", "laptop", "--to", "ntw@main", "--label", "copy", "--", "true"]) == 0
-    output = capfd.readouterr().err
-    assert "issued signatures" in output
-    assert "failed logins can consume" in output
-    assert "expiry stops further signing" in output
-    assert "does not revoke" in output
-    assert "authenticated sessions" in output
-    assert "managed job" in output

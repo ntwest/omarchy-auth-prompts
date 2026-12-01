@@ -16,28 +16,19 @@ package = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = [
-    "privilege_lab: requires the explicit disposable-QEMU opt-in",
-]
 
 # ---- strict gate: adopts the writing-python plugin's strict-config.toml ----
 [tool.ruff]
 target-version = "py314"
 # The Python entry points in bin/ have no .py suffix; they are thin, the logic is in lib/.
-extend-include = ["bin/yk-has-cred", "bin/auth-turn", "bin/omarchy-ssh-askpass", "bin/auth-turn-pam",
-                  "bin/auth-prompts-apply", "bin/ssh-seat-job", "bin/ssh-seat-remote",
-                  "bin/ssh-seat-session", "bin/auth-prompts-pin-off", "bin/privilege-seat",
-                  "bin/privilege-broker-relay", "bin/privilege-scoped-relay-launch",
-                  "bin/privilege-scoped-relay",
-                  "bin/privilege-popup-verify", "bin/privilege-connection", "bin/privilege-refresh",
-                  "bin/privilege-ssh", "bin/privilege-ssh-entry"]
+extend-include = ["bin/auth-turn", "bin/omarchy-ssh-askpass", "bin/auth-turn-pam",
+                  "bin/auth-prompts-apply", "bin/auth-prompts-pin-off"]
 extend-exclude = [
     # Not in the gate, each for a reason (see README "Python and the gate"):
     "polkit-dialog/fido-wait-free.py",        # replaced by the PAM turn waiter in project C
     "polkit-dialog/fido-contention-watch.py", # root service, not ported; undecided
     "polkit-dialog/research",                 # one-off investigation tools
     "polkit-dialog/live-test",                # one-off live-test harness (2026-09-16)
-    ".privilege-build",                       # private, reproducible guest and native output
 ]
 
 [tool.ruff.lint]
@@ -65,7 +56,6 @@ pythonVersion = "3.14"
 include = [
     "lib",
     "install.py",
-    "ssh/seat-agent/start.py",
     "polkit-dialog/fido_locks.py",
     "polkit-dialog/security-key-status.py",
     "polkit-dialog/pam-u2f-trace.py",
@@ -73,4 +63,3 @@ include = [
     "tools",
 ]
 extraPaths = ["lib", "polkit-dialog", "tools", "."]
-exclude = [".privilege-build"]

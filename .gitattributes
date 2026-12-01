@@ -1,2 +1,0 @@
-# Unified patch context includes a required leading space before upstream tabs.
-ssh/seat-agent/*.patch -whitespace

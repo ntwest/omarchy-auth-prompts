@@ -6,10 +6,9 @@ __pycache__/
 .superpowers/
 /.env.just
 
-# Disposable private OpenSSH proof sources and binaries.
+# Build output of the retired patched OpenSSH and privilege lab (source removed 2026-12-01).
 .seat-agent-build/
 
-# Disposable guest images, package extracts, serial logs and native build output.
 .privilege-build/
 /.docgraph/
 /.agentic-docs/

@@ -11,7 +11,7 @@ The scan opens nothing. It reads the FIDO hidraw nodes from sysfs, the libfido2 
            flock: it is queueing on the lock behind whoever has it. It blocks nobody.
 
 Ours, not external: a live ssh entry's ssh and every process under it (its ssh-sk-helpers, the
-gate's and yk-has-cred's fido2-token reads, a ProxyJump's inner ssh), each entry's `owners` and
+gate's fido2-token reads, a ProxyJump's inner ssh), each entry's `owners` and
 everything under them (the gate, the watchdog and its fido2-token), and the helpers that a live
 polkit entry lists. A tombstoned request's helper is ours too, except while it still holds the
 flock (cancelled after pam_u2f started): the key really is busy then, and it is named as "a
