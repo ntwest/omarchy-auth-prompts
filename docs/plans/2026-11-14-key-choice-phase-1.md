@@ -692,7 +692,7 @@ The spec's "Touch your security key again to try key N" and "Approved with key N
 No artifacts.
 
 **Files:**
-- Modify: `docs/architecture/remote-privilege.md` (v4, the list, `hint_key`, `used_key`, lease key scope), `docs/architecture/authentication-ui.md` (the v4 card texts, and the missing "touch again" channel as an open item), `docs/architecture/remote-privilege-deployment.md` (a `seat_key_choice` column per route, all off), `machines/omarchy-main.md`, `machines/omarchy-legion-laptop.md`, `machines/office-tower-omarchy.md`, `machines/omarchy-asus-l203m.md` (a "v4 support: not installed; flag: off" line each)
+- Modify: `docs/architecture/remote-privilege.md` (v4, the list, `hint_key`, `used_key`, lease key scope), `docs/architecture/authentication-ui.md` (the v4 card texts, and the missing "touch again" channel as an open item), `docs/architecture/remote-privilege-deployment.md` (a `seat_key_choice` column per route, all off), `machines/omarchy-main.md`, `machines/omarchy-legion-laptop.md`, `machines/omarchy-basement.md`, `machines/omarchy-asus-l203m.md` (a "v4 support: not installed; flag: off" line each)
 - Modify: `skills/security-keys/SKILL.md:55-57`. This is spec follow-up 2: the launcher and login helper do read which key is plugged in, inside a turn.
 
 `README.md:113-131` (serial and `ykman` for adding a key) is left for Phase 3, because Phase 1 keeps the serial.

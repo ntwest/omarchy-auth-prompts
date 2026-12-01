@@ -1,0 +1,33 @@
+@startuml context
+!include <C4/C4_Context>
+!include ../names.puml
+title omarchy-auth-prompts and its neighbours (2026-12-01)
+
+Person(owner, $ownerLabel, "Runs pkexec, ssh and installs on four machines")
+
+System(auth_prompts, $authPromptsLabel, "Local authentication turns, the PAM waiter, the polkit and SSH askpass plugins, pkexec-queued, and the installer", $link="container.svg")
+
+System_Ext(auth_cards, $authCardsLabel, "Repo: the one AuthCard.qml and the card display protocol")
+System_Ext(remote_approval, $remoteApprovalLabel, "Repo: seat key service for SSH logins, approve-pam for remote root approval")
+System_Ext(machine_config, $machineConfigLabel, "Repo: update-rollout checks, machine notes, desktop ssh")
+System_Ext(quickshell, $quickshellLabel, "Quickshell; hosts ntw.polkit, ntw.ssh-askpass and remote-approval.auth-cards")
+System_Ext(polkitd, $polkitdLabel, "Runs the polkit-1 PAM stack")
+System_Ext(ssh, $sshLabel, "Client; runs the ssh gate from its config")
+System_Ext(pam_u2f, $pamU2fLabel, "Asks the key for a touch")
+System_Ext(yubikey, $yubikeyLabel, "ntw-nfc-a, ntw-nano-a, ntw-nano-c")
+System_Ext(herdr, $herdrLabel, "Pane identity used to pick an approval seat")
+
+Rel(owner, auth_prompts, "Approves on the card, touches the key")
+Rel(owner, ssh, "Logs in")
+Rel(auth_prompts, auth_cards, "Packages AuthCard.qml into both plugins", "install --auth-card")
+Rel(remote_approval, auth_prompts, "Waits in the turn list before using the key", "auth-turn")
+Rel(polkitd, remote_approval, "approve-pam runs first in polkit-1", "pam_exec")
+Rel(polkitd, auth_prompts, "auth-turn-pam holds the request until its turn", "pam_exec")
+Rel(polkitd, pam_u2f, "Then asks the key", "PAM")
+Rel(pam_u2f, yubikey, "Touch", "FIDO2/hidraw")
+Rel(ssh, auth_prompts, "ssh gate takes a turn", "Match exec")
+Rel(ssh, remote_approval, "Signs with the seat key service", "ssh-agent socket")
+Rel(auth_prompts, quickshell, "Plugins run inside", "QML")
+Rel(machine_config, auth_prompts, "Checks the plugins load each night", "update-rollout")
+Rel(remote_approval, herdr, "Reads the requester's pane")
+@enduml

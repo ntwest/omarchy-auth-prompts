@@ -1,0 +1,48 @@
+@startuml container
+!include <C4/C4_Container>
+!include ../names.puml
+title omarchy-auth-prompts: what runs on one desktop (2026-12-01)
+LAYOUT_TOP_DOWN()
+
+Person(owner, $ownerLabel)
+System_Ext(ssh, $sshLabel, "OpenSSH client")
+System_Ext(polkitd, $polkitdLabel, "polkit-1 PAM stack")
+System_Ext(approve_pam, $approvePamLabel, "remote-approval; first PAM line")
+System_Ext(seat_agent_proxy, $seatAgentProxyLabel, "remote-approval; signs SSH logins")
+System_Ext(pam_u2f, $pamU2fLabel, "PAM module")
+System_Ext(auth_cards, $authCardsLabel, "AuthCard.qml source")
+
+System_Boundary(auth_prompts, $authPromptsLabel, $link="context.svg") {
+  Container(pkexec_queued, $pkexecQueuedLabel, "Python", "Runs pkexec one request at a time")
+  Container(polkit_card, $polkitCardLabel, "Quickshell plugin ntw.polkit", "UI; polkit agent and card")
+  Container(askpass, $askpassLabel, "Quickshell plugin ntw.ssh-askpass", "UI; SSH PIN and touch card")
+  Container(polkit_session, $polkitSessionLabel, "Python, lib-polkit", "One per polkit request; registers its turn")
+  Container(gate, $gateLabel, "Python, lib-ssh", "Runs from ssh's config before any key is touched")
+  Container(watchdog, $watchdogLabel, "Python, lib-ssh", "Holds the SSH turn while ssh signs")
+  ContainerQueue(turns, $turnsLabel, "JSON files in the runtime dir, lib-turns", "One authentication at a time")
+  Container(pam_waiter, $pamWaiterLabel, "Python as root, lib-turns", "Holds pam_u2f until the turn is ready")
+  Container(auth_turn_cli, $authTurnCliLabel, "Python, lib-cli", "Command line over the turn list")
+  Container(installer, $installerLabel, "Python install.py", "Builds versioned releases; root half edits polkit-1")
+}
+
+Rel(owner, pkexec_queued, "Runs")
+Rel(pkexec_queued, polkitd, "pkexec", "D-Bus")
+Rel(polkitd, polkit_card, "Asks the agent", "D-Bus")
+Rel(polkit_card, polkit_session, "Starts per cookie")
+Rel(polkit_session, turns, "Registers")
+Rel(polkitd, approve_pam, "1st", "pam_exec")
+Rel(polkitd, pam_waiter, "2nd", "pam_exec")
+Rel(pam_waiter, turns, "Waits for ready")
+Rel(polkitd, pam_u2f, "3rd", "PAM")
+Rel(ssh, gate, "Match exec")
+Rel(gate, turns, "Registers, waits")
+Rel(gate, watchdog, "Starts")
+Rel(watchdog, turns, "Releases")
+Rel(ssh, askpass, "SSH_ASKPASS", "omarchy-ssh-askpass")
+Rel(ssh, seat_agent_proxy, "Sign", "ssh-agent")
+Rel(seat_agent_proxy, auth_turn_cli, "register, wait, release", "exec ~/.local/bin/auth-turn")
+Rel(auth_turn_cli, turns, "Reads, writes")
+Rel(installer, auth_cards, "Copies AuthCard.qml", "--auth-card")
+Rel(installer, polkit_card, "Installs")
+Rel(installer, askpass, "Installs")
+@enduml

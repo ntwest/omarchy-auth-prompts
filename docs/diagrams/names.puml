@@ -88,3 +88,41 @@
 
 ' outcomes. Outcome store. C++. Component.
 !$outcomesLabel = "Outcome store"
+
+' --- Added 2026-12-01 for the system pictures in system/. ---
+
+' auth_prompts. omarchy-auth-prompts. System. This repository.
+!$authPromptsLabel = "omarchy-auth-prompts"
+
+' auth_cards. auth-cards. System_Ext. The card repository; owns plugin/AuthCard.qml.
+!$authCardsLabel = "auth-cards"
+
+' remote_approval. remote-approval. System_Ext. Seat key service, approve-pam, approval-seat.
+!$remoteApprovalLabel = "remote-approval"
+
+' approve_pam. approve-pam. Rust. System_Ext. remote-approval's PAM helper.
+!$approvePamLabel = "approve-pam"
+
+' seat_agent_proxy. Seat key service. Rust. System_Ext. remote-approval's seat-agent-proxy.
+!$seatAgentProxyLabel = "Seat key service"
+
+' machine_config. machine-configuration-omarchy-main. System_Ext. update-rollout and machine notes.
+!$machineConfigLabel = "machine-configuration"
+
+' quickshell. Omarchy shell. Quickshell. System_Ext. Hosts the plugins.
+!$quickshellLabel = "Omarchy shell"
+
+' polkitd. polkitd. System_Ext.
+!$polkitdLabel = "polkitd"
+
+' yubikey. Security key. YubiKey. System_Ext.
+!$yubikeyLabel = "Security key"
+
+' installer. Installer. Python. Container. install.py, versioned releases.
+!$installerLabel = "Installer"
+
+' auth_turn_cli. auth-turn. Python. Container. Command line.
+!$authTurnCliLabel = "auth-turn"
+
+' herdr. Herdr. System_Ext. Terminal multiplexer; pane identity for seat choice.
+!$herdrLabel = "Herdr"

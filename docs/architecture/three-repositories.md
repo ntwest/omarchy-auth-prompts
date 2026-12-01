@@ -10,13 +10,9 @@ last_verified: 2026-12-01
 
 One owner, three private GitHub repositories, one authentication system. This repository still owns the installed local path and the written designs. [remote-approval](https://github.com/ntwest/remote-approval) owns the new seat that signs and the target that checks the signature. [auth-cards](https://github.com/ntwest/auth-cards) owns the card that the seat's key service shows. This page is the map from that split down to the contracts between them. Detail stays in the linked designs.
 
-Checked on 2026-11-25 on omarchy-main. All three remotes are private under the `ntwest` account. Each primary branch is `master`.
+Checked on 2026-12-01 on omarchy-main. All three remotes are private under the `ntwest` account. Each primary branch is `master`. The local masters were ahead of their remotes that day and had not been pushed: this repository at `62e0b58` or later, remote-approval at `b3db416`, and auth-cards at `463dd6a`.
 
-This repository's master is the docs commit [4b31ebf](https://github.com/ntwest/omarchy-auth-prompts/commit/4b31ebf) on omarchy-auth-prompts.
-
-remote-approval's master is the sprawl-baseline commit [0a37e53](https://github.com/ntwest/remote-approval/commit/0a37e53). That commit contains the card-text fix [3e7bc8d](https://github.com/ntwest/remote-approval/commit/3e7bc8d).
-
-auth-cards' master is the sprawl-baseline commit [5d842bd](https://github.com/ntwest/auth-cards/commit/5d842bd). That commit contains the card-text fix [58b009b](https://github.com/ntwest/auth-cards/commit/58b009b).
+The [system pictures](../diagrams/system/README.md) draw this page: the context, what runs on one desktop, the four machines, and one `pkexec` with and without a seat.
 
 ## Agent Index
 
@@ -27,11 +23,11 @@ auth-cards' master is the sprawl-baseline commit [5d842bd](https://github.com/nt
 
 ## What each repository owns
 
-**omarchy-auth-prompts** is the frozen path and the design record. It owns local authentication turns, the local polkit card, the SSH askpass, delegated seat signing, and remote root approval through the privilege broker. It also owns the specs and plans for the newer seat, even though that seat's code lives elsewhere. The [architecture overview](../architecture.md) describes the four built layers and names boot unlock as a planned fifth. Its layer sections describe that installed path. The link at the top of the overview points here for the other two repositories.
+**omarchy-auth-prompts** owns local authentication turns, the root PAM waiter, the polkit and SSH askpass plugins, `pkexec-queued`, and the installer. Delegated seat signing and the privilege broker were removed on 2026-12-01; remote-approval does both jobs now. This repository also keeps the specs and plans for the newer seat, even though that seat's code lives elsewhere. The [architecture overview](../architecture.md) describes the two installed layers and names boot unlock as a planned one. The link at the top of the overview points here for the other two repositories.
 
 **remote-approval** approves a root action on one machine from a security key at another. A program on the target asks for root through `pkexec`. A card appears on the seat. A touch-only key approves on the touch. A PIN key sends the PIN through `card-pin` before that touch. The seat key service design says a PIN key used for approvals asks for its PIN on every approval. The target checks the signature. Entry: [/mnt/work/projects/remote-approval/README.md](/mnt/work/projects/remote-approval/README.md) and [/mnt/work/projects/remote-approval/AGENTS.md](/mnt/work/projects/remote-approval/AGENTS.md). AGENTS.md points at the [22 November design](../specs/2026-11-22-remote-approval-design.md) in this repository. The README does not.
 
-**auth-cards** owns the shared card and the display protocol. The seat proxy uses the protocol through `card-client`. The local polkit controller can use the card component directly. Entry: [/mnt/work/projects/auth-cards/AGENTS.md](/mnt/work/projects/auth-cards/AGENTS.md). There is no README in that checkout.
+**auth-cards** owns the shared card and the display protocol. The seat proxy uses the protocol through `card-client`. The local polkit controller can use the card component directly. Entry: [/mnt/work/projects/auth-cards/AGENTS.md](/mnt/work/projects/auth-cards/AGENTS.md). There is no README in that checkout; AGENTS.md is the entry.
 
 ## A login and a remote approval
 
@@ -88,7 +84,7 @@ Three more layers were removed on 2026-12-01 and are kept as dated history. Thei
 - Remote root approval, the broker, and the five-second begin window: [remote privilege](../_archive/retired-privilege-20261201/architecture/remote-privilege.md). Installed versions and generations: [deployment](../_archive/retired-privilege-20261201/architecture/remote-privilege-deployment.md).
 - A plain `ssh` login that then asks the seat to approve root: [ordinary SSH](../_archive/retired-privilege-20261201/architecture/ordinary-ssh.md).
 
-Pictures of those handoffs were checked on 18 November 2026. The index is [docs/diagrams/README.md](../diagrams/README.md). Each SVG is linked, and the PNG of the same picture follows it. A box in an opened SVG links to the next picture where the source says so.
+The pictures below are dated history from 18 November 2026, except the first. Only the SSH login turn still matches the code. The index is [docs/diagrams/README.md](../diagrams/README.md). Each SVG is linked, and the PNG of the same picture follows it. A box in an opened SVG links to the next picture where the source says so.
 
 An SSH login that takes a turn:
 
@@ -116,7 +112,7 @@ One broker command:
 
 Boot unlock is a separate track and has no code in the running path. The overview points at two October 2026 documents, which that page calls M4. One is the boot-unlock design of 9 October. The other is the plan of 10 October. It also points at the machine boot plan in machine-configuration-omarchy-main.
 
-What is installed on the frozen path, as last recorded on 16 November 2026, is in [current state](../context/current-state.md). Main's root seat uses the five-second window from git commit [7838fd7](https://github.com/ntwest/omarchy-auth-prompts/commit/7838fd7) in this repository. Main's user release, and the last recorded root and user release on Legion, basement, and Asus, remain git commit [1343a9f](https://github.com/ntwest/omarchy-auth-prompts/commit/1343a9f). Policy generations are main 4, Legion 3, basement 2, and Asus 2.
+All four machines run user release `5b8b864` from 2026-12-01: `5b8b864-card-1de1164ec912` on main, Legion and Asus, and `5b8b864` with no card on basement. The shared fact is `auth-prompts-release-5b8b864-20261201`. The [deployment picture](../diagrams/system/deployment.svg) draws it, and [current state](../context/current-state.md) keeps the history.
 
 ## The seat and the target, one level down
 
@@ -178,7 +174,7 @@ A PIN summon fetches the card text and sends the PIN.
 
 [![PNG of that PIN summon](../diagrams/auth-cards/sequence-pin.png)](../diagrams/auth-cards/sequence-pin.png)
 
-The pictures above are copies in this repository, under [docs/diagrams/remote-approval](../diagrams/remote-approval) and [docs/diagrams/auth-cards](../diagrams/auth-cards). The sources are still untracked in the two working trees, and they are not on either remote. The indexes are [auth-cards docs/diagrams/README.md](/mnt/work/projects/auth-cards/docs/diagrams/README.md) and [remote-approval docs/diagrams/README.md](/mnt/work/projects/remote-approval/docs/diagrams/README.md). remote-approval's README link to its pictures is an uncommitted addition, so the published README does not point at them.
+The pictures above are copies in this repository, under [docs/diagrams/remote-approval](../diagrams/remote-approval) and [docs/diagrams/auth-cards](../diagrams/auth-cards). Their sources are now tracked in each repository's `docs/diagrams/`, which is where to update them. The indexes are [auth-cards docs/diagrams/README.md](/mnt/work/projects/auth-cards/docs/diagrams/README.md) and [remote-approval docs/diagrams/README.md](/mnt/work/projects/remote-approval/docs/diagrams/README.md).
 
 ## Where the repositories touch
 
@@ -188,17 +184,19 @@ These are the contracts. A change on one side changes the other.
 
 2. **Plugin id and link.** `layout::CARDS_PLUGIN_ID` is `remote-approval.auth-cards`. Seat install takes the plugin directory with `--cards-plugin`. The install test `the_old_plugin_id_is_migrated_on_install_and_uninstall` removes a leftover `ntw.auth-cards` link and shell entry. The constant is in [/mnt/work/projects/remote-approval/crates/layout/src/lib.rs](/mnt/work/projects/remote-approval/crates/layout/src/lib.rs).
 
-3. **The turn queue.** `seat-agent-proxy` waits in the frozen `auth-turn` queue from this repository before it shows a card or uses a key. The queue comment is in [/mnt/work/projects/remote-approval/crates/seat-agent-proxy/src/queue.rs](/mnt/work/projects/remote-approval/crates/seat-agent-proxy/src/queue.rs). Local `pkexec` and `sudo` on the seat stay on `pam_u2f`. They are non-goals of the seat key service.
+3. **The turn queue.** `seat-agent-proxy` runs `~/.local/bin/auth-turn` `register`, `wait` and `release` from this repository before it shows a card or uses a key. No contract test pins that command line; see [open item 14](../open-items.md). The queue comment is in [/mnt/work/projects/remote-approval/crates/seat-agent-proxy/src/queue.rs](/mnt/work/projects/remote-approval/crates/seat-agent-proxy/src/queue.rs). Local `pkexec` and `sudo` on the seat stay on `pam_u2f`. They are non-goals of the seat key service.
 
 4. **Generated SSH and trust files.** The installer writes the managed SSH block, the trusted list, and the seats file. Hand-written `yk-has-cred` blocks in `~/.ssh/config` are removed by hand, one host at a time, with a backup. That step is in the seat key service design's "Rollout" section, not in the installer.
 
 5. **Designs still live here.** remote-approval and auth-cards both tell the reader to start at the 22 November design in this repository. The seat key service design changes that design's seat role. Moving those specs into the other repositories is not started.
 
-6. **The frozen SSH wrapper.** On omarchy-main, `ssh` resolves to `/home/ntw/.local/share/omarchy-auth-prompts-shell/bin/ssh`, which execs the current release's `bin/privilege-ssh`. Checked 2026-11-25. The 22 November design says `herdr --remote` runs through that wrapper, so that attach style depends on the old system until it is replaced.
+6. **The SSH turn tag.** remote-approval's managed block in `~/.ssh/config` tags every seat host `no-auth-turn`, so this repository's SSH gate skips it and the seat key service takes the turn itself. The block must come before this repository's `Include` line. On omarchy-main on 2026-12-01 it did. No installer checks the order; see [open item 13](../open-items.md). The old `ssh` wrapper that used to be contract 6 was removed on 2026-12-01.
 
 7. **Machine configuration and Herdr.** The [architecture overview](../architecture.md) gives boot deployment, update rollout, monitoring, and machine recovery to the machine-configuration repository. That rollout must install this repository's root helper before dependent PAM files. Reconnect and retry belong to callers such as Herdr. The SSH "connection pending" notice stays in this repository. The machine boot plan is `/mnt/work/projects/machine-configuration-omarchy-main/docs/plans/2026-10-09-systemd-boot-unlock.md`.
 
 ## Two plans, and they are not the same step
+
+> **Status on 2026-12-01.** The cutover is done. Every SSH route on the three seats goes through the seat key service, and the broker, seat signer and `privilege-ssh` wrapper were removed from this repository and from all four machines. The [retirement plan](../plans/2026-11-29-legacy-privilege-retirement.md) records it; only its step 6, monitoring and the final release matrix, is open. The rest of this section and the next are kept as the record of how the cutover was planned.
 
 The [delivery roadmap](../../plans/README.md), last verified 2026-11-16, is the frozen path. Its next step is to prove ordinary SSH root approval with Legion and Asus approving, then cover the failure cases. Recovery acceptance follows. Boot unlock, key management, and the lock screen wait behind that work. Open items and their sources are in the [intent map](../context/intent-map.md).
 
@@ -209,6 +207,8 @@ The live rollout record is the [28 November handoff](../handoff/2026-11-28-15061
 Hosts still on the old blocks stay there until each one is checked live. The seat design's rollout removes a host's `yk-has-cred` blocks only when that host switches, from a backup, and keeps the old path usable for the others.
 
 ## What the cutover retires, and what it leaves
+
+> **Done on 2026-12-01**, with one change to the list below: the SSH askpass stayed. It now only asks for key-file passphrases and security-key PINs for ssh itself; its delegated-seat path was removed in `5cc5fca`.
 
 The retirement list comes from the seat key service design and the 22 November design. It is not a new split. Non-goals cover seat `pkexec`, `sudo`, passwords, new enrollment, git signing, fingerprint authentication, and leaving the old system frozen. Rollout covers removing each host's `yk-has-cred` blocks. Design covers removing the stock `ssh-agent`. The 22 November constraints cover the frozen `privilege-ssh` wrapper.
 

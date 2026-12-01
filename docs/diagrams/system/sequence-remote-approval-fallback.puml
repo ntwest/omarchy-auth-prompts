@@ -1,0 +1,34 @@
+@startuml sequence-remote-approval-fallback
+title pkexec on a target: a seat approves, or approve-pam steps aside to the local card
+participant "Caller\n(pkexec-queued)" as C
+participant polkitd as P
+participant "approve-pam\n(remote-approval)" as A
+participant "Seat key service\non each qualifying seat" as S
+participant "auth-turn-pam\n(PAM waiter)" as W
+participant "Turn list" as T
+participant "ntw.polkit card\n+ companion" as K
+participant "pam_u2f" as U
+
+C -> P : pkexec CMD APPROVE-label
+P -> K : BeginAuthentication (agent)
+K -> T : companion registers the request's turn
+P -> A : 1st PAM line
+alt a seat is chosen or qualifies
+  A -> S : one challenge, raced across seats
+  S -> S : take a turn on the seat, show the card
+  S --> A : first accepted signature
+  A -> A : check against /etc/remote-approval/trusted
+  A --> P : success=done: authenticated
+else no seat chosen, unlocked desktop or local Herdr pane
+  A --> P : steps aside (default=ignore)
+  P -> A : 2nd line --was-refused: no refusal note
+  P -> W : 3rd line
+  W -> T : wait until this request's turn is ready
+  W --> P : ready (exit 1, continue)
+  P -> U : touch the key
+  K -> K : card shows "touch your key"
+  U --> P : sufficient
+end
+P --> C : authorized; CMD runs as root
+K -> T : companion releases the turn
+@enduml

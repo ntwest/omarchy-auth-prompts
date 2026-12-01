@@ -20,7 +20,7 @@ repo records its installed state and points here.
 |---|---|---|
 | `omarchy-main` | Main desktop, approval seat and target | [`machines/omarchy-main.md`](machines/omarchy-main.md) |
 | `omarchy-legion-laptop` | Approval seat and target | [`machines/omarchy-legion-laptop.md`](machines/omarchy-legion-laptop.md) |
-| `omarchy-basement` | Basement server (Jellyfin, Immich) and command target | [`machines/office-tower-omarchy.md`](machines/office-tower-omarchy.md) |
+| `omarchy-basement` | Basement server (Jellyfin, Immich) and command target | [`machines/omarchy-basement.md`](machines/omarchy-basement.md) |
 | `omarchy-asus-l203m` | Approval seat and target | [`machines/omarchy-asus-l203m.md`](machines/omarchy-asus-l203m.md) |
 
 On November 29 all four machines completed the broker cutover, and on December 1 the broker,

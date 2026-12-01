@@ -8,6 +8,8 @@ last_verified: 2026-12-01
 
 # Pictures of the authentication handoffs
 
+> **Start with the [system pictures](system/README.md)** (1 December 2026): context, containers, modules, machines, and the install, approval and release flows.
+
 > **Partly retired 2026-12-01.** The ordinary SSH, remote privilege and seat-signing pictures show the broker and seat signer that were removed in commit `9955e36`. They stay as dated history. Their code links now name files that exist only at commit `5b8b864`.
 
 Eight of the thirteen pictures that sit beside this page show a runtime or a decision.

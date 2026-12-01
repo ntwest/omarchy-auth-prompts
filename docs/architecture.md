@@ -10,7 +10,7 @@ This repository builds two layers: local authentication turns and the shared aut
 
 The [three-repository map](architecture/three-repositories.md) names the seat and the card that live in remote-approval and auth-cards, the contracts between the three repositories, and which plan is the cutover. The layers below are the path this repository still installs.
 
-The [handoff pictures](diagrams/README.md) draw the SSH and polkit turns, ordinary SSH, seat signing, and one broker command, with a sequence for each. The shared card has no picture in that set.
+The [system pictures](diagrams/system/README.md) show this repository beside auth-cards, remote-approval and machine-configuration, what runs on one desktop, the Python modules, the four machines, one `pkexec` with and without a seat, installing a release, and shipping a change across the repositories. The older [handoff pictures](diagrams/README.md) draw the SSH and polkit turns in detail. The [open items](open-items.md) page lists what is left and the gaps found on 1 December.
 
 The [agent context](../CLAUDE.md) records the development and authentication rules.
 
@@ -22,9 +22,9 @@ Discovery reads sysfs and process and lock state; it never probes a key during a
 
 Details: [local authentication architecture](architecture/local-authentication.md).
 
-## One card for polkit, SSH and remote root
+## One card, from auth-cards, for polkit and SSH
 
-Polkit, SSH and remote root share short process and action titles, keyboard controls, inline Details and process attribution. Optional agent text is presentation only. Sharing the card does not merge SSH signing with root authority.
+The polkit and SSH askpass plugins show the same card, `AuthCard.qml`, which lives only in auth-cards. The installer copies it into both plugins as `AuthUi/AuthCard.qml`. remote-approval's seat card is the same component in its own plugin. They share short process and action titles, keyboard controls, inline Details and process attribution. Optional agent text is presentation only. Sharing the card does not merge SSH signing with root authority.
 
 Details: [authentication UI architecture](architecture/authentication-ui.md).
 

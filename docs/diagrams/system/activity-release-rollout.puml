@@ -1,0 +1,31 @@
+@startuml activity-release-rollout
+title Shipping a change across the three repositories (as done for 5b8b864, 2026-12-01)
+|auth-cards|
+start
+:Change plugin/AuthCard.qml;
+:just check (qmltestrunner tests);
+:Commit on master;
+|omarchy-auth-prompts|
+:Change lib/, plugins or install.py in a worktree;
+:make gate and make test;
+:Merge to master;
+|machine-configuration|
+if (Plugin IPC targets or checks changed?) then (yes)
+  :Update update-rollout/machines/*.toml;
+  :Merge before the release is installed;
+else (no)
+endif
+|omarchy-auth-prompts|
+:install.py install VERSION --auth-card on omarchy-main;
+:Copy AuthCard.qml and a git bundle to Legion, Asus and basement;
+:install.py install on each host;
+if (Desktop host?) then (yes)
+  :omarchy-restart-shell with no pkexec in flight;
+endif
+:Labelled check per host:\npkexec-queued /usr/bin/true APPROVE-RELEASE-<sha>-<host>;
+|remote-approval|
+:Basement: remote approval from a desktop seat;
+|omarchy-auth-prompts|
+:Record a shared fact for the release;
+stop
+@enduml

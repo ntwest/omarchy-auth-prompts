@@ -1,0 +1,30 @@
+@startuml deployment
+!include <C4/C4_Deployment>
+!include ../names.puml
+title Where each part runs (release 5b8b864, 2026-12-01)
+
+Deployment_Node(main, "omarchy-main", "Desktop tower, seat and target") {
+  Container(m_ap, $authPromptsLabel, "user + root release 5b8b864-card", "Turn list, PAM waiter, ntw.polkit, ntw.ssh-askpass")
+  Container(m_ra, $remoteApprovalLabel, "seat + target", "Seat key service, approve-pam")
+  Container(m_ac, $authCardsLabel, "checkout", "Source of AuthCard.qml for every release")
+}
+Deployment_Node(legion, "omarchy-legion-laptop", "Laptop, seat and target") {
+  Container(l_ap, $authPromptsLabel, "release 5b8b864-card", "Same parts as main")
+  Container(l_ra, $remoteApprovalLabel, "seat + target, approval-seat d24665b", "Only host with approval-seat")
+}
+Deployment_Node(asus, "omarchy-asus-l203m", "Laptop, seat and target") {
+  Container(a_ap, $authPromptsLabel, "release 5b8b864-card", "Same parts as main")
+  Container(a_ra, $remoteApprovalLabel, "seat + target", "Seat key service, approve-pam")
+}
+Deployment_Node(basement, "omarchy-basement", "Headless tower, target only") {
+  Container(b_ap, $authPromptsLabel, "release 5b8b864, no card", "No card yet; no monitor")
+  Container(b_ra, $remoteApprovalLabel, "target", "approve-pam races the desktop seats")
+}
+
+Rel(b_ra, m_ra, "Approval challenge", "seat socket forwarded by ssh")
+Rel(b_ra, l_ra, "Approval challenge", "seat socket forwarded by ssh")
+Rel(b_ra, a_ra, "Approval challenge", "seat socket forwarded by ssh")
+Rel(m_ac, l_ap, "Card copied at install", "--auth-card")
+Rel(m_ac, a_ap, "Card copied at install", "--auth-card")
+Rel(m_ac, b_ap, "Card needed at next install", "--auth-card")
+@enduml

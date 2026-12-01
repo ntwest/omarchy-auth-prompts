@@ -1,0 +1,31 @@
+@startuml sequence-install
+title Install or upgrade a user release with the auth-cards card (install.py install)
+actor Owner
+participant "install.py" as I
+participant "Active release\n~/.local/share/omarchy-auth-prompts" as R
+participant "auth-cards\nplugin/AuthCard.qml" as AC
+participant "Omarchy shell" as Q
+
+Owner -> I : install VERSION [--auth-card PATH] [--restart]
+I -> I : guard_home, check_safe_paths, check the version
+I -> I : refuse_while_auth_turn_runs
+alt --auth-card given
+  I -> AC : read the card
+else no --auth-card
+  I -> R : look for the LOCAL_AUTH_CARD marker file
+  alt the active release has the marker
+    I -> R : verify its hashes
+    R --> I : polkit-dialog/AuthUi/AuthCard.qml
+  else no marked copy
+    I --> Owner : stop: NO_AUTH_CARD_MESSAGE\n(copy plugin/AuthCard.qml from main)
+  end
+end
+I -> R : build_release VERSION-card-<sha12>\ncopy RELEASE_FILES, put the card in both plugins
+I -> I : verify hashes
+I -> R : activate: switch current, back up replaced files
+opt --restart and no pkexec in flight
+  I -> Q : omarchy-restart-shell
+end
+I --> Owner : Active release: VERSION-card-<sha12>
+note over Owner, I : rollback activates the previous release;\nit refuses one without the polkit companion\nwhile the root waiter is installed, unless --force
+@enduml

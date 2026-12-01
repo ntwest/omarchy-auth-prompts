@@ -1,0 +1,124 @@
+---
+kind: status
+status: active
+owner: ntw
+created: 2026-12-01
+last_verified: 2026-12-01
+---
+
+# Open items and gaps, 1 December 2026
+
+The legacy broker and seat signer are gone, and the source now matches what runs. What is left is
+one rollout, the retirement plan's monitoring step, a handful of stale docs, and two places where
+the code is not yet split well enough for the tools to check its boundaries. Each item below says
+its state, the evidence, and the next step. Items marked **owner** need a decision or an approval.
+
+## Agent Index
+
+- Read when: picking the next piece of work in this repository, or checking whether something is
+  already done.
+- Evidence: `git log` on master, the [retirement plan](plans/2026-11-29-legacy-privilege-retirement.md),
+  `agent-practice-sprawl check`, `/etc/pam.d/polkit-1` on omarchy-main, `~/.ssh/config` on
+  omarchy-main, and the shared fact `auth-prompts-release-5b8b864-20261201`.
+- Remaining work: everything below.
+- Boundary: this page installs nothing and changes no machine.
+
+## Rollout and release
+
+1. **Master is ahead of every installed release.** **Owner.** The four machines run
+   `5b8b864` from 1 December. Master since then removes the delegated askpass path (`5cc5fca`),
+   drops `confirm` mode (`e6c09e9`), and takes the card only from auth-cards (`09ab6b3`). The
+   auth-cards card is now `6057deb3dc02`; the live releases carry `1de1164ec912`. Next: install
+   with `--auth-card /mnt/work/projects/auth-cards/plugin/AuthCard.qml` on main, then Legion,
+   Asus and basement, copying the card to each laptop and to basement first. Restart the shell on
+   the three desktops with no `pkexec` in flight. Check each host with a labelled
+   `pkexec-queued /usr/bin/true APPROVE-RELEASE-<sha>-<host>`.
+2. **Basement's release has no card.** It was installed before the card became required, so its
+   next install stops with the "no authentication card" message unless `--auth-card` is passed.
+   That is expected. Copy `plugin/AuthCard.qml` from main.
+3. **The update-rollout check is ready for that release.** machine-configuration `fff0ec4`
+   checks `ntw.ssh-askpass` as enabled instead of through the removed `ssh-askpass-seat` IPC
+   target. Done on 1 December.
+4. **Nothing is pushed.** **Owner.** Master is 29 commits ahead of `origin/master`; auth-cards
+   is 6 ahead and remote-approval 11. The sprawl hygiene rule fails above 30 unpushed commits, so
+   the next two commits here will turn the check red until a push.
+5. **`approval-seat` `d24665b` is only on Legion.** Main and Asus still key Herdr pane choices
+   without the server socket. Next: install remote-approval master on main and Asus, then set
+   pane choices again.
+6. **`desktop-ssh` installer not run.** machine-configuration `20d6e50` makes `desktop-ssh` use
+   `/usr/bin/ssh` and removes the `~/.bashrc` PATH helper. All four machines still have the old
+   source line, the helper file and a dangling `~/.local/bin/ssh` link. They are harmless.
+   **Owner** decides when to run `install-desktop-ssh.sh` on each host.
+
+## Retirement plan
+
+7. **Steps 2, 3 and 4 are ticked.** Fixed 1 December. Each box now names the plan section that
+   records its proof: "November 30 verification", "December 1 caller inventory", "December 1
+   migrations" and "December 1 installer change".
+8. **Step 6, monitoring and the final matrix, is open.** Nothing in machine-configuration yet
+   alerts on a retired unit returning, target trust or PAM drift, or a missing seat socket. The
+   final release matrix needs the rollout in item 1 first.
+9. **Root from Asus to basement is not configured.** Asus's seat has no `root-basement` login
+   route. Decide whether Asus should reach `root@omarchy-basement` at all.
+
+## Modules and code structure
+
+10. **`lib/` is one flat folder, so its boundaries are not checked.** **Done in part.** The sprawl
+    charters now split it by job into `lib-base`, `lib-turns`, `lib-ssh`, `lib-polkit` and
+    `lib-cli` (commit `62e0b58`), and the imports already flow one way:
+    `lib-cli → lib-ssh, lib-polkit → lib-turns → lib-base`. The
+    [module picture](diagrams/system/component-lib.svg) draws it. But the files are loose modules
+    on `sys.path`, not a package, so sprawl reports `graph-coverage: 42 Python files not in any
+    package` and cannot fail a wrong-way import. Next: make `lib/` a package with one subpackage
+    per charter (`authprompts/base`, `turns`, `ssh`, `polkit`, `cli`) and add `may_import` to each
+    charter. That changes every import, `RELEASE_FILES`, the launchers, and the root waiter's
+    `sys.path`, so it ships as its own release.
+11. **`install.py` is 1,200 lines.** Sprawl warns above 800. It holds four jobs: building a
+    release, activating and rolling back, the SSH include, and the root half. Next: move the root
+    half (`system_*`, about 280 lines) and the SSH include (about 110 lines) into their own files
+    when the package change in item 10 lands.
+12. **`polkit-dialog/` mixes shipped and investigation code.** The charters now separate the
+    plugin, the three shipped helpers, and the never-installed live-test, stock and contention
+    tools. Moving the never-installed ones under `tools/polkit/` would make the folder match.
+
+## Contracts between the repositories that nothing tests
+
+13. **The `Tag no-auth-turn` ordering.** remote-approval's managed block tags each seat host
+    `no-auth-turn`, so this repository's SSH gate skips it and the seat key service takes the turn
+    instead. That works only if the managed block comes before this repository's `Include` line
+    in `~/.ssh/config`. On omarchy-main it does: lines 1–146 against line 193. Neither installer
+    checks it. If the order flips, an SSH login takes two turns and waits on itself until the
+    timeout. Next: have `install.py --ssh-config` refuse to add its `Include` above a
+    remote-approval block, and add a test.
+14. **The seat key service calls `~/.local/bin/auth-turn` by path.** `seat-agent-proxy` runs
+    `register`, `wait` and `release` and parses their output. Changes to that command line here
+    break the seat. There is no contract test on either side. Next: a test here that pins the
+    three subcommands' arguments and output.
+15. **The card's packaged path.** This installer puts the auth-cards card at
+    `AuthUi/AuthCard.qml` in both plugins, and both plugins import it by that name. auth-cards
+    does not know about the path. Next: auth-cards documents the two consumers and the path.
+
+15a. **remote-approval's plans and specs still live here.** Seven `docs/plans/2026-11-2*-remote-approval-*`
+    plans, the seat key service plan, and the 22 and 24 November designs describe code in
+    remote-approval. Six of those plans have no inbound links. Both sister repositories point
+    readers at the 22 November design here. Next: move them to remote-approval with a stub that
+    links to the new place, after asking the owner, since links from the other repos change too.
+
+## Stale documents
+
+16. **[Three repositories](architecture/three-repositories.md).** Refreshed 1 December: current
+    commits and releases, the retired broker and wrapper, and the SSH turn tag as contract 6.
+17. **The [architecture overview](architecture.md).** Fixed 1 December: the card section names
+    auth-cards as the one source, and the overview links the system pictures and this page.
+18. **Machine notes.** Fixed 1 December. The basement note is now `machines/omarchy-basement.md`,
+    and `machines/omarchy-main.md` gives the live five-line `polkit-1` stack: `approve-pam`,
+    `approve-pam --was-refused`, `auth-turn-pam`, `pam_u2f` and `pam_unix`.
+
+## Old worktrees and stashes
+
+19. Four merged, clean worktrees were removed on 1 December: `retire-legacy-payload`,
+    `local-auth-cards`, `installer-sprawl` and `retire-queue`. Three merged worktrees still have
+    uncommitted files and were left alone: `build-scratch` (12 files), `auth-plugin-spec` (4) and
+    `unlock-ux-plan` (2). The `agentic-docs-*` worktrees and four detached worktrees under
+    `agent-practices-*` belong to other tools. The two stashes are kept on purpose; the retirement
+    plan's "Existing changes and stashes" section says why.
