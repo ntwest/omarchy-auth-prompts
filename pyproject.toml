@@ -9,13 +9,19 @@ requires-python = ">=3.14"
 dependencies = []
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-xdist>=3"]
+dev = [
+    "pytest>=8",
+    "pytest-timeout>=2",
+    "pytest-xdist>=3",
+]
 
 [tool.uv]
 package = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A hung test (a FIFO or child that never answers) fails after a minute instead of wedging the run.
+timeout = 60
 markers = ["no_default_card: run without the conftest fallback authentication card"]
 
 # ---- strict gate: adopts the writing-python plugin's strict-config.toml ----

@@ -1,5 +1,7 @@
 [growth]
 mode = "observe"
+# Plans and diff size measure from the local master; origin/HEAD is weeks behind it.
+base = "master"
 dup_min_lines = 8
 source = ["**/*.c", "**/*.cpp", "**/*.hpp", "**/*.js", "**/*.py", "**/*.sh"]
 tests = ["tests/**", "**/tests/**", "**/test_*.py", "**/*_test.py", "**/*.test.*", "**/*.spec.*"]

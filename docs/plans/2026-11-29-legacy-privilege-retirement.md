@@ -18,6 +18,20 @@ The four targets have retired the broker. The repository still ships it. Fix `pk
 
 **Scope budget.** Add no packages, services or runtime dependencies. Reuse system OpenSSH, polkit, the existing approval services and the current installer. Remove a helper after its last caller has moved.
 
+## Complexity budget
+
+| Item | Budget | Planned | Over by | Reason |
+|---|---|---|---|---|
+| New modules or packages | 0 | 0 | 0 | |
+| New external services or daemons | 0 | 0 | 0 | |
+| New protocols or wire formats | 0 | 0 | 0 | |
+| New abstraction layers or wrappers around a framework | 0 | 0 | 0 | |
+| New lines, estimated | 300 | 250 | 0 | |
+
+## Library search
+
+not needed: the plan only removes retired code and updates existing installer checks
+
 ## November 30 verification on main and Legion
 
 - Commit `8166864` removes the broker dispatch from the queued wrapper. The release on Legion used for the live check still had the earlier wrapper. The repository tests exercised the new one.
