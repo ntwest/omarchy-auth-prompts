@@ -219,7 +219,7 @@ Retire with the old system, not before the new seat covers each host that still 
 - the seat delegation path
 - each host's hand-written `yk-has-cred` blocks, after that host's live check
 - the stock `ssh-agent` that held only the touch keys' handles and refused PIN keys (`verify-required`)
-- the `privilege-ssh` wrapper, which `herdr --remote` still reaches on this machine
+- the `privilege-ssh` wrapper, which `herdr --remote` reached on this machine until it was removed on 2026-12-01
 
 Leave in place:
 
