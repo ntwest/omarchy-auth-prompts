@@ -34,6 +34,13 @@ Read-only. Configuration was read with `ssh -G` and file reads; Legion and Asus 
 - **`knowledge-owner-ssh` is installed on all three seats** from `machine-configuration-common`, and still calls `yk-has-cred` on the `id_ed25519_sk_ntw_touch_040x` handles. Machine sync on each seat uses its own `id_ed25519_knowledge_<host>` key file, with no hardware dependency.
 - **The Herdr keeper uses `/usr/bin/ssh` on main** (`10a192a`) and is not installed on Legion or Asus. Apart from the keeper, no user unit, timer or crontab on any seat runs `ssh`, `scp`, `rsync` or `yk-ssh`.
 
+## December 1 migrations: knowledge owner, Asus routes and key names
+
+- **`knowledge-owner-ssh` no longer calls `yk-has-cred`.** `machine-configuration-common` `061d869` offers the named touch keys through the seat's `local.sock`. All three seats allow `knowledge-git@office-tower-omarchy` in `seat.toml` and synced the launcher. A fresh read from main signed through the seat, and a second read reused the owner socket with no new signature. Server owner key files are now `owner-ntw-<name>.pub`.
+- **Asus has no `yk-has-cred` rule.** It was reinstalled as a seat from `remote-approval` `b3db416`, with basement and its own `ntw` account added to the seat. `main` is reached by name. Fresh logins passed for `ntw@basement`, `ntw@localhost`, `root@localhost`, `ntw@main` and `ntw@legion`. Root to basement from Asus is not configured. The Asus repo change is `6e3381b` on `work/named-seat-routes`.
+- **Numbered handle files are archived** in `~/.ssh/retired-numbered-20261201/` on main, Legion and Asus, and key comments use YubiKey names. Shared fact: `numbered-key-handles-retired-20261201`.
+- With these, no active configuration on any seat calls `yk-has-cred`. The helper, `yk-ssh` and the `ssh` wrapper remain installed by the release until step 4.
+
 ## November 29 baseline
 
 | Target | Verified incoming approval after retirement | Local evidence | Root-only rollback archive on that target |
