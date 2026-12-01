@@ -72,7 +72,6 @@ function questionFits(q, fits) {
 }
 
 function placeholder(mode, prompt, serverPrompt, fits) {
-  if (mode === "confirm") return "Enter to approve · Escape to cancel"
   if (mode === "pin") return "Security key PIN"
   var q = question(prompt, serverPrompt)
   if (!serverPrompt && PASSPHRASE.test(q)) return "SSH passphrase"
@@ -229,9 +228,9 @@ function presentation(options) {
   }
   return {title:title, subtitle:subtitle, description:description, status:status, iconOnly:mode === "touch",
     warning:warnings.join("\n"), details:details, promptLabel:promptLabel,
-    showInput:["touch","wait","confirm"].indexOf(mode) === -1 && !hostQuestion,
+    showInput:["touch","wait"].indexOf(mode) === -1 && !hostQuestion,
     showSubmit:["touch","wait"].indexOf(mode) === -1,
-    submitLabel:hostQuestion ? "Trust host" : mode === "confirm" ? "Approve SSH" : git ? "Sign in" : "Continue",
+    submitLabel:hostQuestion ? "Trust host" : git ? "Sign in" : "Continue",
     hostQuestion:hostQuestion}
 }
 if (typeof module !== "undefined" && module.exports) module.exports.presentation = presentation

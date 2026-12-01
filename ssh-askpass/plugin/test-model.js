@@ -113,7 +113,6 @@ check(m.cardMessages({keyView: true, detail: "Full original detail", action: "Wa
 check(m.cardMessages({pin: {text: "Last PIN attempt — another mistake blocks the key", level: "critical"}}),
       [{text: "Last PIN attempt — another mistake blocks the key", level: "error"}], "last try is an error")
 check(m.cardMessages({pin: {text: "", level: "none"}, detail: "", queue: ""}), [], "nothing to say")
-check(m.placeholder("confirm", "", false), "Enter to approve · Escape to cancel", "explicit delegated confirmation")
 check(m.cardMessages({requestingMachine: "Main"}), [{text: "Requesting machine: Main", level: "text"}], "ordinary outer requester")
 check(m.afterSubmit("pin", "touch"), {view: "touch", ms: 3000}, "ordinary PIN prediction remains bounded")
 check(m.presentation({mode: "pin", kind: "ssh"}).promptLabel,

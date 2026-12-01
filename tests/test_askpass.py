@@ -106,7 +106,6 @@ def test_classify() -> None:
         == "text"
     )
     assert c("Confirm user presence for key ED25519-SK SHA256:x", "none") == "touch"
-    assert c("Allow use of key?", "confirm") == "confirm"
 
 
 def test_context_trusts_only_the_parent_ssh_entry(

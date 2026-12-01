@@ -49,7 +49,7 @@ IPC_TIMEOUT = 10  # seconds a shell call (summon, hide) may take
 MARKER_FRESH = 10  # seconds a PIN answer's marker counts for the touch notice after it
 SLICE = 0.1  # how often a waiting askpass looks for a caught signal
 
-type Mode = Literal["touch", "confirm", "pin", "server", "text"]
+type Mode = Literal["touch", "pin", "server", "text"]
 
 
 class RequestingProcess(TypedDict):
@@ -77,8 +77,6 @@ class Context(TypedDict):
 def classify(prompt: str, askpass_prompt: str) -> Mode:
     if askpass_prompt == "none":
         return "touch"
-    if askpass_prompt == "confirm":
-        return "confirm"
     if SERVER_PREFIX.match(prompt):
         return "server"
     return "pin" if PIN_PROMPT.match(prompt) else "text"
@@ -326,10 +324,10 @@ def main(argv: list[str]) -> int:
     if argv == ["--version"]:
         print(settings.release_version())
         return 0
+    if os.environ.get("SSH_ASKPASS_PROMPT", "") == "confirm":
+        return 1  # an ssh-agent confirm request: refused, never shown as a card
     prompt = argv[0] if argv else ""
     mode = classify(prompt, os.environ.get("SSH_ASKPASS_PROMPT", ""))
-    if mode == "confirm":
-        return 1
     if mode == "pin" and pin_not_needed(prompt):
         print(
             "ssh-askpass: this security key needs no PIN; the touch was not made in time",

@@ -119,10 +119,8 @@ Item {
   // Always shown (unlike polkit's optional hint): say what the touch is for.
   readonly property string touchHint: AskpassModel.keyHint(waiting, keyCount, bio)
   readonly property string sshAction: waiting ? "Waiting for SSH login" : touchMode ? touchHint :
-    mode === "confirm" ? "Press Enter to approve SSH" :
     mode === "pin" ? "Enter PIN to log in" : "Answer to log in"
-  // Keep the action control below the complete route and approval context, like the remote
-  // privilege card. The control still uses the polkit-sized key square or a wide input field.
+  // Keep the action control below the complete route and context. The control still uses the polkit-sized key square or a wide input field.
   readonly property int cardHeight: fieldHeight + contentMargin * 2
   readonly property int inputCardWidth: Math.min(Style.space(540), panel.width - Style.gapsOut * 2)
   readonly property int cardWidth: keyView ? cardHeight : inputCardWidth
@@ -215,7 +213,7 @@ Item {
     // A new request replaces any unanswered one; tell its askpass it was cancelled.
     if (opened && replyPath && !submitted) reply("CANCEL")
     var m = String(p.mode || "pin")
-    mode = ["pin", "text", "touch", "confirm"].indexOf(m) === -1 ? "pin" : m
+    mode = ["pin", "text", "touch"].indexOf(m) === -1 ? "pin" : m
     prompt = boundedLines(p.prompt, 1700)
     label = bounded(p.label, 120)
     requestingMachine = bounded(p.requestingMachine, 120)
@@ -280,7 +278,7 @@ Item {
   function submitResponse() {
     if (touchMode || submitted || preview) return
     submitted = true
-    reply("OK:" + (mode === "confirm" ? "yes" : answerInput.text))
+    reply("OK:" + answerInput.text)
     answerInput.text = ""
     var then = AskpassModel.afterSubmit(mode, nextPrompt)
     if (then.view === "close") {
@@ -390,7 +388,7 @@ Item {
       showInput: root.presentation.showInput
       showSubmit: root.presentation.showSubmit
       secret: !root.clearText
-      inputReadOnly: root.submitted || root.mode === "confirm"
+      inputReadOnly: root.submitted
       submitEnabled: !root.submitted
       preview: root.preview
       previewTag: root.previewOpts.tag
@@ -398,7 +396,7 @@ Item {
       background: root.background
       foreground: root.foreground
       fontFamily: root.fontFamily
-      icon: root.mode === "confirm" ? "✓" : root.securityKeyGlyph
+      icon: root.securityKeyGlyph
       blinkIcon: root.touchMode && root.blinkKey
       dimIcon: root.waiting
       onSubmitRequested: {
