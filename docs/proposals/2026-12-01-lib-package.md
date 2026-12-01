@@ -8,7 +8,7 @@ last_verified: 2026-12-01
 
 # Make lib/ a package so its module boundaries are checked
 
-**Proposed, not started. Needs the owner's go-ahead.** The sprawl charters split `lib/` into
+**Proposed, not started. Needs the owner's go-ahead.** It sits in `docs/proposals/` until then; it moves to `docs/plans/` with the owner's approval of the over-budget row. The sprawl charters split `lib/` into
 five jobs on 1 December, and the imports already flow one way. Nothing enforces that direction,
 because the 33 files are loose modules on `sys.path` and sprawl reads no import graph for them. This
 plan turns the user-side modules into one package with a subpackage per charter, keeps the five
@@ -29,7 +29,8 @@ fails the check. It ships as a user release only: no root reinstall, no PAM edit
 
 The root install copies five Python files flat into `/usr/local/lib/omarchy-auth-prompts/lib/`:
 `pam_waiter.py`, `pam_edit.py`, `system_apply.py`, `auth_apply.py` and `fido_locks.py`. They import
-only each other and the standard library. `pam_waiter.py` imports nothing internal. The emergency
+only each other and the standard library: `pam_waiter.py` imports `fido_locks`, `pam_edit.py`
+imports `pam_waiter`, and the two apply programs import `pam_edit`. The emergency
 way out, `python3 -I /usr/local/lib/omarchy-auth-prompts/lib/system_apply.py uninstall`, depends on
 that flat layout. So those five stay loose files in a `root/` folder that keeps today's import
 names, are listed in `[graph] loose`, and keep their installed paths. `system_apply.FILES` changes

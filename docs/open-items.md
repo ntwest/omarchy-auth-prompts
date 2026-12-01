@@ -72,7 +72,7 @@ its state, the evidence, and the next step. Items marked **owner** need a decisi
     package` and cannot fail a wrong-way import. Next: make `lib/` a package with one subpackage
     per charter (`authprompts/base`, `turns`, `ssh`, `polkit`, `cli`) and add `may_import` to each
     charter. That changes every import, `RELEASE_FILES`, the launchers, and the root waiter's
-    `sys.path`, so it ships as its own release. The [lib package plan](plans/2026-12-01-lib-package.md)
+    `sys.path`, so it ships as its own release. The [lib package plan](proposals/2026-12-01-lib-package.md)
     keeps the five root-installed modules flat where they are, so it needs a user release only.
 11. **`install.py` is 1,200 lines.** Sprawl warns above 800. It holds four jobs: building a
     release, activating and rolling back, the SSH include, and the root half. Next: move the root
