@@ -142,7 +142,7 @@ Rules that bind every crate are in remote-approval's AGENTS.md. One crate, one j
 
 ## The card, one level down
 
-auth-cards is one Omarchy shell panel plugin, id `remote-approval.auth-cards`, plus the display protocol. The plugin directory holds `shell.qml`, `Card.qml`, `AuthCard.qml`, `CardModel.js`, and `manifest.json`. The protocol file is `protocol/card-v1.schema.json`. Shared fixtures are `protocol/examples/`.
+auth-cards is one Omarchy shell panel plugin, id `remote-approval.auth-cards`, plus the display protocol. The plugin directory holds `shell.qml`, `Card.qml`, `AuthCard.qml`, `CardModel.js`, `Accent.js`, and `manifest.json`. Only `AuthCard.qml` is packaged into this repository's plugins; it imports nothing from the rest of that folder. The protocol file is `protocol/card-v1.schema.json`. Shared fixtures are `protocol/examples/`.
 
 The local polkit controller and the ssh-askpass plugin use `plugin/AuthCard.qml` from auth-cards, which is the only copy of the card. The user release installer packages it into both plugins and requires `--auth-card` unless the active release can supply it. The local controller continues to use its polkit connection. [Local polkit card decision](../adr/0001-local-polkit-shares-auth-card.md)
 

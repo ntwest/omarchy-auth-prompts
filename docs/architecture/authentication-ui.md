@@ -48,7 +48,7 @@ Details shows available full action text, exact arguments, process attribution a
 
 Local attribution requires a current PID and start identity. Launching through another desktop process can change the visible ancestry. Test launchers must not be presented as proof that the original agent remains the requester.
 
-The card can still show a "Remote job process" and "Reported by" row when a caller supplies `reportedBy`. Delegated SSH was the only caller that did, and it was removed on 2026-12-01, so no current caller fills those rows.
+The "Remote job process" and "Reported by" rows are gone. Delegated SSH was their only caller, and auth-cards `463dd6a` removed them on 2026-12-01.
 
 Applications may supply `OMARCHY_AUTH_AGENT_CONTEXT` JSON with bounded `agent`, `session`, `cwd` and `reason` text. Details labels these fields as provided by the requesting application. Missing, malformed or oversized metadata is discarded without blocking authentication. It is never an authorization input or a verified process fact.
 
