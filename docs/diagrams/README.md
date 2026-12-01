@@ -3,10 +3,12 @@ kind: architecture
 status: active
 owner: ntw
 created: 2026-11-17
-last_verified: 2026-11-18
+last_verified: 2026-12-01
 ---
 
 # Pictures of the authentication handoffs
+
+> **Partly retired 2026-12-01.** The ordinary SSH, remote privilege and seat-signing pictures show the broker and seat signer that were removed in commit `9955e36`. They stay as dated history. Their code links now name files that exist only at commit `5b8b864`.
 
 Eight of the thirteen pictures that sit beside this page show a runtime or a decision.
 
@@ -22,7 +24,7 @@ The five sequences are not C4 pictures.
 
 Each folder covers one process and keeps its PlantUML sources, PNGs, and SVGs together. File names identify the diagram type.
 
-Read the diagrams in context in [local authentication](../architecture/local-authentication.md), [ordinary SSH](../architecture/ordinary-ssh.md), [remote privilege](../architecture/remote-privilege.md), and [delegated seat signing](../architecture/seat-signing.md).
+Read the diagrams in context in [local authentication](../architecture/local-authentication.md), [ordinary SSH](../_archive/retired-privilege-20261201/architecture/ordinary-ssh.md), [remote privilege](../_archive/retired-privilege-20261201/architecture/remote-privilege.md), and [delegated seat signing](../_archive/retired-privilege-20261201/architecture/seat-signing.md).
 
 A linked box opens the related picture. Each picture below is embedded as SVG and as PNG. Open the SVG to follow a box link. The PNG is the same picture without those links.
 
@@ -41,7 +43,7 @@ These pictures were checked against the named source on 18 November 2026.
 ## Agent Index
 
 - Read when: looking up a handoff picture or sequence for a local turn, ordinary SSH, seat signing, or one broker command.
-- Evidence: the sources named under each picture, [local authentication](../architecture/local-authentication.md), [ordinary SSH](../architecture/ordinary-ssh.md), [seat signing](../architecture/seat-signing.md), and [remote privilege](../architecture/remote-privilege.md).
+- Evidence: the sources named under each picture, [local authentication](../architecture/local-authentication.md), [ordinary SSH](../_archive/retired-privilege-20261201/architecture/ordinary-ssh.md), [seat signing](../_archive/retired-privilege-20261201/architecture/seat-signing.md), and [remote privilege](../_archive/retired-privilege-20261201/architecture/remote-privilege.md).
 - Remaining work: none in these pictures. Ordinary SSH approval stays the blocking delivery work in the roadmap.
 - Boundary: these pictures follow the code. They do not enroll a key, edit PAM, install, or reboot.
 
@@ -127,7 +129,7 @@ The target uses a v4 challenge for touch mode or when key choice is enabled. The
 
 For v4 with key choice off, the seat tries enrolled touch credentials first. A successful touch closes the approval card. If the touch attempt allows fallback and a PIN credential is available, the seat asks for PIN on the same card. Other touch failures close the card and end approval.
 
-The [seat admission controller](../../privilege/native/root_seat_admission_controller.cpp) implements the signing flow.
+The seat admission controller implements the signing flow.
 
 The reverse socket carries acquisition and completion records, not commands, credentials, or program output.
 
@@ -135,7 +137,7 @@ A borrowed route checks the master with `ssh -O check`.
 
 A borrowed route does not start SSH authentication.
 
-They follow [lib/privilege_ssh_client.py](../../lib/privilege_ssh_client.py), [lib/privilege_borrowed_ssh.py](../../lib/privilege_borrowed_ssh.py), [lib/privilege_ssh_entry.py](../../lib/privilege_ssh_entry.py), [lib/privilege_interactive_runtime.py](../../lib/privilege_interactive_runtime.py), and [bin/pkexec-queued](../../bin/pkexec-queued).
+They follow lib/privilege_ssh_client.py, lib/privilege_borrowed_ssh.py, lib/privilege_ssh_entry.py, lib/privilege_interactive_runtime.py, and [bin/pkexec-queued](../../bin/pkexec-queued).
 
 ## One session, one signer per job
 
@@ -169,7 +171,7 @@ The PIN handoff is not drawn.
 
 The PIN handoff lives in [lib/seat_pin.py](../../lib/seat_pin.py).
 
-They follow [lib/seat_session.py](../../lib/seat_session.py), [lib/seat_session_runtime.py](../../lib/seat_session_runtime.py), [lib/seat_job_runtime.py](../../lib/seat_job_runtime.py), [lib/seat_agent_wire.py](../../lib/seat_agent_wire.py), and [lib/seat_remote.py](../../lib/seat_remote.py).
+They follow lib/seat_session.py, lib/seat_session_runtime.py, lib/seat_job_runtime.py, lib/seat_agent_wire.py, and lib/seat_remote.py.
 
 ## Whose turn is it?
 
@@ -225,4 +227,4 @@ The code has no dead-letter queue.
 
 An unknown result is not submitted again.
 
-They follow [lib/privilege_queued_runtime.py](../../lib/privilege_queued_runtime.py), [lib/privilege_direct_queued_controller.py](../../lib/privilege_direct_queued_controller.py), [privilege/native/launcher.cpp](../../privilege/native/launcher.cpp), and [privilege/native/outcomes.cpp](../../privilege/native/outcomes.cpp).
+They follow lib/privilege_queued_runtime.py, lib/privilege_direct_queued_controller.py, privilege/native/launcher.cpp, and privilege/native/outcomes.cpp.

@@ -8,7 +8,7 @@ last_verified: 2026-11-02
 
 Reusable seat signing has implemented source and simulated evidence. Its complete physical-key and desktop matrix remains pending. The original preparation used release `33dd196` as its rollback baseline. Later [machine observations](../machines/omarchy-legion-laptop.md) and the [narrow privilege live record](../docs/_archive/handoff/2026-10-29-085836-reusable-connection-live-verified.md) are dated evidence, not a complete current fleet inventory or delegated-signing matrix. Establish the actual installed candidate and rollback baseline before any new run.
 
-This runbook requires separate owner approval before installation, shell restart, live SSH changes or physical tests. The [approved design](ssh-seat-signing-design.md), [reuse design](ssh-seat-signing-reuse-design.md), and [implemented architecture](../docs/architecture/seat-signing.md) define the requirements. Preserve every physical negative and observed-card requirement below when preparing the next candidate.
+This runbook requires separate owner approval before installation, shell restart, live SSH changes or physical tests. The [approved design](ssh-seat-signing-design.md), [reuse design](ssh-seat-signing-reuse-design.md), and [implemented architecture](../docs/_archive/retired-privilege-20261201/architecture/seat-signing.md) define the requirements. Preserve every physical negative and observed-card requirement below when preparing the next candidate.
 
 The roles are S, the owner's seat; R, the machine running the submitted command; and D, the onward destination. Only user `ntw` is supported. Do not change basement root's existing `from="100.64.0.10"` restriction or its forwarding prohibitions. Keep existing connections and the recovery path open.
 

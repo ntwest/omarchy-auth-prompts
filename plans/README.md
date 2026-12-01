@@ -10,7 +10,7 @@ last_verified: 2026-11-16
 
 Ordinary SSH root approval works with main as the approving seat. The next step is to prove it with Legion and Asus approving, then cover the failure cases. Recovery acceptance follows. Boot unlock, key management and the lock screen are separate tracks that wait behind this work.
 
-Architecture docs own built behavior: [local authentication](../docs/architecture/local-authentication.md), the [authentication UI](../docs/architecture/authentication-ui.md), [ordinary SSH](../docs/architecture/ordinary-ssh.md), [remote privilege](../docs/architecture/remote-privilege.md), [seat signing](../docs/architecture/seat-signing.md) and [deployment](../docs/architecture/remote-privilege-deployment.md). The [current state](../docs/context/current-state.md) is the short operational summary. The [intent map](../docs/context/intent-map.md) lists every open item with its source.
+Architecture docs own built behavior: [local authentication](../docs/architecture/local-authentication.md), the [authentication UI](../docs/architecture/authentication-ui.md), [ordinary SSH](../docs/_archive/retired-privilege-20261201/architecture/ordinary-ssh.md), [remote privilege](../docs/_archive/retired-privilege-20261201/architecture/remote-privilege.md), [seat signing](../docs/_archive/retired-privilege-20261201/architecture/seat-signing.md) and [deployment](../docs/_archive/retired-privilege-20261201/architecture/remote-privilege-deployment.md). The [current state](../docs/context/current-state.md) is the short operational summary. The [intent map](../docs/context/intent-map.md) lists every open item with its source.
 
 ## What is built and installed
 
@@ -69,7 +69,7 @@ The user must be able to tell whether a request is waiting, cancelled, expired, 
 - Integrated rollback without counter resets or invented settlement.
 - A disposable-VM proof of the interactive scope: process tree, terminal hangup and resize, and isolation from sibling sessions.
 - The order of steps for onboarding a fresh machine.
-- Three findings from the [November 3 work review](../docs/research/2026-11-03-remote-privilege-work-review.md) remain in code. A crash leaves the staging lock behind, route close runs one route at a time, and one lab script captures stderr.
+- Three findings from the [November 3 work review](../docs/_archive/retired-privilege-20261201/research/2026-11-03-remote-privilege-work-review.md) remain in code. A crash leaves the staging lock behind, route close runs one route at a time, and one lab script captures stderr.
 
 Done means checked-in source, packaged release and running versions agree. The required live cases also need results. A single successful root command does not close this stage.
 

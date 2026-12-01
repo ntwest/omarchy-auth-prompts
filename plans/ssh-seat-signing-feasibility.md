@@ -8,7 +8,7 @@ last_verified: 2026-11-02
 
 The private proof is feasible: a narrow agent patch preserves verified requester and destination context through confirmation, PIN and touch. It also refuses a signature after its deadline. This establishes the integration approach, not a usable or installed remote-login feature.
 
-This is the retained historical feasibility report. The phase and subsequent production/reuse plans are complete; their durable behavior now lives in the [architecture](../docs/architecture/seat-signing.md). The exact source pins, measured counts, and deferred findings below describe this experiment, not current product readiness. The [approved design](ssh-seat-signing-design.md) remains the requirements authority.
+This is the retained historical feasibility report. The phase and subsequent production/reuse plans are complete; their durable behavior now lives in the [architecture](../docs/_archive/retired-privilege-20261201/architecture/seat-signing.md). The exact source pins, measured counts, and deferred findings below describe this experiment, not current product readiness. The [approved design](ssh-seat-signing-design.md) remains the requirements authority.
 
 ## Source and patch scope
 

@@ -97,4 +97,4 @@ omarchy-main can always be rolled back at its console with `install-ssh.sh --rol
 
 ## Out of scope
 
-`sudo`/`pkexec` over SSH: [remote privilege architecture](../docs/architecture/remote-privilege.md).
+`sudo`/`pkexec` over SSH: [remote privilege architecture](../docs/_archive/retired-privilege-20261201/architecture/remote-privilege.md).

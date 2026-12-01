@@ -20,7 +20,7 @@ Root approval does not get weaker. Only keys enrolled for the route can approve.
 
 Phase 1 is in source and unit tests.
 
-The [remote privilege architecture](../architecture/remote-privilege.md#protocol-v4-lets-the-seat-choose-among-the-routes-keys) describes what was built.
+The [remote privilege architecture](../_archive/retired-privilege-20261201/architecture/remote-privilege.md) describes what was built.
 
 One PIN serves every handle try.
 

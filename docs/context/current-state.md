@@ -3,10 +3,16 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-30
+last_verified: 2026-12-01
 ---
 
 # Current authentication delivery state
+
+## December 1: the legacy source is gone
+
+User release `5b8b864` runs on all four machines and ships no broker, seat signer, `yk-has-cred` or `yk-ssh`. All seat SSH routes, the knowledge owner route included, use the remote-approval seat key service with the named keys `ntw-nfc-a`, `ntw-nano-a` and `ntw-nano-c`. Local approval passed on main, Legion and Asus, and remote approval from main passed on basement.
+
+Commit `9955e36` then removed the broker, the seat signer, the patched OpenSSH, the QEMU lab and their tests from the source tree. Their architecture docs moved to `docs/_archive/retired-privilege-20261201/`. Step 6 of the [retirement plan](../plans/2026-11-29-legacy-privilege-retirement.md), monitoring and the final release matrix, is still open.
 
 ## November 29–30 broker retirement and remaining checks
 
@@ -21,8 +27,8 @@ reconnect stamp unchanged. An explicit retry signed successfully, updated the
 stamp and was reused on the next pass. Machine configuration merged the keeper
 change at `12a99a8`. The production keeper stayed inactive during the test.
 
-Keep `yk-has-cred` in the release while the Asus shell routes and knowledge
-owner Git still use it. The intent map records the remaining route checks.
+On November 30 the Asus shell routes and knowledge owner Git still used
+`yk-has-cred`; both moved to the seat key service on December 1.
 [Retirement plan and trace](../plans/2026-11-29-legacy-privilege-retirement.md)
 [Remaining retirement work](intent-map.md#legacy-privilege-retirement)
 
@@ -51,7 +57,7 @@ A fourth check on 2026-11-16, label `APPROVE-five-second-20261116-1`, passed the
 - Policy generations: main 4, Legion 3, basement 2, Asus 2.
 - Main, Legion and Asus are approval seats. Basement is a target only.
 
-The [archived November 15 handoff](../_archive/handoff/2026-11-15-231052-seat-key-choice-five-second-window-gx-yolo.md) owns the November 15 state and evidence paths. Its text still says the five-second change is not installed. That sentence is the pre-install record. This page is the later record. The [deployment architecture](../architecture/remote-privilege-deployment.md) owns deployment details. The [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) owns the November 13–14 attempts, including the failures.
+The [archived November 15 handoff](../_archive/handoff/2026-11-15-231052-seat-key-choice-five-second-window-gx-yolo.md) owns the November 15 state and evidence paths. Its text still says the five-second change is not installed. That sentence is the pre-install record. This page is the later record. The [deployment architecture](../_archive/retired-privilege-20261201/architecture/remote-privilege-deployment.md) owns deployment details. The [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) owns the November 13–14 attempts, including the failures.
 
 ## Verification
 
@@ -129,7 +135,7 @@ On 2026-11-14, root commands approved on main passed on basement at 06:25 and on
 
 ## Next work
 
-The [November 21 touch-only rollout fix plan](../plans/2026-11-21-touch-only-rollout-fixes.md) records the later incident and its proposed regression tests. The entries below describe the earlier November 16 work.
+The [November 21 touch-only rollout fix plan](../_archive/retired-privilege-20261201/plans/2026-11-21-touch-only-rollout-fixes.md) records the later incident and its proposed regression tests. The entries below describe the earlier November 16 work.
 
 Main's root seat uses the five-second begin window, installed 2026-11-16 from source `7838fd7`.
 

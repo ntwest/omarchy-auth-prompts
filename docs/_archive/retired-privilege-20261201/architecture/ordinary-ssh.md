@@ -1,12 +1,14 @@
 ---
 kind: architecture
-status: active
+status: retired
 owner: ntw
 created: 2026-11-07
 last_verified: 2026-11-16
 ---
 
 # Ordinary SSH uses a separate scope for each root request
+
+> **Retired 2026-12-01.** This describes the privilege broker, seat signer or patched OpenSSH, whose source was removed in commit 9955e36. Links into `lib/`, `bin/`, `privilege/` and `ssh/seat-agent/` point at files that no longer exist; read them at commit 5b8b864. Current state: [the retirement plan](../../../plans/2026-11-29-legacy-privilege-retirement.md).
 
 A plain `ssh ntw@target` session can ask for root on the target, and the owner approves it on the machine they are sitting at. The login uses the owner's configured touch-only identity and normal connection reuse. Root approval traffic rides on that same authenticated connection, so a root request never opens or authenticates another SSH connection.
 

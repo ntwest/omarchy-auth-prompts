@@ -1,12 +1,14 @@
 ---
 kind: plan
-status: draft
+status: retired
 owner: ntw
 created: 2026-11-21
 last_verified: 2026-11-21
 ---
 
 # Finish the touch-only approval rollout
+
+> **Retired 2026-12-01.** This describes the privilege broker, seat signer or patched OpenSSH, whose source was removed in commit 9955e36. Links into `lib/`, `bin/`, `privilege/` and `ssh/seat-agent/` point at files that no longer exist; read them at commit 5b8b864. Current state: [the retirement plan](../../../plans/2026-11-29-legacy-privilege-retirement.md).
 
 > **For agentic workers:** Use superpowers:executing-plans or superpowers:subagent-driven-development for implementation. This document is a proposal. Implementation and live testing require separate authorization.
 

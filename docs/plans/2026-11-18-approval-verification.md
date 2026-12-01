@@ -16,7 +16,7 @@ last_verified: 2026-11-18
 
 **Tech Stack:** C (reviewed OpenSSH helper `privilege/crypto/approval-helper.c`), C++23 (`privilege/native/gate.sh`), `/usr/bin/python3` stdlib through `uv run --python /usr/bin/python3`.
 
-**Spec:** [Target chooses PIN plus touch, or touch only](../specs/2026-11-18-approval-verification-design.md).
+**Spec:** [Target chooses PIN plus touch, or touch only](../_archive/retired-privilege-20261201/specs/2026-11-18-approval-verification-design.md).
 
 ## Global Constraints
 

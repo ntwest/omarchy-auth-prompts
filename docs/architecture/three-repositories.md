@@ -3,7 +3,7 @@ kind: architecture
 status: active
 owner: ntw
 created: 2026-11-25
-last_verified: 2026-11-25
+last_verified: 2026-12-01
 ---
 
 # Three private repositories share one authentication system
@@ -77,13 +77,16 @@ The same program, `seat-agent-proxy`, serves both sockets. Both speak the ssh-ag
 
 ## This repository's layers, and where their detail lives
 
-The overview's four layers are the path this repository still installs. Read them for the frozen behavior. Read the seat key service design for the cutover.
+This repository still installs two layers:
 
 - Local turns, the SSH gate, and the root PAM waiter: [local authentication](local-authentication.md).
-- The shared polkit, SSH, and remote-root card that this repository draws: [authentication UI](authentication-ui.md).
-- Delegated SSH signing at the seat: [seat signing](seat-signing.md).
-- Remote root approval, the broker, and the five-second begin window: [remote privilege](remote-privilege.md). Installed versions and generations: [deployment](remote-privilege-deployment.md).
-- A plain `ssh` login that then asks the seat to approve root: [ordinary SSH](ordinary-ssh.md).
+- The shared polkit and SSH card that this repository draws: [authentication UI](authentication-ui.md).
+
+Three more layers were removed on 2026-12-01 and are kept as dated history. Their duties moved to the remote-approval seat key service and `approve-pam`:
+
+- Delegated SSH signing at the seat: [seat signing](../_archive/retired-privilege-20261201/architecture/seat-signing.md).
+- Remote root approval, the broker, and the five-second begin window: [remote privilege](../_archive/retired-privilege-20261201/architecture/remote-privilege.md). Installed versions and generations: [deployment](../_archive/retired-privilege-20261201/architecture/remote-privilege-deployment.md).
+- A plain `ssh` login that then asks the seat to approve root: [ordinary SSH](../_archive/retired-privilege-20261201/architecture/ordinary-ssh.md).
 
 Pictures of those handoffs were checked on 18 November 2026. The index is [docs/diagrams/README.md](../diagrams/README.md). Each SVG is linked, and the PNG of the same picture follows it. A box in an opened SVG links to the next picture where the source says so.
 

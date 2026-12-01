@@ -3,7 +3,7 @@ kind: architecture
 status: active
 owner: ntw
 created: 2026-11-07
-last_verified: 2026-11-14
+last_verified: 2026-12-01
 ---
 
 # Participating local authentication requests share one turn
@@ -20,9 +20,9 @@ libfido2 programs take an exclusive `flock` on the hidraw node. They include `pa
 
 A libfido2 caller that finds the lock held retries 20 times with growing sleeps, then gives up after 21 seconds. A key's touch timeout is about 29 seconds, so an untouched holder always outlasts a new request's wait.
 
-Nothing here opens a key to find out whether it is busy. Devices are counted from the HID report descriptor in sysfs, usage page `0xF1D0`. The polkit card counts with `security-key-status.py --count`, and `yk-has-cred` lists devices the same way.
+Nothing here opens a key to find out whether it is busy. Devices are counted from the HID report descriptor in sysfs, usage page `0xF1D0`. The polkit card counts with `security-key-status.py --count`. The retired `yk-has-cred` listed devices the same way until its removal on 2026-12-01.
 
-Evidence: [fido_locks](../../polkit-dialog/fido_locks.py), [security-key-status.py](../../polkit-dialog/security-key-status.py) and [yk-has-cred](../../lib/yk_has_cred.py). Tests: [test_fido_locks.py](../../tests/test_fido_locks.py). The reproductions are summarised in the [security-keys skill](../../skills/security-keys/SKILL.md). Verified 2026-11-14 by source inspection.
+Evidence: [fido_locks](../../polkit-dialog/fido_locks.py), [security-key-status.py](../../polkit-dialog/security-key-status.py). Tests: [test_fido_locks.py](../../tests/test_fido_locks.py). The reproductions are summarised in the [security-keys skill](../../skills/security-keys/SKILL.md). Verified 2026-11-14 by source inspection.
 
 ## The turn list orders requests in arrival order
 

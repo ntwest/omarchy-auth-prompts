@@ -3,12 +3,12 @@ kind: architecture
 status: active
 owner: ntw
 created: 2026-11-06
-last_verified: 2026-11-14
+last_verified: 2026-12-01
 ---
 
 # Shared authentication card
 
-Local Polkit, SSH askpass and remote root approval use one compact card. The canonical [AuthCard.qml](../../auth-ui/AuthCard.qml) owns presentation. Each release packages identical regular-file copies for the isolated plugins. Existing adapters retain request validation, credential submission, cancellation, expiry and authentication state.
+Local Polkit and SSH askpass use one compact card. The remote-approval seat reuses it for remote root requests; the delegated-SSH and remote-root adapters that lived here were removed on 2026-12-01. The canonical [AuthCard.qml](../../auth-ui/AuthCard.qml) owns presentation. Each release packages identical regular-file copies for the isolated plugins. Existing adapters retain request validation, credential submission, cancellation, expiry and authentication state.
 
 ## Short summary and keyboard controls
 
@@ -36,7 +36,7 @@ Evidence: `pinNote` and `fingerNote` in [AskpassModel.js](../../ssh-askpass/plug
 
 ## v4 cards show no single key label
 
-A root approval card for protocol v4 names no single key, because the seat chooses the key at signing time. The PIN field reads "Security key PIN" in place of "PIN for key 0407". The touch status reads "Touch your security key" in place of "Touch key 0407", and the touch action line reads "Touch your security key to approve this root command". Details gains one row, "Allowed keys: 0406, 0407", listing the route's keys. The card JSON carries `keyLabel` as an empty string and `keyLabels` as one to eight labels, each made of letters, digits, underscore or hyphen. A v2 card keeps its single key label and has no "Allowed keys" row ([root card model](../../ssh-askpass/plugin/PrivilegeModel.js), [test](../../ssh-askpass/plugin/test-privilege-model.js)).
+A root approval card for protocol v4 names no single key, because the seat chooses the key at signing time. The PIN field reads "Security key PIN" in place of "PIN for key 0407". The touch status reads "Touch your security key" in place of "Touch key 0407", and the touch action line reads "Touch your security key to approve this root command". Details gains one row, "Allowed keys: 0406, 0407", listing the route's keys. The card JSON carries `keyLabel` as an empty string and `keyLabels` as one to eight labels, each made of letters, digits, underscore or hyphen. A v2 card keeps its single key label and has no "Allowed keys" row (root card model, test).
 
 **Open item: the card cannot say "touch again".** If the first key handle fails, the seat tries the next one and the owner sees a second touch prompt with the same text. The card cannot change its text during a request, so "Touch again to try key N" is deferred to phase 2. A missed touch looks the same as a wrong first guess, because OpenSSH reports both with one error.
 
@@ -60,10 +60,8 @@ The turn captures local optional context before exec. The local wrapper removes 
 | --- | --- | --- |
 | Local Polkit | Actual action, password/PIN/touch or other available method, requester Details. | Local Polkit chooses and verifies authentication. |
 | Ordinary SSH and shared askpass | SSH destination or supplied question, available credentials, warnings and Details. | SSH/askpass retains its own request and reply binding. |
-| Delegated SSH | SSH title, remote approval accent, reported remote process and optional agent context. | The constrained SEAT signing service owns the job. |
-| Remote root | Verified command and target, remote approval accent, expiry and controller state. | Root enrollment, broker and hardware signature own authority. |
 
-Ordinary SSH has its own accent. Delegated SSH uses the remote approval accent, distinct from ordinary SSH and local Polkit. Existing contrast and color-separation fallback remains in force. Sharing the card does not turn a successful SSH login into root authorization.
+Ordinary SSH has its own accent, distinct from local Polkit. Existing contrast and color-separation fallback remains in force. Sharing the card does not turn a successful SSH login into root authorization.
 
 ## Verification
 
@@ -71,11 +69,11 @@ The shared UI ran on main and Legion after shell restarts. A plugin rescan alone
 
 The current card passed twenty Qt behavior checks plus model and shell tests. The preview suite covered ordinary and delegated SSH, shared HTTPS questions, local methods and waits, remote phases, expiry, uncertain results, and narrow/short screens. Historical preview runs and sampled visual reviews are retained in the [delivery history](../_archive/context/2026-11-06-remote-privilege-state.md). Automated coverage is not a claim that every physical combination has been tested.
 
-Main and Legion completed real SSH and local approval demonstrations. The later four-machine rollout installed the same UI bytes and enabled the three root approval panels. A full cached Polkit/SSH shell reload and visual acceptance on basement and Asus remains to be confirmed. The [deployment architecture](remote-privilege-deployment.md) records exact coverage.
+Main and Legion completed real SSH and local approval demonstrations. The later four-machine rollout installed the same UI bytes and enabled the three root approval panels. A full cached Polkit/SSH shell reload and visual acceptance on basement and Asus remains to be confirmed. The [deployment architecture](../_archive/retired-privilege-20261201/architecture/remote-privilege-deployment.md) records exact coverage.
 
 ## Evidence
 
-- Code: [canonical card](../../auth-ui/AuthCard.qml), [Polkit adapter](../../polkit-dialog/PolkitAgent.qml), [SSH adapter](../../ssh-askpass/plugin/shell.qml), [root adapter](../../ssh-askpass/privilege-plugin/shell.qml), [agent context](../../lib/agent_context.py), and [remote job context](../../lib/seat_request_details.py).
+- Code: [canonical card](../../auth-ui/AuthCard.qml), [Polkit adapter](../../polkit-dialog/PolkitAgent.qml), [SSH adapter](../../ssh-askpass/plugin/shell.qml), [agent context](../../lib/agent_context.py), and [remote job context](../../lib/seat_request_details.py).
 - Tests: [Qt card behavior](../../tests/fixtures/auth-card/tst_auth_card.qml), [presentation models](../../tests/test-auth-presentation.js), [agent context](../../tests/test_agent_context.py), and [remote prompt context](../../tests/test_seat_prompt_context.py).
 - Lifecycle: the completed UI plan was removed on 2026-11-14; current truth lives here.
 - Verified: November 6, 2026, from existing source, gate results and recorded live demonstrations. The input guard and tries-line sections were verified 2026-11-14 by source inspection. Broader acceptance remains in the [roadmap](../../plans/README.md).

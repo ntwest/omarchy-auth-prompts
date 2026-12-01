@@ -88,12 +88,11 @@ live. A login over an existing ControlMaster takes no turn, and neither does a l
 does not answer a direct TCP connect within its ConnectTimeout (at most 10 s).
 
 - Still run `ssh -O check old-tower` before any `ssh old-tower`, and never start a security-key
-  login (`yk-ssh -fN old-tower`) without telling the user a dialog is coming, or while a `pkexec`
+  login without telling the user a dialog is coming, or while a `pkexec`
   may be waiting. `ssh -G` and `ssh -O check` never touch the key.
 - Check `auth-turn list` (and `pgrep -x pkexec`) before restarting the shell or running a libfido2
   tool; an `ssh` entry means a login is using or about to use the key.
-- To test a fresh login, `ssh -O exit old-tower` first: `-o ControlPath=none` does not bypass
-  `yk-has-cred`.
+- To test a fresh login next to a live master, pass `-o ControlMaster=no -o ControlPath=none`.
 - The PIN card wants the YubiKey PIN, not the account password; a wrong one costs a PIN try (three
   in a row need a replug).
 - Installed tools change only through `install.py` (`make install`, `make uninstall`). Never edit

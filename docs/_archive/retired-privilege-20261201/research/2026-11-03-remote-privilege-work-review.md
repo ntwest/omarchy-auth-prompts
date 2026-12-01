@@ -1,12 +1,14 @@
 ---
 kind: research
-status: active
+status: retired
 owner: ntw
 created: 2026-11-03
 last_verified: 2026-11-03
 ---
 
 # Remote privilege work review after the owner stopped implementation
+
+> **Retired 2026-12-01.** This describes the privilege broker, seat signer or patched OpenSSH, whose source was removed in commit 9955e36. Links into `lib/`, `bin/`, `privilege/` and `ssh/seat-agent/` point at files that no longer exist; read them at commit 5b8b864. Current state: [the retirement plan](../../../plans/2026-11-29-legacy-privilege-retirement.md).
 
 I turned an installation request into an in-place migration project and a large test environment. The user-facing feature still lacks complete end-to-end acceptance. Neither machine received the new feature during this installation attempt.
 

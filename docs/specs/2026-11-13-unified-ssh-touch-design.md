@@ -46,5 +46,5 @@ Tests must cover configured touch-only identity selection, persistent connection
 
 Run the Python gate and project suite before committing. Review the transport changes before installing. Preserve the currently installed release for rollback. Live checks must serialize hardware-key use and root approval.
 
-This extends the [ordinary SSH architecture](../architecture/ordinary-ssh.md).
-The implementation plan is retired; the [ordinary SSH architecture](../architecture/ordinary-ssh.md) describes what was built.
+This extends the [ordinary SSH architecture](../_archive/retired-privilege-20261201/architecture/ordinary-ssh.md).
+The implementation plan is retired; the [ordinary SSH architecture](../_archive/retired-privilege-20261201/architecture/ordinary-ssh.md) describes what was built.

@@ -23,7 +23,7 @@ This plan authorizes those writing steps. It does not authorize enrollment, PAM 
 ## Agent Index
 
 - Read when: deciding whether the companion spec can be imported, or reading the screen and boot draft now on master.
-- Evidence: the worktrees named below, [the screen and boot draft](../docs/plans/2026-10-25-screen-and-boot-unlock.md), [the delivery roadmap](README.md), [remote privilege](../docs/architecture/remote-privilege.md), [the lock-screen request](lock-screen.md), and [the LUKS overview](luks.md).
+- Evidence: the worktrees named below, [the screen and boot draft](../docs/plans/2026-10-25-screen-and-boot-unlock.md), [the delivery roadmap](README.md), [remote privilege](../docs/_archive/retired-privilege-20261201/architecture/remote-privilege.md), [the lock-screen request](lock-screen.md), and [the LUKS overview](luks.md).
 - Remaining work: rewrite the companion spec. Revise lock-screen and M4 only after ordinary SSH approval and the middle PIN answer. Ordinary SSH approval stays the blocking delivery work in the roadmap.
 - Boundary: copying pictures and revising these documents is separate from implementing lock, boot, or a companion installer.
 

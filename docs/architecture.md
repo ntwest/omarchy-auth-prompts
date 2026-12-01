@@ -1,12 +1,12 @@
 ---
 kind: architecture
 status: active
-last_verified: 2026-11-25
+last_verified: 2026-12-01
 ---
 
 # Authentication prompts and remote approval architecture
 
-The project has four built layers: local authentication turns, a shared authentication card, delegated SSH signing and remote root approval. Ordinary SSH ties the last one to a plain `ssh` login. Boot unlock is a planned fifth layer with no code yet. The [roadmap](../../plans/README.md) holds delivery order; the [current state](context/current-state.md) holds what is installed today.
+This repository builds two layers: local authentication turns and the shared authentication card. Remote root approval and seat SSH logins moved to remote-approval, and the delegated SSH signer and root broker that used to live here were removed on 2026-12-01. Boot unlock is a planned layer with no code yet. The [roadmap](../../plans/README.md) holds delivery order; the [current state](context/current-state.md) holds what is installed today.
 
 The [three-repository map](architecture/three-repositories.md) names the seat and the card that live in remote-approval and auth-cards, the contracts between the three repositories, and which plan is the cutover. The layers below are the path this repository still installs.
 
@@ -28,37 +28,11 @@ Polkit, SSH and remote root share short process and action titles, keyboard cont
 
 Details: [authentication UI architecture](architecture/authentication-ui.md).
 
-## Delegated SSH signing is a separate constrained service
+## Remote approval and seat SSH logins live in remote-approval
 
-Seat signing lets the owner approve an onward SSH authentication at the machine where they sit. A local supervisor owns a per-job signing agent with pinned requester and destination policy, expiry, a signature budget and an authentication turn. Lock, expiry, disconnect and cancellation end the signer. They do not revoke a shell that already logged in. Initial policy covers `ntw`, not delegated root.
+The remote-approval seat key service now signs seat SSH logins, and its `approve-pam` helper asks a seat to approve a root request on the target. This repository supplies the local card those requests reuse. The [three-repository map](architecture/three-repositories.md) shows the split.
 
-Details: [seat-signing architecture](architecture/seat-signing.md). Physical acceptance is open in the [live runbook](../../plans/ssh-seat-signing-live-validation.md).
-
-## Remote root approval has its own root authority
-
-A root Broker binds one privileged command to reviewed policy, the caller's kernel identity, a fresh approval signed at the seat, and a durable outcome.
-
-A reused SSH connection carries the request but grants no command authority.
-
-The original requester keeps its output streams.
-
-An uncertain command is never replayed.
-
-In source, a pending begin stays open for five seconds.
-
-Main's root seat uses five seconds.
-
-Legion, basement and Asus still use two seconds.
-
-Details: [remote privilege architecture](architecture/remote-privilege.md).
-
-Installed versions, generations and accepted routes: [deployment architecture](architecture/remote-privilege-deployment.md).
-
-## Ordinary SSH reaches root approval without extra steps
-
-After a plain `ssh ntw@target`, a root request on the target asks the enrolled source seat for approval. SSH keeps the configured login identity and borrows the persistent connection to carry the approval. The login shell stays outside the approval scope, and a failed remote setup refuses rather than falling back to local authentication.
-
-Details: [ordinary SSH architecture](architecture/ordinary-ssh.md).
+The delegated SSH signer, the root broker, the patched OpenSSH and their QEMU lab were removed from this repository on 2026-12-01, in commit `9955e36`. Their architecture is kept as dated history: [seat signing](_archive/retired-privilege-20261201/architecture/seat-signing.md), [remote privilege](_archive/retired-privilege-20261201/architecture/remote-privilege.md), [its deployment](_archive/retired-privilege-20261201/architecture/remote-privilege-deployment.md) and [ordinary SSH](_archive/retired-privilege-20261201/architecture/ordinary-ssh.md). The [retirement plan](plans/2026-11-29-legacy-privilege-retirement.md) records the cutover.
 
 ## Boot unlock cannot depend on the desktop
 

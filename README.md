@@ -1,18 +1,18 @@
 ---
 kind: process
 status: active
-last_verified: 2026-11-16
+last_verified: 2026-12-01
 ---
 
 # omarchy-auth-prompts
 
-Current delivery status and remaining work are in the [roadmap](plans/README.md). The
-[architecture](docs/architecture.md) covers local turns, delegated SSH signing, remote privilege
-approval and planned boot unlock. This coordinator carries the remote-privilege integration;
-consult those documents before preparing a release.
+Current delivery status and remaining work are in the [roadmap](plans/README.md) and the
+[current state](docs/context/current-state.md). The [architecture](docs/architecture.md) covers
+local turns, the shared card and planned boot unlock.
 
-Authentication prompts and root approval for main, Legion, basement and Asus: the shared polkit
-and SSH cards, hardware-key turns, and command-specific remote approval. The two towers have
+Authentication prompts for main, Legion, basement and Asus: the shared polkit and SSH cards and
+hardware-key turns. Remote root approval and seat SSH logins belong to the sibling
+`remote-approval` repository. The two towers have
 shared this source since 2026-10-05; it now supplies both laptops as well. Each machine's config
 repo records its installed state and points here.
 
@@ -23,36 +23,10 @@ repo records its installed state and points here.
 | `omarchy-basement` | Basement server (Jellyfin, Immich) and command target | [`machines/office-tower-omarchy.md`](machines/office-tower-omarchy.md) |
 | `omarchy-asus-l203m` | Approval seat and target | [`machines/omarchy-asus-l203m.md`](machines/omarchy-asus-l203m.md) |
 
-On November 29 all four machines completed the broker cutover. The
-[retirement plan](docs/plans/2026-11-29-legacy-privilege-retirement.md) records the verified
-approval routes and the checks that precede removal of the old code from this repository.
-
-## Legacy SSH connection commands
-
-Use `privilege-connection` to keep one checked SSH login open as the ordinary user `ntw`. Authenticate SSH once, then approve each remote privileged command separately.
-
-```sh
-privilege-connection connect --on laptop --key 0407 --ttl 1h
-privilege-connection status --on laptop --key 0407
-privilege-connection status --on laptop --key 0407 --json
-privilege-connection disconnect --on laptop --key 0407
-```
-
-The default connection lifetime is one hour; the maximum is 24 hours. Calling Connect again reports the existing expiry without renewing it. Status may check the existing SSH control socket but never starts authentication. Disconnect closes only the checked connection and does not undo a committed command.
-
-Main has approved root `id -u` requests on Legion and basement through the normal installed CLI with physical key 0407.
-
-Installed releases and which routes have passed are in the [deployment architecture](docs/architecture/remote-privilege-deployment.md).
-
-Ordinary enrolled SSH sessions support per-command approval.
-
-Main-to-Legion `pkexec-queued /usr/bin/true` returned exit zero without manual route opening.
-
-The [0408 enrollment record](docs/proof/2026-11-14-yubikey-0408-enrollment.md) records the new key's results.
-
-The wider physical matrix remains open.
-
-Read the [protocol and operating commands](docs/architecture/remote-privilege.md), [shared UI](docs/architecture/authentication-ui.md), and [installed versions and acceptance](docs/architecture/remote-privilege-deployment.md). The [roadmap](plans/README.md) puts ordinary-SSH acceptance first, then missing live cases, diagnostics and recovery acceptance. Upgrader/reinstall tooling is not a prerequisite.
+On November 29 all four machines completed the broker cutover, and on December 1 the broker,
+seat signer and patched OpenSSH were removed from this repository. The
+[retirement plan](docs/plans/2026-11-29-legacy-privilege-retirement.md) records the routes and the
+checks that remain. Their old architecture is in `docs/_archive/retired-privilege-20261201/`.
 
 ## What is here
 
@@ -61,7 +35,7 @@ Proposed work: [screen unlock and USB/YubiKey boot unlock](docs/plans/2026-10-25
 | Path | What |
 |---|---|
 | `polkit-dialog/` | `ntw.polkit`, a clone of Omarchy's `omarchy.polkit` shell plugin: YubiKey touch/PIN states, orphan and contention detection, optional reversed label. Plus the helpers it ships with (`security-key-status.py`, `fido_locks.py`, `pam-u2f-trace.py`) and the root-side guards (`fido-wait-free`, `fido-contention-watch`) |
-| `ssh-askpass/` | `ntw.ssh-askpass` shell plugin and `omarchy-ssh-askpass`: password, passphrase and security-key prompts for ssh in a polkit-style dialog. `yk-ssh` stays in the source tree only; releases no longer ship it |
+| `ssh-askpass/` | `ntw.ssh-askpass` shell plugin and `omarchy-ssh-askpass`: password, passphrase and security-key prompts for ssh in a polkit-style dialog. |
 | `plans/` | Design notes and investigations (device contention, the dialog, remote SSH auth, LUKS, ...) |
 | `skills/security-keys/` | The agent skill: rules for working near a pending authentication |
 | [`install-yubikey-auth.sh`](install-yubikey-auth.sh) | pam_u2f setup for polkit and sudo |
@@ -92,7 +66,7 @@ Without an override these recipes use `TMPDIR`, falling back to `/tmp`.
 `just clean` uses the same root and removes completed runs marked by this project.
 
 In the gate: `lib/`, `install.py`, the `bin/*` entry points (`auth-turn`, `omarchy-ssh-askpass`,
-and the retired `yk-has-cred` until its source is removed), `tools/`, `polkit-dialog/fido_locks.py`, `security-key-status.py`,
+`auth-turn-pam`, `auth-prompts-apply`, `auth-prompts-pin-off`), `tools/`, `polkit-dialog/fido_locks.py`, `security-key-status.py`,
 `pam-u2f-trace.py`, `tests/`.
 Left out on purpose: `fido-wait-free.py` (replaced by the PAM turn waiter in project C; the old
 tower's installed copy keeps working), `fido-contention-watch.py` (root service, not ported),
@@ -131,17 +105,16 @@ config calls it since 2026-12-01, and releases no longer ship it.
 
 ## Retired: seat-signing sessions and the privilege broker
 
-Releases built after 2026-12-01 no longer ship the privilege broker, its `ssh` wrapper, the
+Releases built from 2026-12-01 no longer ship the privilege broker, its `ssh` wrapper, the
 reusable seat-signing sessions (`ssh-seat-session`, `ssh-seat-job`, `ssh-seat-remote`),
 `yk-has-cred` or `yk-ssh`. Remote approval and seat SSH logins belong to `remote-approval`.
 Activating a newer release removes those launchers and the `ntw.privilege-seat` plugin, keeps any
 you edited by hand, and puts back a file a release had replaced. A rollback to a release with the
-seat-signing launchers is refused. The plan is
+seat-signing launchers is refused. Their source, tests and labs were removed in commit `9955e36`.
+The plan is
 [docs/plans/2026-11-29-legacy-privilege-retirement.md](docs/plans/2026-11-29-legacy-privilege-retirement.md).
 
 ## One turn for every prompt
-
-The [remote privilege architecture](docs/architecture/remote-privilege.md) describes approval from an enrolled seat with either owner key. The [roadmap](plans/README.md) holds the remaining acceptance work. Delegated SSH signing and remote polkit approval remain separate services with separate acceptance.
 
 Two prompts must never be live at once: a PIN typed into the wrong one costs a YubiKey PIN retry
 (3 in a row block the key until replugged, 8 permanently) or an account password attempt, a touch

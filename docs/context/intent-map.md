@@ -3,7 +3,7 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-30
+last_verified: 2026-12-01
 ---
 
 # Remaining authentication work
@@ -12,10 +12,8 @@ The legacy privilege retirement is the active authentication track. The [roadmap
 
 ## Legacy privilege retirement
 
-- Keep `yk-has-cred` in the release while the Asus shell routes and knowledge owner Git depend on it. Close each route by proving migration or explicitly retaining it as a compatibility route. Any route that retains a dependency keeps the helper installed.
-- On Asus, confirm the intended user and key role on cold shell logins and again on reuse. Resolve the ordinary localhost identity list, the bare main address, and both basement shell aliases. Prove the configured main and Legion routes separately. The two already migrated restricted basement Git aliases have their own acceptance.
-- For knowledge owner Git, authorize the exact owner destination for the three named touch keys in the seat login policies. Check the pinned host and owner authorization on a fresh read-only Git connection, then verify reuse of the dedicated 48-hour owner socket. Keep machine sync on its own identity and check the proposal-review fallback.
-- Carry the main-to-Legion Herdr and keeper evidence forward from machine configuration `12a99a8`. The Herdr pane-choice collision remains open and needs a session-and-pane regression check. Preserve the rollback archives, local polkit fallback, and unrelated frozen work. Basement remains a headless target. Coordinate live key touch separately.
+- Done on December 1: the Asus shell routes and knowledge owner Git moved to the seat key service, release `5b8b864` stopped shipping the retired helpers on all four machines, and commit `9955e36` removed their source, labs and tests.
+- Open: step 6, monitoring for a returning legacy unit and the final release matrix. The Herdr pane-choice fix in remote-approval `d24665b` is installed only on Legion. Basement remains a headless target.
 
 [Legacy privilege retirement plan and trace](../plans/2026-11-29-legacy-privilege-retirement.md)
 
@@ -26,7 +24,7 @@ This table records the November 16 state before the broker retirement. Use the r
 | Need | State | Source |
 | --- | --- | --- |
 | Asus as the approving seat | Untested. Legion passed on 2026-11-14 with key 0406. Main to basement and Legion to basement now pass. Main's user release and the other three hosts remain at their last recorded release `1343a9f`. Main's root seat was updated on 2026-11-16. | Unified SSH touch plan; [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
-| Asus as target | Three main-to-Asus checks on 2026-11-15 returned unknown, exit 69, before a card opened. Probes took 2,316 ms, 2,293 ms and 2,267 ms. Pending begins were retired at 2,003 ms, 2,036 ms and 2,042 ms. The 2,267 ms check is request `ecb68fc341bbf282cfeaa0374dd54378` at 22:47 UTC. A fourth check on 2026-11-16, label `APPROVE-five-second-20261116-1`, admitted a 2,306 ms probe, opened a card, and was cancelled one second later. It ended unknown, exit 69, request `6c426880fd84b3eecc7873e818f3b773`. None was replayed. | [Current state](current-state.md); [protocol architecture](../architecture/remote-privilege.md#a-begin-stays-open-for-five-seconds) |
+| Asus as target | Three main-to-Asus checks on 2026-11-15 returned unknown, exit 69, before a card opened. Probes took 2,316 ms, 2,293 ms and 2,267 ms. Pending begins were retired at 2,003 ms, 2,036 ms and 2,042 ms. The 2,267 ms check is request `ecb68fc341bbf282cfeaa0374dd54378` at 22:47 UTC. A fourth check on 2026-11-16, label `APPROVE-five-second-20261116-1`, admitted a 2,306 ms probe, opened a card, and was cancelled one second later. It ended unknown, exit 69, request `6c426880fd84b3eecc7873e818f3b773`. None was replayed. | [Current state](current-state.md); [protocol architecture](../_archive/retired-privilege-20261201/architecture/remote-privilege.md) |
 | Key 0406 | Passed on 2026-11-14: Legion approved a root command on basement, and main on basement and Legion, with 0406 (`55f9658`, `af82215`, `9122e4b`, `74efb15`). Other routes with 0406 are untested. | [Rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) |
 | Cold login then root | Untested: a fresh hardware-key SSH login followed by a root command. | Unified SSH touch plan |
 | Two queued requests | The unit test passes; the live queue is untested. | Post-PIN cancellation plan |
@@ -47,7 +45,7 @@ This table records the November 16 state before the broker retirement. Use the r
 - Controller loss, original-requester loss, crash and reboot, and concurrent lifecycle handoffs.
 - Integrated rollback, and the onboarding order for a fresh machine.
 - A disposable-VM proof of the interactive scope: process tree, terminal hangup and resize, and sibling isolation. `privilege/lab/interactive_scope_suite.cpp` has the cases, but no pass on current source is recorded.
-- Three code findings from the [November 3 work review](../research/2026-11-03-remote-privilege-work-review.md) remain:
+- Three code findings from the [November 3 work review](../_archive/retired-privilege-20261201/research/2026-11-03-remote-privilege-work-review.md) remain:
   - `privilege/packaging/install-root.py` creates its staging lock with `O_EXCL`, so a crash leaves the lock behind.
   - `lib/privilege_cli_runtime.py` closes routes one at a time.
   - `privilege/lab/upgrade-pair-enrollment.py` captures stderr.

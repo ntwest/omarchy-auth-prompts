@@ -8,7 +8,7 @@ last_verified: 2026-11-02
 
 Use a dedicated, destination-constrained signing agent at the owner's seat for each explicitly started remote job. Keep agent forwarding disabled by default. This design extends [the mesh design](ssh-mesh-design.md). Implementation follows the reviewed phase plan; live configuration changes need separate approval.
 
-Owner approved this design on 2026-10-20, with configurable expiry. The [feasibility report](ssh-seat-signing-feasibility.md) established the narrow OpenSSH hook. The [architecture](../docs/architecture/seat-signing.md) now records completed job/session implementation and inactive release preparation.
+Owner approved this design on 2026-10-20, with configurable expiry. The [feasibility report](ssh-seat-signing-feasibility.md) established the narrow OpenSSH hook. The [architecture](../docs/_archive/retired-privilege-20261201/architecture/seat-signing.md) now records completed job/session implementation and inactive release preparation.
 
 Production implementation now includes pinned job policy, labelled prompt cleanup, direct remote
 transfers and optional inactive release packaging. Evidence remains simulated: fake keys and

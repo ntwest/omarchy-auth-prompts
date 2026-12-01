@@ -1,12 +1,14 @@
 ---
 kind: architecture
-status: active
+status: retired
 owner: ntw
 created: 2026-11-06
 last_verified: 2026-11-16
 ---
 
 # Four-machine installation and verified behavior
+
+> **Retired 2026-12-01.** This describes the privilege broker, seat signer or patched OpenSSH, whose source was removed in commit 9955e36. Links into `lib/`, `bin/`, `privilege/` and `ssh/seat-agent/` point at files that no longer exist; read them at commit 5b8b864. Current state: [the retirement plan](../../../plans/2026-11-29-legacy-privilege-retirement.md).
 
 Main's root broker and seat use the five-second begin window.
 

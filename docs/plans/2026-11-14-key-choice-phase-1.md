@@ -24,7 +24,7 @@ It is not installed.
 
 `seat_key_choice` is off on every host.
 
-The built behavior is in the [remote privilege architecture](../architecture/remote-privilege.md#protocol-v4-lets-the-seat-choose-among-the-routes-keys).
+The built behavior is in the [remote privilege architecture](../_archive/retired-privilege-20261201/architecture/remote-privilege.md).
 
 The task boxes below are still open.
 
@@ -40,7 +40,7 @@ Main's user release, and the last recorded root and user release on Legion, base
 
 Main's root seat was replaced on 2026-11-16 from source `7838fd7`.
 
-That replacement is recorded in the [deployment architecture](../architecture/remote-privilege-deployment.md).
+That replacement is recorded in the [deployment architecture](../_archive/retired-privilege-20261201/architecture/remote-privilege-deployment.md).
 
 This note is not a new verification of the task boxes below.
 

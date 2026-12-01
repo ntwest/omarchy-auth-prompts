@@ -1,12 +1,14 @@
 ---
 kind: architecture
-status: active
+status: retired
 owner: ntw
 created: 2026-11-02
 last_verified: 2026-11-16
 ---
 
 # Remote privilege approval and retained command ownership
+
+> **Retired 2026-12-01.** This describes the privilege broker, seat signer or patched OpenSSH, whose source was removed in commit 9955e36. Links into `lib/`, `bin/`, `privilege/` and `ssh/seat-agent/` point at files that no longer exist; read them at commit 5b8b864. Current state: [the retirement plan](../../../plans/2026-11-29-legacy-privilege-retirement.md).
 
 A root command on one enrolled machine can be approved with a hardware key on another. All four machines are enrolled as targets, and main, Legion and Asus are approval seats. Main approves real root commands on Legion and basement with physical key 0407, both through the `privilege-seat` CLI and from an ordinary SSH session that reuses its existing connection. The [deployment architecture](remote-privilege-deployment.md) records installed versions, successful tests and limits. The [roadmap](../../plans/README.md) records remaining delivery work.
 
