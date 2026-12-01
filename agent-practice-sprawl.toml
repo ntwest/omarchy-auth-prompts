@@ -16,65 +16,128 @@ max_unpushed_commits = 30
 [[module]]
 name = "tests"
 paths = ["tests/**", "**/tests/**", "**/test_*.py", "**/*_test.py", "**/*.test.*", "**/*.spec.*"]
-budget_lines = 153274
-reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
+budget_lines = 11022
+reason = "Tightened 2026-12-01 after the legacy broker tests were removed: current size plus 15%."
 
 [[module]]
-name = "handoffs"
-paths = ["handoffs/**"]
-budget_lines = 44
-reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
-owns = ""
+name = "lib-base"
+paths = ["lib/settings.py", "lib/procs.py", "lib/textutil.py", "lib/events.py", "lib/notices.py", "lib/diagnostics.py", "lib/requester.py", "lib/names.py"]
+budget_lines = 910
+reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+owns = "Shared plumbing for every prompt: paths, timings and test mode (settings), read-only /proc views, text cleanup, the events log and the waiting notifications, and who asked for an authentication."
+capabilities = ["subprocess"]
+consumers = []
+
+[[module]]
+name = "lib-turns"
+paths = ["lib/turns.py", "lib/pam_waiter.py", "lib/agent_context.py", "lib/keys.py", "lib/keywatch.py", "lib/keyuse.py", "lib/busy.py", "lib/ssh_args.py", "lib/wrong_pin.py", "lib/waiting.py"]
+budget_lines = 2053
+reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+owns = "The turn list that lets one authentication at a time use the security key: queueing and releasing turns, the root PAM waiter that holds a polkit request until its turn, watching and scanning FIDO devices without opening them, and the shared wait loop."
+capabilities = ["subprocess"]
+consumers = []
+
+[[module]]
+name = "lib-ssh"
+paths = ["lib/gate.py", "lib/watchdog.py", "lib/askpass.py", "lib/sshkey.py"]
+budget_lines = 1022
+reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+owns = "SSH's use of the security key: the ssh-gate run from ssh's config before any key is touched, the watchdog that holds the turn while ssh signs or asks, and the askpass helper that shows the SSH card."
+capabilities = ["network", "subprocess"]
+consumers = []
+
+[[module]]
+name = "lib-polkit"
+paths = ["lib/polkit_session.py", "lib/key_recovery.py", "lib/system_checks.py", "lib/pam_edit.py", "lib/system_apply.py", "lib/auth_apply.py"]
+budget_lines = 1961
+reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+owns = "Polkit's use of the security key and the root side of installing: the companion process for one polkit card, guarded key recovery, the machine checks that decide whether a card may hide, and the root helpers that edit /etc/pam.d/polkit-1."
+capabilities = ["subprocess"]
+consumers = []
+
+[[module]]
+name = "lib-cli"
+paths = ["lib/auth_turn_cli.py"]
+budget_lines = 224
+reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+owns = "The auth-turn command line: parses the subcommand and hands it to the turn, SSH or polkit code. Holds no rules of its own."
 capabilities = []
 consumers = []
 
 [[module]]
-name = "lib"
-paths = ["lib/**"]
-budget_lines = 49088
-reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
-owns = ""
-capabilities = ["network", "subprocess"]
+name = "install"
+paths = ["install.py", "install-yubikey-auth.sh", "bin/**", "scripts/**"]
+budget_lines = 1553
+reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+owns = "Installing, upgrading and rolling back a release under ~/.local/share/omarchy-auth-prompts, the root install step, and the small launchers in bin/ (auth-turn, pkexec-queued, omarchy-ssh-askpass, auth-prompts-apply)."
+capabilities = ["subprocess"]
+consumers = []
+
+[[module]]
+name = "polkit-dialog-helpers"
+paths = ["polkit-dialog/fido_locks.py", "polkit-dialog/security-key-status.py", "polkit-dialog/pam-u2f-trace.py"]
+budget_lines = 519
+reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+owns = "The shipped helpers the polkit card calls for key facts: which FIDO devices hold libfido2 locks, the security-key status line, and the pam_u2f trace reader."
+capabilities = ["subprocess"]
+consumers = []
+
+[[module]]
+name = "polkit-dialog-diagnostics"
+paths = ["polkit-dialog/live-test/**", "polkit-dialog/research/**", "polkit-dialog/stock/**", "polkit-dialog/fido-contention-watch.py", "polkit-dialog/fido-wait-free.py", "polkit-dialog/install-*.sh"]
+budget_lines = 1529
+reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+owns = "Investigation tools that are never installed by a release: the live-test scripts, the stock Omarchy polkit plugin kept for comparison, FIDO contention watchers and their one-off installers, and research scripts."
+capabilities = ["subprocess"]
 consumers = []
 
 [[module]]
 name = "polkit-dialog"
 paths = ["polkit-dialog/**"]
-budget_lines = 3392
-reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
-owns = ""
-capabilities = ["subprocess"]
-consumers = []
-
-[[module]]
-name = "ssh"
-paths = ["ssh/**"]
-budget_lines = 195
-reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
-owns = ""
+budget_lines = 1345
+reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+owns = "The ntw.polkit shell plugin: the agent and request model that drive the polkit card. The card itself comes from auth-cards and is packaged as AuthUi/AuthCard.qml."
 capabilities = ["subprocess"]
 consumers = []
 
 [[module]]
 name = "ssh-askpass"
 paths = ["ssh-askpass/**"]
-budget_lines = 1299
-reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
-owns = ""
+budget_lines = 379
+reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+owns = "The ntw.ssh-askpass shell plugin that shows the SSH card, using the same packaged auth-cards card."
 capabilities = []
+consumers = []
+
+[[module]]
+name = "ssh"
+paths = ["ssh/**"]
+budget_lines = 50
+reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+owns = "The SSH config include template that runs the ssh-gate before ssh touches a key."
+capabilities = ["subprocess"]
 consumers = []
 
 [[module]]
 name = "tools"
 paths = ["tools/**"]
-budget_lines = 1993
-reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
-owns = ""
+budget_lines = 650
+reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+owns = "Developer tools, never installed: dialog contact sheets, in-flight request listings, a key survey, a PAM trial runner and the build-scratch wrapper."
 capabilities = ["network", "subprocess"]
+consumers = []
+
+[[module]]
+name = "handoffs"
+paths = ["handoffs/**"]
+budget_lines = 50
+reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+owns = "Notes and repro scripts handed to other projects, such as the Quickshell polkit queue report. Not installed."
+capabilities = []
 consumers = []
 
 [[module]]
 name = "unassigned"
 paths = []
-budget_lines = 1638
-reason = "Set by sprawl init 2026-11-25: current size plus 15%. Owner to review."
+budget_lines = 50
+reason = "Everything now has a module; keep it that way."

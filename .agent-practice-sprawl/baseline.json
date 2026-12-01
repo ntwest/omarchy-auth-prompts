@@ -178,7 +178,28 @@
       "handoffs::clusters": {
         "value": 0
       },
-      "lib::clusters": {
+      "install::clusters": {
+        "value": 0
+      },
+      "lib-base::clusters": {
+        "value": 0
+      },
+      "lib-cli::clusters": {
+        "value": 0
+      },
+      "lib-polkit::clusters": {
+        "value": 0
+      },
+      "lib-ssh::clusters": {
+        "value": 0
+      },
+      "lib-turns::clusters": {
+        "value": 0
+      },
+      "polkit-dialog-diagnostics::clusters": {
+        "value": 0
+      },
+      "polkit-dialog-helpers::clusters": {
         "value": 0
       },
       "polkit-dialog::clusters": {
@@ -212,16 +233,12 @@
       }
     },
     "module-consumer": {},
-    "module-prefixes": {
-      "polkit-dialog::polkit-dialog/fido": {
-        "value": 1
-      },
-      "polkit-dialog::polkit-dialog/install": {
-        "value": 1
-      }
-    },
+    "module-prefixes": {},
     "module-surface": {
-      "lib::cli": {
+      "install::cli": {
+        "value": 5
+      },
+      "lib-cli::cli": {
         "value": 12
       }
     },
