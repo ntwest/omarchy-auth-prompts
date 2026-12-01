@@ -13,6 +13,8 @@ import subprocess
 import time
 from typing import TYPE_CHECKING, Any, override
 
+import install_core
+import install_system
 import pam_edit
 import pytest
 import system_apply
@@ -111,7 +113,7 @@ def user_side(system: Sys) -> Sys:
 
 def test_refuses_without_the_user_side(system: Sys) -> None:
     with pytest.raises(install.InstallError, match="install the user side first"):
-        install.system_install(home=system.home, out=Out())
+        install_system.system_install(home=system.home, out=Out())
 
 
 @pytest.mark.parametrize(("damage", "message"), [
@@ -140,7 +142,7 @@ def test_preconditions(user_side: Sys, damage: str, message: str) -> None:
         user_side.pam.write_text(TOWER.replace(" cue", ""))
     before = user_side.pam.read_text()
     with pytest.raises(install.InstallError, match=message):
-        install.system_install(home=user_side.home, out=Out())
+        install_system.system_install(home=user_side.home, out=Out())
     assert not user_side.target.exists()
     assert user_side.pam.read_text() == before
     assert not user_side.pkexec_log.exists()                     # the root step never started
@@ -163,7 +165,7 @@ def c1_wait(tmp_path: Path) -> Generator[None]:
 
 def test_refuses_while_an_auth_turn_wait_runs(user_side: Sys) -> None:
     with c1_wait(user_side.tmp), pytest.raises(install.InstallError, match="finish these first"):
-        install.system_install(home=user_side.home, out=Out())
+        install_system.system_install(home=user_side.home, out=Out())
 
 
 def test_the_user_side_install_refuses_too(system: Sys) -> None:
@@ -174,7 +176,7 @@ def test_the_user_side_install_refuses_too(system: Sys) -> None:
 
 def test_dry_run_changes_nothing(user_side: Sys) -> None:
     out = Out()
-    install.system_install(home=user_side.home, dry_run=True, out=out)
+    install_system.system_install(home=user_side.home, dry_run=True, out=out)
     assert f"  +{WAITER_LINE}" in out.lines
     assert user_side.pam.read_text() == TOWER
     assert not user_side.target.exists()
@@ -182,7 +184,7 @@ def test_dry_run_changes_nothing(user_side: Sys) -> None:
 
 def test_install_check_reinstall_and_uninstall(user_side: Sys) -> None:
     out = Out()
-    install.system_install(home=user_side.home, out=out)
+    install_system.system_install(home=user_side.home, out=out)
     text = user_side.pam.read_text()
     assert text == pam_edit.insert(TOWER)
     assert sorted(p.name for p in user_side.pam.parent.iterdir()) == ["polkit-1"]   # no backup in pam.d
@@ -192,11 +194,11 @@ def test_install_check_reinstall_and_uninstall(user_side: Sys) -> None:
     assert oct((user_side.target / "lib/pam_waiter.py").stat().st_mode & 0o777) == "0o644"
     assert (user_side.target / "lib/fido_locks.py").is_file()
     assert "ok   /etc/pam.d/polkit-1: shape fido2: our line is directly above pam_u2f and skips 1 line to pam_unix" in out.lines
-    install.system_install(home=user_side.home, out=Out())       # again: one line, not two
+    install_system.system_install(home=user_side.home, out=Out())       # again: one line, not two
     assert user_side.pam.read_text().count(WAITER_LINE) == 1
     omarchy = "auth      sufficient pam_fprintd.so\n" + user_side.pam.read_text()   # a later Omarchy edit
     user_side.pam.write_text(omarchy)
-    install.system_uninstall(home=user_side.home, out=Out())
+    install_system.system_uninstall(home=user_side.home, out=Out())
     assert user_side.pam.read_text() == "auth      sufficient pam_fprintd.so\n" + TOWER
     assert not user_side.target.exists()
 
@@ -209,14 +211,14 @@ def test_install_check_and_uninstall_with_the_fingerprint_reader(user_side: Sys,
     """Spec v2.2: Omarchy's fingerprint files; our line goes first, above the gate or pam_u2f."""
     user_side.pam.write_text(original)
     out = Out()
-    install.system_install(home=user_side.home, dry_run=True, out=out)
+    install_system.system_install(home=user_side.home, dry_run=True, out=out)
     assert f"  +{waiter_line(n)}" in out.lines
     assert user_side.pam.read_text() == original
     out = Out()
-    install.system_install(home=user_side.home, out=out)
+    install_system.system_install(home=user_side.home, out=out)
     assert user_side.pam.read_text() == f"{waiter_line(n)}\n{original}"
     assert f"ok   /etc/pam.d/polkit-1: {pam_edit.describe(shape)}" in out.lines   # --check names the shape
-    install.system_uninstall(home=user_side.home, out=Out())
+    install_system.system_uninstall(home=user_side.home, out=Out())
     assert user_side.pam.read_text() == original
     assert not user_side.target.exists()
 
@@ -224,8 +226,8 @@ def test_install_check_and_uninstall_with_the_fingerprint_reader(user_side: Sys,
 def test_refuses_an_unknown_shape_here_and_in_the_root_step(user_side: Sys) -> None:
     user_side.pam.write_text(FINGERPRINT_BEFORE_GATE)            # pam_fprintd without its gate
     with pytest.raises(install.InstallError, match="not a known shape"):
-        install.system_install(home=user_side.home, out=Out())
-    release = install.active_release(install.Layout(user_side.home))
+        install_system.system_install(home=user_side.home, out=Out())
+    release = install_core.active_release(install.Layout(user_side.home))
     assert release is not None
     assert system_apply.main(["install", "--release", str(release), "--root", str(user_side.root)]) == 1
     assert user_side.pam.read_text() == FINGERPRINT_BEFORE_GATE
@@ -234,10 +236,10 @@ def test_refuses_an_unknown_shape_here_and_in_the_root_step(user_side: Sys) -> N
 
 def test_check_after_the_reader_was_set_up_over_our_line(user_side: Sys) -> None:
     user_side.pam.write_text(FIDO2_ONLY)
-    install.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
     user_side.pam.write_text(omarchy_setup_fingerprint(user_side.pam.read_text()))
     out = Out()
-    assert install.system_check(home=user_side.home, out=out) == 1
+    assert install_system.system_check(home=user_side.home, out=out) == 1
     assert "FAIL /etc/pam.d/polkit-1: our line is missing or not directly above a known shape" in out.text()
     assert "warn /etc/pam.d/polkit-1: a module that talks to the user" in out.text()
 
@@ -246,7 +248,7 @@ def test_the_installed_waiter_runs_and_falls_back_outside_a_helper(user_side: Sy
     """The installed copy imports from its own lib (pam_waiter, fido_locks) and its entry point runs;
     main() is bound to a test Config (F13 and the final review's I1: never the real /etc/pam.d, never
     the real journal)."""
-    install.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
     pam_dir, proc = user_side.tmp / "waiter-pam.d", user_side.tmp / "waiter-proc"
     pam_dir.mkdir()
     (pam_dir / "polkit-1").write_text(pam_edit.insert(TOWER))
@@ -258,23 +260,23 @@ def test_the_installed_waiter_runs_and_falls_back_outside_a_helper(user_side: Sy
 
 
 def test_check_reports_drift(user_side: Sys) -> None:
-    install.system_install(home=user_side.home, out=Out())
-    assert install.system_check(home=user_side.home, out=Out()) == 0
+    install_system.system_install(home=user_side.home, out=Out())
+    assert install_system.system_check(home=user_side.home, out=Out()) == 0
     (user_side.target / "lib/pam_waiter.py").write_text("# edited\n")
     out = Out()
-    assert install.system_check(home=user_side.home, out=out) == 1
+    assert install_system.system_check(home=user_side.home, out=out) == 1
     assert "differs from the active release" in out.text()
     user_side.pam.write_text(user_side.pam.read_text().replace(
         "auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\n", ""))   # omarchy-remove-security-fido2
     user_side.quickshell("0.3.2-1")
     out = Out()
-    install.system_check(home=user_side.home, out=out)
+    install_system.system_check(home=user_side.home, out=out)
     assert "FAIL /etc/pam.d/polkit-1" in out.text()
     assert "warn Quickshell 0.3.2-1 is not the patched build" in out.text()
 
 
 def test_the_root_step_rechecks_the_pam_file(user_side: Sys) -> None:
-    release = install.active_release(install.Layout(user_side.home))
+    release = install_core.active_release(install.Layout(user_side.home))
     assert release is not None
     user_side.pam.write_text("auth required pam_unix.so\n")      # changed since the dry run
     assert system_apply.main(["install", "--release", str(release), "--root", str(user_side.root)]) == 1
@@ -305,20 +307,20 @@ def test_root_option_is_for_tests_only(monkeypatch: pytest.MonkeyPatch, tmp_path
 
 
 def test_trial_service_then_removal(user_side: Sys) -> None:
-    install.system_trial(home=user_side.home, out=Out())
+    install_system.system_trial(home=user_side.home, out=Out())
     trial = user_side.root / "etc/pam.d/auth-turn-trial"
     assert trial.read_text() == pam_edit.insert(TOWER)
     assert user_side.pam.read_text() == TOWER                    # the real file is untouched
     assert (user_side.target / "bin/auth-turn-pam").is_file()
-    install.system_uninstall(home=user_side.home, trial=True, out=Out())
+    install_system.system_uninstall(home=user_side.home, trial=True, out=Out())
     assert not trial.exists()
     assert not user_side.target.exists()                         # polkit-1 does not use them
 
 
 def test_trial_removal_keeps_files_polkit_uses(user_side: Sys) -> None:
-    install.system_install(home=user_side.home, out=Out())
-    install.system_trial(home=user_side.home, out=Out())
-    install.system_uninstall(home=user_side.home, trial=True, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
+    install_system.system_trial(home=user_side.home, out=Out())
+    install_system.system_uninstall(home=user_side.home, trial=True, out=Out())
     assert (user_side.target / "bin/auth-turn-pam").is_file()
     assert WAITER_LINE in user_side.pam.read_text()
 
@@ -327,7 +329,7 @@ def test_the_way_back_without_polkit_is_a_rollback(user_side: Sys) -> None:
     """Controller ruling 1: `install.py rollback` needs no polkit prompt; the waiter then finds no
     companion and runs pam_u2f (tests/test_pam_waiter.py::test_not_listed_falls_back_after_the_claim_wait)."""
     install.install("t2", home=user_side.home, out=Out())
-    install.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
     calls = user_side.pkexec_log.read_text()
     install.rollback(home=user_side.home, out=Out())
     assert install.load_manifest(install.Layout(user_side.home)) is not None
@@ -338,9 +340,9 @@ def test_the_way_back_without_polkit_is_a_rollback(user_side: Sys) -> None:
 def test_the_emergency_line_uninstalls_from_the_root_owned_copy(user_side: Sys) -> None:
     """Controller ruling 1: when polkit itself is broken the user types one sudo line; it runs the
     root-owned copy installed with the waiter (here without sudo, under the test root)."""
-    install.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
     copy = user_side.target / "lib/system_apply.py"
-    assert install.EMERGENCY == "sudo /usr/bin/python3 -I /usr/local/lib/omarchy-auth-prompts/lib/system_apply.py uninstall"
+    assert install_system.EMERGENCY == "sudo /usr/bin/python3 -I /usr/local/lib/omarchy-auth-prompts/lib/system_apply.py uninstall"
     done = subprocess.run(["/usr/bin/python3", "-I", str(copy), "uninstall", "--root", str(user_side.root)],
                           capture_output=True, text=True, timeout=60, check=False)
     assert done.returncode == 0, done.stderr
@@ -349,18 +351,18 @@ def test_the_emergency_line_uninstalls_from_the_root_owned_copy(user_side: Sys) 
 
 
 def test_uninstall_runs_the_root_owned_copy_not_a_working_tree(user_side: Sys) -> None:
-    install.system_install(home=user_side.home, out=Out())
-    install.system_uninstall(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
+    install_system.system_uninstall(home=user_side.home, out=Out())
     assert f"{user_side.target}/lib/system_apply.py uninstall" in user_side.pkexec_log.read_text().splitlines()[-1]
 
 
 def test_check_reports_stray_files_and_open_directories(user_side: Sys) -> None:
-    install.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
     (user_side.target / "polkit-dialog").mkdir()
     (user_side.target / "polkit-dialog/fido_locks.py").write_text("# planted\n")
     (user_side.target / "lib").chmod(0o777)
     out = Out()
-    assert install.system_check(home=user_side.home, out=out) == 1
+    assert install_system.system_check(home=user_side.home, out=out) == 1
     assert "polkit-dialog/fido_locks.py: not installed by install.py --system" in out.text()
     assert f"FAIL {user_side.target}/lib: not root-owned or writable by others" in out.text()
     (user_side.target / "lib").chmod(0o755)
@@ -375,14 +377,14 @@ def test_sudo_is_never_touched(user_side: Sys) -> None:
     sudo = user_side.root / "etc/pam.d/sudo"
     sudo.write_text("auth sufficient pam_u2f.so cue\nauth include system-auth\n")
     before = sudo.read_bytes(), sudo.stat().st_mtime_ns
-    install.system_install(home=user_side.home, out=Out())
-    install.system_uninstall(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
+    install_system.system_uninstall(home=user_side.home, out=Out())
     assert (sudo.read_bytes(), sudo.stat().st_mtime_ns) == before
 
 
 def test_the_root_owned_copy_answers_help_without_root(user_side: Sys) -> None:
     """Rereview 3: Task 18 checks the real copy the same way (stat, then `--help`, no root needed)."""
-    install.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
     done = subprocess.run(["/usr/bin/python3", "-I", str(user_side.target / "lib/system_apply.py"), "--help"],
                           capture_output=True, text=True, timeout=60, check=False)
     assert done.returncode == 0, done.stderr
@@ -391,7 +393,7 @@ def test_the_root_owned_copy_answers_help_without_root(user_side: Sys) -> None:
 
 def test_a_failed_removal_is_reported_and_exits_non_zero(user_side: Sys, capfd: pytest.CaptureFixture[str]) -> None:
     """Ruling F22: no rmtree(ignore_errors=True) followed by "removed"."""
-    install.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
     lib = user_side.target / "lib"
     lib.chmod(0o555)                                             # its files cannot be unlinked
     try:
@@ -423,7 +425,7 @@ def spy_fsync_dir(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
 
 
 def test_exactly_one_pkexec_queued_call_per_install(user_side: Sys) -> None:
-    install.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
     assert len(user_side.pkexec_log.read_text().splitlines()) == 1
 
 
@@ -445,7 +447,7 @@ def test_system_flags_need_system_and_exclude_each_other(user_side: Sys, monkeyp
     monkeypatch.setenv("HOME", str(user_side.home))
     for name in ("install", "uninstall", "system_install", "system_trial", "system_uninstall", "system_check",
                  "rollback"):
-        monkeypatch.setattr(install, name, recorder(ran, name))
+        monkeypatch.setattr(install_system if name.startswith("system_") else install, name, recorder(ran, name))
     with pytest.raises(SystemExit) as e:
         install.main(argv)
     assert e.value.code == 2
@@ -454,7 +456,7 @@ def test_system_flags_need_system_and_exclude_each_other(user_side: Sys, monkeyp
 
 
 def test_a_symlinked_source_in_the_release_is_refused(user_side: Sys) -> None:
-    release = install.active_release(install.Layout(user_side.home))
+    release = install_core.active_release(install.Layout(user_side.home))
     assert release is not None
     other = user_side.tmp / "other.py"
     other.write_text("# not the waiter\n")
@@ -471,22 +473,22 @@ def test_a_symlinked_source_in_the_release_is_refused(user_side: Sys) -> None:
 
 
 def test_a_reinstall_runs_the_root_owned_copy(user_side: Sys) -> None:
-    install.system_install(home=user_side.home, out=Out())
-    install.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
     first, second = user_side.pkexec_log.read_text().splitlines()
     assert f"{user_side.target}/lib/system_apply.py" not in first
     assert f"{user_side.target}/lib/system_apply.py install --release" in second
-    install.system_trial(home=user_side.home, out=Out())
+    install_system.system_trial(home=user_side.home, out=Out())
     assert f"{user_side.target}/lib/system_apply.py trial --release" in user_side.pkexec_log.read_text().splitlines()[-1]
 
 
 def test_full_uninstall_removes_the_trial_service_and_check_reports_it(user_side: Sys,
                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
-    install.system_install(home=user_side.home, out=Out())
-    install.system_trial(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
+    install_system.system_trial(home=user_side.home, out=Out())
     trial = user_side.root / "etc/pam.d/auth-turn-trial"
     out = Out()
-    install.system_check(home=user_side.home, out=out)
+    install_system.system_check(home=user_side.home, out=out)
     assert f"{trial}: the trial service is present" in out.text()
     synced = spy_fsync_dir(monkeypatch)       # in this process: the root step is system_apply.main itself
     real_edit = system_apply.edit_pam
@@ -505,7 +507,7 @@ def test_full_uninstall_removes_the_trial_service_and_check_reports_it(user_side
 
 
 def test_trial_remove_syncs_the_directory(user_side: Sys, monkeypatch: pytest.MonkeyPatch) -> None:
-    install.system_trial(home=user_side.home, out=Out())
+    install_system.system_trial(home=user_side.home, out=Out())
     synced = spy_fsync_dir(monkeypatch)
     assert system_apply.main(["trial-remove", "--root", str(user_side.root)]) == 0
     assert (user_side.root / "etc/pam.d") in synced
@@ -513,8 +515,8 @@ def test_trial_remove_syncs_the_directory(user_side: Sys, monkeypatch: pytest.Mo
 
 def test_dry_run_and_real_run_word_the_change_differently(user_side: Sys) -> None:
     dry, real = Out(), Out()
-    install.system_install(home=user_side.home, dry_run=True, out=dry)
-    install.system_install(home=user_side.home, out=real)
+    install_system.system_install(home=user_side.home, dry_run=True, out=dry)
+    install_system.system_install(home=user_side.home, out=real)
     assert "Dry run: /etc/pam.d/polkit-1 would change like this:" in dry.lines
     assert "Planned change to /etc/pam.d/polkit-1:" in real.lines
     assert not any(line.startswith("Dry run") for line in real.lines)
@@ -561,18 +563,18 @@ def test_an_error_after_the_rename_still_puts_the_backup_back(tmp_path: Path, mo
 
 
 def test_check_reports_unexpected_directories_and_pycache_files(user_side: Sys) -> None:
-    install.system_install(home=user_side.home, out=Out())
-    assert install.system_check(home=user_side.home, out=Out()) == 0   # the compiled files are expected
+    install_system.system_install(home=user_side.home, out=Out())
+    assert install_system.system_check(home=user_side.home, out=Out()) == 0   # the compiled files are expected
     (user_side.target / "lib/extra").mkdir()
     (user_side.target / "lib/__pycache__/evil.cpython-314.pyc").write_bytes(b"x")
     out = Out()
-    assert install.system_check(home=user_side.home, out=out) == 1
+    assert install_system.system_check(home=user_side.home, out=out) == 1
     assert f"{user_side.target}/lib/extra: unexpected directory" in out.text()
     assert "evil.cpython-314.pyc: not installed by install.py --system" in out.text()
 
 
 def test_the_installed_copy_does_not_put_polkit_dialog_on_the_path(user_side: Sys) -> None:
-    install.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
     code = ("import runpy, sys; runpy.run_path(sys.argv[1], run_name='x'); print('\\n'.join(sys.path))")
     done = subprocess.run(["/usr/bin/python3", "-I", "-c", code, str(user_side.target / "lib/system_apply.py")],
                           capture_output=True, text=True, timeout=60, check=False)
@@ -586,8 +588,8 @@ def test_a_symlinked_pam_file_is_refused(user_side: Sys) -> None:
     user_side.pam.unlink()
     user_side.pam.symlink_to(real)
     with pytest.raises(install.InstallError, match="not a regular file"):
-        install.system_install(home=user_side.home, out=Out())
-    release = install.active_release(install.Layout(user_side.home))
+        install_system.system_install(home=user_side.home, out=Out())
+    release = install_core.active_release(install.Layout(user_side.home))
     assert release is not None
     assert system_apply.main(["install", "--release", str(release), "--root", str(user_side.root)]) == 1
     assert system_apply.main(["uninstall", "--root", str(user_side.root)]) == 1
@@ -598,11 +600,11 @@ def test_a_symlinked_pam_file_is_refused(user_side: Sys) -> None:
 # ---- the final review's I4: the user side never leaves the root half behind silently ------------
 
 def test_user_uninstall_refuses_while_the_root_half_is_installed(user_side: Sys) -> None:
-    install.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
     with pytest.raises(install.InstallError) as e:
         install.uninstall(home=user_side.home, out=Out())
     assert "install.py uninstall --system" in str(e.value)
-    assert install.EMERGENCY in str(e.value)
+    assert install_system.EMERGENCY in str(e.value)
     assert install.load_manifest(install.Layout(user_side.home)) is not None     # nothing removed
     install.uninstall(home=user_side.home, ssh_config_only=True, out=Out())     # the Include line only: fine
     out = Out()
@@ -613,8 +615,8 @@ def test_user_uninstall_refuses_while_the_root_half_is_installed(user_side: Sys)
 
 
 def test_user_uninstall_after_the_root_half_is_gone(user_side: Sys) -> None:
-    install.system_install(home=user_side.home, out=Out())
-    install.system_uninstall(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
+    install_system.system_uninstall(home=user_side.home, out=Out())
     install.uninstall(home=user_side.home, out=Out())
     assert install.load_manifest(install.Layout(user_side.home)) is None
 
@@ -622,13 +624,13 @@ def test_user_uninstall_after_the_root_half_is_gone(user_side: Sys) -> None:
 def test_rollback_to_a_release_without_the_companion_refuses_while_the_root_half_is_installed(
         user_side: Sys) -> None:
     install.install("t2", home=user_side.home, out=Out())
-    install.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
     (install.Layout(user_side.home).releases / "t1" / "lib/polkit_session.py").unlink()   # a pre-C2 release
     (install.Layout(user_side.home).releases / "t1" / "RELEASE.json").unlink()  # predates release hashes too
     with pytest.raises(install.InstallError) as e:
         install.rollback(home=user_side.home, out=Out())
     assert "install.py uninstall --system" in str(e.value)
-    assert install.EMERGENCY in str(e.value)
+    assert install_system.EMERGENCY in str(e.value)
     assert install.Layout(user_side.home).current.read_text().strip() == "t2"
     out = Out()
     install.rollback(home=user_side.home, force=True, out=out)
@@ -639,7 +641,7 @@ def test_rollback_to_a_release_without_the_companion_refuses_while_the_root_half
 def test_cli_uninstall_and_rollback_print_the_commands_and_take_force(user_side: Sys,
                                                                       capsys: pytest.CaptureFixture[str]) -> None:
     install.install("t2", home=user_side.home, out=Out())
-    install.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
     (install.Layout(user_side.home).releases / "t1" / "lib/polkit_session.py").unlink()
     (install.Layout(user_side.home).releases / "t1" / "RELEASE.json").unlink()  # deliberately model a pre-C2 release
     capsys.readouterr()
@@ -647,7 +649,7 @@ def test_cli_uninstall_and_rollback_print_the_commands_and_take_force(user_side:
         assert install.main(argv) == 1
         err = capsys.readouterr().err
         assert "install.py uninstall --system" in err
-        assert install.EMERGENCY in err
+        assert install_system.EMERGENCY in err
     assert install.main(["rollback", "--no-restart", "--force"]) == 0
     assert install.main(["uninstall", "--no-restart", "--force"]) == 0
     assert install.load_manifest(install.Layout(user_side.home)) is None
@@ -664,7 +666,7 @@ def test_install_writes_the_apply_action_only_with_something_to_apply(user_side:
 
     user_side.pam.write_text(FINGERPRINT_AND_FIDO2)
     out = Out()
-    install.system_install(home=user_side.home, out=out)
+    install_system.system_install(home=user_side.home, out=out)
     assert policy(user_side).read_text() == system_apply.policy_text(system_apply.APPLY_ACTION)
     assert oct(policy(user_side).stat().st_mode & 0o777) == "0o644"
     assert (user_side.target / "bin/auth-prompts-apply").is_file()
@@ -674,9 +676,9 @@ def test_install_writes_the_apply_action_only_with_something_to_apply(user_side:
     assert auth_apply.apply("key-first", user_side.root, owner=os.getuid(), out=lambda _: None) == 0
     assert user_side.pam.read_text() == f"{waiter_line(3)}\n{FIDO2_AFTER_FINGERPRINT}"
     out = Out()
-    assert install.system_check(home=user_side.home, out=out) == 0
+    assert install_system.system_check(home=user_side.home, out=out) == 0
     assert f"ok   {policy(user_side)} (order now: key-first, PIN: off)" in out.lines
-    install.system_uninstall(home=user_side.home, out=Out())
+    install_system.system_uninstall(home=user_side.home, out=Out())
     assert not policy(user_side).exists()
     assert user_side.pam.read_text() == FIDO2_AFTER_FINGERPRINT   # uninstall leaves the chosen order
 
@@ -685,51 +687,51 @@ def test_fido2_alone_gets_both_pin_actions_and_the_reader_alone_none(user_side: 
     """Spec v2.5/v2.6: the PIN works for FIDO2-only files (on: apply; off: pin-off); the order part
     still needs both methods."""
     out = Out()
-    install.system_install(home=user_side.home, out=out)          # FIDO2 alone
+    install_system.system_install(home=user_side.home, out=out)          # FIDO2 alone
     pin_off = policy(user_side, system_apply.PIN_OFF_ACTION)
     assert policy(user_side).read_text() == system_apply.policy_text(system_apply.APPLY_ACTION)
     assert pin_off.read_text() == system_apply.policy_text(system_apply.PIN_OFF_ACTION)
     assert f"ok   {policy(user_side)} (order now: n/a, PIN: off)" in out.lines
     assert (user_side.target / "bin/auth-prompts-pin-off").is_file()
-    install.system_uninstall(home=user_side.home, out=Out())
+    install_system.system_uninstall(home=user_side.home, out=Out())
     assert not policy(user_side).exists()
     assert not pin_off.exists()
     user_side.pam.write_text(FINGERPRINT_ONLY)
-    install.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
     assert not policy(user_side).exists()                        # nothing for the helpers to change
     assert not pin_off.exists()
     policy(user_side).parent.mkdir(parents=True, exist_ok=True)
     policy(user_side).write_text(system_apply.policy_text(system_apply.APPLY_ACTION))
     out = Out()
-    install.system_check(home=user_side.home, out=out)
+    install_system.system_check(home=user_side.home, out=out)
     assert f"warn {policy(user_side)}: present, but its helper has nothing to change in polkit-1" in out.lines
 
 
 def test_check_reports_a_missing_action_and_an_order_mismatch(user_side: Sys) -> None:
     user_side.pam.write_text(FINGERPRINT_AND_FIDO2)
-    install.system_install(home=user_side.home, out=Out())
+    install_system.system_install(home=user_side.home, out=Out())
     config = user_side.home / ".config/omarchy/shell.toml"
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text('[polkit]\nauth-order = "key-first"\n')
     out = Out()
-    install.system_check(home=user_side.home, out=out)
+    install_system.system_check(home=user_side.home, out=out)
     assert ("warn [polkit] auth-order is key-first but /etc/pam.d/polkit-1 is finger-first (the polkit plugin "
             "applies it when no request is active)") in out.lines
     config.write_text('[polkit]\nsecurity-key-pin = "required"\n')
     out = Out()
-    install.system_check(home=user_side.home, out=out)
+    install_system.system_check(home=user_side.home, out=out)
     assert ("warn [polkit] security-key-pin is required but the pam_u2f line is off (the polkit plugin "
             "applies it when no request is active)") in out.lines
     user_side.pam.write_text(user_side.pam.read_text().replace("pam_u2f.so cue", "pam_u2f.so cue pinverification=1"))
     config.write_text('[polkit]\nsecurity-key-pin = "off"\n')
     out = Out()
-    install.system_check(home=user_side.home, out=out)
+    install_system.system_check(home=user_side.home, out=out)
     assert any(line.startswith("warn [polkit] security-key-pin is off but the pam_u2f line requires the PIN: "
                                "turning it off needs an administrator") for line in out.lines)
     assert any(line.endswith(f": pkexec-queued {system_apply.PIN_OFF_HELPER}") for line in out.lines)   # review M-7
     policy(user_side).unlink()
     out = Out()
-    assert install.system_check(home=user_side.home, out=out) == 1
+    assert install_system.system_check(home=user_side.home, out=out) == 1
     assert (f"FAIL {policy(user_side)}: missing (install.py install --system writes it; until then the polkit "
             "plugin ignores the [polkit] settings)") in out.lines
 
@@ -747,7 +749,7 @@ def test_install_and_uninstall_hold_the_apply_lock(user_side: Sys, monkeypatch: 
             held.append("out")
 
     monkeypatch.setattr(system_apply, "locked", spy)
-    release = install.active_release(install.Layout(user_side.home))
+    release = install_core.active_release(install.Layout(user_side.home))
     assert release is not None
     assert system_apply.main(["install", "--release", str(release), "--root", str(user_side.root)]) == 0
     assert system_apply.main(["uninstall", "--root", str(user_side.root)]) == 0
@@ -759,7 +761,7 @@ def test_the_root_step_takes_the_lock_before_it_reads_the_pam_file(user_side: Sy
     """Final review 2 M-2: the installer's read and checks of polkit-1 are under the helpers' lock."""
     import fcntl
 
-    release = install.active_release(install.Layout(user_side.home))
+    release = install_core.active_release(install.Layout(user_side.home))
     assert release is not None
     held: list[bool] = []
     real_problem = system_apply.pam_file_problem
@@ -791,7 +793,7 @@ def test_the_plan_says_which_polkit_actions_it_installs(user_side: Sys, dry_run:
     writes, with its policy file and what it allows: the apply action runs a root helper without a
     password in the active session; the pin-off action needs an administrator."""
     out = Out()
-    install.system_install(home=user_side.home, dry_run=dry_run, out=out)
+    install_system.system_install(home=user_side.home, dry_run=dry_run, out=out)
     text = out.text()
     apply_policy = f"/{system_apply.policy_path(system_apply.APPLY_ACTION)}"
     pin_off_policy = f"/{system_apply.policy_path(system_apply.PIN_OFF_ACTION)}"

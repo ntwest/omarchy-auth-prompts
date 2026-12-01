@@ -18,7 +18,7 @@ are real copies. manifest.json records every file written (with its hash) and ev
 there before; `rollback` re-activates the previous release.
 
 Opt-in steps: --session-env (SSH_ASKPASS for the session), --ssh-config (the Include line at the
-top of ~/.ssh/config, only after a dry run of the gate against the user's own config passes;
+top of ~/.ssh/config, or right after remote-approval's managed block when it has one, only after a dry run of the gate against the user's own config passes;
 `uninstall --ssh-config` takes it out again and changes nothing else).
 The shell is restarted only when no authentication prompt is live.
 
@@ -52,36 +52,45 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
-import difflib
 import hashlib
 import json
 import os
-import pwd
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, cast
 
 REPO = Path(__file__).resolve().parent
 sys.path[:0] = [str(REPO / "lib"), str(REPO / "polkit-dialog")]
 
 import askpass  # noqa: E402
-import busy  # noqa: E402
-import pam_edit  # noqa: E402
+import install_system  # noqa: E402
 import procs  # noqa: E402
 import settings  # noqa: E402
-import system_apply  # noqa: E402
-import system_checks  # noqa: E402
+from install_core import (  # noqa: E402
+    NAME,
+    PYTHON,
+    InstallError,
+    Layout,
+    Manifest,
+    active_release,
+    check_safe_paths,
+    exists,
+    guard_home,
+    load_manifest,
+    new_manifest,
+    save_manifest,
+    sha256,
+    write_atomic,
+)
+from install_ssh_config import add_include, gate_dry_run, order_problem, remove_include  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-NAME = "omarchy-auth-prompts"
-PYTHON = "/usr/bin/python3"
 LOCAL_AUTH_CARD = "polkit-dialog/AuthUi/AuthCard.qml"
 LOCAL_AUTH_CARD_MARKER = "LOCAL_AUTH_CARD"
 
@@ -97,6 +106,9 @@ RELEASE_FILES: list[str] = [
     "lib/diagnostics.py",
     "lib/events.py",
     "lib/gate.py",
+    "lib/install_core.py",
+    "lib/install_ssh_config.py",
+    "lib/install_system.py",
     "lib/key_recovery.py",
     "lib/keys.py",
     "lib/keyuse.py",
@@ -182,86 +194,6 @@ ENV_FILE = ".config/uwsm/env.d/50-omarchy-auth-prompts"
 _VERSION_OK = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 
 
-class InstallError(Exception):
-    pass
-
-
-class SshConfigRecord(TypedDict):
-    path: str     # the file written (a symlinked ~/.ssh/config is followed)
-    line: str
-    hash: str     # the file right after the Include was added
-    backup: str   # "" when there was no file
-    mode: int
-
-
-class Manifest(TypedDict):
-    v: int
-    current: str
-    releases: list[str]
-    files: dict[str, str]
-    dirs: list[str]
-    backups: dict[str, str]
-    created_dirs: list[str]
-    session_env: bool
-    ssh_config: NotRequired[SshConfigRecord]
-
-
-@dataclass
-class Layout:
-    home: Path
-    share: Path = field(init=False)
-    releases: Path = field(init=False)
-    bin: Path = field(init=False)
-    plugins: Path = field(init=False)
-
-    def __post_init__(self) -> None:
-        self.share = self.home / ".local/share" / NAME
-        self.releases = self.share / "releases"
-        self.bin = self.home / ".local/bin"
-        self.plugins = self.home / ".config/omarchy/plugins"
-
-    @property
-    def current(self) -> Path:
-        return self.share / "current"
-
-    @property
-    def manifest(self) -> Path:
-        return self.share / "manifest.json"
-
-
-def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def write_atomic(path: Path, data: bytes, mode: int = 0o644) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    tmp.write_bytes(data)
-    tmp.chmod(mode)
-    tmp.replace(path)
-
-
-def exists(path: Path) -> bool:
-    return path.exists() or path.is_symlink()
-
-
-def guard_home(home: Path) -> None:
-    """Tests run with OMARCHY_AUTH_PROMPTS_TEST=1: never let one touch the real home."""
-    if os.environ.get("OMARCHY_AUTH_PROMPTS_TEST") == "1":
-        real = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-        if home.resolve() == real:
-            raise InstallError(f"test mode: refusing to install into the real home {real}")
-
-
-def check_safe_paths(lay: Layout) -> None:
-    """The rendered ssh `Match ... exec` line quotes these paths: refuse any that would break it."""
-    for path in (lay.bin, lay.home / ".ssh/omarchy-auth-prompts.conf"):
-        for ch in str(path):
-            if ch in "%'\"\\*?[" or ch.isspace() or ord(ch) < 32 or 127 <= ord(ch) <= 159:
-                raise InstallError(f"unsafe character {ch!r} in {path}: it would break the ssh Match "
-                                   "line (and so every ssh)")
-
-
 def source_version(source: Path) -> tuple[str, bool]:
     done = subprocess.run(["git", "-C", str(source), "describe", "--dirty", "--always"],
                           capture_output=True, text=True, check=False)
@@ -269,23 +201,6 @@ def source_version(source: Path) -> tuple[str, bool]:
         raise InstallError(f"not a git checkout: {source}")
     version = done.stdout.strip()
     return version, version.endswith("-dirty")
-
-
-def load_manifest(lay: Layout) -> Manifest | None:
-    try:
-        data = json.loads(lay.manifest.read_text())
-    except (OSError, ValueError):
-        return None
-    return cast("Manifest", data) if isinstance(data, dict) else None
-
-
-def save_manifest(lay: Layout, m: Manifest) -> None:
-    write_atomic(lay.manifest, (json.dumps(m, indent=1, sort_keys=True) + "\n").encode(), 0o600)
-
-
-def new_manifest() -> Manifest:
-    return {"v": 1, "current": "", "releases": [], "files": {}, "dirs": [], "backups": {},
-            "created_dirs": [], "session_env": False}
 
 
 @dataclass
@@ -659,121 +574,6 @@ class Installer:
         self.out(f"  wrote {self.lay.home / ENV_FILE} (takes effect at the next login)")
 
 
-INCLUDE_COMMENT = "# omarchy-auth-prompts (install.py): ssh logins take turns; Tag no-auth-turn above opts out"
-
-
-def include_line(lay: Layout) -> str:
-    return f"Include {lay.home}/.ssh/omarchy-auth-prompts.conf"
-
-
-def config_hosts(text: str, limit: int = 5) -> list[str]:
-    """Concrete host names from `Host` lines (no patterns, no negations), for the dry run."""
-    found: list[str] = []
-    for line in text.splitlines():
-        words = line.split()
-        if len(words) < 2 or words[0].lower() != "host":
-            continue
-        for w in words[1:]:
-            if not any(c in w for c in "*?!") and w not in found:
-                found.append(w)
-    return found[:limit]
-
-
-def _ssh(args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["/usr/bin/ssh", *args], capture_output=True, text=True, timeout=20,
-                          check=False, stdin=subprocess.DEVNULL)
-
-
-def gate_dry_run(lay: Layout, out: Callable[[str], None]) -> bool:
-    """With the Include on top of the user's real config: ssh -G must work and resolve exactly the
-    same settings as without it (the block never matches), and ssh -O check must finish. Neither
-    touches a key: the gate returns at once for -G and -O."""
-    gate_conf = lay.home / ".ssh/omarchy-auth-prompts.conf"
-    user_cfg = lay.home / ".ssh/config"
-    if not gate_conf.is_file():
-        out(f"  dry run: {gate_conf} is missing")
-        return False
-    with tempfile.TemporaryDirectory() as d:
-        trial = Path(d) / "config"
-        includes = [f"Include {gate_conf}"] + ([f"Include {user_cfg}"] if user_cfg.exists() else [])
-        trial.write_text("\n".join(includes) + "\n")
-        plain = str(user_cfg) if user_cfg.exists() else "/dev/null"
-        hosts = config_hosts(user_cfg.read_text(errors="replace")) if user_cfg.exists() else []
-        ok = True
-        for host in hosts or ["localhost"]:
-            try:
-                with_gate = _ssh(["-F", str(trial), "-G", host])
-                without = _ssh(["-F", plain, "-G", host])
-                check = _ssh(["-F", str(trial), "-O", "check", host])
-            except subprocess.TimeoutExpired:
-                out(f"  dry run: {host}: ssh did not finish")
-                ok = False
-                continue
-            if with_gate.returncode != 0:
-                out(f"  dry run: {host}: ssh -G failed with the Include: {with_gate.stderr.strip()}")
-                ok = False
-            elif with_gate.stdout != without.stdout:
-                out(f"  dry run: {host}: the Include changes the resolved settings")
-                ok = False
-            else:
-                conf: dict[str, str] = {}
-                for row in with_gate.stdout.splitlines():
-                    key, _, value = row.partition(" ")
-                    conf.setdefault(key, value)
-                master = "a master is running" if check.returncode == 0 else "no master"
-                out(f"  dry run: {host}: label {conf.get('user')}@{conf.get('hostname')}, settings "
-                    f"unchanged, ssh -O check: {master}")
-    return ok
-
-
-def add_include(inst: Installer) -> None:
-    lay, m = inst.lay, inst.m
-    link = lay.home / ".ssh/config"
-    target = link.resolve() if exists(link) else link
-    line = include_line(lay)
-    original = target.read_bytes() if target.exists() else b""
-    if line in original.decode(errors="replace").splitlines():
-        inst.out(f"  {target} already has the Include line")
-        return
-    mode = target.stat().st_mode & 0o777 if target.exists() else 0o600
-    backup = ""
-    if target.exists():
-        saved = inst.backup_dir / "ssh-config"
-        saved.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(target, saved)
-        backup = str(saved)
-    data = f"{INCLUDE_COMMENT}\n{line}\n\n".encode() + original
-    write_atomic(target, data, mode)
-    m["ssh_config"] = {"path": str(target), "line": line, "hash": hashlib.sha256(data).hexdigest(),
-                       "backup": backup, "mode": mode}
-    save_manifest(lay, m)
-    inst.out(f"  added the Include line at the top of {target}" + (f" (backup {backup})" if backup else ""))
-
-
-def remove_include(lay: Layout, m: Manifest, out: Callable[[str], None]) -> None:
-    """Take the Include out again: the original file if nothing else changed, else just our lines."""
-    rec = m.get("ssh_config")
-    if rec is None:
-        return
-    target = Path(rec["path"])
-    if target.is_file():
-        data = target.read_bytes()
-        if hashlib.sha256(data).hexdigest() == rec["hash"]:
-            if rec["backup"]:
-                write_atomic(target, Path(rec["backup"]).read_bytes(), rec["mode"])
-                Path(rec["backup"]).unlink()
-            else:
-                target.unlink()
-            out(f"  restored {target} as it was before the Include")
-        else:
-            ours = (rec["line"].encode(), INCLUDE_COMMENT.encode())
-            keep = [x for x in data.splitlines(keepends=True) if x.rstrip(b"\r\n") not in ours]
-            write_atomic(target, b"".join(keep), target.stat().st_mode & 0o777)
-            out(f"  removed the Include line from {target}; your other edits are kept")
-    del m["ssh_config"]
-    save_manifest(lay, m)
-
-
 def _fifo_live(fifo: Path, grace: float) -> bool:
     try:
         fresh = time.time() - fifo.stat().st_mtime < grace
@@ -849,7 +649,7 @@ def install(version: str, *, home: Path | None = None, source: Path = REPO,
     check_safe_paths(lay)
     if not _VERSION_OK.match(version):
         raise InstallError(f"bad version {version!r}")
-    refuse_while_auth_turn_runs()
+    install_system.refuse_while_auth_turn_runs()
     inst = Installer(lay, load_manifest(lay) or new_manifest(), out)
     inst.note_new_dirs([lay.releases, lay.bin, lay.plugins,
                         *(lay.home / t for t in HOME_TEMPLATES),
@@ -865,7 +665,7 @@ def install(version: str, *, home: Path | None = None, source: Path = REPO,
     if ssh_config:
         if not gate_dry_run(lay, out):
             raise InstallError("--ssh-config refused: the dry run failed; ~/.ssh/config is unchanged")
-        add_include(inst)
+        add_include(lay, inst.m, inst.backup_dir, out)
 
 
 def rollback(*, home: Path | None = None, restart: bool = False, force: bool = False,
@@ -883,11 +683,11 @@ def rollback(*, home: Path | None = None, restart: bool = False, force: bool = F
     previous = m["releases"][i - 1]
     if not (lay.releases / previous).is_dir():
         raise InstallError(f"release {previous} is gone")
-    if system_half_installed() and not has_companion(lay.releases / previous):
+    if install_system.system_half_installed() and not install_system.has_companion(lay.releases / previous):
         if not force:
             raise InstallError(f"rollback to {previous} refused: it has no polkit companion and "
-                               f"{system_half_text()}\n  or pass --force to roll back anyway")
-        out(f"warning: rolling back to {previous}, which has no polkit companion; {system_half_text()}")
+                               f"{install_system.system_half_text()}\n  or pass --force to roll back anyway")
+        out(f"warning: rolling back to {previous}, which has no polkit companion; {install_system.system_half_text()}")
     Installer(lay, m, out).activate(previous)
     out(f"Active release: {previous} (was {m['releases'][i]})")
     if restart:
@@ -917,11 +717,11 @@ def uninstall(*, home: Path | None = None, ssh_config_only: bool = False, restar
     if m is None:
         out("Nothing installed.")
         return []
-    if not ssh_config_only and system_half_installed():
+    if not ssh_config_only and install_system.system_half_installed():
         if not force:
-            raise InstallError(f"uninstall refused: {system_half_text()}\n  or pass --force to remove "
+            raise InstallError(f"uninstall refused: {install_system.system_half_text()}\n  or pass --force to remove "
                                "the user side anyway")
-        out(f"warning: removing the user side only; {system_half_text()}")
+        out(f"warning: removing the user side only; {install_system.system_half_text()}")
     remove_include(lay, m, out)
     if ssh_config_only:
         return []
@@ -970,6 +770,14 @@ def uninstall(*, home: Path | None = None, ssh_config_only: bool = False, restar
     return kept
 
 
+def _ssh_config_problem(lay: Layout, path: str) -> str | None:
+    """Our Include line sits above remote-approval's block (so seat logins would wait on themselves)."""
+    try:
+        return order_problem(Path(path).read_bytes(), lay, Path(path))
+    except OSError:
+        return None
+
+
 def status(*, home: Path | None = None) -> dict[str, object]:
     lay = Layout(home or Path.home())
     m = load_manifest(lay)
@@ -981,298 +789,8 @@ def status(*, home: Path | None = None) -> dict[str, object]:
     rec = m.get("ssh_config")
     return {"installed": True, "current": m["current"], "releases": m["releases"], "drift": drift,
             "backups": m["backups"], "session_env": m["session_env"],
-            "ssh_config": rec["path"] if rec else None}
-
-
-# ---- C2: the root PAM waiter (--system) ------------------------------------------------------
-
-SYSTEM_TARGET = system_apply.TARGET     # the one list of system files is system_apply.FILES (F14)
-EMERGENCY = f"sudo /usr/bin/python3 -I /{SYSTEM_TARGET}/lib/system_apply.py uninstall"
-C1_SUBCOMMANDS = frozenset({"ssh-gate", "watchdog", "wait"})
-
-
-def system_half_installed() -> bool:
-    """The root half (install.py --system) is installed: its root-owned directory exists."""
-    target = settings.file("system-root") / SYSTEM_TARGET
-    return target.exists() or target.is_symlink()
-
-
-def has_companion(release: Path) -> bool:
-    """A release with C2's polkit companion and waiter (what the root half talks to)."""
-    return (release / "lib/polkit_session.py").is_file() and (release / "bin/auth-turn-pam").is_file()
-
-
-def system_half_text() -> str:
-    return (f"the root PAM waiter is installed (/{SYSTEM_TARGET} and a line in /etc/pam.d/polkit-1); "
-            "remove it first with:\n    install.py uninstall --system\n  and if polkit itself fails:\n"
-            f"    {EMERGENCY}")
-
-
-def auth_turn_processes() -> list[str]:
-    """Running auth-turn gates, watchdogs and waits: a C1 one ignores polkit entries, and any of
-    them may hold an entry across the change (in test mode only the test's own processes count)."""
-    found: list[str] = []
-    for p in procs.scan().procs.values():
-        argv = procs.cmdline(p.pid)
-        at = next((i for i, a in enumerate(argv[:3]) if a.endswith("/auth-turn")), None)
-        if at is None or p.state == "Z" or not busy.counts(p.pid):
-            continue
-        if at + 1 < len(argv) and argv[at + 1] in C1_SUBCOMMANDS:
-            found.append(f"auth-turn {argv[at + 1]} (pid {p.pid})")
-    return found
-
-
-def refuse_while_auth_turn_runs() -> None:
-    running = auth_turn_processes()
-    if running:
-        raise InstallError(f"finish these first (an older auth-turn ignores polkit requests): {', '.join(running)}")
-
-
-def active_release(lay: Layout) -> Path | None:
-    m = load_manifest(lay)
-    if m is None or not m["current"]:
-        return None
-    release = lay.releases / m["current"]
-    return release if release.is_dir() else None
-
-
-def agent_problems() -> list[str]:
-    agents = system_checks.quickshell_agents()
-    if not agents:
-        return ["no running Quickshell (the polkit agent) found"]
-    return [f"Quickshell pid {a}: {why}" for a in agents if (why := system_checks.agent_problem(a))]
-
-
-def system_problems(lay: Layout) -> list[str]:
-    found: list[str] = []
-    release = active_release(lay)
-    if release is None or not (release / "lib/polkit_session.py").is_file() \
-            or not (release / "bin/auth-turn-pam").is_file():
-        found.append("install the user side first (install.py install), then restart the shell")
-    if not system_checks.helper_socket_active():
-        found.append("polkit-agent-helper.socket is not active: polkit runs its helper setuid here")
-    if system_checks.helper_setuid() is not False:
-        found.append("the polkit helper is setuid (or missing): the waiter needs the socket-activated helper")
-    found += system_checks.helper_sandbox_problems()
-    if not system_checks.quickshell_patched():
-        found.append(f"Quickshell {system_checks.quickshell_version() or '?'} is not the patched build "
-                     f"({', '.join(sorted(system_checks.PATCHED_QUICKSHELL))})")
-    else:
-        found += agent_problems()
-    if (why := system_apply.pam_file_problem(settings.file("pam-polkit"))) is not None:
-        found.append(f"/etc/pam.d/polkit-1: {why}")
-    found += [f"/etc/pam.d/polkit-1: {p}" for p in pam_edit.install_problems(pam_edit.analyse(system_checks.pam_text()))]
-    running = auth_turn_processes()
-    if running:
-        found.append(f"finish these first (an older auth-turn ignores polkit requests): {', '.join(running)}")
-    return found
-
-
-def _root_step(applier: Path, args: list[str], out: Callable[[str], None]) -> None:
-    """Run `applier` (a release's or the root-owned system_apply.py) as root, one pkexec-queued."""
-    tool = settings.tool("pkexec-queued")
-    if tool is None:
-        raise InstallError("test mode needs a pkexec-queued stub")
-    root = settings.file("system-root")
-    extra = [] if root == Path("/") else ["--root", str(root)]
-    out(f"A polkit card for pkexec appears now ({PYTHON} -I {applier} {' '.join(args)}): approve it "
-        "to change /etc/pam.d/polkit-1.")
-    done = subprocess.run([tool, PYTHON, "-I", str(applier), *args, *extra], check=False)
-    if done.returncode != 0:
-        raise InstallError(f"the root step failed (exit {done.returncode}); see its lines above")
-
-
-def _applier(lay: Layout, release: Path) -> Path:
-    """The root-owned copy when one is installed (a reinstall runs what root already trusts), else the
-    release's (a first install trusts the user's release)."""
-    root = settings.file("system-root")
-    if (root / SYSTEM_TARGET / "lib/system_apply.py").is_file():
-        return Path("/") / SYSTEM_TARGET / "lib/system_apply.py" if root == Path("/") \
-            else root / SYSTEM_TARGET / "lib/system_apply.py"
-    return release / "lib/system_apply.py"
-
-
-def system_trial(*, home: Path | None = None, out: Callable[[str], None] = print) -> None:
-    lay = Layout(home or Path.home())
-    found = system_problems(lay)
-    if found:
-        raise InstallError("--trial refused:\n  " + "\n  ".join(found))
-    release = active_release(lay)
-    assert release is not None
-    _root_step(_applier(lay, release), ["trial", "--release", str(release)], out)
-
-
-# What each polkit action allows, in the plan the user approves (final review 2 M-7).
-ACTION_PLAN: dict[str, str] = {
-    system_apply.APPLY_ACTION: ("lets any program of yours in the active session run {helper} as root without a "
-                                "password (it can only change the order or turn the PIN on)"),
-    system_apply.PIN_OFF_ACTION: "{helper} as root, only with an administrator's approval (turning the PIN off)",
-}
-
-
-def system_install(*, home: Path | None = None, dry_run: bool = False,
-                   out: Callable[[str], None] = print) -> None:
-    lay = Layout(home or Path.home())
-    found = system_problems(lay)
-    if found:
-        raise InstallError("--system refused:\n  " + "\n  ".join(found))
-    release = active_release(lay)
-    assert release is not None
-    text = system_checks.pam_text()
-    diff = difflib.unified_diff(text.splitlines(keepends=True), pam_edit.insert(text).splitlines(keepends=True),
-                                "/etc/pam.d/polkit-1", "/etc/pam.d/polkit-1 (new)")
-    out("Dry run: /etc/pam.d/polkit-1 would change like this:" if dry_run
-        else "Planned change to /etc/pam.d/polkit-1:")
-    for line in diff:
-        out("  " + line.rstrip("\n"))
-    out(f"and {', '.join(system_apply.FILES)} would be installed root-owned under /{SYSTEM_TARGET}/ "
-        f"from {release}.")
-    wanted = system_apply.wanted_actions(pam_edit.insert(text))
-    if wanted:
-        out("and these polkit actions (/usr/share/polkit-1/actions):")
-    for action, (helper, active, _) in system_apply.ACTIONS.items():
-        if action in wanted:
-            out(f"  /{system_apply.policy_path(action)} (allow_active {active}): {ACTION_PLAN[action].format(helper=helper)}")
-    out(f"Ways back: `install.py rollback` (no polkit needed; `--force` to a release without the companion: "
-        f"the waiter then finds no companion and runs pam_u2f after 2 s), `install.py uninstall --system`, "
-        f"and if polkit itself fails: {EMERGENCY}")
-    if dry_run:
-        return
-    _root_step(_applier(lay, release), ["install", "--release", str(release)], out)
-    if system_check(home=home, out=out) != 0:
-        raise InstallError("installed, but the check found problems (above)")
-
-
-def system_uninstall(*, home: Path | None = None, trial: bool = False,
-                     out: Callable[[str], None] = print) -> None:
-    """Prefer the root-owned copy installed with the waiter; else the active release's. Never a
-    working tree's file."""
-    installed = settings.file("system-root") / SYSTEM_TARGET / "lib/system_apply.py"
-    release = active_release(Layout(home or Path.home()))
-    if installed.is_file():
-        applier = Path("/") / SYSTEM_TARGET / "lib/system_apply.py" if settings.file("system-root") == Path("/") else installed
-    elif release is not None and (release / "lib/system_apply.py").is_file():
-        applier = release / "lib/system_apply.py"
-    else:
-        raise InstallError("no installed system_apply.py (nothing installed?); the release is gone too")
-    _root_step(applier, ["trial-remove" if trial else "uninstall"], out)
-
-
-def system_check(*, home: Path | None = None, out: Callable[[str], None] = print) -> int:
-    """Report drift: the waiter files and directories against the active release, the helper's
-    sandbox, the PAM line, the installed and the running Quickshell."""
-    lay = Layout(home or Path.home())
-    bad = 0
-    root = settings.file("system-root")
-    target = root / SYSTEM_TARGET
-    release = active_release(lay)
-    expected = {target / rel for rel in system_apply.FILES} | {target / "VERSION"}
-    for d in (target, target / "bin", target / "lib"):
-        try:
-            st = d.stat()
-        except OSError:
-            continue
-        if (st.st_uid != 0 and not settings.test_mode()) or st.st_mode & 0o022:
-            out(f"FAIL {d}: not root-owned or writable by others")
-            bad += 1
-    if target.is_dir():
-        known_dirs = {target, target / "bin", target / "lib", target / "bin/__pycache__", target / "lib/__pycache__"}
-        stems = {Path(rel).stem for rel in system_apply.FILES if rel.endswith(".py")}
-        for path in sorted(target.rglob("*")):
-            if path.is_symlink() or not (path.is_file() or path.is_dir()):
-                out(f"FAIL {path}: not installed by install.py --system")
-                bad += 1
-            elif path.is_dir():
-                if path not in known_dirs:
-                    out(f"FAIL {path}: unexpected directory")
-                    bad += 1
-            elif path.parent.name == "__pycache__":
-                stem = path.name.split(".cpython-", 1)[0]
-                if not (path.name.endswith(".pyc") and ".cpython-" in path.name and stem in stems):
-                    out(f"FAIL {path}: not installed by install.py --system")
-                    bad += 1
-            elif path not in expected:
-                out(f"FAIL {path}: not installed by install.py --system")
-                bad += 1
-    if (root / system_apply.TRIAL).exists():
-        out(f"warn {root / system_apply.TRIAL}: the trial service is present "
-            "(install.py uninstall --system --trial, or a full uninstall, removes it)")
-    for rel, (src, _mode) in system_apply.FILES.items():
-        path = target / rel
-        try:
-            st = path.stat()
-            same = release is not None and path.read_bytes() == (release / src).read_bytes()
-        except OSError:
-            out(f"FAIL {path}: missing")
-            bad += 1
-            continue
-        owner_ok = st.st_uid == 0 or settings.test_mode()
-        writable = bool(st.st_mode & 0o022)
-        if not same or not owner_ok or writable:
-            out(f"FAIL {path}: {'differs from the active release' if not same else 'not root-owned or writable by others'}")
-            bad += 1
-        else:
-            out(f"ok   {path}")
-    for problem in system_checks.helper_sandbox_problems():
-        out(f"FAIL {problem}")
-        bad += 1
-    state = pam_edit.analyse(system_checks.pam_text())
-    problems = pam_edit.shape_problems(state, state.shape) if state.shape is not None else []
-    if state.shape is not None and state.shape == state.planned and not problems:
-        out(f"ok   /etc/pam.d/polkit-1: {pam_edit.describe(state.shape)}")
-    else:
-        out("FAIL /etc/pam.d/polkit-1: our line is missing or not directly above a known shape "
-            f"({pam_edit.KNOWN}){': ' + '; '.join(problems) if problems else ''} (after an "
-            "omarchy-remove-security-* or a new omarchy-setup-security-*: run install.py uninstall --system, "
-            "then install --system)")
-        bad += 1
-    if state.talker_first:
-        out("warn /etc/pam.d/polkit-1: a module that talks to the user, the clamshell gate or an included "
-            "stack runs before our line: polkit cards never hide")
-    bad += _check_apply(root, system_checks.pam_text(), out)
-    if system_checks.quickshell_patched():
-        out(f"ok   Quickshell {system_checks.quickshell_version()} (patched)")
-        for problem in agent_problems():
-            out(f"warn {problem}: polkit cards do not hide until the shell runs the patched build")
-    else:
-        out(f"warn Quickshell {system_checks.quickshell_version() or '?'} is not the patched build: "
-            "polkit cards no longer hide while they wait")
-    return 1 if bad else 0
-
-
-def _check_apply(root: Path, text: str, out: Callable[[str], None]) -> int:
-    """Spec v2.4, v2.6: each root helper's polkit action (present exactly while its helper has
-    something to do in polkit-1) and the [polkit] settings against the file. The number of failures."""
-    bad = 0
-    wanted = system_apply.wanted_actions(text)
-    order = pam_edit.order_of(text)
-    for action in system_apply.ACTIONS:
-        policy = root / system_apply.policy_path(action)
-        try:
-            written = policy.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            written = None
-        if action not in wanted:
-            if written is not None:
-                out(f"warn {policy}: present, but its helper has nothing to change in polkit-1")
-        elif written == system_apply.policy_text(action):
-            out(f"ok   {policy} (order now: {order or 'n/a'}, PIN: {pam_edit.pin_of(text) or 'n/a'})")
-        else:
-            out(f"FAIL {policy}: {'missing' if written is None else 'differs'} (install.py install --system "
-                "writes it; until then the polkit plugin ignores the [polkit] settings)")
-            bad += 1
-    setting = system_checks.auth_order_setting()
-    if setting and order is not None and setting != order:
-        out(f"warn [polkit] auth-order is {setting} but /etc/pam.d/polkit-1 is {order} (the polkit plugin "
-            "applies it when no request is active)")
-    pin, file_pin = system_checks.security_key_pin_setting(), pam_edit.pin_of(text)
-    if pin == "required" and file_pin == "off":
-        out("warn [polkit] security-key-pin is required but the pam_u2f line is off (the polkit plugin "
-            "applies it when no request is active)")
-    elif pin == "off" and file_pin == "required":
-        out(f"warn [polkit] security-key-pin is off but the pam_u2f line requires the PIN: turning it off needs "
-            f"an administrator: pkexec-queued {system_apply.PIN_OFF_HELPER}")
-    return bad
+            "ssh_config": rec["path"] if rec else None,
+            "ssh_config_problem": _ssh_config_problem(lay, rec["path"]) if rec else None}
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1338,13 +856,13 @@ def main(argv: list[str]) -> int:
     try:
         if args.cmd == "install" and args.system:
             if args.check:
-                return system_check()
+                return install_system.system_check()
             if args.trial:
-                system_trial()
+                install_system.system_trial()
             else:
-                system_install(dry_run=args.dry_run)
+                install_system.system_install(dry_run=args.dry_run)
         elif args.cmd == "uninstall" and args.system:
-            system_uninstall(trial=args.trial)
+            install_system.system_uninstall(trial=args.trial)
         elif args.cmd in {"install", "build"}:
             _run_release_command(args)
         elif args.cmd == "uninstall":

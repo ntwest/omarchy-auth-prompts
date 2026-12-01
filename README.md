@@ -128,8 +128,10 @@ can approve the wrong request, and concurrent access wedges the FIDO applet for 
 
   A request approved from another machine goes through remote-approval's `approve-pam`, the first
   auth line in `/etc/pam.d/polkit-1`; it steps aside when no seat is chosen and this local turn runs.
-- **ssh logins queue too.** `install.py install --ssh-config` adds one line at the top of
-  `~/.ssh/config`: `Include ~/.ssh/omarchy-auth-prompts.conf`. That file holds a `Match ... exec`
+- **ssh logins queue too.** `install.py install --ssh-config` adds one line to
+  `~/.ssh/config`: `Include ~/.ssh/omarchy-auth-prompts.conf`. It goes at the top, or right after
+  remote-approval's managed block when there is one, because that block's `Tag no-auth-turn` only
+  reaches the gate if ssh reads it first (`install.py status` reports an Include left above it). That file holds a `Match ... exec`
   block that never matches; ssh runs `auth-turn ssh-gate` while it reads its config, before any key
   is touched. The gate registers a turn, waits for it (up to 2 min, then the login is stopped with
   a notification) and starts a watchdog that releases the turn once the login is done. A login

@@ -1,12 +1,4 @@
 {
-  "first_seen": {
-    "arch-version-pair": {
-      "install.py::manifest": {
-        "date": "2026-11-25",
-        "value": 1
-      }
-    }
-  },
   "graph_rule": 1,
   "sections": {
     "arch-api-break": {},
@@ -94,14 +86,8 @@
     "exceptions": {},
     "fork-or-upstream": {},
     "functions": {
-      "install.py::_check_apply": {
-        "value": 16
-      },
       "install.py::retire": {
         "value": 20
-      },
-      "install.py::system_check": {
-        "value": 42
       },
       "install.py::uninstall": {
         "value": 21
@@ -114,6 +100,12 @@
       },
       "lib/gate.py::_gate": {
         "value": 25
+      },
+      "lib/install_system.py::_check_apply": {
+        "value": 16
+      },
+      "lib/install_system.py::system_check": {
+        "value": 42
       },
       "lib/key_recovery.py::cycle": {
         "value": 17
@@ -246,13 +238,13 @@
       "install.py::load#json-io": {
         "value": 1
       },
-      "install.py::load_manifest#json-io": {
-        "value": 1
-      },
-      "install.py::sha256#file-hash": {
-        "value": 1
-      },
       "install.py::verify_release_hashes#json-io": {
+        "value": 1
+      },
+      "lib/install_core.py::load_manifest#json-io": {
+        "value": 1
+      },
+      "lib/install_core.py::sha256#file-hash": {
         "value": 1
       },
       "lib/key_recovery.py::fallback#json-io": {
@@ -265,19 +257,10 @@
     "smell-async": {},
     "smell-changelog-comment": {},
     "smell-cognitive-complexity": {
-      "install.py::_check_apply": {
-        "value": 1
-      },
-      "install.py::gate_dry_run": {
-        "value": 1
-      },
       "install.py::install_plugin": {
         "value": 1
       },
       "install.py::main": {
-        "value": 1
-      },
-      "install.py::system_check": {
         "value": 1
       },
       "install.py::uninstall": {
@@ -290,6 +273,15 @@
         "value": 1
       },
       "lib/gate.py::_gate": {
+        "value": 1
+      },
+      "lib/install_ssh_config.py::gate_dry_run": {
+        "value": 1
+      },
+      "lib/install_system.py::_check_apply": {
+        "value": 1
+      },
+      "lib/install_system.py::system_check": {
         "value": 1
       },
       "lib/key_recovery.py::cycle": {
@@ -522,7 +514,7 @@
     "smell-skipped-test": {},
     "smell-suppression": {
       "install.py::<module>": {
-        "value": 7
+        "value": 6
       },
       "lib/system_apply.py::<module>": {
         "value": 1
