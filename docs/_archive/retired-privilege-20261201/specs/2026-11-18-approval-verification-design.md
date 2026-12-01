@@ -17,7 +17,7 @@ The owner asked for that choice on 2026-11-18. Ordinary SSH and local pkexec are
 ## Agent Index
 
 - Read when: changing whether remote root approval requires a PIN, the approval signer flags, or the approval verifier flags.
-- Evidence: [approval helper](../../privilege/crypto/approval-helper.c), [offline verifier](../../privilege/native/offline_verifier.cpp), [seat hardware signer](../../privilege/native/seat_hardware_signer.cpp), [shell setting readers](../../lib/system_checks.py), and [crypto flag tests](../../tests/test_privilege_crypto.py).
+- Evidence: [approval helper](../../privilege/crypto/approval-helper.c), [offline verifier](../../privilege/native/offline_verifier.cpp), [seat hardware signer](../../privilege/native/seat_hardware_signer.cpp), [shell setting readers](../../../../lib/system_checks.py), and [crypto flag tests](../../tests/test_privilege_crypto.py).
 - Remaining work: the owner accepted this design. Tasks 1–4 are implemented on `plan/approval-verification`. Nothing is installed or enrolled. Do not retire this spec. Live enrollment and a per-machine setting change still wait for a separate ask.
 - Boundary: the proof is source and tests with generated keys. Live enrollment, install, and a per-machine setting change wait for a separate ask.
 
@@ -99,7 +99,7 @@ On the target, `[privilege]` in `/home/ntw/.config/omarchy/shell.toml` gains one
 
 The only touch value is the exact string `touch`. The string `pin`, a missing key, a missing file, malformed TOML, and any other value mean PIN plus touch.
 
-The reader is new. It does not go through `security_key_pin_setting` in [lib/system_checks.py](../../lib/system_checks.py). That function remains the local polkit reader.
+The reader is new. It does not go through `security_key_pin_setting` in [lib/system_checks.py](../../../../lib/system_checks.py). That function remains the local polkit reader.
 
 ## What the verifier accepts
 

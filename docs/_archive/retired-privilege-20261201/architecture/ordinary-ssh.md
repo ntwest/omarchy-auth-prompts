@@ -14,7 +14,7 @@ A plain `ssh ntw@target` session can ask for root on the target, and the owner a
 
 The ordinary login shell keeps its normal lifetime. Each root request still needs existing broker policy and a fresh hardware approval. A successful SSH login grants no root permission.
 
-That handoff is drawn in [the handoff pictures](../diagrams/README.md).
+That handoff is drawn in [the handoff pictures](../../../diagrams/README.md).
 
 ## The launcher supplies routing context without granting authority
 
@@ -34,15 +34,15 @@ The normal shell remains outside that scope. Only the individual hinted `pkexec-
 
 Start at the launcher and follow the OpenSSH master to the login shell. Then follow the command path from `pkexec` through the entry point to the broker and approval seat.
 
-[![Ordinary SSH components and the separate root approval path](../diagrams/ordinary-ssh/container-ordinary-ssh.svg)](../diagrams/ordinary-ssh/container-ordinary-ssh.svg)
+[![Ordinary SSH components and the separate root approval path](../../../diagrams/ordinary-ssh/container-ordinary-ssh.svg)](../diagrams/ordinary-ssh/container-ordinary-ssh.svg)
 
-[![PNG of the ordinary SSH container](../diagrams/ordinary-ssh/container-ordinary-ssh.png)](../diagrams/ordinary-ssh/container-ordinary-ssh.png)
+[![PNG of the ordinary SSH container](../../../diagrams/ordinary-ssh/container-ordinary-ssh.png)](../diagrams/ordinary-ssh/container-ordinary-ssh.png)
 
 The first part shows how the login starts or reuses a master. Below it, the root command enters the inbox and the seat approves that command. The reverse socket carries acquisition and completion records. Output uses its own attachment.
 
-[![Ordinary SSH login followed by one root request](../diagrams/ordinary-ssh/sequence-ordinary-ssh.svg)](../diagrams/ordinary-ssh/sequence-ordinary-ssh.svg)
+[![Ordinary SSH login followed by one root request](../../../diagrams/ordinary-ssh/sequence-ordinary-ssh.svg)](../diagrams/ordinary-ssh/sequence-ordinary-ssh.svg)
 
-[![PNG of that root request](../diagrams/ordinary-ssh/sequence-ordinary-ssh.png)](../diagrams/ordinary-ssh/sequence-ordinary-ssh.png)
+[![PNG of that root request](../../../diagrams/ordinary-ssh/sequence-ordinary-ssh.png)](../diagrams/ordinary-ssh/sequence-ordinary-ssh.png)
 
 The source opens the root route through a borrowed connection instead of its own private master. The borrowed provider never starts SSH authentication. It checks the ordinary master with `ssh -O check` through a fixed client that disables every authentication method, agent and proxy, with a five-second limit. It then records the master's process, the user, and the control socket's device and inode. A missing, replaced or foreign master refuses the request; nothing reconnects.
 
@@ -92,7 +92,7 @@ The desktop SSH helper picks the installed launcher when it is present and falls
 
 ## Physical acceptance covers main as the approving seat
 
-With main as the approving seat and key 0407, root commands from ordinary SSH sessions passed to basement and to Legion over the borrowed connection. In both cases the master's PID was unchanged afterwards. Post-PIN cancellation followed by a fresh approval passed main-to-Legion. The [rollout record](../proof/2026-11-13-unified-ssh-touch-rollout.md) and [cancellation record](../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) hold the exact versions, markers and limits.
+With main as the approving seat and key 0407, root commands from ordinary SSH sessions passed to basement and to Legion over the borrowed connection. In both cases the master's PID was unchanged afterwards. Post-PIN cancellation followed by a fresh approval passed main-to-Legion. The [rollout record](../../../proof/2026-11-13-unified-ssh-touch-rollout.md) and [cancellation record](../../../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) hold the exact versions, markers and limits.
 
 These cases remain open:
 
@@ -104,13 +104,13 @@ These cases remain open:
 - Concurrent queue progression, expiry, disconnect and a locked seat.
 - Crash and reboot behavior.
 
-The [roadmap](../../plans/README.md) orders these cases.
+The [roadmap](../../../../plans/README.md) orders these cases.
 
 The [deployment architecture](remote-privilege-deployment.md) holds installed artifact identities.
 
 ## Evidence
 
-- Code: [launcher and source coordination](../../lib/privilege_ssh_client.py), [borrowed connection](../../lib/privilege_borrowed_ssh.py), [connection records](../../lib/privilege_connection.py), [session hint](../../lib/privilege_ssh_session.py), [target entry](../../lib/privilege_ssh_entry.py), [native borrowed verifier](../../privilege/native/seat_inbox_master_backend.cpp), [wrapper](../../bin/pkexec-queued) and [packaging](../../install.py).
+- Code: [launcher and source coordination](../../lib/privilege_ssh_client.py), [borrowed connection](../../lib/privilege_borrowed_ssh.py), [connection records](../../lib/privilege_connection.py), [session hint](../../lib/privilege_ssh_session.py), [target entry](../../lib/privilege_ssh_entry.py), [native borrowed verifier](../../privilege/native/seat_inbox_master_backend.cpp), [wrapper](../../../../bin/pkexec-queued) and [packaging](../../../../install.py).
 - Tests: [launcher and coordinator](../../tests/test_privilege_ssh_client.py), including `test_cold_carrier_uses_normal_configured_authentication_and_reverse_socket`, `test_local_openssh_master_reuses_authenticated_connection_and_cancels_forward`, `test_forward_and_cancellation_name_only_the_session_socket` and `test_refused_open_surfaces_an_incomplete_borrowed_record_release`; [borrowed runtime](../../tests/test_privilege_borrowed_ssh.py); [connection records](../../tests/test_privilege_connection.py), including `test_expired_borrowed_master_refuses_to_bind_a_replacement_master` and `test_borrowed_ensure_opens_a_lifetime_that_allows_the_requested_command`; [target entry](../../tests/test_privilege_ssh_entry.py); [session hint](../../tests/test_privilege_ssh_session.py); and [repeated-request and teardown composition](../../tests/test_privilege_ssh_acceptance.py), including `test_disconnect_after_ready_never_eagerly_closes_unknown_native_work`.
 - Source: `679c7a2` adds ordinary SSH entry; `452ff75` keeps post-PIN cancellation; `e0a14cc`, `42fc1cd`, `daec305` and `cf2c66b` add and harden the borrowed connection; `d83d4ce` keeps root-entry diagnostics.
 - Verified 2026-11-14 by source inspection. No new physical test ran for this update.

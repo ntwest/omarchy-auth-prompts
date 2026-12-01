@@ -126,8 +126,8 @@ can approve the wrong request, and concurrent access wedges the FIDO applet for 
   For local routing, `pkexec-queued` takes a turn for a polkit request and holds it while the dialog
   is open. A waiting caller prints `waiting for another authentication to finish: <what>`.
 
-  Selected remote and ordinary-SSH requests dispatch before this local turn. Their approval-seat
-  controller owns authentication coordination.
+  A request approved from another machine goes through remote-approval's `approve-pam`, the first
+  auth line in `/etc/pam.d/polkit-1`; it steps aside when no seat is chosen and this local turn runs.
 - **ssh logins queue too.** `install.py install --ssh-config` adds one line at the top of
   `~/.ssh/config`: `Include ~/.ssh/omarchy-auth-prompts.conf`. That file holds a `Match ... exec`
   block that never matches; ssh runs `auth-turn ssh-gate` while it reads its config, before any key

@@ -10,15 +10,15 @@ last_verified: 2026-11-16
 
 > **Retired 2026-12-01.** This describes the privilege broker, seat signer or patched OpenSSH, whose source was removed in commit 9955e36. Links into `lib/`, `bin/`, `privilege/` and `ssh/seat-agent/` point at files that no longer exist; read them at commit 5b8b864. Current state: [the retirement plan](../../../plans/2026-11-29-legacy-privilege-retirement.md).
 
-A root command on one enrolled machine can be approved with a hardware key on another. All four machines are enrolled as targets, and main, Legion and Asus are approval seats. Main approves real root commands on Legion and basement with physical key 0407, both through the `privilege-seat` CLI and from an ordinary SSH session that reuses its existing connection. The [deployment architecture](remote-privilege-deployment.md) records installed versions, successful tests and limits. The [roadmap](../../plans/README.md) records remaining delivery work.
+A root command on one enrolled machine can be approved with a hardware key on another. All four machines are enrolled as targets, and main, Legion and Asus are approval seats. Main approves real root commands on Legion and basement with physical key 0407, both through the `privilege-seat` CLI and from an ordinary SSH session that reuses its existing connection. The [deployment architecture](remote-privilege-deployment.md) records installed versions, successful tests and limits. The [roadmap](../../../../plans/README.md) records remaining delivery work.
 
-The broker command and the ordinary SSH handoff are drawn in [the handoff pictures](../diagrams/README.md).
+The broker command and the ordinary SSH handoff are drawn in [the handoff pictures](../../../diagrams/README.md).
 
 ## Agent Index
 
 - Read when: changing direct queued commands, approval ownership, output binding, inbox registration, lifecycle operations, checked transport reuse, or the begin-to-probe age.
-- Evidence: the source and tests named under each section, and the [bounded guest proof](../proof/2026-11-01-direct-queued-software-seat-proof.md).
-- Remaining work: [roadmap](../../plans/README.md) and [intent map](../context/intent-map.md).
+- Evidence: the source and tests named under each section, and the [bounded guest proof](../../../proof/2026-11-01-direct-queued-software-seat-proof.md).
+- Remaining work: [roadmap](../../../../plans/README.md) and [intent map](../../../context/intent-map.md).
 - Boundary: component implementation, guest acceptance, physical acceptance, and deployment are separate results.
 - Operating evidence: [installed topology and acceptance](remote-privilege-deployment.md).
 
@@ -84,7 +84,7 @@ A fourth check on 2026-11-16 passed this five-second admission, opened a card, a
 
 None was replayed.
 
-The [current state](../context/current-state.md) keeps the timings, including the 22:47 UTC retry at 2,267 ms and request `6c426880fd84b3eecc7873e818f3b773`.
+The [current state](../../../context/current-state.md) keeps the timings, including the 22:47 UTC retry at 2,267 ms and request `6c426880fd84b3eecc7873e818f3b773`.
 
 ## Protocol v4 lets the seat choose among the route's keys
 
@@ -92,15 +92,15 @@ Protocol v4 lets the approval seat pick which enrolled key signs, so the request
 
 **The v4 challenge carries a list.** From v4 onward the challenge holds `allowed_keys`, a sorted list of one to eight keys of one to 512 bytes each, and `hint_key`, which must be a member. The seat's card shows the whole list. `key_set_fingerprint` hashes the list into one `SHA256:` fingerprint of 50 bytes that the card and context records use in place of a single key ([Python](../../lib/privilege_protocol_v2.py), [native](../../privilege/native/protocol.hpp)). The helper purposes are `challenge-v4` (8) and `approval-v4` (9), so a v4 signature cannot be replayed as v2.
 
-**The approval record names the key that signed.** The hardware-signed approval record is `PAP` version 0x04 and carries `used_key`. The target's signed result, `StatusOutcome`, has no key field, so status replies do not name the key. Tests check the signed record instead (the [spec](../specs/2026-11-14-vendor-neutral-key-identification-design.md) records this deviation). The root seat log reports `used=<label> tries=<n>` at stage 21 ([controller](../../privilege/native/root_seat_admission_controller.cpp)).
+**The approval record names the key that signed.** The hardware-signed approval record is `PAP` version 0x04 and carries `used_key`. The target's signed result, `StatusOutcome`, has no key field, so status replies do not name the key. Tests check the signed record instead (the [spec](../../../specs/2026-11-14-vendor-neutral-key-identification-design.md) records this deviation). The root seat log reports `used=<label> tries=<n>` at stage 21 ([controller](../../privilege/native/root_seat_admission_controller.cpp)).
 
 **The route flag controls key choice.** The route policy field `seat_key_choice` defaults to false and uses a strict parser. In PIN mode, flagged routes issue v4. In touch mode with the flag off, the target issues v4 with all enrolled route keys and the seat tries touch credentials first. Before signing, the target checks that the challenge it holds matches the lease's key choice ([`onward_challenge_matches_key_choice`](../../privilege/native/broker.cpp)). It accepts a receipt when the signing key is any listed key and the current policy still allows it, rather than by equality with one key. The seat checks the list against its own route policy: the sorted route set, or one member of it, with the hint listed.
 
 **An explicit key can only narrow the lease.** `OMARCHY_PRIVILEGE_SSH_KEY` sets the lease key scope, `route_set` or `selected_only` ([`LeaseKeyScope`](../../privilege/native/broker.hpp)). In PIN mode, `selected_only` makes `allowed_keys` just the chosen key. Touch mode still lists all enrolled route keys. The override narrows and never widens. An unknown label refuses, and the launcher exits 2 ([ssh client](../../lib/privilege_ssh_client.py)).
 
-**The seat tries each listed handle on the one plugged key.** The seat tries the hint first, then the other handles in list order, through the existing OpenSSH signing path. A sysfs-only FIDO census counts the plugged FIDO devices and is repeated between tries ([census](../../privilege/native/seat_fido_census.hpp)). The seat tries the other handles only when the census finds exactly one device. One PIN serves every try and is wiped once when signing ends, on every exit path. The [spec](../specs/2026-11-14-vendor-neutral-key-identification-design.md) says to wipe after each try. Phase 1 holds the PIN in root memory up to the approval deadline instead, so a wrong guess costs a touch but no second PIN entry. A census that cannot be taken, or that changes between tries, ends signing at stage 22.
+**The seat tries each listed handle on the one plugged key.** The seat tries the hint first, then the other handles in list order, through the existing OpenSSH signing path. A sysfs-only FIDO census counts the plugged FIDO devices and is repeated between tries ([census](../../privilege/native/seat_fido_census.hpp)). The seat tries the other handles only when the census finds exactly one device. One PIN serves every try and is wiped once when signing ends, on every exit path. The [spec](../../../specs/2026-11-14-vendor-neutral-key-identification-design.md) says to wipe after each try. Phase 1 holds the PIN in root memory up to the approval deadline instead, so a wrong guess costs a touch but no second PIN entry. A census that cannot be taken, or that changes between tries, ends signing at stage 22.
 
-**The card has no key label.** The card record `PUC` 0x02 and the context record `PVCR` 0x02 carry no single label. They carry a count and the list. The [UI architecture](authentication-ui.md#v4-cards-show-no-single-key-label) describes the card texts.
+**The card has no key label.** The card record `PUC` 0x02 and the context record `PVCR` 0x02 carry no single label. They carry a count and the list. The [UI architecture](../../../architecture/authentication-ui.md#v4-cards-show-no-single-key-label) describes the card texts.
 
 ### Known limits of v4
 
@@ -147,7 +147,7 @@ Privilege transport defaults to 3,600 seconds and permits at most 86,400 seconds
 
 `privilege-connection connect`, `status`, and `disconnect` manage this transport. Status can perform a control check without opening a master or authenticating. Disconnect closes only the verified owned connection. It cannot undo an already committed root command.
 
-The [October 29 live record](../_archive/handoff/2026-10-29-085836-reusable-connection-live-verified.md) is the first evidence that two approvals can share one master. That narrow path does not establish the later ordinary-SSH composition.
+The [October 29 live record](../../handoff/2026-10-29-085836-reusable-connection-live-verified.md) is the first evidence that two approvals can share one master. That narrow path does not establish the later ordinary-SSH composition.
 
 ## The original requester keeps command output
 
@@ -173,15 +173,15 @@ Direct-command cleanup closes request-owned resources. It preserves the borrowed
 
 Read from the frontend to the broker. The frontend binds the output before approval. The broker retains the command and the launcher runs it after approval.
 
-[![Components that admit, approve, run, and report one broker command](../diagrams/remote-privilege/component-broker.svg)](../diagrams/remote-privilege/component-broker.svg)
+[![Components that admit, approve, run, and report one broker command](../../../diagrams/remote-privilege/component-broker.svg)](../diagrams/remote-privilege/component-broker.svg)
 
-[![PNG of the broker components](../diagrams/remote-privilege/component-broker.png)](../diagrams/remote-privilege/component-broker.png)
+[![PNG of the broker components](../../../diagrams/remote-privilege/component-broker.png)](../diagrams/remote-privilege/component-broker.png)
 
 Follow the output attachment before the approval exchange, then the launch and result. If the result is unknown, the requester leaves the command unreplayed.
 
-[![Broker command sequence from preparation to terminal outcome](../diagrams/remote-privilege/sequence-broker-command.svg)](../diagrams/remote-privilege/sequence-broker-command.svg)
+[![Broker command sequence from preparation to terminal outcome](../../../diagrams/remote-privilege/sequence-broker-command.svg)](../diagrams/remote-privilege/sequence-broker-command.svg)
 
-[![PNG of that broker command](../diagrams/remote-privilege/sequence-broker-command.png)](../diagrams/remote-privilege/sequence-broker-command.png)
+[![PNG of that broker command](../../../diagrams/remote-privilege/sequence-broker-command.png)](../diagrams/remote-privilege/sequence-broker-command.png)
 
 The Python preparation observer runs after independent target-challenge verification and before seat opening. It records the expected request, route, nonce, invocation digest, canonical challenge, and native correlation. It binds output and starts bounded concurrent draining before approval can proceed.
 
@@ -233,17 +233,17 @@ The fixed lifecycle helper accepts only `reactivate`, `restart`, `boot-guard`, `
 
 Recovery does not depend on a running broker. A systemd-activated recovery socket accepts one fixed five-byte request. The recovery service first proves from root-owned enrollment, procfs and persisted scope records that its kernel peer is outside every managed scope. Only then does it ask stock polkit for the non-retained `org.omarchy.privilege.recover` action, which requires administrator authentication. On success it runs only the fixed `recover-to-disabled` operation.
 
-The [October 31 lifecycle record](../_archive/handoff/2026-10-31-203512-activation-prerequisites-integrated.md) is the bounded guest evidence for activation, duplicate refusal, artifact drift and reply-failure recovery. Concurrent handoffs, crash/reboot, successful-reply dispatch ordering, full rollback, and fresh-onboarding ordering have no acceptance result yet.
+The [October 31 lifecycle record](../../handoff/2026-10-31-203512-activation-prerequisites-integrated.md) is the bounded guest evidence for activation, duplicate refusal, artifact drift and reply-failure recovery. Concurrent handoffs, crash/reboot, successful-reply dispatch ordering, full rollback, and fresh-onboarding ordering have no acceptance result yet.
 
 ## Five guests establish the bounded direct proof
 
-Five isolated guests on one frozen source proved the Broker-owned direct path with software keys. They covered a successful command, retained nonempty output with a nonzero exit, original-owner and frontend loss before commit, and frontend loss after commit with the root child surviving. The [proof report](../proof/2026-11-01-direct-queued-software-seat-proof.md) and its [manifest](../proof/2026-11-01-direct-queued-attempts.sha256) own the source hash, cases and archive paths.
+Five isolated guests on one frozen source proved the Broker-owned direct path with software keys. They covered a successful command, retained nonempty output with a nonzero exit, original-owner and frontend loss before commit, and frontend loss after commit with the root child surviving. The [proof report](../../../proof/2026-11-01-direct-queued-software-seat-proof.md) and its [manifest](../../../proof/2026-11-01-direct-queued-attempts.sha256) own the source hash, cases and archive paths.
 
 That proof used software keys, no-NIC guests and reviewed guest policy. It establishes no physical-key, real-SSH, onward, crash/reboot or deployment acceptance.
 
 ## Root upgrades keep admission closed during replacement
 
-Root-upgrade source remains in the tree but is outside the manual operating process the owner chose on 2026-11-04. It includes a coordinator, native settlement clients, a legacy closure guard, and an isolated bootstrap. The [decision log](../context/decisions.md) records why the upgrader left the delivery path; its unfinished work is not a delivery prerequisite. Initial enrollment still refuses existing destinations. The contracts below describe that retained source.
+Root-upgrade source remains in the tree but is outside the manual operating process the owner chose on 2026-11-04. It includes a coordinator, native settlement clients, a legacy closure guard, and an isolated bootstrap. The [decision log](../../../context/decisions.md) records why the upgrader left the delivery path; its unfinished work is not a delivery prerequisite. Initial enrollment still refuses existing destinations. The contracts below describe that retained source.
 
 Plan preparation reads the old runtime before using target policy. It preserves the existing administrator enrollment and derives a missing inbox configuration only from existing routes. The operator pins a shared target generation above both machines’ authenticated counters. Each local jump must stay within 16 advances. The target user release is pinned separately from the active release.
 
@@ -271,7 +271,7 @@ Mask release first validates that transition and fsyncs a fixed release journal.
 
 Native executable verification has a dedicated 64 MiB bound. Reports retain their 4 MiB limit. Live and preview policy preparation execute the retained no-follow, hash-verified descriptor, preserving the selected inode through execution.
 
-Activation releases only recorded runtime masks after verified native preparation. The Broker then starts closed and must acknowledge the existing admission handoff. Native acknowledgement takes precedence over a stale Python journal. The matched 13-case root-upgrade matrix exercises these contracts, including genuine old-lifecycle disable followed by upgrade. Its bounded results do not establish paired PAP2, active committed-job conservation, participant-generation mismatch, physical acceptance, or deployment. The [checkpoint archive](../_archive/context/2026-11-06-remote-privilege-state.md) holds that evidence.
+Activation releases only recorded runtime masks after verified native preparation. The Broker then starts closed and must acknowledge the existing admission handoff. Native acknowledgement takes precedence over a stale Python journal. The matched 13-case root-upgrade matrix exercises these contracts, including genuine old-lifecycle disable followed by upgrade. Its bounded results do not establish paired PAP2, active committed-job conservation, participant-generation mismatch, physical acceptance, or deployment. The [checkpoint archive](../../context/2026-11-06-remote-privilege-state.md) holds that evidence.
 
 ## Post-PIN cancellation stays bound through hardware signing
 
@@ -279,11 +279,11 @@ The source root service retains its authenticated reply endpoint in a move-only 
 
 After consuming the PIN once, the endpoint accepts only cancellation for the same request and reply key. It retains peer UID and process-start checks. Two pending peer slots, a 250 ms per-peer lifetime and four accepts per check bound its work. The guard checks every retained peer so a silent connection cannot hide a queued cancellation. Undrained queued work or uncertain I/O refuses approval. Verified wrong-bound or malformed frames are discarded.
 
-The [acceptance record](../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) separates these source tests from the remaining physical cancellation and missing-popup cases. The code adds no command authority, policy grant or automatic replay.
+The [acceptance record](../../../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) separates these source tests from the remaining physical cancellation and missing-popup cases. The code adds no command authority, policy grant or automatic replay.
 
 ## Shared authentication presentation
 
-Local Polkit, SSH askpass and remote root approval use the canonical shared card. The [UI architecture](authentication-ui.md) owns titles, keyboard controls, inline Details, color, process attribution and optional agent context. Adapters retain authentication authority. Sharing presentation does not merge the SSH and root protocols.
+Local Polkit, SSH askpass and remote root approval use the canonical shared card. The [UI architecture](../../../architecture/authentication-ui.md) owns titles, keyboard controls, inline Details, color, process attribution and optional agent context. Adapters retain authentication authority. Sharing presentation does not merge the SSH and root protocols.
 
 ## Ordinary SSH opens per-command approval scopes
 
@@ -291,7 +291,7 @@ The installed ordinary-SSH launcher supplies a private session hint and reverse 
 
 A supported login reuses the configured login identity and the persistent SSH connection. Each login adds its own approval forwarding, and a root request borrows that connection without another SSH authentication. Root enrollment, command approval and signed outcomes still govern execution.
 
-The [ordinary-SSH architecture](ordinary-ssh.md) records selection, refusal, output and cleanup boundaries. Live results are in the [deployment architecture](remote-privilege-deployment.md#acceptance-and-its-limits). Approval from Legion or Asus, both keys, and the wider failure matrix remain in the [roadmap](../../plans/README.md). A successful ordinary SSH login alone never authorizes root.
+The [ordinary-SSH architecture](ordinary-ssh.md) records selection, refusal, output and cleanup boundaries. Live results are in the [deployment architecture](remote-privilege-deployment.md#acceptance-and-its-limits). Approval from Legion or Asus, both keys, and the wider failure matrix remain in the [roadmap](../../../../plans/README.md). A successful ordinary SSH login alone never authorizes root.
 
 ## Evidence
 

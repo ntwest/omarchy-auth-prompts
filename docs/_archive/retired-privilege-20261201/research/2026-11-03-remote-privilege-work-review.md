@@ -71,7 +71,7 @@ I also communicated test counts and local progress more clearly than the central
 
 The fixed root candidate is `8422cc2a0cf54eb60d66cd97b25559e06628e802e4376b0259ae4be279590e8d`, built from controlled source `99aae45b67dd518d737bb6d61324e3f0e2a0e3b1`. Its source-manifest SHA256 is `9551905b2bbdc8c8e97365f347406328580802a02c2b72188bbfdbb8311346fb`.
 
-Evidence remains in `.privilege-build/root-upgrade-disabled-policy-binding-20261103/matrix-results.json`, its `user-release-compatibility.json`, `.privilege-build/root-upgrade-integrated-final-20261103/checkpoint.json`, and the [earlier accepted proof](../proof/2026-11-01-direct-queued-software-seat-proof.md). Failed attempts remain failed. No software-token result is physical-key acceptance.
+Evidence remains in `.privilege-build/root-upgrade-disabled-policy-binding-20261103/matrix-results.json`, its `user-release-compatibility.json`, `.privilege-build/root-upgrade-integrated-final-20261103/checkpoint.json`, and the [earlier accepted proof](../../../proof/2026-11-01-direct-queued-software-seat-proof.md). Failed attempts remain failed. No software-token result is physical-key acceptance.
 
 ## Review findings that matter
 

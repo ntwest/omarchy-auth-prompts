@@ -10,17 +10,17 @@ last_verified: 2026-11-14
 
 > **Retired 2026-12-01.** This describes the privilege broker, seat signer or patched OpenSSH, whose source was removed in commit 9955e36. Links into `lib/`, `bin/`, `privilege/` and `ssh/seat-agent/` point at files that no longer exist; read them at commit 5b8b864. Current state: [the retirement plan](../../../plans/2026-11-29-legacy-privilege-retirement.md).
 
-Delegated SSH signing has implemented job and session runtimes, reviewed source, and simulated acceptance. The complete physical seat/key/target matrix remains open in the [live-validation runbook](../../plans/ssh-seat-signing-live-validation.md).
+Delegated SSH signing has implemented job and session runtimes, reviewed source, and simulated acceptance. The complete physical seat/key/target matrix remains open in the [live-validation runbook](../../../../plans/ssh-seat-signing-live-validation.md).
 
-The session and one job are drawn in [the handoff pictures](../diagrams/README.md).
+The session and one job are drawn in [the handoff pictures](../../../diagrams/README.md).
 
 ## Each job owns a constrained signer
 
 Find the shared session, then follow one job to its own signer. The job carries its own destinations, key snapshot, and signing budget.
 
-[![Reusable seat session and a constrained signer for each job](../diagrams/seat-signing/container-seat-signing.svg)](../diagrams/seat-signing/container-seat-signing.svg)
+[![Reusable seat session and a constrained signer for each job](../../../diagrams/seat-signing/container-seat-signing.svg)](../diagrams/seat-signing/container-seat-signing.svg)
 
-[![PNG of the seat-signing container](../diagrams/seat-signing/container-seat-signing.png)](../diagrams/seat-signing/container-seat-signing.png)
+[![PNG of the seat-signing container](../../../diagrams/seat-signing/container-seat-signing.png)](../diagrams/seat-signing/container-seat-signing.png)
 
 A local supervisor owns a separate destination-constrained signing agent, pinned requester and destinations, immutable key snapshot, finite expiry, signature budget, prompt context, and authentication turn. The remote helper runs its own onward SSH through the job's explicitly forwarded socket. General forwarding remains disabled.
 
@@ -40,9 +40,9 @@ The requester label names a machine, not a process. Any process running as the s
 
 Read from job creation to the helper’s SSH call through the forwarded socket. The job owns that socket while the session stays available for later jobs.
 
-[![One signing job over a reusable seat session](../diagrams/seat-signing/sequence-seat-signing.svg)](../diagrams/seat-signing/sequence-seat-signing.svg)
+[![One signing job over a reusable seat session](../../../diagrams/seat-signing/sequence-seat-signing.svg)](../diagrams/seat-signing/sequence-seat-signing.svg)
 
-[![PNG of that signing job](../diagrams/seat-signing/sequence-seat-signing.png)](../diagrams/seat-signing/sequence-seat-signing.png)
+[![PNG of that signing job](../../../diagrams/seat-signing/sequence-seat-signing.png)](../diagrams/seat-signing/sequence-seat-signing.png)
 
 Stock SSH multiplexing cannot give each command channel a different agent. The session therefore captures the master's requester binding once. The master's `ForwardAgent` points at a private capture socket that offers no identities and never signs. A temporary keyless agent validates that binding before the session is published.
 
@@ -62,7 +62,7 @@ Each job has a private forwarded endpoint and its own signer. Effective job expi
 
 The combined PIN card approves one verified request. Its private one-use PIN handoff expires within five seconds or the earlier job deadline. Consumption, cancellation, lock, disconnect, and expiry prevent reuse. Cold transport authentication remains separate from warm onward signing.
 
-Ordinary herdr masters and their SSH settings remain outside this feature's ownership. A requested desktop connection opener remains separate work in the [intent map](../context/intent-map.md).
+Ordinary herdr masters and their SSH settings remain outside this feature's ownership. A requested desktop connection opener remains separate work in the [intent map](../../../context/intent-map.md).
 
 ## Release identity includes the pinned OpenSSH build
 
@@ -70,20 +70,20 @@ The feature uses a narrow OpenSSH agent patch and a pinned 10.6p1 source build. 
 
 Source completion, inactive artifact preparation, installation, and hardware acceptance are separate results. Optional feature releases include `ssh-seat-session`, `ssh-seat-job`, and `ssh-seat-remote`. Ordinary releases do not require a seat bundle. Release manifests bind runtime files, caches, build inputs, and helper capability.
 
-An OpenSSH update requires reviewed compatibility work and renewed compiled proof. The old private agent must not silently continue against an incompatible installed version. The [feasibility report](../../plans/ssh-seat-signing-feasibility.md) retains exact source/signature hashes, measured test results, and historical proof limitations.
+An OpenSSH update requires reviewed compatibility work and renewed compiled proof. The old private agent must not silently continue against an incompatible installed version. The [feasibility report](../../../../plans/ssh-seat-signing-feasibility.md) retains exact source/signature hashes, measured test results, and historical proof limitations.
 
 ## Recorded live observations have narrow scope
 
-The [laptop machine record](../../machines/omarchy-legion-laptop.md) and [October 29 privilege handoff](../_archive/handoff/2026-10-29-085836-reusable-connection-live-verified.md) supersede blanket claims that no later feature was ever installed. They establish only their named operations. A remote privilege command approval does not establish delegated SSH-signing acceptance.
+The [laptop machine record](../../../../machines/omarchy-legion-laptop.md) and [October 29 privilege handoff](../../handoff/2026-10-29-085836-reusable-connection-live-verified.md) supersede blanket claims that no later feature was ever installed. They establish only their named operations. A remote privilege command approval does not establish delegated SSH-signing acceptance.
 
 Keep direct laptop baselines separate from delegated results. The remaining runbook requires all four delegated routes, at least two successive jobs per destination, observed labels and input counts, transfer routing and hashes, and isolated refusal/cleanup cases. It also requires rollback evidence. No new installation, shell restart, or key use occurred during this documentation migration.
 
 ## Evidence
 
-- Code: [job runtime](../../lib/seat_job_runtime.py), [session](../../lib/seat_session.py), [session runtime](../../lib/seat_session_runtime.py), and [PIN handoff](../../lib/seat_pin.py).
-- Build: [agent inputs and builder](../../ssh/seat-agent/build.sh); [installer](../../install.py).
-- Tests: [PIN handoff](../../tests/test_seat_pin.py), [session runtime](../../tests/test_seat_session.py), [job isolation](../../tests/test_seat_session_jobs.py), and [compiled session proof](../../tests/test_seat_session_proof.py).
-- Context, binding and lock code: [agent patch](../../ssh/seat-agent/context.patch), [lock check](../../lib/seat_supervisor.py), [UI capability check](../../lib/seat_context.py), [binding capture and relay](../../lib/seat_agent_wire.py) and [policy](../../lib/seat_policy.py). Tests include `test_record_requires_binding_and_mutual_readiness`, `test_version_two_ui_refuses_before_outer_authentication`, `test_parallel_jobs_keep_distinct_signers`, `test_unavailable_streamlocal_forwarding_fails_command_barrier` and `test_real_session_helper_requires_empty_identity_trigger`.
+- Code: [job runtime](../../lib/seat_job_runtime.py), [session](../../lib/seat_session.py), [session runtime](../../lib/seat_session_runtime.py), and [PIN handoff](../../../../lib/seat_pin.py).
+- Build: [agent inputs and builder](../../ssh/seat-agent/build.sh); [installer](../../../../install.py).
+- Tests: [PIN handoff](../../../../tests/test_seat_pin.py), [session runtime](../../tests/test_seat_session.py), [job isolation](../../tests/test_seat_session_jobs.py), and [compiled session proof](../../tests/test_seat_session_proof.py).
+- Context, binding and lock code: [agent patch](../../ssh/seat-agent/context.patch), [lock check](../../lib/seat_supervisor.py), [UI capability check](../../../../lib/seat_context.py), [binding capture and relay](../../lib/seat_agent_wire.py) and [policy](../../../../lib/seat_policy.py). Tests include `test_record_requires_binding_and_mutual_readiness`, `test_version_two_ui_refuses_before_outer_authentication`, `test_parallel_jobs_keep_distinct_signers`, `test_unavailable_streamlocal_forwarding_fails_command_barrier` and `test_real_session_helper_requires_empty_identity_trigger`.
 - Verified 2026-11-14 by source inspection for the context, binding and lock sections, promoted from the seat-signing design and reuse design.
 - Artifacts: the completed reuse build recorded an authenticated production bundle and inactive release. Those historical artifacts are not a newly staged candidate or deployment approval.
 - Verified: 2026-11-02 through read-only source, completed-plan, machine-record, and handoff inspection. No new runtime or physical acceptance ran.
