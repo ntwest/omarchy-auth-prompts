@@ -3,14 +3,25 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-16
+last_verified: 2026-11-30
 ---
 
 # Remaining authentication work
 
-This is the full list of open work, with the source of each item. The [roadmap](../../plans/README.md) sets the order. Plans whose work is built were retired on 2026-11-14; their open items moved here, and the [decision log](decisions.md#2026-11-14--retired-built-specs-and-plans) names each one.
+The legacy privilege retirement is the active authentication track. The [roadmap](../../plans/README.md) sets the order. Plans whose work is built were retired on 2026-11-14; their open items moved here, and the [decision log](decisions.md#2026-11-14--retired-built-specs-and-plans) names each one.
+
+## Legacy privilege retirement
+
+- Keep `yk-has-cred` in the release while the Asus shell routes and knowledge owner Git depend on it. Close each route by proving migration or explicitly retaining it as a compatibility route. Any route that retains a dependency keeps the helper installed.
+- On Asus, confirm the intended user and key role on cold shell logins and again on reuse. Resolve the ordinary localhost identity list, the bare main address, and both basement shell aliases. Prove the configured main and Legion routes separately. The two already migrated restricted basement Git aliases have their own acceptance.
+- For knowledge owner Git, authorize the exact owner destination for the three named touch keys in the seat login policies. Check the pinned host and owner authorization on a fresh read-only Git connection, then verify reuse of the dedicated 48-hour owner socket. Keep machine sync on its own identity and check the proposal-review fallback.
+- Carry the main-to-Legion Herdr and keeper evidence forward from machine configuration `12a99a8`. The Herdr pane-choice collision remains open and needs a session-and-pane regression check. Preserve the rollback archives, local polkit fallback, and unrelated frozen work. Basement remains a headless target. Coordinate live key touch separately.
+
+[Legacy privilege retirement plan and trace](../plans/2026-11-29-legacy-privilege-retirement.md)
 
 ## Ordinary SSH acceptance
+
+This table records the November 16 state before the broker retirement. Use the retirement plan for current acceptance.
 
 | Need | State | Source |
 | --- | --- | --- |
@@ -73,7 +84,7 @@ The wording for a key timeout and for a second key's PIN needs a confirmed requi
 
 ## Documentation governance
 
-The [Agentic Docs configuration](../../agentic-docs.toml) keeps the existing discovery scope, which skips parts of `plans/` and `machines/`.
+The [Agent Practice Docs configuration](../../agent-practice-docs.toml) keeps the existing discovery scope. It indexes root Markdown and documents under `docs/` outside the archive. Root-level `plans/` and `machines/` remain available by direct link. Run `just docs-check` to check the index with the touched-document metadata rule active.
 
 The 2026-11-14 check reported 13 stale warnings and no errors before that cleanup.
 

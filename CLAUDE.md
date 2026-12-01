@@ -1,3 +1,9 @@
+---
+Kind: process
+Status: active
+Last verified: 2026-11-30
+---
+
 # omarchy-auth-prompts
 
 Load the `security-keys` skill (`skills/security-keys/SKILL.md`) before touching anything here:
@@ -17,4 +23,4 @@ way back.
 - Machine-specific state (what is installed where, PAM files as installed) goes in
   `machines/<host>.md`.
 
-Read [AGENTIC-DOCS.md](AGENTIC-DOCS.md) for repository documentation retrieval and checks.
+Read [AGENT-PRACTICE-DOCS.md](AGENT-PRACTICE-DOCS.md) for repository documentation retrieval and checks.

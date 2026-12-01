@@ -13,3 +13,4 @@ __pycache__/
 .privilege-build/
 /.docgraph/
 /.agentic-docs/
+/.agent-practice-docs/

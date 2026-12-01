@@ -21,3 +21,13 @@ with-scratch +command:
 # Remove this project's unlocked, marked scratch runs.
 clean:
     @scripts/clean-build-scratch
+
+gate:
+    tools/with-build-scratch.sh make gate
+
+docs-check:
+    agent-practice-docs check --strict --summary --repo .
+
+check: gate test docs-check (sprawl "--no-update")
+
+ci: check

@@ -3,10 +3,30 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-16
+last_verified: 2026-11-30
 ---
 
 # Current authentication delivery state
+
+## November 29–30 broker retirement and remaining checks
+
+The four live targets retired the legacy broker on November 29. Main, Legion
+and Asus remain approval seats. Basement is headless and serves as a target
+only. The retirement plan records the incoming approval evidence and rollback
+archives for each target.
+
+The isolated main-to-Legion Herdr attach and keeper reconnect checks passed
+with system OpenSSH. A cancelled login left the test master absent and the
+reconnect stamp unchanged. An explicit retry signed successfully, updated the
+stamp and was reused on the next pass. Machine configuration merged the keeper
+change at `12a99a8`. The production keeper stayed inactive during the test.
+
+Keep `yk-has-cred` in the release while the Asus shell routes and knowledge
+owner Git still use it. The intent map records the remaining route checks.
+[Retirement plan and trace](../plans/2026-11-29-legacy-privilege-retirement.md)
+[Remaining retirement work](intent-map.md#legacy-privilege-retirement)
+
+## November 16 checkpoint before broker retirement
 
 Main's root broker and seat use the five-second begin window.
 
