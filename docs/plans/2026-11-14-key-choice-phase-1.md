@@ -762,3 +762,19 @@ No artifacts.
   - One claimed PIN serves every handle try in one approval and is wiped once when signing ends, on every exit path (Task 9). The spec says "after each attempt"; a retry needs the same PIN, and re-asking would cost a PIN entry per wrong guess. The PIN stays in root memory at most until the approval deadline.
   - `used_key` is carried in the hardware-signed `PAP\x04` record, not in the target's signed `StatusOutcome`, which has no key field (`status_protocol.hpp:32-38`). Tests check the record (Task 7). Adding the key to the outcome would widen the status protocol beyond Phase 1.
   - The authentication turn is held by the existing Python session around the whole `sign_approval` call (`lib/privilege_root_seat_session.py:42-50`). The retries happen inside that call, so the turn needs no change.
+
+## Complexity budget
+
+Added 2026-12-01 when a link in this plan was renamed. The plan was written and finished before budgets were required, so the planned numbers are not recorded.
+
+| Item | Budget | Planned | Over by | Reason |
+|---|---|---|---|---|
+| New modules or packages | 0 | 0 | 0 | |
+| New external services or daemons | 0 | 0 | 0 | |
+| New protocols or wire formats | 0 | 0 | 0 | |
+| New abstraction layers or wrappers around a framework | 0 | 0 | 0 | |
+| New lines, estimated | unset | 0 | 0 | |
+
+## Library search
+
+not needed: this edit only renames a link in a finished plan
