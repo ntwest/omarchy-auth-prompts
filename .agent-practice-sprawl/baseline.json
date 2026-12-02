@@ -4,7 +4,7 @@
     "arch-api-break": {},
     "arch-crossing": {},
     "arch-dead-code": {
-      "lib/keywatch.py::tb": {
+      "authprompts/turns/keywatch.py::tb": {
         "value": 1
       },
       "privilege/lab/direct-queued-coordinator.py::unreachable": {
@@ -13,16 +13,16 @@
     },
     "arch-dead-shim": {},
     "arch-divergent": {
-      "install.py::<module>": {
+      "authprompts/ssh/askpass.py::<module>": {
         "value": 1
       },
-      "lib/askpass.py::<module>": {
+      "install.py::<module>": {
         "value": 1
       }
     },
     "arch-middle-man": {},
     "arch-passthrough": {
-      "lib/procs.py::<module>": {
+      "authprompts/base/procs.py::<module>": {
         "value": 1
       }
     },
@@ -86,29 +86,47 @@
     "exceptions": {},
     "fork-or-upstream": {},
     "functions": {
+      "authprompts/cli/auth_turn_cli.py::main": {
+        "value": 18
+      },
+      "authprompts/install/install_system.py::_check_apply": {
+        "value": 16
+      },
+      "authprompts/install/install_system.py::system_check": {
+        "value": 42
+      },
+      "authprompts/polkit/key_recovery.py::cycle": {
+        "value": 17
+      },
+      "authprompts/polkit/polkit_session.py::tick": {
+        "value": 27
+      },
+      "authprompts/ssh/askpass.py::main": {
+        "value": 19
+      },
+      "authprompts/ssh/gate.py::_gate": {
+        "value": 25
+      },
+      "authprompts/ssh/watchdog.py::run": {
+        "value": 22
+      },
+      "authprompts/turns/turns.py::_valid_polkit": {
+        "value": 21
+      },
+      "authprompts/turns/turns.py::_valid_v1": {
+        "value": 23
+      },
+      "authprompts/turns/turns.py::claim_helpers": {
+        "value": 26
+      },
+      "authprompts/turns/turns.py::ready": {
+        "value": 30
+      },
       "install.py::retire": {
         "value": 20
       },
       "install.py::uninstall": {
         "value": 21
-      },
-      "lib/askpass.py::main": {
-        "value": 19
-      },
-      "lib/auth_turn_cli.py::main": {
-        "value": 18
-      },
-      "lib/gate.py::_gate": {
-        "value": 25
-      },
-      "lib/install_system.py::_check_apply": {
-        "value": 16
-      },
-      "lib/install_system.py::system_check": {
-        "value": 42
-      },
-      "lib/key_recovery.py::cycle": {
-        "value": 17
       },
       "lib/pam_edit.py::analyse": {
         "value": 21
@@ -118,24 +136,6 @@
       },
       "lib/pam_waiter.py::parse_entry": {
         "value": 17
-      },
-      "lib/polkit_session.py::tick": {
-        "value": 27
-      },
-      "lib/turns.py::_valid_polkit": {
-        "value": 21
-      },
-      "lib/turns.py::_valid_v1": {
-        "value": 23
-      },
-      "lib/turns.py::claim_helpers": {
-        "value": 26
-      },
-      "lib/turns.py::ready": {
-        "value": 30
-      },
-      "lib/watchdog.py::run": {
-        "value": 22
       },
       "polkit-dialog/PolkitModel.js::nextPinStep": {
         "value": 17
@@ -208,16 +208,16 @@
       }
     },
     "module-cochange": {
-      "lib/askpass.py <> ssh-askpass/plugin/AskpassModel.js": {
+      "authprompts/polkit/polkit_session.py <> polkit-dialog/PolkitModel.js": {
         "value": 1
       },
-      "lib/askpass.py <> ssh-askpass/plugin/test-model.js": {
+      "authprompts/polkit/polkit_session.py <> polkit-dialog/test-model.js": {
         "value": 1
       },
-      "lib/polkit_session.py <> polkit-dialog/PolkitModel.js": {
+      "authprompts/ssh/askpass.py <> ssh-askpass/plugin/AskpassModel.js": {
         "value": 1
       },
-      "lib/polkit_session.py <> polkit-dialog/test-model.js": {
+      "authprompts/ssh/askpass.py <> ssh-askpass/plugin/test-model.js": {
         "value": 1
       },
       "lib/privilege_candidate_builder.py <> privilege/packaging/install-root.py": {
@@ -235,28 +235,91 @@
       }
     },
     "reimplementation": {
+      "authprompts/install/install_core.py::load_manifest#json-io": {
+        "value": 1
+      },
+      "authprompts/install/install_core.py::sha256#file-hash": {
+        "value": 1
+      },
+      "authprompts/polkit/key_recovery.py::fallback#json-io": {
+        "value": 1
+      },
+      "authprompts/turns/keys.py::_records#json-io": {
+        "value": 1
+      },
       "install.py::load#json-io": {
         "value": 1
       },
       "install.py::verify_release_hashes#json-io": {
-        "value": 1
-      },
-      "lib/install_core.py::load_manifest#json-io": {
-        "value": 1
-      },
-      "lib/install_core.py::sha256#file-hash": {
-        "value": 1
-      },
-      "lib/key_recovery.py::fallback#json-io": {
-        "value": 1
-      },
-      "lib/keys.py::_records#json-io": {
         "value": 1
       }
     },
     "smell-async": {},
     "smell-changelog-comment": {},
     "smell-cognitive-complexity": {
+      "authprompts/base/procs.py::connecting": {
+        "value": 1
+      },
+      "authprompts/cli/auth_turn_cli.py::main": {
+        "value": 1
+      },
+      "authprompts/install/install_ssh_config.py::gate_dry_run": {
+        "value": 1
+      },
+      "authprompts/install/install_system.py::_check_apply": {
+        "value": 1
+      },
+      "authprompts/install/install_system.py::system_check": {
+        "value": 1
+      },
+      "authprompts/polkit/key_recovery.py::cycle": {
+        "value": 1
+      },
+      "authprompts/polkit/polkit_session.py::tick": {
+        "value": 1
+      },
+      "authprompts/ssh/askpass.py::main": {
+        "value": 1
+      },
+      "authprompts/ssh/gate.py::_gate": {
+        "value": 1
+      },
+      "authprompts/ssh/watchdog.py::decide": {
+        "value": 1
+      },
+      "authprompts/ssh/watchdog.py::run": {
+        "value": 1
+      },
+      "authprompts/turns/keyuse.py::externals": {
+        "value": 1
+      },
+      "authprompts/turns/keyuse.py::key_users": {
+        "value": 1
+      },
+      "authprompts/turns/ssh_args.py::_command_option": {
+        "value": 1
+      },
+      "authprompts/turns/ssh_args.py::destination": {
+        "value": 1
+      },
+      "authprompts/turns/ssh_args.py::short_circuit": {
+        "value": 1
+      },
+      "authprompts/turns/turns.py::_valid_polkit": {
+        "value": 1
+      },
+      "authprompts/turns/turns.py::_valid_v1": {
+        "value": 1
+      },
+      "authprompts/turns/turns.py::ready": {
+        "value": 1
+      },
+      "authprompts/turns/turns.py::wait_turn": {
+        "value": 1
+      },
+      "authprompts/turns/waiting.py::wait_for_turn": {
+        "value": 1
+      },
       "install.py::install_plugin": {
         "value": 1
       },
@@ -266,73 +329,10 @@
       "install.py::uninstall": {
         "value": 1
       },
-      "lib/askpass.py::main": {
-        "value": 1
-      },
-      "lib/auth_turn_cli.py::main": {
-        "value": 1
-      },
-      "lib/gate.py::_gate": {
-        "value": 1
-      },
-      "lib/install_ssh_config.py::gate_dry_run": {
-        "value": 1
-      },
-      "lib/install_system.py::_check_apply": {
-        "value": 1
-      },
-      "lib/install_system.py::system_check": {
-        "value": 1
-      },
-      "lib/key_recovery.py::cycle": {
-        "value": 1
-      },
-      "lib/keyuse.py::externals": {
-        "value": 1
-      },
-      "lib/keyuse.py::key_users": {
-        "value": 1
-      },
       "lib/pam_waiter.py::decide": {
         "value": 1
       },
-      "lib/polkit_session.py::tick": {
-        "value": 1
-      },
-      "lib/procs.py::connecting": {
-        "value": 1
-      },
-      "lib/ssh_args.py::_command_option": {
-        "value": 1
-      },
-      "lib/ssh_args.py::destination": {
-        "value": 1
-      },
-      "lib/ssh_args.py::short_circuit": {
-        "value": 1
-      },
       "lib/system_apply.py::run": {
-        "value": 1
-      },
-      "lib/turns.py::_valid_polkit": {
-        "value": 1
-      },
-      "lib/turns.py::_valid_v1": {
-        "value": 1
-      },
-      "lib/turns.py::ready": {
-        "value": 1
-      },
-      "lib/turns.py::wait_turn": {
-        "value": 1
-      },
-      "lib/waiting.py::wait_for_turn": {
-        "value": 1
-      },
-      "lib/watchdog.py::decide": {
-        "value": 1
-      },
-      "lib/watchdog.py::run": {
         "value": 1
       },
       "polkit-dialog/fido-contention-watch.py::watch": {
@@ -387,12 +387,12 @@
     },
     "smell-commented-out-code-full": {},
     "smell-complex-boolean": {
-      "lib/key_recovery.py::supported": {
+      "authprompts/polkit/key_recovery.py::supported": {
         "value": 1
       }
     },
     "smell-deep-nesting": {
-      "lib/watchdog.py::run": {
+      "authprompts/ssh/watchdog.py::run": {
         "value": 1
       },
       "polkit-dialog/PolkitModel.js::cardVisible": {
@@ -413,25 +413,40 @@
     },
     "smell-doc-signature-mismatch": {},
     "smell-file-complexity": {
+      "authprompts/base/procs.py::<module>": {
+        "value": 1
+      },
+      "authprompts/polkit/key_recovery.py::<module>": {
+        "value": 1
+      },
+      "authprompts/polkit/polkit_session.py::<module>": {
+        "value": 1
+      },
+      "authprompts/polkit/system_checks.py::<module>": {
+        "value": 1
+      },
+      "authprompts/ssh/askpass.py::<module>": {
+        "value": 1
+      },
+      "authprompts/ssh/gate.py::<module>": {
+        "value": 1
+      },
+      "authprompts/ssh/watchdog.py::<module>": {
+        "value": 1
+      },
+      "authprompts/turns/keys.py::<module>": {
+        "value": 1
+      },
+      "authprompts/turns/keyuse.py::<module>": {
+        "value": 1
+      },
+      "authprompts/turns/notices.py::<module>": {
+        "value": 1
+      },
+      "authprompts/turns/turns.py::<module>": {
+        "value": 1
+      },
       "install.py::<module>": {
-        "value": 1
-      },
-      "lib/askpass.py::<module>": {
-        "value": 1
-      },
-      "lib/gate.py::<module>": {
-        "value": 1
-      },
-      "lib/key_recovery.py::<module>": {
-        "value": 1
-      },
-      "lib/keys.py::<module>": {
-        "value": 1
-      },
-      "lib/keyuse.py::<module>": {
-        "value": 1
-      },
-      "lib/notices.py::<module>": {
         "value": 1
       },
       "lib/pam_edit.py::<module>": {
@@ -440,22 +455,7 @@
       "lib/pam_waiter.py::<module>": {
         "value": 1
       },
-      "lib/polkit_session.py::<module>": {
-        "value": 1
-      },
-      "lib/procs.py::<module>": {
-        "value": 1
-      },
       "lib/system_apply.py::<module>": {
-        "value": 1
-      },
-      "lib/system_checks.py::<module>": {
-        "value": 1
-      },
-      "lib/turns.py::<module>": {
-        "value": 1
-      },
-      "lib/watchdog.py::<module>": {
         "value": 1
       },
       "polkit-dialog/PolkitModel.js::<module>": {
@@ -475,14 +475,14 @@
       }
     },
     "smell-furb": {
-      "lib/keys.py::<module>": {
+      "authprompts/turns/keys.py::<module>": {
         "value": 4
       }
     },
     "smell-hedging-comment": {},
     "smell-narrating-comment": {},
     "smell-numbered-name": {
-      "lib/turns.py::_valid_v1": {
+      "authprompts/turns/turns.py::_valid_v1": {
         "value": 1
       }
     },
@@ -514,7 +514,7 @@
     "smell-skipped-test": {},
     "smell-suppression": {
       "install.py::<module>": {
-        "value": 6
+        "value": 5
       },
       "lib/system_apply.py::<module>": {
         "value": 1
@@ -532,29 +532,29 @@
         "value": 3
       },
       "tools/pam_trial.py::<module>": {
-        "value": 4
+        "value": 3
       }
     },
     "smell-swallowed-exception": {
+      "authprompts/polkit/polkit_session.py::_pin_failed": {
+        "value": 1
+      },
+      "authprompts/polkit/polkit_session.py::_read_tries": {
+        "value": 1
+      },
+      "authprompts/polkit/polkit_session.py::cancel": {
+        "value": 1
+      },
+      "authprompts/polkit/polkit_session.py::end": {
+        "value": 2
+      },
+      "authprompts/polkit/polkit_session.py::run": {
+        "value": 2
+      },
+      "authprompts/ssh/watchdog.py::run": {
+        "value": 1
+      },
       "lib/pam_waiter.py::main": {
-        "value": 1
-      },
-      "lib/polkit_session.py::_pin_failed": {
-        "value": 1
-      },
-      "lib/polkit_session.py::_read_tries": {
-        "value": 1
-      },
-      "lib/polkit_session.py::cancel": {
-        "value": 1
-      },
-      "lib/polkit_session.py::end": {
-        "value": 2
-      },
-      "lib/polkit_session.py::run": {
-        "value": 2
-      },
-      "lib/watchdog.py::run": {
         "value": 1
       },
       "polkit-dialog/fido-wait-free.py::<module>": {
@@ -568,57 +568,75 @@
     "smell-test-without-assertion": {},
     "smell-todo-without-owner": {},
     "smell-too-many-parameters": {
+      "authprompts/base/events.py::event": {
+        "value": 1
+      },
+      "authprompts/base/events.py::notify_argv": {
+        "value": 1
+      },
+      "authprompts/base/events.py::send": {
+        "value": 1
+      },
+      "authprompts/polkit/polkit_session.py::__init__": {
+        "value": 1
+      },
+      "authprompts/ssh/watchdog.py::run": {
+        "value": 1
+      },
+      "authprompts/turns/notices.py::__init__": {
+        "value": 1
+      },
+      "authprompts/turns/notices.py::__init__#2": {
+        "value": 1
+      },
+      "authprompts/turns/turns.py::register": {
+        "value": 1
+      },
+      "authprompts/turns/turns.py::register_polkit": {
+        "value": 1
+      },
+      "authprompts/turns/turns.py::update": {
+        "value": 1
+      },
+      "authprompts/turns/turns.py::update_polkit": {
+        "value": 1
+      },
+      "authprompts/turns/turns.py::wait_turn": {
+        "value": 1
+      },
+      "authprompts/turns/waiting.py::wait_for_turn": {
+        "value": 1
+      },
       "install.py::install": {
         "value": 1
       },
       "lib/auth_apply.py::_step": {
         "value": 1
-      },
-      "lib/events.py::event": {
-        "value": 1
-      },
-      "lib/events.py::notify_argv": {
-        "value": 1
-      },
-      "lib/events.py::send": {
-        "value": 1
-      },
-      "lib/notices.py::__init__": {
-        "value": 1
-      },
-      "lib/notices.py::__init__#2": {
-        "value": 1
-      },
-      "lib/polkit_session.py::__init__": {
-        "value": 1
-      },
-      "lib/turns.py::register": {
-        "value": 1
-      },
-      "lib/turns.py::register_polkit": {
-        "value": 1
-      },
-      "lib/turns.py::update": {
-        "value": 1
-      },
-      "lib/turns.py::update_polkit": {
-        "value": 1
-      },
-      "lib/turns.py::wait_turn": {
-        "value": 1
-      },
-      "lib/waiting.py::wait_for_turn": {
-        "value": 1
-      },
-      "lib/watchdog.py::run": {
-        "value": 1
       }
     },
     "smell-too-many-returns": {
-      "lib/auth_turn_cli.py::main": {
+      "authprompts/cli/auth_turn_cli.py::main": {
         "value": 1
       },
-      "lib/gate.py::_gate": {
+      "authprompts/polkit/polkit_session.py::tick": {
+        "value": 1
+      },
+      "authprompts/ssh/gate.py::_gate": {
+        "value": 1
+      },
+      "authprompts/ssh/sshkey.py::read": {
+        "value": 1
+      },
+      "authprompts/turns/turns.py::_valid_polkit": {
+        "value": 1
+      },
+      "authprompts/turns/turns.py::_valid_v1": {
+        "value": 1
+      },
+      "authprompts/turns/turns.py::ready": {
+        "value": 1
+      },
+      "authprompts/turns/turns.py::wait_turn": {
         "value": 1
       },
       "lib/pam_waiter.py::decide": {
@@ -630,28 +648,10 @@
       "lib/pam_waiter.py::parse_entry": {
         "value": 1
       },
-      "lib/polkit_session.py::tick": {
-        "value": 1
-      },
-      "lib/sshkey.py::read": {
-        "value": 1
-      },
       "lib/system_apply.py::edit_pam": {
         "value": 1
       },
       "lib/system_apply.py::run": {
-        "value": 1
-      },
-      "lib/turns.py::_valid_polkit": {
-        "value": 1
-      },
-      "lib/turns.py::_valid_v1": {
-        "value": 1
-      },
-      "lib/turns.py::ready": {
-        "value": 1
-      },
-      "lib/turns.py::wait_turn": {
         "value": 1
       },
       "polkit-dialog/PolkitModel.js::cardVisible": {

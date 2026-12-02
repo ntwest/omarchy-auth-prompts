@@ -78,19 +78,14 @@ its state, the evidence, and the next step. Items marked **owner** need a decisi
 
 ## Modules and code structure
 
-10. **`lib/` is one flat folder, so its boundaries are not checked.** **Owner.** **Done in part.** The sprawl
-    charters now split it by job into `lib-base`, `lib-turns`, `lib-ssh`, `lib-polkit` and
-    `lib-cli` (commit `62e0b58`), and the imports already flow one way:
-    `lib-cli → lib-ssh, lib-polkit → lib-turns → lib-base`. The
-    [module picture](diagrams/system/component-lib.svg) draws it. But the files are loose modules
-    on `sys.path`, not a package, so sprawl reports `graph-coverage: 42 Python files not in any
-    package` and cannot fail a wrong-way import. Next: make `lib/` a package with one subpackage
-    per charter (`authprompts/base`, `turns`, `ssh`, `polkit`, `cli`) and add `may_import` to each
-    charter. That changes every import, `RELEASE_FILES`, the launchers, and the root waiter's
-    `sys.path`, so it ships as its own release. The [lib package plan](proposals/2026-12-01-lib-package.md)
-    keeps the five root-installed modules flat where they are, so it needs a user release only.
-11. **`install.py` is split.** Done 1 December: 882 lines, with `lib/install_core.py`,
-    `lib/install_ssh_config.py` and `lib/install_system.py`. The root-installed files did not change.
+10. **`lib/` is now the `authprompts` package.** **Owner.** **Built on branch `lib-package`, not yet
+    released.** The sprawl charters split it by job into `lib-base`, `lib-turns`, `lib-ssh`,
+    `lib-polkit` and `lib-cli`, and each now has a `may_import` list that sprawl checks. The
+    [lib package plan](plans/2026-12-01-lib-package.md) is steps 1 to 5 plus the installer matrix test of
+    step 6. Left: step 6's rollout, one host at a time. The eight installed root files are
+    byte-identical to the new release's, so it needs no root reinstall.
+11. **`install.py` is split.** Done 1 December: 882 lines, with `authprompts/install/install_core.py`,
+    `install_ssh_config.py` and `install_system.py`. The root-installed files did not change.
 12. **`polkit-dialog/` mixes shipped and investigation code.** The charters separate the plugin,
     the three shipped helpers, and the tools no release installs. Leave the files where they are:
     two of those tools are live on omarchy-basement (item 12a).

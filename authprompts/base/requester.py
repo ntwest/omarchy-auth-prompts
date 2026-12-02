@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import procs
-from textutil import clean
+from authprompts.base import procs
+from authprompts.base.textutil import clean
 
 # Plumbing between the asker and us: never named as the asker.
 WRAPPERS = frozenset({

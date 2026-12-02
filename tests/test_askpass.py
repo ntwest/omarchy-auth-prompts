@@ -11,11 +11,12 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import askpass
-import procs
 import pytest
-import turns
 from test_sshkey import ED25519_SK, write_sk
+
+from authprompts.base import procs
+from authprompts.ssh import askpass
+from authprompts.turns import turns
 
 if TYPE_CHECKING:
     from conftest import FakeSystem

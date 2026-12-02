@@ -77,7 +77,7 @@ The askpass card does not register a turn.
 
 An error after registration removes the entry and leaves ssh unchanged.
 
-They follow [lib/gate.py](../../lib/gate.py), [lib/watchdog.py](../../lib/watchdog.py), [lib/askpass.py](../../lib/askpass.py), and [lib/turns.py](../../lib/turns.py).
+They follow [authprompts/ssh/gate.py](../../authprompts/ssh/gate.py), [authprompts/ssh/watchdog.py](../../authprompts/ssh/watchdog.py), [authprompts/ssh/askpass.py](../../authprompts/ssh/askpass.py), and [authprompts/turns/turns.py](../../authprompts/turns/turns.py).
 
 ## Polkit request and the turn list
 
@@ -105,7 +105,7 @@ The waiter never authenticates.
 
 [![PNG of that polkit order](polkit/sequence-polkit-turn.png)](polkit/sequence-polkit-turn.png)
 
-They follow [lib/polkit_session.py](../../lib/polkit_session.py), [lib/pam_waiter.py](../../lib/pam_waiter.py), and [polkit-dialog/PolkitAgent.qml](../../polkit-dialog/PolkitAgent.qml).
+They follow [authprompts/polkit/polkit_session.py](../../authprompts/polkit/polkit_session.py), [lib/pam_waiter.py](../../lib/pam_waiter.py), and [polkit-dialog/PolkitAgent.qml](../../polkit-dialog/PolkitAgent.qml).
 
 ## Ordinary SSH carries a root request
 
@@ -183,11 +183,11 @@ They follow lib/seat_session.py, lib/seat_session_runtime.py, lib/seat_job_runti
 
 [![PNG of that readiness decision](authentication-turns/activity-turn-ready.png)](authentication-turns/activity-turn-ready.png)
 
-It follows `ready` in [lib/turns.py](../../lib/turns.py).
+It follows `ready` in [authprompts/turns/turns.py](../../authprompts/turns/turns.py).
 
 ## When does the SSH turn end?
 
-[activity-watchdog.svg](ssh-login/activity-watchdog.svg) is one poll of [lib/watchdog.py](../../lib/watchdog.py) `decide` and the taken check in `run`.
+[activity-watchdog.svg](ssh-login/activity-watchdog.svg) is one poll of [authprompts/ssh/watchdog.py](../../authprompts/ssh/watchdog.py) `decide` and the taken check in `run`.
 
 [![One poll of the SSH turn watchdog](ssh-login/activity-watchdog.svg)](ssh-login/activity-watchdog.svg)
 

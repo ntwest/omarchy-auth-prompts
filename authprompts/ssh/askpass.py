@@ -24,15 +24,14 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
-import keys
-import procs
-import settings
-import sshkey
-from textutil import clean
-from turns import TurnList
+from authprompts.base import procs, settings
+from authprompts.base.textutil import clean
+from authprompts.ssh import sshkey
+from authprompts.turns import keys
+from authprompts.turns.turns import TurnList
 
 if TYPE_CHECKING:
-    from agent_context import AgentContext
+    from authprompts.turns.agent_context import AgentContext
 
 PLUGIN = "ntw.ssh-askpass"
 PIN_PROMPT = re.compile(r"^Enter PIN for (ED25519|ECDSA)-SK key (?P<key>.+): $")

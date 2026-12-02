@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import NotRequired, TypedDict, cast
 
-from textutil import clean
+from authprompts.base.textutil import clean
 
 ENVIRONMENT_VARIABLE = "OMARCHY_AUTH_AGENT_CONTEXT"
 MAX_RAW_BYTES = 3072

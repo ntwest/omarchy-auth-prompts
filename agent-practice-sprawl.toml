@@ -13,6 +13,11 @@ require_files = ["AGENTS.md"]
 pytest_timeout = true
 max_unpushed_commits = 30
 
+[graph]
+# Python files meant to stay loose scripts, outside the authprompts package: the installer, the four
+# modules the root half installs flat (lib/; fido_locks stays in polkit-dialog/), the plugin helpers and diagnostics, and developer tools.
+loose = ["install.py", "lib/*.py", "polkit-dialog/*.py", "polkit-dialog/*/*.py", "tools/*.py"]
+
 [[module]]
 name = "tests"
 paths = ["tests/**", "**/tests/**", "**/test_*.py", "**/*_test.py", "**/*.test.*", "**/*.spec.*"]
@@ -21,43 +26,48 @@ reason = "Tightened 2026-12-01 after the legacy broker tests were removed: curre
 
 [[module]]
 name = "lib-base"
-paths = ["lib/settings.py", "lib/procs.py", "lib/textutil.py", "lib/events.py", "lib/notices.py", "lib/diagnostics.py", "lib/requester.py", "lib/names.py"]
+paths = ["authprompts/base/**"]
+may_import = []
 budget_lines = 910
 reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
-owns = "Shared plumbing for every prompt: paths, timings and test mode (settings), read-only /proc views, text cleanup, the events log and the waiting notifications, and who asked for an authentication."
+owns = "Shared plumbing for every prompt: paths, timings and test mode (settings), read-only /proc views, text cleanup, the events log and the notification send and dismiss (events), and who asked for an authentication."
 capabilities = ["subprocess"]
-consumers = []
+consumers = ["lib-cli", "install", "lib-ssh", "lib-polkit", "lib-turns"]
 
 [[module]]
 name = "lib-turns"
-paths = ["lib/turns.py", "lib/pam_waiter.py", "lib/agent_context.py", "lib/keys.py", "lib/keywatch.py", "lib/keyuse.py", "lib/busy.py", "lib/ssh_args.py", "lib/wrong_pin.py", "lib/waiting.py"]
+paths = ["authprompts/turns/**", "lib/pam_waiter.py"]
+may_import = ["lib-base", "polkit-dialog-helpers"]
 budget_lines = 2053
 reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
-owns = "The turn list that lets one authentication at a time use the security key: queueing and releasing turns, the root PAM waiter that holds a polkit request until its turn, watching and scanning FIDO devices without opening them, and the shared wait loop."
+owns = "The turn list that lets one authentication at a time use the security key: queueing and releasing turns, the root PAM waiter that holds a polkit request until its turn, watching and scanning FIDO devices without opening them, the words and timing of the waiting notifications (notices), and the shared wait loop."
 capabilities = ["subprocess"]
-consumers = []
+consumers = ["lib-cli", "install", "lib-ssh", "lib-polkit"]
 
 [[module]]
 name = "lib-ssh"
-paths = ["lib/gate.py", "lib/watchdog.py", "lib/askpass.py", "lib/sshkey.py"]
+paths = ["authprompts/ssh/**"]
+may_import = ["lib-turns", "lib-base"]
 budget_lines = 1022
 reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
 owns = "SSH's use of the security key: the ssh-gate run from ssh's config before any key is touched, the watchdog that holds the turn while ssh signs or asks, and the askpass helper that shows the SSH card."
 capabilities = ["network", "subprocess"]
-consumers = []
+consumers = ["lib-cli", "install"]
 
 [[module]]
 name = "lib-polkit"
-paths = ["lib/polkit_session.py", "lib/key_recovery.py", "lib/system_checks.py", "lib/pam_edit.py", "lib/system_apply.py", "lib/auth_apply.py"]
+paths = ["authprompts/polkit/**", "lib/pam_edit.py", "lib/system_apply.py", "lib/auth_apply.py"]
+may_import = ["lib-turns", "lib-base", "polkit-dialog-helpers"]
 budget_lines = 1961
 reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
 owns = "Polkit's use of the security key and the root side of installing: the companion process for one polkit card, guarded key recovery, the machine checks that decide whether a card may hide, and the root helpers that edit /etc/pam.d/polkit-1."
 capabilities = ["subprocess"]
-consumers = []
+consumers = ["lib-cli", "install"]
 
 [[module]]
 name = "lib-cli"
-paths = ["lib/auth_turn_cli.py"]
+paths = ["authprompts/cli/**"]
+may_import = ["lib-ssh", "lib-polkit", "lib-turns", "lib-base"]
 budget_lines = 224
 reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
 owns = "The auth-turn command line: parses the subcommand and hands it to the turn, SSH or polkit code. Holds no rules of its own."
@@ -66,7 +76,8 @@ consumers = []
 
 [[module]]
 name = "install"
-paths = ["install.py", "lib/install_*.py", "install-yubikey-auth.sh", "bin/**", "scripts/**"]
+paths = ["install.py", "authprompts/install/**", "install-yubikey-auth.sh", "bin/**", "scripts/**"]
+may_import = ["lib-ssh", "lib-polkit", "lib-turns", "lib-base"]
 budget_lines = 1553
 reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
 owns = "Installing, upgrading and rolling back a release under ~/.local/share/omarchy-auth-prompts, the root install step, and the small launchers in bin/ (auth-turn, pkexec-queued, omarchy-ssh-askpass, auth-prompts-apply)."
@@ -80,7 +91,7 @@ budget_lines = 519
 reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
 owns = "The shipped helpers the polkit card calls for key facts: which FIDO devices hold libfido2 locks, the security-key status line, and the pam_u2f trace reader."
 capabilities = ["subprocess"]
-consumers = []
+consumers = ["lib-turns", "lib-polkit"]
 
 [[module]]
 name = "polkit-dialog-diagnostics"

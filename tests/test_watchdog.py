@@ -11,12 +11,12 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, final
 
-import keys
-import procs
 import pytest
-import turns
-import watchdog
-from watchdog import Observation, Timings, WatchState, decide
+
+from authprompts.base import procs
+from authprompts.ssh import watchdog
+from authprompts.ssh.watchdog import Observation, Timings, WatchState, decide
+from authprompts.turns import keys, turns
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator

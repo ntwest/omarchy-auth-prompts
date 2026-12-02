@@ -6,7 +6,7 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
-import keywatch
+from authprompts.turns import keywatch
 
 if TYPE_CHECKING:
     from pathlib import Path

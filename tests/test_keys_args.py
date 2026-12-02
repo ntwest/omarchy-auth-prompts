@@ -6,8 +6,8 @@ import json
 from typing import TYPE_CHECKING
 
 import fido_locks
-import keys
-import ssh_args
+
+from authprompts.turns import keys, ssh_args
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -22,7 +22,7 @@ request is cancelled exactly as today, and `pam_u2f` never asks the local key wh
 locked.
 
 **Ownership.** This repository owns the card (`polkit-dialog/PolkitAgent.qml`,
-`polkit-dialog/PolkitModel.js`) and its companion (`lib/polkit_session.py`). remote-approval owns
+`polkit-dialog/PolkitModel.js`) and its companion (`authprompts/polkit/polkit_session.py`). remote-approval owns
 `approve-pam` and the seat choice; it already sends a locked host's desktop request to every
 connected seat (its `docs/architecture.md`, "seat-locator" step 5, which records that this
 repository's card blocks the path). The root waiter (`lib/pam_waiter.py`) is unchanged.
@@ -136,7 +136,7 @@ fire during a hold.
    a companion started locked), posts no notice, and promotes after `unlocked`; `locked` waiting on
    stdin wins over a ready promotion; `locked` after the turn changes nothing.
 3. `PolkitAgent.qml` wiring (first lock reading before the start line, `lockStep`), the
-   `locked_hold` setting in `lib/settings.py` with the card's copy `PolkitModel.LOCKED_HOLD_MS`
+   `locked_hold` setting in `authprompts/base/settings.py` with the card's copy `PolkitModel.LOCKED_HOLD_MS`
    (the card has no settings path; a test keeps them equal), and the wiring test in
    `tests/test_polkit_card_wiring.py`.
 4. Docs: `docs/architecture/local-authentication.md` (the lock section), `docs/open-items.md`, and

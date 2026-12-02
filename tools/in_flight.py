@@ -16,10 +16,9 @@ from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in (".", "lib", "polkit-dialog")]
 
-import busy  # noqa: E402
-import procs  # noqa: E402
-
 import install  # noqa: E402
+from authprompts.base import procs  # noqa: E402
+from authprompts.turns import busy  # noqa: E402
 
 
 def companions() -> list[procs.Proc]:

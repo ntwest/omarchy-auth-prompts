@@ -34,20 +34,15 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol
 
-import events
-import keys
-import keyuse
-import notices
-import procs
-import settings
-import wrong_pin
-from keywatch import KeyWatch
+from authprompts.base import events, procs, settings
+from authprompts.turns import keys, keyuse, notices, wrong_pin
+from authprompts.turns.keywatch import KeyWatch
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
     from types import FrameType
 
-    from turns import KeyBusy, TurnList
+    from authprompts.turns.turns import KeyBusy, TurnList
 
 class Waiter(Protocol):
     """What run() sleeps on between polls: True from wait() means a FIDO node was opened or closed."""

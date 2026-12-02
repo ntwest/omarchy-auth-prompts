@@ -7,15 +7,15 @@ import os
 import random
 import subprocess
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pam_waiter
 import pytest
-import turns
+
+from authprompts.turns import turns
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from conftest import FakeSystem
 
 BRAVE = turns.KeyBusy("Brave", "Brave (brave, pid 4120)", browser=True)
@@ -397,10 +397,10 @@ def test_random_interleavings_always_progress() -> None:
 def test_many_concurrent_registrations_with_polkit(tmp_path: Path) -> None:
     tl = turns.TurnList(tmp_path / "q")
     polkit(tl)
-    script = ("import sys; sys.path[:0] = sys.argv[1:3]; import turns, pathlib, os;"
+    script = ("import sys; sys.path[:0] = sys.argv[1].split(':'); from authprompts.turns import turns; import pathlib, os;"
               "print(turns.TurnList(pathlib.Path(sys.argv[3])).register('ssh', os.getpid(), 'x', 'y')['seq'])")
-    lib = str(turns.__file__).rsplit("/", 1)[0]
-    children = [subprocess.Popen(["/usr/bin/python3", "-I", "-c", script, lib, lib.replace("/lib", "/polkit-dialog"),
+    repo = Path(turns.__file__).resolve().parents[2]
+    children = [subprocess.Popen(["/usr/bin/python3", "-I", "-c", script, f"{repo}:{repo / 'lib'}:{repo / 'polkit-dialog'}", "",
                                   str(tmp_path / "q")], stdout=subprocess.PIPE, text=True) for _ in range(5)]
     seqs = sorted(int(c.communicate()[0]) for c in children)
     assert seqs == list(range(seqs[0], seqs[0] + 5))

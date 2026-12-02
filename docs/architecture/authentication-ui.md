@@ -73,7 +73,7 @@ Main and Legion completed real SSH and local approval demonstrations. The later 
 
 ## Evidence
 
-- Code: the auth-cards card (`plugin/AuthCard.qml` in the auth-cards repository), [Polkit adapter](../../polkit-dialog/PolkitAgent.qml), [SSH adapter](../../ssh-askpass/plugin/shell.qml), and [agent context](../../lib/agent_context.py).
+- Code: the auth-cards card (`plugin/AuthCard.qml` in the auth-cards repository), [Polkit adapter](../../polkit-dialog/PolkitAgent.qml), [SSH adapter](../../ssh-askpass/plugin/shell.qml), and [agent context](../../authprompts/turns/agent_context.py).
 - Tests: the card's Qt behavior tests live in auth-cards (`just check` there); here, [presentation models](../../tests/test-auth-presentation.js), and [agent context](../../tests/test_agent_context.py).
 - Lifecycle: the completed UI plan was removed on 2026-11-14; current truth lives here.
 - Verified: November 6, 2026, from existing source, gate results and recorded live demonstrations. The input guard and tries-line sections were verified 2026-11-14 by source inspection. Broader acceptance remains in the [roadmap](../../plans/README.md).

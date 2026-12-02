@@ -9,8 +9,7 @@ tests neither wait for the real desktop nor depend on it.
 
 from __future__ import annotations
 
-import procs
-import settings
+from authprompts.base import procs, settings
 
 POLKIT_COMMS = frozenset({"polkit-agent-he", "polkit-agent-helper-1"})  # comm is cut to 15 chars
 SK_HELPER_COMM = "ssh-sk-helper"

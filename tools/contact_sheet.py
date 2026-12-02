@@ -20,11 +20,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in ("lib",)]
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in (".", "lib", "polkit-dialog")]
 
-import events  # noqa: E402
-import notices  # noqa: E402
-from turns import Entry, KeyBusy, PolkitEntry, Verdict  # noqa: E402
+from authprompts.base import events  # noqa: E402
+from authprompts.turns import notices  # noqa: E402
+from authprompts.turns.turns import Entry, KeyBusy, PolkitEntry, Verdict  # noqa: E402
 
 BACKDROP = (760, 520)  # logical px; PREVIEW_BACKDROP in both plugins' models
 SETTLE = 1.0  # seconds a card gets to draw before the screenshot
@@ -122,7 +122,7 @@ def _body(entry: PolkitEntry | Entry, detail: str = "", terminal: str = "") -> s
 
 
 def notice_tiles() -> list[Notice]:
-    """Every C2 notification and terminal text, from the code that writes them (lib/notices.py, lib/events.py)."""
+    """Every C2 notification and terminal text, from the code that writes them (authprompts/turns/notices.py, authprompts/base/events.py)."""
     pk, ssh = POLKIT_ENTRY, SSH_ENTRY
     brave = Verdict(ready=False, place=1, busy=KeyBusy("Brave", "Brave (brave, pid 4120)", browser=True))
     tool = Verdict(ready=False, place=1, busy=KeyBusy("fido2-token", "fido2-token (fido2-token, pid 77)"))

@@ -9,11 +9,11 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any
 
-import gate
-import keys
 import pytest
-import settings
-import turns
+
+from authprompts.base import settings
+from authprompts.ssh import gate
+from authprompts.turns import keys, turns
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence

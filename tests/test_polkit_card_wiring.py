@@ -256,7 +256,7 @@ def test_the_companion_starts_only_after_the_first_lock_reading_and_the_line_car
 
 
 def test_the_provisional_hold_is_under_the_companions_claim_wait() -> None:
-    import settings
+    from authprompts.base import settings
 
     model = (Path(__file__).resolve().parent.parent / "polkit-dialog/PolkitModel.js").read_text()
     m = re.search(r"^var PROVISIONAL_HOLD_MS = (\d+)", model, re.MULTILINE)
@@ -266,7 +266,7 @@ def test_the_provisional_hold_is_under_the_companions_claim_wait() -> None:
 
 
 def test_the_cards_hold_matches_the_settings_default() -> None:
-    import settings
+    from authprompts.base import settings
 
     model = (Path(__file__).resolve().parent.parent / "polkit-dialog/PolkitModel.js").read_text()
     m = re.search(r"^var LOCKED_HOLD_MS = (\d+)", model, re.MULTILINE)

@@ -3,9 +3,8 @@ polkit companion (spec v2.5: "as the SSH watchdog does"; one copy of the rule)."
 
 from __future__ import annotations
 
-import events
-import keys
-import notices
+from authprompts.base import events
+from authprompts.turns import keys, notices
 
 
 def reread(retries: int, plug: str, event: str, action: str, requester: str) -> keys.Reading | None:

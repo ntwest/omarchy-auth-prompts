@@ -26,8 +26,8 @@ from pathlib import Path
 from typing import cast
 
 import fido_locks
-import procs
-import settings
+
+from authprompts.base import procs, settings
 
 _PIN = re.compile(r"^pin retries: (\d+)$", re.M)
 _UV = re.compile(r"^uv retries: (\d+)$", re.M)

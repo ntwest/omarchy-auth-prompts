@@ -4,8 +4,9 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-import key_recovery as recovery
 import pytest
+
+from authprompts.polkit import key_recovery as recovery
 
 if TYPE_CHECKING:
     from collections.abc import Sequence, Set

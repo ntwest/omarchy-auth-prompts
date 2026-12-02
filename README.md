@@ -40,7 +40,8 @@ Proposed work: [screen unlock and USB/YubiKey boot unlock](docs/plans/2026-10-25
 | `skills/security-keys/` | The agent skill: rules for working near a pending authentication |
 | [`install-yubikey-auth.sh`](install-yubikey-auth.sh) | pam_u2f setup for polkit and sudo |
 | [`install.py`](install.py) | Release install for this user: `make install ARGS="--auth-card /mnt/work/projects/auth-cards/plugin/AuthCard.qml"` / `make uninstall`. The card comes only from the auth-cards repository (no copy here); later installs carry it forward from the active release. A host with no auth-cards checkout (basement, the laptops) first needs `plugin/AuthCard.qml` copied over from main's checkout; pass that copy with `--auth-card`. Nothing installed points into the repo; `uninstall` restores what it replaced |
-| `lib/` | The turn list (`turns.py`), the ssh gate (`gate.py`), the watchdog that holds and releases an ssh's turn, and the Python askpass (`askpass.py`), with their helpers |
+| `authprompts/` | The user-side Python package, one subpackage per sprawl charter: `base` (settings, procs, events), `turns` (the turn list, notices, key scanning), `ssh` (the gate, the watchdog, the Python askpass), `polkit` (the companion process, key recovery, machine checks), `cli` (`auth-turn`) and `install` (what `install.py` calls). Each may import only the ones below it, which `agent-practice-sprawl.toml` (`may_import`) checks |
+| `lib/` | The four flat modules the root half installs under `/usr/local/lib/omarchy-auth-prompts/lib/` (with `polkit-dialog/fido_locks.py`): `pam_waiter.py`, `pam_edit.py`, `system_apply.py` and `auth_apply.py`. They import only each other, so the emergency `system_apply.py uninstall` works from the installed folder alone, and a user release changes none of the eight installed root files |
 | `ssh/` | `omarchy-auth-prompts.conf.in`, the `Match exec` block installed as `~/.ssh/omarchy-auth-prompts.conf` |
 | `bin/` | Entry points: `auth-turn`, `omarchy-ssh-askpass` and `pkexec-queued` (`pkexec` through the turn list; works around Quickshell 0.3.1 dropping overlapping polkit requests). Tests: `tests/test-pkexec-queued.sh` |
 | `tools/` | `contact_sheet.py`: every dialog state rendered on a plain backdrop (see below) |
@@ -65,7 +66,7 @@ temporary files on the local SSD when running `just test` or `just build`.
 Without an override these recipes use `TMPDIR`, falling back to `/tmp`.
 `just clean` uses the same root and removes completed runs marked by this project.
 
-In the gate: `lib/`, `install.py`, the `bin/*` entry points (`auth-turn`, `omarchy-ssh-askpass`,
+In the gate: `authprompts/`, `lib/`, `install.py`, the `bin/*` entry points (`auth-turn`, `omarchy-ssh-askpass`,
 `auth-turn-pam`, `auth-prompts-apply`, `auth-prompts-pin-off`), `tools/`, `polkit-dialog/fido_locks.py`, `security-key-status.py`,
 `pam-u2f-trace.py`, `tests/`.
 Left out on purpose: `fido-wait-free.py` (replaced by the PAM turn waiter in project C; the old
@@ -148,7 +149,7 @@ can approve the wrong request, and concurrent access wedges the FIDO applet for 
   the gate only sees the host and the key. Tailscale SSH, Teleport, AWS SSM and Cloudflare Access
   logins are only as strong as their own sign-in and do not use the key, so they take no turn;
   logins that use a security-key certificate still queue.
-- **The askpass** (`omarchy-ssh-askpass`, `lib/askpass.py`) only displays: the turn is the gate's.
+- **The askpass** (`omarchy-ssh-askpass`, `authprompts/ssh/askpass.py`) only displays: the turn is the gate's.
   It takes the label, root warning and PIN tries from the turn entry, and says "unverified host"
   when there is none. See [`ssh-askpass/README.md`](ssh-askpass/README.md).
 - **Session `SSH_ASKPASS`.** `--session-env` writes `~/.config/uwsm/env.d/50-omarchy-auth-prompts`

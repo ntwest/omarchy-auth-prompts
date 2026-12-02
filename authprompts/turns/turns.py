@@ -31,16 +31,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 import fido_locks
-import procs
-import settings
-from agent_context import ENVIRONMENT_VARIABLE, normalize, parse
 from pam_waiter import current_key
-from textutil import clean
+
+from authprompts.base import procs, settings
+from authprompts.base.textutil import clean
+from authprompts.turns.agent_context import ENVIRONMENT_VARIABLE, normalize, parse
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
 
-    from agent_context import AgentContext
+    from authprompts.turns.agent_context import AgentContext
 
 type Kind = Literal["ssh", "pkexec"]
 type State = Literal["waiting", "active", "locked"]

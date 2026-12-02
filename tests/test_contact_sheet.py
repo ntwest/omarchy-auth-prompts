@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 
 import contact_sheet as cs
-import events
-import notices
-from turns import KeyBusy, Verdict
+
+from authprompts.base import events
+from authprompts.turns import notices
+from authprompts.turns.turns import KeyBusy, Verdict
 
 
 def test_window_border_from_hyprctl_gradient() -> None:

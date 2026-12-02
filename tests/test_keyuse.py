@@ -5,15 +5,17 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
-import keyuse
-import procs
 import pytest
+
+from authprompts.base import procs
+from authprompts.turns import keyuse
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import turns
     from conftest import FakeSystem
+
+    from authprompts.turns import turns
 
 FIDO = bytes([0x06, 0xD0, 0xF1, 0x09, 0x01])
 UID = 1000

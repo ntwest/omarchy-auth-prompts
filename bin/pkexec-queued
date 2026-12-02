@@ -18,7 +18,7 @@
 # C2: the wait also holds back while a polkit request is live and while another program has the
 # security key (line + notification say which); a click on the notification cancels: exit 130.
 #
-# Test mode (lib/settings.py): OMARCHY_AUTH_PROMPTS_TEST=1 with OMARCHY_AUTH_PROMPTS_RUNTIME
+# Test mode (authprompts/base/settings.py): OMARCHY_AUTH_PROMPTS_TEST=1 with OMARCHY_AUTH_PROMPTS_RUNTIME
 # outside /run/user/ moves the runtime dir there and runs $PKEXEC (a stub) instead of pkexec.
 set -u
 dir=/run/user/$(id -u)/omarchy-auth-prompts

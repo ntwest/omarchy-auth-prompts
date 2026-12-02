@@ -8,11 +8,10 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import events
-import notices
-import procs
 import pytest
-import turns
+
+from authprompts.base import events, procs
+from authprompts.turns import notices, turns
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -395,7 +394,7 @@ def test_sweep_drops_old_markers_and_caps_its_work(tmp_path: Path, monkeypatch: 
 
 
 def test_shared_texts_for_the_watchdog_gate_and_contact_sheet() -> None:
-    import events
+    from authprompts.base import events
 
     assert notices.taken_line("Brave") == "auth-turn: cancelled: security key taken by Brave"
     assert notices.gave_up_line("ntw@host", 120) == "auth-turn: gave up after 2 min; stopping ssh ntw@host"

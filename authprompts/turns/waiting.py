@@ -8,16 +8,14 @@ import os
 import sys
 from typing import TYPE_CHECKING
 
-import keys
-import keyuse
-import notices
-from diagnostics import DiagnosticRelay
-from keywatch import KeyWatch
+from authprompts.base.diagnostics import DiagnosticRelay
+from authprompts.turns import keys, keyuse, notices
+from authprompts.turns.keywatch import KeyWatch
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from turns import AnyEntry, KeyBusy, Outcome, TurnList, Verdict
+    from authprompts.turns.turns import AnyEntry, KeyBusy, Outcome, TurnList, Verdict
 
     Ready = Callable[[AnyEntry, list[AnyEntry], Sequence[KeyBusy], Sequence[KeyBusy]], Verdict]
 

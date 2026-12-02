@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pam_waiter as w
-import procs
 import pytest
 from conftest import (
     FIDO2_AFTER_FINGERPRINT,
@@ -32,6 +31,8 @@ from conftest import (
     run_waiter_child,
     waiter_child_argv,
 )
+
+from authprompts.base import procs
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator
@@ -457,7 +458,7 @@ LAUNCHER_CHILD = (
 )
 
 
-def test_the_launcher_finds_its_own_lib_first(tmp_path: Path) -> None:
+def test_the_launcher_finds_its_own_modules_first(tmp_path: Path) -> None:
     """Final review 2: bin/auth-turn-pam puts its own ../lib in front of sys.path. In a child without
     lib/ on sys.path and with a decoy pam_waiter first, the module it runs is the launcher's (its
     main() replaced on import: no real config, syslog trapped)."""

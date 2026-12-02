@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import procs
+from authprompts.base import procs
 
 if TYPE_CHECKING:
     from conftest import FakeSystem

@@ -13,8 +13,6 @@ import subprocess
 import time
 from typing import TYPE_CHECKING, Any, override
 
-import install_core
-import install_system
 import pam_edit
 import pytest
 import system_apply
@@ -24,6 +22,7 @@ from conftest import (
     FINGERPRINT_AND_FIDO2,
     FINGERPRINT_BEFORE_GATE,
     FINGERPRINT_ONLY,
+    install_flat_release,
     omarchy_setup_fingerprint,
     run_waiter_child,
     systemctl_stub,
@@ -31,6 +30,7 @@ from conftest import (
 from pam_waiter import WAITER_LINE, Config, waiter_line
 
 import install
+from authprompts.install import install_core, install_system
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
@@ -625,7 +625,7 @@ def test_rollback_to_a_release_without_the_companion_refuses_while_the_root_half
         user_side: Sys) -> None:
     install.install("t2", home=user_side.home, out=Out())
     install_system.system_install(home=user_side.home, out=Out())
-    (install.Layout(user_side.home).releases / "t1" / "lib/polkit_session.py").unlink()   # a pre-C2 release
+    (install.Layout(user_side.home).releases / "t1" / "authprompts/polkit/polkit_session.py").unlink()   # a pre-C2 release
     (install.Layout(user_side.home).releases / "t1" / "RELEASE.json").unlink()  # predates release hashes too
     with pytest.raises(install.InstallError) as e:
         install.rollback(home=user_side.home, out=Out())
@@ -642,7 +642,7 @@ def test_cli_uninstall_and_rollback_print_the_commands_and_take_force(user_side:
                                                                       capsys: pytest.CaptureFixture[str]) -> None:
     install.install("t2", home=user_side.home, out=Out())
     install_system.system_install(home=user_side.home, out=Out())
-    (install.Layout(user_side.home).releases / "t1" / "lib/polkit_session.py").unlink()
+    (install.Layout(user_side.home).releases / "t1" / "authprompts/polkit/polkit_session.py").unlink()
     (install.Layout(user_side.home).releases / "t1" / "RELEASE.json").unlink()  # deliberately model a pre-C2 release
     capsys.readouterr()
     for argv in (["rollback", "--no-restart"], ["uninstall", "--no-restart"]):
@@ -803,3 +803,41 @@ def test_the_plan_says_which_polkit_actions_it_installs(user_side: Sys, dry_run:
     assert (f"  {pin_off_policy} (allow_active auth_admin): {system_apply.PIN_OFF_HELPER} as root, only with an "
             "administrator's approval (turning the PIN off)") in out.lines
     assert text.index("polkit actions") < text.index("Ways back")
+
+
+# ---- the root half across the package layout -------------------------------------------------------
+# The package release moves only user-side code. Each of the eight files the root half installs is
+# byte-identical to what a flat-lib release installs, so the user release needs no root reinstall.
+
+
+def check_lines(system: Sys) -> tuple[int, list[str]]:
+    out = Out()
+    code = install_system.system_check(home=system.home, out=out)
+    return code, out.lines
+
+
+def test_the_installed_root_half_needs_no_reinstall_for_the_package_release(
+        system: Sys, tmp_path: Path, flat_checkout: Path) -> None:
+    flat = install_flat_release(flat_checkout, system.home, tmp_path)
+    install_system.system_install(home=system.home, out=Out())            # from the flat release
+    assert len(system_apply.FILES) == 8
+    for rel, (src, _) in system_apply.FILES.items():                      # installed == flat checkout
+        assert (system.target / rel).read_bytes() == (flat_checkout / src).read_bytes(), rel
+    installed = {rel: (system.target / rel).read_bytes() for rel in system_apply.FILES}
+
+    install.install("pkg", home=system.home, out=Out())                   # user release only
+    for rel, (src, _) in system_apply.FILES.items():                      # == what the package release carries
+        assert installed[rel] == (install.REPO / src).read_bytes(), rel
+    code, lines = check_lines(system)
+    assert code == 0, lines
+    assert not [line for line in lines if line.startswith("FAIL")]
+
+    install.rollback(home=system.home, out=Out())                         # and back to the flat release
+    assert install.Layout(system.home).current.read_text().strip() == flat
+    assert check_lines(system)[0] == 0
+    install.install("pkg-again", home=system.home, out=Out())
+    assert check_lines(system)[0] == 0
+    assert {rel: (system.target / rel).read_bytes() for rel in system_apply.FILES} == installed
+    install_system.system_uninstall(home=system.home, out=Out())
+    assert not system.target.exists()
+    assert system.pam.read_text() == TOWER

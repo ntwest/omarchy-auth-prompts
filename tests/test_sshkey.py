@@ -8,7 +8,8 @@ import subprocess
 from typing import TYPE_CHECKING
 
 import pytest
-import sshkey
+
+from authprompts.ssh import sshkey
 
 if TYPE_CHECKING:
     from pathlib import Path

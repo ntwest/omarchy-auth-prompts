@@ -28,22 +28,17 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import events
-import keys
-import notices
-import procs
-import settings
-import ssh_args
-import waiting
-from requester import describe
-from turns import TurnList, Verdict, ready, wait_turn
+from authprompts.base import events, procs, settings
+from authprompts.base.requester import describe
+from authprompts.turns import keys, notices, ssh_args, waiting
+from authprompts.turns.turns import TurnList, Verdict, ready, wait_turn
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
 SSH = "/usr/bin/ssh"
 PYTHON = "/usr/bin/python3"
-ENTRY = Path(__file__).resolve().parent.parent / "bin/auth-turn"
+ENTRY = Path(__file__).resolve().parents[2] / "bin/auth-turn"
 SHELLS = frozenset({"sh", "bash", "dash", "zsh", "fish", "nu", "auth-turn", "python3", "ksh", "mksh",
                     "ash", "csh", "tcsh", "xonsh", "elvish", "pwsh"})
 

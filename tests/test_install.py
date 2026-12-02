@@ -12,10 +12,11 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import install_ssh_config
 import pytest
+from conftest import install_flat_release
 
 import install
+from authprompts.install import install_ssh_config
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -78,7 +79,8 @@ def test_install_builds_a_release_launchers_and_plugin_copies(home: Path) -> Non
     assert (lay.current).read_text() == "t1\n"
     release = lay.releases / "t1"
     assert (release / "VERSION").read_text() == "t1\n"
-    assert (release / "lib/__pycache__").is_dir()            # byte-compiled
+    assert (release / "authprompts/base/__pycache__").is_dir()            # byte-compiled
+    assert (release / "lib/__pycache__").is_dir()
     for name, program in install.LAUNCHERS.items():
         launcher = lay.bin / name
         assert os.access(launcher, os.X_OK)
@@ -962,7 +964,7 @@ def test_the_installed_launcher_runs_status_and_uninstall_without_a_checkout(hom
     assert snapshot(home) == before
 
 
-@pytest.mark.parametrize("name", ["lib/askpass.py", "lib/turns.py", "bin/pkexec-queued"])
+@pytest.mark.parametrize("name", ["authprompts/ssh/askpass.py", "authprompts/turns/turns.py", "bin/pkexec-queued"])
 def test_release_tampering_refused_before_activation(home: Path, name: str) -> None:
     release = install.build("seat", home=home, out=Out())
     (release / name).write_text("changed\n")
@@ -1062,7 +1064,7 @@ def test_activation_rejects_unsafe_cache_entries(home: Path, kind: str) -> None:
     release = install.build("cache", home=home, out=Out())
     cache = release / "lib/__pycache__/unexpected.pyc"
     if kind == "symlink":
-        cache.symlink_to(release / "lib/settings.py")
+        cache.symlink_to(release / "lib/pam_edit.py")
     else:
         os.mkfifo(cache)
     lay = install.Layout(home)
@@ -1100,7 +1102,7 @@ def test_checkout_bytecode_is_never_copied(home: Path, tmp_path: Path, monkeypat
 def test_cache_drift_refused_before_any_staged_launcher_import(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     original = install.verify
     def corrupted(stage: Path, version: str) -> None:
-        cache = next(stage.glob("lib/__pycache__/settings.*.pyc"))
+        cache = next(stage.glob("authprompts/base/__pycache__/settings.*.pyc"))
         cache.write_bytes(cache.read_bytes() + b"unexpected bytes")
         original(stage, version)
     def forbidden(program: Path) -> bool:
@@ -1131,31 +1133,51 @@ def test_release_ships_no_retired_payload(home: Path) -> None:
                                                               "ssh-askpass/yk-ssh", "ssh-askpass/privilege-plugin"))]
 
 
-def test_release_lib_list_is_exactly_what_the_retained_programs_import() -> None:
-    lib = {path.stem for path in (install.REPO / "lib").glob("*.py")}
-    seeds = [install.REPO / "install.py", *(install.REPO / rel for rel in install.LAUNCHERS.values()),
-             *(install.REPO / "polkit-dialog").glob("*.py"),
-             *(install.REPO / rel for rel in install.RELEASE_FILES if rel.startswith("bin/"))]
+def test_release_module_list_is_exactly_what_the_retained_programs_import() -> None:
+    """The authprompts package, lib/ and polkit-dialog/fido_locks.py ship the modules the entry points import, no more, no fewer.
+    A dotted import also needs every package above it (their __init__.py)."""
+    repo = install.REPO
+    seeds = [repo / "install.py", *(repo / rel for rel in install.LAUNCHERS.values()),
+             *(repo / "polkit-dialog").glob("*.py"),
+             *(repo / rel for rel in install.RELEASE_FILES if rel.startswith("bin/"))]
 
-    def imports(path: Path) -> set[str]:
+    def module_files(dotted: str) -> set[Path]:
+        """The files that `import dotted` runs: lib/<name>.py, polkit-dialog/<name>.py, or each package and module on the path."""
+        for flat in (repo / "lib" / f"{dotted}.py", repo / "polkit-dialog" / f"{dotted}.py"):
+            if flat.is_file():
+                return {flat}
+        found: set[Path] = set()
+        parts = dotted.split(".")
+        for n in range(1, len(parts) + 1):
+            base = repo.joinpath(*parts[:n])
+            for candidate in (base / "__init__.py", base.with_suffix(".py")):
+                if candidate.is_file():
+                    found.add(candidate)
+        return found if parts[0] == "authprompts" else set()
+
+    def imports(path: Path) -> set[Path]:
         if b"python3" not in path.read_bytes().split(b"\n", 1)[0] and path.suffix != ".py":
             return set()
-        found: set[str] = set()
+        found: set[Path] = set()
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Import):
-                found |= {alias.name.split(".")[0] for alias in node.names}
+                for alias in node.names:
+                    found |= module_files(alias.name)
             elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-                found.add(node.module.split(".")[0])
-        return found & lib
+                found |= module_files(node.module)
+                for alias in node.names:        # `from package import module`
+                    found |= module_files(f"{node.module}.{alias.name}")
+        return found
 
-    needed: set[str] = set()
-    todo = [name for seed in seeds for name in imports(seed)]
+    needed: set[Path] = set()
+    todo = [path for seed in seeds for path in imports(seed)]
     while todo:
-        name = todo.pop()
-        if name not in needed:
-            needed.add(name)
-            todo.extend(imports(install.REPO / "lib" / f"{name}.py"))
-    shipped = {Path(rel).stem for rel in install.RELEASE_FILES if rel.startswith("lib/")}
+        path = todo.pop()
+        if path not in needed:
+            needed.add(path)
+            todo.extend(imports(path))
+    shipped = {path for pattern in install.RELEASE_FILES if pattern.startswith(("authprompts/", "lib/", "polkit-dialog/fido_locks"))
+               for path in repo.glob(pattern)}
     assert shipped == needed
 
 
@@ -1203,3 +1225,75 @@ def test_activation_refuses_a_release_with_the_retired_seat_signer(home: Path) -
         install.Installer(lay, install.load_manifest(lay) or install.new_manifest(), Out()).activate("old-seat")
     assert lay.current.read_text() == "current\n"
     assert snapshot(home / ".local/bin") == before
+
+
+# ---- the installer matrix: a flat-lib release and a package release, both ways ----------------------
+
+def assert_release_works(home: Path, version: str) -> None:
+    """The active release is `version` and everything the user runs from it starts: each Python
+    launcher answers --version, the installer launcher reports, and the polkit plugin's helper finds
+    the fido_locks.py beside it."""
+    lay = install.Layout(home)
+    assert lay.current.read_text().strip() == version
+    release = lay.releases / version
+    for name, program in install.ReleaseSpec.load(release).launchers.items():
+        assert f"/{program}'" in (lay.bin / name).read_text()      # the stub runs the *current* release's program
+        if install.is_python(release / program):
+            done = subprocess.run([str(lay.bin / name), "--version"], capture_output=True, text=True,
+                                  timeout=30, check=False, stdin=subprocess.DEVNULL)
+            assert done.returncode == 0, f"{name}: {done.stderr}"
+            assert done.stdout.strip() == version
+    done = subprocess.run([str(lay.bin / "omarchy-auth-prompts"), "status"], capture_output=True, text=True,
+                          timeout=30, check=False, stdin=subprocess.DEVNULL)
+    assert done.returncode == 0, done.stderr
+    assert install.status(home=home)["drift"] == []
+    plugin = lay.plugins / "ntw.polkit"
+    done = subprocess.run(["/usr/bin/python3", "-I", str(plugin / "security-key-status.py"), "--help"],
+                          capture_output=True, text=True, timeout=30, check=False, stdin=subprocess.DEVNULL)
+    assert done.returncode == 0, done.stderr
+    assert (plugin / "fido_locks.py").is_file()
+
+
+def test_a_package_release_keeps_the_root_modules_where_the_root_half_installs_them_from(home: Path) -> None:
+    release = install.build("pkg", home=home, out=Out())
+    assert (release / "authprompts/turns/turns.py").is_file()
+    assert sorted(p.name for p in (release / "lib").glob("*.py")) == [
+        "auth_apply.py", "pam_edit.py", "pam_waiter.py", "system_apply.py"]
+    assert (release / "polkit-dialog/fido_locks.py").is_file()
+
+
+def test_upgrading_from_a_flat_lib_release_to_the_package_release(
+        home: Path, tmp_path: Path, flat_checkout: Path) -> None:
+    flat = install_flat_release(flat_checkout, home, tmp_path)
+    assert_release_works(home, flat)
+    lay = install.Layout(home)
+    assert (lay.releases / flat / "lib/turns.py").is_file()
+    assert not (lay.releases / flat / "authprompts").exists()
+    flat_fido = (lay.releases / flat / "polkit-dialog/fido_locks.py").read_bytes()
+
+    install.install("pkg", home=home, out=Out())
+    assert_release_works(home, "pkg")
+    assert (lay.plugins / "ntw.polkit/fido_locks.py").read_bytes() == flat_fido == \
+        (install.REPO / "polkit-dialog/fido_locks.py").read_bytes()
+    assert (lay.releases / flat).is_dir()                       # the flat release stays for the way back
+
+
+def test_rolling_back_to_a_flat_lib_release_leaves_a_working_flat_tree(
+        home: Path, tmp_path: Path, flat_checkout: Path) -> None:
+    flat = install_flat_release(flat_checkout, home, tmp_path)
+    install.install("pkg", home=home, out=Out())
+    out = Out()
+    install.rollback(home=home, out=out)
+    assert_release_works(home, flat)
+    lay = install.Layout(home)
+    for name, program in install.ReleaseSpec.load(lay.releases / flat).launchers.items():
+        text = (lay.bin / name).read_text()
+        assert "authprompts" not in text                        # nothing package-layout is left behind
+        assert "/pkg" not in text
+        assert f"/{program}'" in text
+    for plugin in (lay.plugins / "ntw.polkit", lay.plugins / "ntw.ssh-askpass"):
+        assert plugin.is_dir()
+    assert (lay.plugins / "ntw.polkit/fido_locks.py").read_bytes() == \
+        (lay.releases / flat / "polkit-dialog/fido_locks.py").read_bytes()
+    install.install("pkg-again", home=home, out=Out())            # and forward again
+    assert_release_works(home, "pkg-again")

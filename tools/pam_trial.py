@@ -32,12 +32,12 @@ import sys
 import time
 from pathlib import Path
 
-sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in ("lib", "polkit-dialog")]
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in (".", "lib", "polkit-dialog")]
 
-import procs  # noqa: E402
-import settings  # noqa: E402
 from pam_waiter import parse_helper_unit  # noqa: E402
-from turns import PolkitEntry, TurnList, is_tombstone  # noqa: E402
+
+from authprompts.base import procs, settings  # noqa: E402
+from authprompts.turns.turns import PolkitEntry, TurnList, is_tombstone  # noqa: E402
 
 LABEL = "Authorize running 'pamtester trial'"
 # Settings of the helper unit that concern how it is started, not its sandbox.

@@ -31,7 +31,7 @@ TOOLS: dict[str, tuple[str, str]] = {
     "omarchy-shell": ("/usr/share/omarchy/bin/omarchy-shell", "OMARCHY_AUTH_PROMPTS_SHELL"),
     "restart-shell": ("/usr/share/omarchy/bin/omarchy-restart-shell", "OMARCHY_AUTH_PROMPTS_RESTART_SHELL"),
     "systemctl": ("/usr/bin/systemctl", "OMARCHY_AUTH_PROMPTS_SYSTEMCTL"),
-    "pkexec-queued": (str(Path(__file__).resolve().parent.parent / "bin/pkexec-queued"),
+    "pkexec-queued": (str(Path(__file__).resolve().parents[2] / "bin/pkexec-queued"),
                       "OMARCHY_AUTH_PROMPTS_PKEXEC_QUEUED"),
 }
 
@@ -140,6 +140,6 @@ def gate_log() -> Path | None:
 def release_version() -> str:
     """The installed release's version (its VERSION file), or "dev" when run from a checkout."""
     try:
-        return (Path(__file__).resolve().parent.parent / "VERSION").read_text().strip() or "dev"
+        return (Path(__file__).resolve().parents[2] / "VERSION").read_text().strip() or "dev"
     except OSError:
         return "dev"

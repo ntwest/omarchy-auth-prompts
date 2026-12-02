@@ -44,7 +44,7 @@ A polkit request that continues a `pkexec-queued` call takes that call's place i
 
 Readers refuse unsafe entries. Each file is opened without following links and must be a regular file of at most 4 KiB. Stored and displayed text loses control and Unicode format characters, has its whitespace collapsed and is cut to 120 characters.
 
-Evidence: [turns](../../lib/turns.py), [settings](../../lib/settings.py) and [text hygiene](../../lib/textutil.py). Tests: [test_turns_v2.py](../../tests/test_turns_v2.py), including `test_first_in_line_with_a_free_key_is_ready` and `test_turn_is_never_written_over_a_cancelled_or_ended_entry`. Verified 2026-11-14 by source inspection.
+Evidence: [turns](../../authprompts/turns/turns.py), [settings](../../authprompts/base/settings.py) and [text hygiene](../../authprompts/base/textutil.py). Tests: [test_turns_v2.py](../../tests/test_turns_v2.py), including `test_first_in_line_with_a_free_key_is_ready` and `test_turn_is_never_written_over_a_cancelled_or_ended_entry`. Verified 2026-11-14 by source inspection.
 
 ## The SSH gate runs from ssh's own configuration
 
@@ -80,7 +80,7 @@ The gate takes no turn in these cases:
 
 The gate resolves the final configuration by running `ssh -G` with the ssh's own arguments. The label is `user@hostname` from that output, falling back to the first-pass `%r@%h`.
 
-Evidence: [gate](../../lib/gate.py), [argument parsing](../../lib/ssh_args.py) and the [configuration template](../../ssh/omarchy-auth-prompts.conf.in). Tests: `test_short_circuit_flags`, `test_second_parse_and_proxyjump_share_the_turn` and `test_live_control_master_takes_no_turn` in [test_gate.py](../../tests/test_gate.py), and [test_integration_sshd.py](../../tests/test_integration_sshd.py). Verified 2026-11-14 by source inspection.
+Evidence: [gate](../../authprompts/ssh/gate.py), [argument parsing](../../authprompts/turns/ssh_args.py) and the [configuration template](../../ssh/omarchy-auth-prompts.conf.in). Tests: `test_short_circuit_flags`, `test_second_parse_and_proxyjump_share_the_turn` and `test_live_control_master_takes_no_turn` in [test_gate.py](../../tests/test_gate.py), and [test_integration_sshd.py](../../tests/test_integration_sshd.py). Verified 2026-11-14 by source inspection.
 
 ## An unreachable SSH server takes no turn
 
@@ -90,13 +90,13 @@ The probe waits as long as the login's own `ConnectTimeout`, at most 10 seconds.
 
 Some routes count as reachable without a probe. A ProxyCommand or ProxyJump route cannot be probed from the gate. A missing or malformed host or port proves nothing either. A host that comes up between the probe and ssh's own connect logs in without a turn; that window is accepted.
 
-Evidence: [gate](../../lib/gate.py) `server_unreachable`. Tests: [test_gate.py](../../tests/test_gate.py), including `test_unreachable_server_takes_no_turn`, `test_refused_port_takes_no_turn_through_the_real_probe` and `test_server_unreachable_probes_the_resolved_port`. Verified 2026-11-14 by source inspection.
+Evidence: [gate](../../authprompts/ssh/gate.py) `server_unreachable`. Tests: [test_gate.py](../../tests/test_gate.py), including `test_unreachable_server_takes_no_turn`, `test_refused_port_takes_no_turn_through_the_real_probe` and `test_server_unreachable_probes_the_resolved_port`. Verified 2026-11-14 by source inspection.
 
 ## A BatchMode login on a terminal is refused
 
 A BatchMode ssh cannot present the askpass card, and on a terminal it could consume the user's keystrokes. The gate stops such an ssh before any turn, key read or watchdog: it has a terminal and `SSH_ASKPASS_REQUIRE` is not `force`. It prints `auth-turn: refusing a BatchMode ssh to <label>`. A BatchMode ssh over a live ControlMaster is left alone, and a detached one without a terminal queues normally.
 
-Evidence: [gate](../../lib/gate.py) and [argument parsing](../../lib/ssh_args.py). Tests: `test_explicit_batch_mode_stops_before_turn_key_read_or_watchdog`, `test_explicit_batch_mode_with_live_control_master_is_untouched` and `test_detached_batch_mode_queues_and_reads_the_key` in [test_gate.py](../../tests/test_gate.py). Verified 2026-11-14 by source inspection.
+Evidence: [gate](../../authprompts/ssh/gate.py) and [argument parsing](../../authprompts/turns/ssh_args.py). Tests: `test_explicit_batch_mode_stops_before_turn_key_read_or_watchdog`, `test_explicit_batch_mode_with_live_control_master_is_untouched` and `test_detached_batch_mode_queues_and_reads_the_key` in [test_gate.py](../../tests/test_gate.py). Verified 2026-11-14 by source inspection.
 
 ## Waiting SSH logins and pkexec calls tell the user why
 
@@ -106,7 +106,7 @@ Inside its turn, with exactly one FIDO device present, the gate reads the PIN tr
 
 `pkexec-queued` joins the same list. It waits up to 600 seconds and then exits 75 without running anything; 75 means a real timeout only. A click on its waiting notification exits 130, and `pkexec` never runs. If `auth-turn` is missing or fails in another way, a plain `pkexec.lock` serializes callers. `pkexec` closes inherited descriptors just before it runs the command, so the next caller starts when the previous command begins.
 
-Evidence: [gate](../../lib/gate.py), [waiting](../../lib/waiting.py), [notices](../../lib/notices.py), [keys](../../lib/keys.py) and [pkexec-queued](../../bin/pkexec-queued). Tests: `test_request_cancel_only_while_waiting_and_by_start_time` in [test_gate.py](../../tests/test_gate.py) and [test-pkexec-queued.sh](../../tests/test-pkexec-queued.sh). Verified 2026-11-14 by source inspection.
+Evidence: [gate](../../authprompts/ssh/gate.py), [waiting](../../authprompts/turns/waiting.py), [notices](../../authprompts/turns/notices.py), [keys](../../authprompts/turns/keys.py) and [pkexec-queued](../../bin/pkexec-queued). Tests: `test_request_cancel_only_while_waiting_and_by_start_time` in [test_gate.py](../../tests/test_gate.py) and [test-pkexec-queued.sh](../../tests/test-pkexec-queued.sh). Verified 2026-11-14 by source inspection.
 
 ## The watchdog holds an SSH turn while the key is in use
 
@@ -126,7 +126,7 @@ An outside program that takes the key while the ssh holds its turn stops the ssh
 
 A wrong PIN is checked inside the turn. Once a prompt follows the first helper, the entry is marked `checking` and outlives the ssh. When the turn ends, the watchdog reads the tries again for the same plug-in and reports a drop: "Wrong PIN for your security key: N tries left", with the replug reminder at 3 or fewer.
 
-Evidence: [watchdog](../../lib/watchdog.py), [wrong PIN](../../lib/wrong_pin.py) and the timings in [settings](../../lib/settings.py). Tests: [test_watchdog.py](../../tests/test_watchdog.py), including `test_release_two_seconds_after_the_last_helper`, `test_kill_cap_paused_while_the_pin_is_typed`, `test_absolute_cap_releases_an_abandoned_question` and `test_a_connect_is_not_a_prompt_but_pauses_the_grace`. Verified 2026-11-14 by source inspection.
+Evidence: [watchdog](../../authprompts/ssh/watchdog.py), [wrong PIN](../../authprompts/turns/wrong_pin.py) and the timings in [settings](../../authprompts/base/settings.py). Tests: [test_watchdog.py](../../tests/test_watchdog.py), including `test_release_two_seconds_after_the_last_helper`, `test_kill_cap_paused_while_the_pin_is_typed`, `test_absolute_cap_releases_an_abandoned_question` and `test_a_connect_is_not_a_prompt_but_pauses_the_grace`. Verified 2026-11-14 by source inspection.
 
 ## The askpass shows only verified context
 
@@ -136,7 +136,7 @@ The PIN field is used only for ssh's own local prompt, `Enter PIN for ED25519-SK
 
 A ProxyJump hop's inner ssh has no entry of its own, so its prompts show as unverified. A security key held in `ssh-agent` runs its helper under the agent, so that login's turn ends on the grace timer. Neither is used on these machines.
 
-Evidence: [askpass](../../lib/askpass.py) and [askpass model](../../ssh-askpass/plugin/AskpassModel.js). Tests: `test_classify` and `test_context_trusts_only_the_parent_ssh_entry` in [test_askpass.py](../../tests/test_askpass.py). Verified 2026-11-14 by source inspection.
+Evidence: [askpass](../../authprompts/ssh/askpass.py) and [askpass model](../../ssh-askpass/plugin/AskpassModel.js). Tests: `test_classify` and `test_context_trusts_only_the_parent_ssh_entry` in [test_askpass.py](../../tests/test_askpass.py). Verified 2026-11-14 by source inspection.
 
 ## The gate and companion own request lifetimes
 
@@ -181,7 +181,7 @@ The card checks the lock screen while the agent is active, not only while visibl
 
 The card begins a flow once per flow object, from either `flowChanged` or `authenticationRequestStarted`, whichever comes first. So the header always names the request a touch approves, whatever order Quickshell signals in. A wrong-password restart keeps the same flow object and does not begin again.
 
-Evidence: [companion](../../lib/polkit_session.py), [hide checks](../../lib/system_checks.py), [card](../../polkit-dialog/PolkitAgent.qml) and [card model](../../polkit-dialog/PolkitModel.js) `shouldBegin` and `holdBackMs`. Tests: [test_polkit_session.py](../../tests/test_polkit_session.py), [test_polkit_card_wiring.py](../../tests/test_polkit_card_wiring.py) and the `shouldBegin` checks in [polkit test-model.js](../../polkit-dialog/test-model.js). Verified 2026-11-14 by source inspection.
+Evidence: [companion](../../authprompts/polkit/polkit_session.py), [hide checks](../../authprompts/polkit/system_checks.py), [card](../../polkit-dialog/PolkitAgent.qml) and [card model](../../polkit-dialog/PolkitModel.js) `shouldBegin` and `holdBackMs`. Tests: [test_polkit_session.py](../../tests/test_polkit_session.py), [test_polkit_card_wiring.py](../../tests/test_polkit_card_wiring.py) and the `shouldBegin` checks in [polkit test-model.js](../../polkit-dialog/test-model.js). Verified 2026-11-14 by source inspection.
 
 ## The PAM waiter coordinates access without authenticating
 
@@ -197,7 +197,7 @@ The four shapes are the clamshell gate, `pam_fprintd` and `pam_u2f`; `pam_u2f` f
 
 `install.py install --system` refuses an unpatched Quickshell, a setuid helper or a `pam_u2f` line without `cue`. `uninstall --system` removes only its own line, so Omarchy's later edits survive. `sudo`'s PAM file is never touched and stays the way back.
 
-Evidence: [PAM waiter](../../lib/pam_waiter.py), [PAM analysis](../../lib/pam_edit.py), [system installer](../../lib/system_apply.py) and [checks](../../lib/system_checks.py). Tests: `test_waiter_shape`, `test_our_line_and_its_n` and `test_a_cancelled_request_skips_only_a_known_shape` in [test_pam_waiter.py](../../tests/test_pam_waiter.py), and [test_install_system.py](../../tests/test_install_system.py). Verified 2026-11-14 by source inspection.
+Evidence: [PAM waiter](../../lib/pam_waiter.py), [PAM analysis](../../lib/pam_edit.py), [system installer](../../lib/system_apply.py) and [checks](../../authprompts/polkit/system_checks.py). Tests: `test_waiter_shape`, `test_our_line_and_its_n` and `test_a_cancelled_request_skips_only_a_known_shape` in [test_pam_waiter.py](../../tests/test_pam_waiter.py), and [test_install_system.py](../../tests/test_install_system.py). Verified 2026-11-14 by source inspection.
 
 ## Root helpers apply the key order and PIN settings
 
@@ -242,7 +242,7 @@ A queued ssh and everything under it count as ours, and so do each entry's recor
 
 Names are for display only. Known programs get friendly names, such as Brave, Firefox and systemd-cryptenroll; unknown ones appear as `name (pid N)`. Notifications are sent as the `omarchy-action` app so they show during Do Not Disturb, and are removed by their summary token.
 
-Evidence: [keyuse](../../lib/keyuse.py), [names](../../lib/names.py), [keywatch](../../lib/keywatch.py) and [events](../../lib/events.py). Tests: `test_lock_open_and_waiting`, `test_everything_under_a_queued_ssh_is_ours` and `test_owners_and_their_children_are_ours` in [test_keyuse.py](../../tests/test_keyuse.py), and [test_names.py](../../tests/test_names.py). Verified 2026-11-14 by source inspection.
+Evidence: [keyuse](../../authprompts/turns/keyuse.py), [names](../../authprompts/base/names.py), [keywatch](../../authprompts/turns/keywatch.py) and [events](../../authprompts/base/events.py). Tests: `test_lock_open_and_waiting`, `test_everything_under_a_queued_ssh_is_ours` and `test_owners_and_their_children_are_ours` in [test_keyuse.py](../../tests/test_keyuse.py), and [test_names.py](../../tests/test_names.py). Verified 2026-11-14 by source inspection.
 
 ## Quickshell must carry the local polkit queue fix
 
@@ -250,7 +250,7 @@ Quickshell 0.3.1's polkit agent activates a second request while the first is li
 
 The installer and hide checks accept only the patched builds `0.3.1-1.1`, `0.3.1-1.4` and `0.3.2-1.1`. Those checks also confirm the running agent started after that build was installed. An official update replaces the patched build; cards then stop hiding, and `install --system --check` reports it. `pkexec-queued` stays the defence for this project's own callers. D-Bus clients such as udisks and systemctl can still overlap on an unpatched shell.
 
-Evidence: [system checks](../../lib/system_checks.py) `PATCHED_QUICKSHELL`, the unsent [upstream notes](../../handoffs/quickshell-polkit-queue-upstream-report.md) and the [repro script](../../handoffs/quickshell-polkit-repro/two-overlapping-pkexec.sh). Verified 2026-11-14 by source inspection.
+Evidence: [system checks](../../authprompts/polkit/system_checks.py) `PATCHED_QUICKSHELL`, the unsent [upstream notes](../../handoffs/quickshell-polkit-queue-upstream-report.md) and the [repro script](../../handoffs/quickshell-polkit-repro/two-overlapping-pkexec.sh). Verified 2026-11-14 by source inspection.
 
 ## Escape cannot stop a key that is already waiting
 
@@ -268,11 +268,11 @@ Physical voltage cutoff and recovery of an actively wedged applet remain unverif
 
 Test mode is on only when `OMARCHY_AUTH_PROMPTS_TEST=1` and `OMARCHY_AUTH_PROMPTS_RUNTIME` is an absolute path outside `/run/user/`. Only then do runtime, state, timing and tool overrides apply. With the flag set, outside tools run only through a stub a test names. Without one, key reads return "unknown" and notifications are skipped. Outside test mode a leaked variable changes nothing.
 
-Evidence: [settings](../../lib/settings.py). Tests: [test_settings.py](../../tests/test_settings.py) and [conftest.py](../../tests/conftest.py). Verified 2026-11-14 by source inspection.
+Evidence: [settings](../../authprompts/base/settings.py). Tests: [test_settings.py](../../tests/test_settings.py) and [conftest.py](../../tests/conftest.py). Verified 2026-11-14 by source inspection.
 
 ## Evidence
 
-- Code: [queue](../../lib/turns.py), [SSH gate](../../lib/gate.py), [watchdog](../../lib/watchdog.py), [companion](../../lib/polkit_session.py), [PAM waiter](../../lib/pam_waiter.py), [PAM analysis](../../lib/pam_edit.py), [system installer](../../lib/system_apply.py), and [fallback recovery](../../lib/key_recovery.py).
+- Code: [queue](../../authprompts/turns/turns.py), [SSH gate](../../authprompts/ssh/gate.py), [watchdog](../../authprompts/ssh/watchdog.py), [companion](../../authprompts/polkit/polkit_session.py), [PAM waiter](../../lib/pam_waiter.py), [PAM analysis](../../lib/pam_edit.py), [system installer](../../lib/system_apply.py), and [fallback recovery](../../authprompts/polkit/key_recovery.py).
 - Tests: [turn lifecycle](../../tests/test_turns_v2.py), [gate](../../tests/test_gate.py), [watchdog](../../tests/test_watchdog.py), [companion](../../tests/test_polkit_session.py), [waiter](../../tests/test_pam_waiter.py), [PAM shapes](../../tests/test_pam_edit.py), [card wiring](../../tests/test_polkit_card_wiring.py), [ordering](../../tests/test_polkit_auth_order_wiring.py), and [recovery](../../tests/test_key_recovery.py).
 - Historical designs: the C1 and C2 designs, their reviews, plans and the fingerprint addendum were retired on 2026-11-14 and are in Git at `ce94c33`; their [decision log entry](../context/decisions.md) lists them. The PIN tries wording for one try left now reads "Last PIN attempt — another mistake blocks the key", not the specs' wording. The ControlMaster check connects to the resolved socket, not `ssh -O check` as the first C1 review proposed.
 - Verified: 2026-11-07 through source and test inspection, then 2026-11-14 by source inspection for the sections added that day. The 2026-11-07 precommit review ran the project gate and automated tests; its results are recorded in the [review report](../_archive/context/2026-11-07-documentation-review.md). No hardware probes or PAM changes ran during either pass.

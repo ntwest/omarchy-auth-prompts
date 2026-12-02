@@ -78,7 +78,7 @@ def test_every_notice_of_the_plugin_is_an_omarchy_action_from_one_notifier() -> 
     """Only the post-unlock blocked-request summary uses the shared notifier."""
     from pathlib import Path
 
-    import settings
+    from authprompts.base import settings
 
     model = (Path(__file__).resolve().parent.parent / "polkit-dialog/PolkitModel.js").read_text()
     assert f'var NOTIFY = "{settings.TOOLS["notify"][0]}"' in model

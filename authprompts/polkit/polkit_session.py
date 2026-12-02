@@ -110,27 +110,29 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 
-import events
-import key_recovery
-import keys
-import keyuse
-import notices
 import pam_edit
-import procs
-import settings
-import system_checks
-import wrong_pin
-from keywatch import KeyWatch
 from pam_waiter import current_key
-from turns import PolkitEntry, PolkitState, TurnList, Verdict, is_tombstone, ready
+
+from authprompts.base import events, procs, settings
+from authprompts.polkit import key_recovery, system_checks
+from authprompts.turns import keys, keyuse, notices, wrong_pin
+from authprompts.turns.keywatch import KeyWatch
+from authprompts.turns.turns import (
+    PolkitEntry,
+    PolkitState,
+    TurnList,
+    Verdict,
+    is_tombstone,
+    ready,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from types import FrameType
 
-    from agent_context import AgentContext
+    from authprompts.turns.agent_context import AgentContext
 
-ENTRY = Path(__file__).resolve().parent.parent / "bin/auth-turn"
+ENTRY = Path(__file__).resolve().parents[2] / "bin/auth-turn"
 FIRST_LINE_WAIT = 2.0
 # Words the card sends that settle() takes out of stdin's order, even inside a word's own promotion.
 OUT_OF_ORDER = ("cancel", "locked", "unlocked")

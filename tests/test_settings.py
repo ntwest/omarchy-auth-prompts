@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import settings
+from authprompts.base import settings
 
 if TYPE_CHECKING:
     import pytest
@@ -80,4 +80,4 @@ def test_system_files_only_through_test_overrides(tmp_path: Path, monkeypatch: p
     monkeypatch.delenv("OMARCHY_AUTH_PROMPTS_TEST")
     assert settings.file("pam-polkit") == Path("/etc/pam.d/polkit-1")
     assert settings.file("system-root") == Path("/")
-    assert settings.tool("pkexec-queued") == str(Path(settings.__file__).resolve().parent.parent / "bin/pkexec-queued")
+    assert settings.tool("pkexec-queued") == str(Path(settings.__file__).resolve().parents[2] / "bin/pkexec-queued")

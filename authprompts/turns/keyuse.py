@@ -27,18 +27,17 @@ import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
-import busy
 import fido_locks
-import names
-import procs
-import ssh_args
 from pam_waiter import HelperUnit, parse_helper_unit
-from turns import KeyBusy, is_tombstone
+
+from authprompts.base import names, procs
+from authprompts.turns import busy, ssh_args
+from authprompts.turns.turns import KeyBusy, is_tombstone
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from turns import AnyEntry
+    from authprompts.turns.turns import AnyEntry
 
 type Use = Literal["lock", "open", "waiting"]
 CANCELLED_REQUEST = "a cancelled authorization"

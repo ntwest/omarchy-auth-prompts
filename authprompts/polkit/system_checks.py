@@ -13,10 +13,10 @@ import tomllib
 from pathlib import Path
 from typing import Literal, cast
 
-import busy
 import pam_edit
-import procs
-import settings
+
+from authprompts.base import procs, settings
+from authprompts.turns import busy
 
 # Quickshell builds carrying the local polkit queue fix (handoffs/2026-10-05-quickshell-polkit-
 # queue-patch.md). The next official release replaces it on a normal update: cards then stop hiding.
