@@ -242,7 +242,9 @@ def system_check(*, home: Path | None = None, out: Callable[[str], None] = print
         owner_ok = st.st_uid == 0 or settings.test_mode()
         writable = bool(st.st_mode & 0o022)
         if not same or not owner_ok or writable:
-            out(f"FAIL {path}: {'differs from the active release' if not same else 'not root-owned or writable by others'}")
+            why = ("differs from the active release: run install.py install --system (it asks for root) "
+                   "to replace it" if not same else "not root-owned or writable by others")
+            out(f"FAIL {path}: {why}")
             bad += 1
         else:
             out(f"ok   {path}")

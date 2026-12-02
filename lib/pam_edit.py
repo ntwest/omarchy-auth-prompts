@@ -75,11 +75,36 @@ class PamState:
     continued: bool = False      # an active line ends in a backslash (PAM joins it with the next)
 
 
+APPROVE_PAM = "/usr/local/lib/remote-approval/approve-pam"
+_APPROVE_OPTIONS = frozenset({"quiet", "quiet_log"})
+
+
+def is_approve_pam_line(line: str) -> bool:
+    """Exactly the two remote-approval lines the seat setup writes above everything else:
+    `auth [success=done default=ignore] pam_exec.so quiet [quiet_log] approve-pam` and
+    `auth [success=die default=ignore] pam_exec.so quiet [quiet_log] approve-pam --was-refused`.
+    They never talk to the user (no `stdout`, no `expose_authtok`) and their jumps only end the
+    stack, so a request waiting hidden below them is safe. `quiet` is required: without it pam_exec
+    sends a pam_error on every non-zero exit (the step-aside path), the card turns that PAM event
+    into a `pam` word and the companion promotes the hidden request. Any other shape is not exempt."""
+    f = pam_fields(line)
+    if f is None or f[0] != "auth" or f[2] != "pam_exec.so":
+        return False
+    args = f[3]
+    at = next((i for i, a in enumerate(args) if a not in _APPROVE_OPTIONS), len(args))
+    if args[at : at + 1] != [APPROVE_PAM] or "quiet" not in args[:at]:
+        return False
+    tail = args[at + 1 :]
+    return (f[1], tail) in (("[success=done default=ignore]", []), ("[success=die default=ignore]", ["--was-refused"]))
+
+
 def _runs_first_unseen(line: str) -> bool:
     """A line above ours that may talk to the user, use the key, or jump over our line before our
     waiter runs: a talker module, the clamshell gate, a jump control (`[success=N ...]`, `=done`), or an
     included stack (`auth include|substack`, `@include`), which may run anything, a pam_u2f without `cue`
-    included."""
+    included. The two exact remote-approval lines (is_approve_pam_line) are none of these."""
+    if is_approve_pam_line(line):
+        return False
     if line.split("#", 1)[0].strip().startswith("@include") or names_gate(line) or has_jump(line):
         return True
     f = pam_fields(line)

@@ -49,15 +49,33 @@ its state, the evidence, and the next step. Items marked **owner** need a decisi
    `/usr/bin/ssh` and removes the `~/.bashrc` PATH helper. All four machines still have the old
    source line, the helper file and a dangling `~/.local/bin/ssh` link. They are harmless.
    **Owner** decides when to run `install-desktop-ssh.sh` on each host.
-6b. **Polkit cards never hide on main, Legion or Asus.** Found 2 December. `install.py install
-   --system --check` on main warns twice. First, the `approve-pam` lines run before our waiter and
-   jump (`success=done`), so `pam_edit.analyse` sets `talker_first`. Second, Quickshell
-   `0.3.2.r7.g2b4501a-8.1` is not in `PATCHED_QUICKSHELL`, although quickshell-arch `cdb34ff`
-   applies the same two polkit patches (`0001`, `0002`); `0003` was dropped as upstream. So
-   `may_hide` is false and every card shows at once instead of waiting hidden for its turn.
-   Next: allow the two `0.3.2.r7` builds, and let `_runs_first_unseen` pass the exact
-   `approve-pam` lines, which never talk. `pam_edit.py` is root-installed, so the second part
-   needs one `--system` reinstall per host.
+6b. **Polkit cards never hide on main, Legion or Asus.** Found 2 December. On branch
+   `cards-hide-again`, awaiting owner review (nothing installed, merged or pushed). `install.py
+   install --system --check` on main warns twice. First, the `approve-pam` lines run before our
+   waiter and jump (`success=done`, `success=die`), so `pam_edit.analyse` set `talker_first`.
+   Second, Quickshell `0.3.2.r7.g2b4501a-8.1` was not in `PATCHED_QUICKSHELL`, although
+   quickshell-arch `cdb34ff` (and `ace1349` for `-3.1`) applies the same two polkit patches
+   (`0001`, `0002`); `0003` was dropped as upstream since `18c95fa`. So `may_hide` was false and
+   every card showed at once instead of waiting hidden for its turn.
+   The branch adds both builds to `PATCHED_QUICKSHELL`, and makes `pam_edit.is_approve_pam_line`
+   exempt exactly the two `approve-pam` lines (`[success=done default=ignore]`, and
+   `[success=die default=ignore]` with `--was-refused`; only `quiet`/`quiet_log`; the exact
+   path; `quiet` is required on both lines). Anything looser stays a talker. `pam_waiter.waiter_shape` and `judge` look only at our
+   line and below, so they need no change.
+   Also needed on each host (main, Legion, Asus): remote-approval must add `quiet` to its first
+   PAM line (`[success=done default=ignore] pam_exec.so quiet /usr/local/lib/remote-approval/
+   approve-pam`), an options-only edit through `remote-approval-install` on each target. Without
+   `quiet`, pam_exec sends a pam_error on every non-zero exit, which is the step-aside path; the
+   card turns any PAM event into a `pam` word and the companion promotes a request hidden behind
+   a busy key (`test_a_pam_event_from_a_chatty_module_...`). Today's file has no `quiet` on line
+   1, so with this branch alone `may_hide` stays false (asserted in the tests) until that edit.
+   Root reinstall: `lib/pam_edit.py` is a root-half file (`system_apply.FILES`), so after the
+   branch is installed for the user, `install.py install --system --check` fails on it with
+   "differs from the active release: run install.py install --system", until one `install.py
+   install --system` (a root step, one per host: main, Legion, Asus) copies it. The hide decision
+   itself runs from the user release; the root copy edits `/etc/pam.d/polkit-1` only.
+   Next: owner review, user install, `--system` reinstall per host, then `--check` should show no
+   cards-never-hide warning. Item 6c's warning applies to a seat reinstall, not to this one.
 6c. **Reinstalling a seat closes every SSH connection without warning.** On 1 December
    `remote-approval-install install --role seat` ran `ssh -O exit` for each host. Herdr's web
    client and three background `BatchMode` checks reconnected at once and queued four touches.
