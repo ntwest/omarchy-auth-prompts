@@ -257,6 +257,50 @@ function sessionLockState(exitCode) {
   return "unknown"
 }
 
+// A locked host may hold a request hidden (instead of cancelling it at once) so that remote-approval's
+// `approve-pam` can race the seats: only when the first active line of the polkit-1 auth stack runs
+// approve-pam (docs/plans/2026-12-02-locked-host-seat-approval.md). The line is a pam_exec line whose
+// program is a path ending in `approve-pam`; `--was-refused` is its second line, never the first.
+function approvePamFirstFromPamConfig(raw) {
+  var lines = String(raw || "").split("\n")
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].replace(/^\s+|\s+$/g, "")
+    if (!line || line.charAt(0) === "#") continue
+    if (!line.match(/^auth\s+/) || line.indexOf("pam_exec.so") === -1) return false
+    var tokens = line.split(/\s+/)
+    for (var j = 0; j < tokens.length; j++) {
+      if (tokens[j].replace(/^.*\//, "") === "approve-pam") return tokens.indexOf("--was-refused") === -1
+    }
+    return false
+  }
+  return false
+}
+
+// How long a locked host holds a request hidden: 25 s approve-pam challenge + 5 s. The card has no
+// settings path of its own, so this is the card's copy of lib/settings.py TIMINGS["locked_hold"]
+// (30 s, OMARCHY_AUTH_TURN_LOCKED_HOLD); a test keeps the two equal. It stays under polkit_limit
+// (60 s), so the root waiter's alarm cannot fire during a hold.
+var LOCKED_HOLD_MS = 30000
+
+function lockedHoldMs() {
+  return LOCKED_HOLD_MS
+}
+
+// What the card does with a request on this lock poll: "none" (not locked: carry on; a hold that was
+// running ends), "hold" (stay hidden, the seats may approve) or "cancel" (today's blockWhileLocked).
+// Inputs: lock ("locked" | "unlocked" | "unknown", from sessionLockState), approvePam (the stack
+// starts with approve-pam), companion (the last state it said: "" nothing yet, "starting", "waiting",
+// "turn", "cancelled", "done", or "none" for no live companion, which counts as `turn`), pamSeen (a
+// PAM conversation event arrived), cardAppeared (the card has been up: today's cancel), heldMs
+// (milliseconds since this request's hold began, 0 before it) and holdMs.
+function lockedAction(o) {
+  if (o.lock !== "locked") return "none"
+  if (!o.approvePam || o.pamSeen || o.cardAppeared) return "cancel"
+  if (o.companion !== "" && o.companion !== "starting" && o.companion !== "waiting") return "cancel"
+  if (o.heldMs >= o.holdMs) return "cancel"
+  return "hold"
+}
+
 // Notification after unlock for requests cancelled while the screen was locked (a touch on a
 // security key or fingerprint reader at the lock screen would otherwise approve them unseen).
 function blockedWhileLockedText(labels) {
@@ -462,6 +506,7 @@ function cardVisible(o) {
   if (o.previewing) return true
   if (o.closing) return !!o.shownBeforeClose
   if (!o.active) return false
+  if (o.lockHeld) return false   // held hidden on a locked screen for a seat's approval (lockedAction)
   if (o.pamSeen) return true
   if (o.companion === "waiting" || o.companion === "cancelled") return false
   if (o.companion === "" || o.companion === "starting") return !o.holding
@@ -540,6 +585,10 @@ if (typeof module !== "undefined") {
     securityKeyInUseBy: securityKeyInUseBy,
     securityKeyPasswordNote: securityKeyPasswordNote,
     sessionLockState: sessionLockState,
+    approvePamFirstFromPamConfig: approvePamFirstFromPamConfig,
+    lockedAction: lockedAction,
+    lockedHoldMs: lockedHoldMs,
+    LOCKED_HOLD_MS: LOCKED_HOLD_MS,
     blockedWhileLockedText: blockedWhileLockedText,
     securityKeyOrphanNotify: securityKeyOrphanNotify,
     securityKeyOrphanAfterCancel: securityKeyOrphanAfterCancel,
