@@ -451,12 +451,15 @@ function cardMessages(o) {
 // for a touch behind a hidden card.
 var INPUT_GUARD_MS = 400          // every time a request's card appears: keys ignored, then field cleared
 var HOLD_BACK_MS = 1000           // spec v2.3 (1 s since 2026-10-10): a new request's window waits this long for "waiting"
+var LOCK_PROBE_MS = 800           // a companion waits this long for the card's first lock reading, then starts as unlocked
 var COMPANION_STATES = ["starting", "waiting", "turn", "cancelled", "done"]
 
 // The first stdin line: the cookie and the label (never argv, which every user can read).
-function companionStartLine(cookie, message, actionId) {
+// `locked` is the card's first lock reading for the request (anything but true, unknown included,
+// counts as unlocked): the companion starts held, so it cannot promote before a word could reach it.
+function companionStartLine(cookie, message, actionId, locked) {
   return JSON.stringify({cookie: String(cookie || ""), label: authorizationLabel(message),
-                         actionId: String(actionId || "")}) + "\n"
+                         actionId: String(actionId || ""), locked: locked === true}) + "\n"
 }
 
 // One stdout line -> {state, place, blockedBy, waitedMs, reason, bio}, or null for anything else.
@@ -514,6 +517,10 @@ function cardVisible(o) {
 }
 
 // How long a new request's window is held back while its companion confirms (spec v2.3).
+function lockProbeMs() {
+  return LOCK_PROBE_MS
+}
+
 function holdBackMs() {
   return HOLD_BACK_MS
 }
@@ -560,6 +567,7 @@ if (typeof module !== "undefined") {
     INPUT_GUARD_MS: INPUT_GUARD_MS,
     HOLD_BACK_MS: HOLD_BACK_MS,
     holdBackMs: holdBackMs,
+    lockProbeMs: lockProbeMs,
     companionStartLine: companionStartLine,
     companionMessage: companionMessage,
     cardVisible: cardVisible,

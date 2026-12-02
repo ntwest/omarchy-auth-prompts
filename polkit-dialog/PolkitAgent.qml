@@ -100,7 +100,7 @@ Item {
   property string queueText: ""
   readonly property bool dialogVisible: PolkitModel.cardVisible({previewing: previewing, closing: closing,
     shownBeforeClose: shownBeforeClose, active: polkitAgent.isActive, pamSeen: pamSeen,
-    companion: companionState, holding: holdingBack})
+    companion: companionState, holding: holdingBack, lockHeld: lockHeld})
   // We show one method at a time. Fingerprint owns the dialog while PAM is
   // waiting on the reader (lid open, sensor enrolled); the moment PAM asks for
   // a password — including immediately when the lid is shut and the clamshell
@@ -138,6 +138,15 @@ Item {
   // nobody can see (confirmed 2026-09-16: /usr/bin/true ran as root 7.5 s before unlock). Labels of
   // blocked requests are shown in one notification after unlock.
   property var blockedWhileLocked: []
+  // Locked hold (docs/plans/2026-12-02-locked-host-seat-approval.md): when the polkit-1 stack starts
+  // with approve-pam, a request on a locked screen stays hidden for up to PolkitModel.lockedHoldMs()
+  // so a seat can approve it, instead of being cancelled at once. lockHoldStartMs is when this
+  // request's hold began (0: no hold); the companion hears `locked` once, `unlocked` when it ends.
+  // pam_u2f stays behind the root waiter meanwhile: the companion never says `turn` while locked.
+  // PolkitModel.lockedAction decides; lockStep wires it.
+  property bool approvePamFirst: false
+  property real lockHoldStartMs: 0
+  readonly property bool lockHeld: lockHoldStartMs > 0 && !closing
   property bool securityKeyOrphanSeen: false
   // Name of another program holding the key (ssh, a fido2 tool): the card names it and suggests no
   // touch, since a touch would approve that program's request.
@@ -213,6 +222,7 @@ Item {
     fingerprintConfigured = PolkitModel.fingerprintConfiguredFromPamConfig(raw)
     securityKeyConfigured = PolkitModel.securityKeyConfiguredFromPamConfig(raw)
     securityKeyCueConfigured = PolkitModel.securityKeyCueConfiguredFromPamConfig(raw)
+    approvePamFirst = PolkitModel.approvePamFirstFromPamConfig(raw)
   }
 
   function refreshLidState() {
@@ -228,6 +238,7 @@ Item {
   }
 
   function resetSnapshot() {
+    lockHoldStartMs = 0
     companionState = ""
     companionToken = ""
     dismissedToken = ""
@@ -403,6 +414,7 @@ Item {
     passwordInput.text = ""
     refreshLidState()
     requestStartedMs = Date.now()
+    lockHoldStartMs = 0
     pamSeen = false
     cardAppeared = false
     holdingBack = true
@@ -427,14 +439,15 @@ Item {
   }
 
   // One companion per request cookie, tied to that flow object and never ended by flowChanged: it
-  // ends when its own flow completes (stdin EOF). The cookie and label go on stdin, never argv.
+  // ends when its own flow completes (stdin EOF). The cookie and label go on stdin, never argv, in
+  // a start line written only after the companion's first lock reading (it carries `locked`).
   function startCompanion(flow) {
     if (!flow || InstallPaths.authTurn === "") return null
     var cookie = String(flow.cookie || "")
     if (cookie === "") return null
     if (companions[cookie]) return companions[cookie]
     var c = companionComponent.createObject(root, {flowObj: flow, cookie: cookie,
-      startLine: PolkitModel.companionStartLine(cookie, flow.message, flow.actionId)})
+      message: String(flow.message || ""), actionId: String(flow.actionId || "")})
     if (!c) return null
     var map = companions
     map[cookie] = c
@@ -463,6 +476,15 @@ Item {
       companionToken = msg.token
       if (dialogVisible) dismissWaitingNotice()   // the card was up before the companion's token
     }
+    if (lockHeld) lockStep("locked")   // a held request whose companion says `turn` is cancelled
+  }
+
+  // The companion's first lock reading came back (the same reading that started it): act on it too.
+  function companionLockRead(cookie, lockState) {
+    if (lockState === "unknown") console.warn("omarchy polkit: session lock state unknown, request allowed")
+    var flow = polkitAgent.flow
+    if (!flow || String(flow.cookie || "") !== cookie) return
+    lockStep(lockState)
   }
 
   // The card is up for the active request: its "waiting" toast has no more to say. The companion
@@ -499,6 +521,7 @@ Item {
     if (flow && String(flow.cookie || "") === cookie
         && (companionState === "" || companionState === "starting" || companionState === "waiting"))
       companionState = "none"
+    if (lockHeld) lockStep("locked")   // a dead companion counts as `turn`: the hold ends in a cancel
   }
 
   // A PAM conversation event (a prompt, an info or error message, a failure): the card shows at
@@ -508,6 +531,7 @@ Item {
     pamSeen = true
     var c = currentCompanion()
     if (c) c.send("pam")
+    if (lockHeld) lockStep("locked")   // PAM spoke under a hold: it is past approve-pam, cancel now
   }
 
   // The companion cancels (its limit, an outside program taking the key mid-request, a click on
@@ -584,11 +608,24 @@ Item {
       property bool ended: false
       property bool startWritten: false
       property var pending: []
+      property string message: ""
+      property string actionId: ""
+      // The start line carries the card's first lock reading, so it is written only after one (or its
+      // timeout, which counts as unlocked, as today): a companion that started before the reading
+      // could promote on its first tick, before any `locked` word reached it.
+      property bool lockKnown: false
+
+      function startWith(locked) {
+        if (lockKnown) return
+        lockKnown = true
+        startLine = PolkitModel.companionStartLine(cookie, message, actionId, locked)
+        writeStart()
+      }
 
       // The start line goes first, then any word sent before it (a PAM event or a cancel can come
       // before the process has started): Process.write is dropped until the process exists.
       function writeStart() {
-        if (startWritten || !proc.running) return
+        if (startWritten || !lockKnown || !proc.running) return
         startWritten = true
         proc.write(startLine)
         for (var i = 0; i < pending.length; i++) proc.write(pending[i] + "\n")
@@ -606,6 +643,25 @@ Item {
         if (ended) return
         ended = true
         if (startWritten) proc.stdinEnabled = false   // EOF: the request is over
+      }
+
+      Process {
+        id: lockProbe
+        command: ["omarchy-hyprland-session-locked"]
+        onExited: function(exitCode) {
+          var lockState = PolkitModel.sessionLockState(exitCode)
+          companion.startWith(lockState === "locked")
+          root.companionLockRead(companion.cookie, lockState)
+        }
+      }
+
+      Timer {
+        interval: PolkitModel.lockProbeMs()
+        running: !companion.lockKnown
+        onTriggered: {
+          console.warn("omarchy polkit: no session lock reading in time, request allowed")
+          companion.startWith(false)
+        }
       }
 
       Process {
@@ -638,6 +694,7 @@ Item {
       }
 
       Component.onCompleted: {
+        lockProbe.running = true
         proc.running = true
         writeStart()   // the process object exists at once unless the shell is still reloading
       }
@@ -666,6 +723,28 @@ Item {
     flow.submit(passwordInput.text)
     passwordInput.text = ""
     keyCatcher.forceActiveFocus()
+  }
+
+  // One lock reading for the active request: cancel (today's path), hold hidden for a seat, or carry
+  // on. The 500 ms poll calls it every time, so `locked` goes to the companion once per hold (when the
+  // hold starts) and `unlocked` once (when it ends). Unknown counts as unlocked, as it always did.
+  function lockStep(lockState) {
+    if (previewing || closing || !polkitAgent.isActive) return
+    var held = lockHoldStartMs > 0
+    var c = currentCompanion()
+    var action = PolkitModel.lockedAction({lock: lockState, approvePam: approvePamFirst,
+      companion: c ? companionState : "none", pamSeen: pamSeen, cardAppeared: cardAppeared,
+      heldMs: held ? Date.now() - lockHoldStartMs : 0, holdMs: PolkitModel.lockedHoldMs()})
+    if (action === "cancel") {
+      blockWhileLocked()
+    } else if (action === "hold") {
+      if (held || !c) return
+      lockHoldStartMs = Date.now()
+      c.send("locked")
+    } else if (held) {
+      lockHoldStartMs = 0
+      if (c) c.send("unlocked")
+    }
   }
 
   function blockWhileLocked() {
@@ -757,6 +836,7 @@ Item {
     printErrors: false
     onLoaded: root.loadPamConfig(text())
     onLoadFailed: {
+      root.approvePamFirst = false
       root.fingerprintConfigured = false
       root.securityKeyConfigured = false
       root.securityKeyCueConfigured = false
@@ -773,8 +853,8 @@ Item {
     command: ["omarchy-hyprland-session-locked"]
     onExited: function(exitCode) {
       var state = PolkitModel.sessionLockState(exitCode)
-      if (state === "locked") root.blockWhileLocked()
-      else if (state === "unknown") console.warn("omarchy polkit: session lock state unknown, request allowed")
+      if (state === "unknown") console.warn("omarchy polkit: session lock state unknown, request allowed")
+      root.lockStep(state)
     }
   }
 
