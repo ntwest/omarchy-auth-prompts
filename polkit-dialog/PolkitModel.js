@@ -262,18 +262,12 @@ function sessionLockState(exitCode) {
 // approve-pam (docs/plans/2026-12-02-locked-host-seat-approval.md). The line is a pam_exec line whose
 // program is a path ending in `approve-pam`; `--was-refused` is its second line, never the first.
 function approvePamFirstFromPamConfig(raw) {
-  var lines = String(raw || "").split("\n")
-  for (var i = 0; i < lines.length; i++) {
-    var line = lines[i].replace(/^\s+|\s+$/g, "")
-    if (!line || line.charAt(0) === "#") continue
-    if (!line.match(/^auth\s+/) || line.indexOf("pam_exec.so") === -1) return false
-    var tokens = line.split(/\s+/)
-    for (var j = 0; j < tokens.length; j++) {
-      if (tokens[j].replace(/^.*\//, "") === "approve-pam") return tokens.indexOf("--was-refused") === -1
-    }
-    return false
-  }
-  return false
+  var first = String(raw || "").split("\n").map(function(l) { return l.trim() })
+    .filter(function(l) { return l !== "" && l.charAt(0) !== "#" })[0] || ""
+  if (!/^auth\s/.test(first) || first.indexOf("pam_exec.so") === -1) return false
+  var tokens = first.split(/\s+/)
+  var isApprove = tokens.some(function(t) { return t.replace(/^.*\//, "") === "approve-pam" })
+  return isApprove && tokens.indexOf("--was-refused") === -1
 }
 
 // How long a locked host holds a request hidden: 25 s approve-pam challenge + 5 s. The card has no

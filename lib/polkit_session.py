@@ -373,6 +373,11 @@ class Session:
         if found is not None:
             self.entry = found
 
+    def _cancel_requested(self) -> bool:
+        """A click on the waiting notice (auth-turn cancel) marked this entry."""
+        current = self.tl.get(self.seq)
+        return current is not None and current["kind"] == "polkit" and current.get("cancel_requested", False)
+
     def tick(self, world: World) -> None:
         if self.finished:
             return
@@ -380,8 +385,7 @@ class Session:
             if self.cancel_at is not None and self._age() - self.cancel_at >= self.cancel_ack:
                 self._mark_cancelled()
             return
-        current = self.tl.get(self.seq)
-        if current is not None and current["kind"] == "polkit" and current.get("cancel_requested", False):
+        if self._cancel_requested():
             self.cancel("user")
             return
         if self.state == "turn":

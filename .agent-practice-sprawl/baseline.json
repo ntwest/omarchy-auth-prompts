@@ -120,7 +120,7 @@
         "value": 17
       },
       "lib/polkit_session.py::tick": {
-        "value": 28
+        "value": 27
       },
       "lib/turns.py::_valid_polkit": {
         "value": 21
