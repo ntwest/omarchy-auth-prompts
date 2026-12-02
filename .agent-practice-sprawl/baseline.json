@@ -99,7 +99,7 @@
         "value": 17
       },
       "authprompts/polkit/polkit_session.py::tick": {
-        "value": 28
+        "value": 27
       },
       "authprompts/ssh/askpass.py::main": {
         "value": 19

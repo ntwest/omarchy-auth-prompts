@@ -6,7 +6,11 @@ Quickshell, uid ours, newer than the high-water mark and than the agent's last t
 decides `waiting` / `turn` with the one ready rule, and tells the card. The root waiter only
 obeys what it writes.
 
-stdin (from the card):  first line  {"cookie": "...", "label": "Authorize running '...'", "actionId": "..."}
+stdin (from the card):  first line  {"cookie": "...", "label": "Authorize running '...'", "actionId": "...",
+                                    "locked": true|false}
+                                    "locked" is the card's first lock reading for this request (unknown
+                                    counts as false): the companion starts held, so it cannot promote
+                                    before a `locked` word could reach it
                         pam         a PAM conversation event: the card is shown, so this is the turn
                         restart     PAM restarted on this request (a wrong password): a new helper
                         pin-failed  PAM moved on after a PIN answer (spec v2.5): re-read the tries
@@ -14,6 +18,9 @@ stdin (from the card):  first line  {"cookie": "...", "label": "Authorize runnin
                                     and none is posted afterwards (the queue logic is unchanged; ending
                                     notices, such as the limit, still go out)
                         cancel      the card cancelled the flow (Escape, the lock screen)
+                        locked      the screen is locked and the card holds the request hidden for a
+                                    seat's approval (see "Locked hold" below): never write `turn`
+                        unlocked    the hold ended (unlock): the normal rules again
                         EOF         the flow ended
 stdout (to the card), one JSON line per change ("done" once, at EOF, when the flow really ended):
                         {"state": "starting"|"waiting"|"turn"|"cancelled"|"done", "place": 2,
@@ -66,6 +73,17 @@ Rules:
   the card and exits leaving the entry as it is: the waiter sees the companion gone and runs
   pam_u2f. At start, toasts of companions and waiters that were killed are dismissed.
 
+Locked hold (docs/plans/2026-12-02-locked-host-seat-approval.md): after `locked` (or a start line
+with `"locked": true`, which the card writes after its first lock reading, because on today's targets
+`may_hide` is False and the companion would say `turn` on its first tick, before any word arrives) the companion never
+writes `turn`, whether by `go`, by `_claim(state="turn")` or on the ready path (all of them go through
+`settle`, which then says the request may not be promoted); it claims helpers, stays or becomes
+`waiting`, reads no key tries, and dismisses a waiting toast already posted (it posts none while
+locked). `locked` and `unlocked` are taken out of order, like `cancel`, so a `locked` already on stdin
+wins over a promotion. A `locked` that arrives in the turn changes nothing: the card sees `turn` and
+cancels. The card, not the companion, ends a hold (its `locked_hold` expiry); the entry's deadline
+(`polkit_limit`) stays above it, and the deadline still cancels a hold whose card is gone.
+
 Spec v2.5 (the polkit PIN): with `pinverification=1` on the pam_u2f line (`pin`), at the turn of a
 request whose waiter holds pam_u2f back, the companion reads the one plugged-in key's tries
 (fido2-token -I, no PIN, no touch) before it lets pam_u2f run, records the reading (keys.check_replug:
@@ -116,6 +134,8 @@ if TYPE_CHECKING:
 
 ENTRY = Path(__file__).resolve().parents[2] / "bin/auth-turn"
 FIRST_LINE_WAIT = 2.0
+# Words the card sends that settle() takes out of stdin's order, even inside a word's own promotion.
+OUT_OF_ORDER = ("cancel", "locked", "unlocked")
 
 
 @dataclass(frozen=True)
@@ -154,7 +174,7 @@ class Session:
                  mono: Callable[[], float] = time.monotonic, bio: Callable[[], bool] | None = None,
                  pin: bool = False, read_key: Callable[[], keys.Reading | None] | None = None,
                  reread: Callable[..., keys.Reading | None] = wrong_pin.reread,
-                 inbox: Callable[[], tuple[list[str], bool]] | None = None) -> None:
+                 inbox: Callable[[], tuple[list[str], bool]] | None = None, locked: bool = False) -> None:
         self.tl: TurnList = tl
         # stdin as it is now: the complete lines that arrived, and whether it has ended (Inbox.take).
         self.inbox: Callable[[], tuple[list[str], bool]] = inbox or (lambda: ([], False))
@@ -188,6 +208,7 @@ class Session:
         self.cancel_at: float | None = None
         self.restart_at: float | None = None
         self.marked: bool = False
+        self.locked: bool = locked                # the card holds the request on a locked screen: no turn
         self.muted: bool = False                  # the card is up: no waiting toast any more
         self.finished: bool = False
         self.key_fallback: tuple[str, str] | None = None
@@ -276,16 +297,16 @@ class Session:
         """Handle whatever stdin holds now: every unread line through `line`, in order, then an EOF
         through `end`. Nested inside a word's own promotion (`pam` -> `go`), only a `cancel` and an
         EOF are taken now; the other words stay queued for the outer settle, after the promotion.
-        True while the request may still be promoted (starting or waiting). Called by the main
+        True while the request may still be promoted (starting or waiting, and not held on a locked
+        screen). Called by the main
         loop before each tick and right before every write of `turn` (live fix 3)."""
         lines, eof = self.inbox()
         self.backlog.extend(lines)
         self.eof_seen = self.eof_seen or eof
         if self.depth:
-            cancel = next((w for w in self.backlog if w.strip() == "cancel"), None)
-            if cancel is not None:
-                self.backlog.remove(cancel)
-                self.line(cancel)
+            for word in [w for w in self.backlog if w.strip() in OUT_OF_ORDER]:
+                self.backlog.remove(word)
+                self.line(word)
         else:
             while self.backlog and not self.finished:
                 self.depth += 1
@@ -295,11 +316,12 @@ class Session:
                     self.depth -= 1
         if self.eof_seen:
             self.end()
-        return not self.finished and self.state in ("starting", "waiting")
+        return not self.finished and not self.locked and self.state in ("starting", "waiting")
 
     def go(self, reason: str) -> None:
         """The turn for good: the card shows (the waiter sees state "turn" and runs pam_u2f).
-        Not when stdin, read first, cancels or ends the request (or already made it the turn)."""
+        Not when stdin, read first, cancels or ends the request (or already made it the turn), and
+        never while the card holds it on a locked screen."""
         if not self.settle():
             return
         written = self.tl.update_polkit(self.seq, state="turn")
@@ -353,6 +375,11 @@ class Session:
         if found is not None:
             self.entry = found
 
+    def _cancel_requested(self) -> bool:
+        """A click on the waiting notice (auth-turn cancel) marked this entry."""
+        current = self.tl.get(self.seq)
+        return current is not None and current["kind"] == "polkit" and current.get("cancel_requested", False)
+
     def tick(self, world: World) -> None:
         if self.finished:
             return
@@ -360,8 +387,7 @@ class Session:
             if self.cancel_at is not None and self._age() - self.cancel_at >= self.cancel_ack:
                 self._mark_cancelled()
             return
-        current = self.tl.get(self.seq)
-        if current is not None and current["kind"] == "polkit" and current.get("cancel_requested", False):
+        if self._cancel_requested():
             self.cancel("user")
             return
         if self.state == "turn":
@@ -376,6 +402,9 @@ class Session:
             self.go("entry gone")
             return
         v = ready(me, live, busy=world.look.busy())
+        if self.locked:
+            self._hold(world, v)
+            return
         if v.ready:
             if not self.settle():         # a cancel or EOF already sent wins over the free key
                 return
@@ -400,6 +429,19 @@ class Session:
             self.cancel("limit", v)
         else:
             self._wait(v)
+
+    def _hold(self, world: World, v: Verdict) -> None:
+        """The card holds the request on a locked screen: claim its helpers (so the waiter finds the
+        entry), never say `turn`, and read no key. It says `waiting` only once a helper is claimed
+        (the card cancels a hold that never gets there); until then it stays `starting`. The deadline
+        still ends a hold whose card is gone."""
+        self._claim(world)
+        if self.now() >= self.entry["deadline"]:
+            self.cancel("limit", v)
+        elif self.entry["helpers"]:
+            self._wait(v)
+        else:
+            self.show("held on a locked screen: no helper claimed yet")
 
     def _wait(self, v: Verdict) -> None:
         self.state = "waiting"
@@ -443,6 +485,12 @@ class Session:
             self.restart_at = self._age()
         elif word == "cancel":
             self.cancel("user")
+        elif word == "locked":
+            if self.state in ("starting", "waiting"):   # in the turn nothing changes: the card cancels
+                self.locked = True
+                self.notice.close(wait=False)
+        elif word == "unlocked":
+            self.locked = False
         elif word == "key-fallback" and not self.key_cue:
             self.key_fallback = key_recovery.identity()
         elif word == "key-cue":
@@ -603,7 +651,7 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
         session = Session(tl, entry, may_hide=system_checks.may_hide(agent=agent.pid),
                           notice=notices.WaitingNotice(token, click), emit=emit, quiet=quiet,
                           bio=keys.plugged_bio, pin=pam_edit.pin_of(system_checks.pam_text()) == "required",
-                          inbox=inbox.take)
+                          inbox=inbox.take, locked=first.get("locked", "").lower() == "true")
         uid = os.getuid()
         debounce = keyuse.Debounce()
         watch = KeyWatch()

@@ -133,6 +133,100 @@ check(m.securityKeyPasswordNote({passwordPrompt: true, cueSeen: false, inUseBy: 
 check(m.sessionLockState(0), "locked", "exit 0 locked")
 check(m.sessionLockState(1), "unlocked", "exit 1 unlocked")
 check(m.sessionLockState(2), "unknown", "exit 2 unknown")
+
+// approve-pam first in the polkit-1 stack
+const APPROVE = "auth [success=done default=ignore] pam_exec.so /usr/local/lib/remote-approval/approve-pam"
+const WAS_REFUSED = "auth [success=die default=ignore] pam_exec.so quiet quiet_log /usr/local/lib/remote-approval/approve-pam --was-refused"
+const WAITER = "auth [success=1 default=ignore] pam_exec.so quiet quiet_log /usr/local/lib/omarchy-auth-prompts/bin/auth-turn-pam"
+const U2F = "auth sufficient pam_u2f.so debug cue authfile=/etc/fido2/fido2"
+check(m.approvePamFirstFromPamConfig([APPROVE, WAS_REFUSED, WAITER, U2F].join("\n")), true, "main's live line 1 (no quiet) holds")
+for (const line of [APPROVE, APPROVE.replace("pam_exec.so", "pam_exec.so quiet"), APPROVE.replace("pam_exec.so", "pam_exec.so quiet_log quiet"),
+  APPROVE + "   # remote approval", "# note\n\n  " + APPROVE]) check(m.approvePamFirstFromPamConfig(line + "\n" + U2F), true, "accepted: " + line)
+// the near-miss lines of tests/test_pam_edit.py (cards-hide-again 4bb1de8), none of them the strict shape
+const NEAR = [
+  APPROVE.replace("/usr/local/lib", "/tmp"), APPROVE.replace("approve-pam", "approve-pam2"),
+  APPROVE.replace("pam_exec.so", "pam_exec.so stdout"), APPROVE.replace("pam_exec.so", "pam_exec.so expose_authtok"),
+  APPROVE.replace("pam_exec.so", "pam_exec.so quiet seteuid"), APPROVE.replace("pam_exec.so", "pam_exec.so log=/tmp/x"),
+  APPROVE.replace("pam_exec.so", "pam_exec.so type=auth"),
+  APPROVE.replace("success=done", "success=1"), APPROVE.replace("success=done", "success=2"),
+  APPROVE.replace("default=ignore", "default=done"), APPROVE.replace("[success=done default=ignore]", "[default=ignore success=done]"),
+  APPROVE.replace("[success=done default=ignore]", "sufficient"), APPROVE.replace("[success=done default=ignore]", "required"),
+  APPROVE.replace("[success=done default=ignore]", "[success=done]"),
+  APPROVE + " --was-refused", APPROVE + " extra", WAS_REFUSED,
+  APPROVE.replace("pam_exec.so", "pam_exec.so /bin/true"), APPROVE.replace("pam_exec.so", "pam_exec.so /usr/bin/true approve-pam"),
+  APPROVE.replace("pam_exec.so", "pam_u2f.so"), APPROVE.replace("pam_exec.so", "/lib/security/pam_exec.so"),
+  APPROVE.replace("auth ", "-auth "), APPROVE.replace("auth ", "account "), APPROVE.replace("auth ", "auth sufficient "),
+  "auth substack " + "/usr/local/lib/remote-approval/approve-pam", "auth include remote-approval", "# " + APPROVE, "",
+  "auth required pam_unix.so /x/approve-pam"]
+for (const line of NEAR) check(m.approvePamFirstFromPamConfig(line + "\n" + U2F), false, "rejected: " + line)
+check(m.approvePamFirstFromPamConfig([WAITER, APPROVE, U2F].join("\n")), false, "approve-pam not first")
+
+// lockedAction: every branch
+const HOLD = m.lockedHoldMs()
+const PROV = m.provisionalHoldMs()
+check(HOLD, 30000, "hold is 30 s")
+check(PROV, 1000, "provisional hold is 1 s")
+check(PROV <= 1500, true, "provisional hold keeps 0.5 s under claim_wait (2 s)")
+function act(o) {
+  return m.lockedAction(Object.assign({lock: "locked", approvePam: true, cue: true, companion: "waiting", pamSeen: false,
+    cardAppeared: false, confirmed: false, requestAgeMs: 100, heldMs: 0, holdMs: HOLD, provisionalMs: PROV}, o))
+}
+check(act({lock: "unlocked"}), "none", "unlocked: nothing")
+check(act({}), "hold", "locked, approve-pam, cue, waiting: hold")
+check(act({companion: "", requestAgeMs: PROV - 1}), "hold", "silent companion, early: provisional hold")
+check(act({companion: "", requestAgeMs: PROV}), "cancel", "silent companion at the bound: cancel")
+check(act({companion: "starting", confirmed: true}), "cancel", "confirmed hold, companion back to starting: cancel at once")
+check(act({companion: "", confirmed: true}), "cancel", "confirmed hold, companion silent: cancel at once")
+check(act({cue: false}), "cancel", "no cue on pam_u2f: nothing would stop the key, cancel")
+check(act({heldMs: HOLD}), "cancel", "expiry: cancel")
+check(act({approvePam: false}), "cancel", "no approve-pam: cancel as today")
+check(act({companion: "turn"}), "cancel", "companion said turn: cancel")
+check(act({pamSeen: true}), "cancel", "PAM conversation event: cancel")
+check(act({cardAppeared: true}), "cancel", "a card that is already up: cancel as today")
+
+// lockTransition: the card's hold across polls
+{
+const NO = m.noLockHold()
+function step(prev, o) {
+  return m.lockTransition(prev, Object.assign({lock: "locked", approvePam: true, cue: true, companion: "waiting",
+    pamSeen: false, cardAppeared: false, nowMs: 10000, requestAgeMs: 200, holdMs: HOLD, provisionalMs: PROV,
+    flowCompleted: false}, o))
+}
+function show(r) { return JSON.stringify([r.hold.held, r.hold.startMs, r.hold.confirmed, r.words, r.cancel]) }
+const first = step(NO, {companion: "starting"})
+check(show(first), JSON.stringify([true, 10000, false, ["locked"], false]), "first locked poll: provisional hold, `locked` once")
+const again = step(first.hold, {companion: "starting", nowMs: 10500, requestAgeMs: 700})
+check(show(again), JSON.stringify([true, 10000, false, [], false]), "repeated locked poll: no second word, clock kept")
+const waiting = step(again.hold, {companion: "waiting", nowMs: 11000, requestAgeMs: 1200})
+check(show(waiting), JSON.stringify([true, 10000, true, [], false]), "`waiting` confirms the hold")
+check(step(waiting.hold, {lock: "unknown", nowMs: 11500}).hold.held, true, "unknown during a hold: still held")
+check(step(waiting.hold, {lock: "unknown", nowMs: 11500, companion: "turn"}).cancel, true, "unknown is locked: turn still cancels")
+const unlocked = step(waiting.hold, {lock: "unlocked", nowMs: 12000})
+check(show(unlocked), JSON.stringify([false, 0, false, ["unlocked"], false]), "unlocked ends the hold with one word")
+const relock = step(unlocked.hold, {nowMs: 20000, requestAgeMs: 9000, companion: "waiting"})
+check(show(relock), JSON.stringify([true, 20000, true, ["locked"], false]), "a relock starts a new hold with a new clock")
+check(step(first.hold, {companion: "starting", nowMs: 11500, requestAgeMs: PROV}).cancel, true, "provisional hold that never reached waiting: cancel")
+check(step(waiting.hold, {companion: "none", nowMs: 11500}).cancel, true, "companion death during a confirmed hold: cancel")
+check(step(first.hold, {companion: "none", nowMs: 10100, requestAgeMs: 300}).cancel, true, "companion death during a provisional hold: cancel")
+check(step(waiting.hold, {nowMs: 10000 + HOLD}).cancel, true, "expiry: cancel")
+check(show(step(waiting.hold, {nowMs: 10000 + HOLD})), JSON.stringify([true, 10000, true, [], true]), "a cancel leaves the hold state for the teardown to reset")
+check(show(step(waiting.hold, {nowMs: 10000 + HOLD, flowCompleted: true})), JSON.stringify([true, 10000, true, [], false]), "expiry on a completed flow: no cancel, no label")
+check(show(step(NO, {flowCompleted: true, approvePam: false})), JSON.stringify([false, 0, false, [], false]), "completed flow, no hold: left alone")
+// assumed hold: the first reading timed out and the companion was started held
+const assumed = m.assumedLockHold(5000)
+check(show(step(assumed, {lock: "", nowMs: 99999, requestAgeMs: 99999, companion: "starting"})), JSON.stringify([true, 5000, false, [], false]), "assumed hold, timer before any reading: kept, no word, no cancel")
+check(show(step(assumed, {lock: "unknown", nowMs: 5500, companion: "starting"})), JSON.stringify([false, 0, false, ["unlocked"], false]), "assumed hold: unknown reading releases it")
+check(show(step(assumed, {lock: "unlocked", nowMs: 5500, companion: "starting"})), JSON.stringify([false, 0, false, ["unlocked"], false]), "assumed hold: unlocked reading releases it")
+check(show(step(assumed, {lock: "locked", nowMs: 5500, companion: "waiting"})), JSON.stringify([true, 5000, true, [], false]), "assumed hold: locked reading makes it real, no second word")
+check(step(assumed, {lock: "locked", approvePam: false, companion: "starting"}).cancel, true, "assumed hold on a stack without approve-pam: cancel")
+
+}
+
+// cardVisible: a held request stays hidden, even when PAM spoke or the hold-back ended
+const SHOWN = {active: true, pamSeen: false, companion: "starting", holding: false}
+check(m.cardVisible(SHOWN), true, "starting after the hold-back shows")
+check(m.cardVisible(Object.assign({lockHeld: true}, SHOWN)), false, "held: hidden")
+check(m.cardVisible(Object.assign({lockHeld: true}, SHOWN, {pamSeen: true})), false, "held: hidden until the cancel lands")
 check(m.sessionLockState(undefined), "unknown", "no exit code")
 check(m.blockedWhileLockedText([]), "", "nothing blocked")
 check(m.blockedWhileLockedText(["Authorize running '/usr/bin/true T8c'"]), "Run it again if it was yours.\nAuthorize running '/usr/bin/true T8c'", "one blocked")
@@ -262,6 +356,8 @@ const start = JSON.parse(m.companionStartLine("c0ok1e", "Authentication is neede
 check(start.cookie, "c0ok1e", "start line carries the cookie")
 check(start.label, "Authorize running '/usr/bin/true'", "start line carries the label")
 check(m.companionStartLine("c", "x", "a").slice(-1), "\n", "one line")
+check(JSON.parse(m.companionStartLine("c", "x", "a")).locked, false, "no lock reading counts as unlocked")
+check(JSON.parse(m.companionStartLine("c", "x", "a", true)).locked, true, "locked reading")
 check(m.companionMessage('{"state":"waiting","place":2,"blockedBy":"Brave (brave, pid 4120)","waitedMs":1800}').place, 2, "waiting parsed")
 check(m.companionMessage('{"state":"bogus"}'), null, "unknown state ignored")
 check(m.companionMessage('{"state":"turn","bio":true}').bio, true, "bio parsed")
