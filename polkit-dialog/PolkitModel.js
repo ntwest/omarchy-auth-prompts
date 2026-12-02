@@ -257,42 +257,78 @@ function sessionLockState(exitCode) {
   return "unknown"
 }
 
-// A locked host may hold a request hidden (instead of cancelling it at once) so that remote-approval's
-// `approve-pam` can race the seats: only when the first active line of the polkit-1 auth stack runs
-// approve-pam (docs/plans/2026-12-02-locked-host-seat-approval.md). The line is a pam_exec line whose
-// program is a path ending in `approve-pam`; `--was-refused` is its second line, never the first.
+// A locked host may hold a request hidden so remote-approval's `approve-pam` can race the seats, only
+// when the first active polkit-1 line is `auth [... success=done ...] pam_exec.so [options] .../approve-pam`:
+// approve-pam is the pam_exec program (first word after pam_exec.so that is no pam_exec option) and
+// its success ends the stack. `--was-refused` is the second line. See docs/plans/2026-12-02-*.md.
+var PAM_EXEC_OPTIONS = ["debug", "expose_authtok", "quiet", "quiet_log", "stdout", "seteuid"]
+
 function approvePamFirstFromPamConfig(raw) {
   var first = String(raw || "").split("\n").map(function(l) { return l.trim() })
     .filter(function(l) { return l !== "" && l.charAt(0) !== "#" })[0] || ""
-  if (!/^auth\s/.test(first) || first.indexOf("pam_exec.so") === -1) return false
-  var tokens = first.split(/\s+/)
-  var isApprove = tokens.some(function(t) { return t.replace(/^.*\//, "") === "approve-pam" })
-  return isApprove && tokens.indexOf("--was-refused") === -1
+  var m = first.match(/^auth\s+(\[[^\]]*\]|\S+)\s+(\S*pam_exec\.so)\s+(.*)$/)
+  if (!m || !/\bsuccess=done\b/.test(m[1])) return false
+  var rest = m[3].split(/\s+/)
+  var i = 0
+  while (i < rest.length && (PAM_EXEC_OPTIONS.indexOf(rest[i]) !== -1 || /^(log|type)=/.test(rest[i]))) i++
+  return i < rest.length && rest[i].replace(/^.*\//, "") === "approve-pam" && rest.indexOf("--was-refused") === -1
 }
 
-// How long a locked host holds a request hidden: 25 s approve-pam challenge + 5 s. The card has no
-// settings path of its own, so this is the card's copy of lib/settings.py TIMINGS["locked_hold"]
-// (30 s, OMARCHY_AUTH_TURN_LOCKED_HOLD); a test keeps the two equal. It stays under polkit_limit
-// (60 s), so the root waiter's alarm cannot fire during a hold.
+// The hold: 25 s approve-pam challenge + 5 s. The card's copy of settings.py TIMINGS["locked_hold"]
+// (a test keeps them equal); under polkit_limit (60 s), so the waiter's alarm cannot fire in a hold.
 var LOCKED_HOLD_MS = 30000
+// A hold is provisional until the companion says `waiting` (helper claimed, so the waiter holds
+// pam_u2f back). Before that a fast approve-pam step-aside would let the waiter's `none` verdict at
+// claim_wait (2 s) run pam_u2f under the lock: cancel a hold not `waiting` this long after the request
+// began. A test keeps it under settings claim_wait.
+var PROVISIONAL_HOLD_MS = 1500
 
-function lockedHoldMs() {
-  return LOCKED_HOLD_MS
-}
+function lockedHoldMs() { return LOCKED_HOLD_MS }
 
-// What the card does with a request on this lock poll: "none" (not locked: carry on; a hold that was
-// running ends), "hold" (stay hidden, the seats may approve) or "cancel" (today's blockWhileLocked).
-// Inputs: lock ("locked" | "unlocked" | "unknown", from sessionLockState), approvePam (the stack
-// starts with approve-pam), companion (the last state it said: "" nothing yet, "starting", "waiting",
-// "turn", "cancelled", "done", or "none" for no live companion, which counts as `turn`), pamSeen (a
-// PAM conversation event arrived), cardAppeared (the card has been up: today's cancel), heldMs
-// (milliseconds since this request's hold began, 0 before it) and holdMs.
+function provisionalHoldMs() { return PROVISIONAL_HOLD_MS }
+
+// The decision for one lock poll: "none" (carry on; a running hold ends), "hold" (stay hidden for a
+// seat) or "cancel" (today's blockWhileLocked). Inputs: lock ("locked"|"unlocked"|"unknown"),
+// approvePam, cue (pam_u2f has `cue`: a PAM event precedes any key prompt, the hold's tripwire),
+// companion (its last state: ""|"starting"|"waiting"|"turn"|"cancelled"|"done", or "none" for no live
+// companion, which counts as `turn`), pamSeen, cardAppeared (today's cancel), confirmed (the hold has
+// seen `waiting`), requestAgeMs, heldMs (0 before the hold), holdMs, provisionalMs. A confirmed hold
+// needs `waiting` at every poll: death, exit, `turn` or anything else cancels at once.
 function lockedAction(o) {
   if (o.lock !== "locked") return "none"
-  if (!o.approvePam || o.pamSeen || o.cardAppeared) return "cancel"
-  if (o.companion !== "" && o.companion !== "starting" && o.companion !== "waiting") return "cancel"
+  if (!o.approvePam || !o.cue || o.pamSeen || o.cardAppeared) return "cancel"
   if (o.heldMs >= o.holdMs) return "cancel"
-  return "hold"
+  if (o.companion === "waiting") return "hold"
+  if (o.companion === "" || o.companion === "starting") {
+    return !o.confirmed && o.requestAgeMs < o.provisionalMs ? "hold" : "cancel"
+  }
+  return "cancel"
+}
+
+// The hold across polls: held, when it began, `waiting` seen, and `assumed` (taken without a reading
+// because the first one timed out and the companion started held; the first reading settles it).
+function noLockHold() { return {held: false, startMs: 0, confirmed: false, assumed: false} }
+
+function assumedLockHold(nowMs) { return {held: true, startMs: nowMs, confirmed: false, assumed: true} }
+
+// One lock reading for the active request: the next hold, the companion's words and whether to
+// cancel. Pure; `o` is lockedAction's inputs without heldMs/confirmed, plus nowMs and flowCompleted.
+//  - a completed flow is left alone (no cancel, no label: an approval may have just landed);
+//  - `unknown` in a real hold counts as `locked`; in an assumed hold as unlocked (as it always did);
+//  - `locked` goes out once when a hold begins, `unlocked` once when it ends;
+//  - a cancel leaves the hold as it is: the card resets it when the request is torn down.
+function lockTransition(prev, o) {
+  if (o.flowCompleted) return {hold: prev, words: [], cancel: false}
+  var lock = prev.held && !prev.assumed && o.lock === "unknown" ? "locked" : o.lock
+  var action = lockedAction({lock: lock, approvePam: o.approvePam, cue: o.cue, companion: o.companion,
+    pamSeen: o.pamSeen, cardAppeared: o.cardAppeared, confirmed: prev.confirmed,
+    requestAgeMs: o.requestAgeMs, heldMs: prev.held ? o.nowMs - prev.startMs : 0,
+    holdMs: o.holdMs, provisionalMs: o.provisionalMs})
+  if (action === "cancel") return {hold: prev, words: [], cancel: true}
+  if (action === "none") return {hold: prev.held ? noLockHold() : prev, words: prev.held ? ["unlocked"] : [], cancel: false}
+  var confirmed = prev.confirmed || o.companion === "waiting"
+  return {hold: {held: true, startMs: prev.held ? prev.startMs : o.nowMs, confirmed: confirmed, assumed: false},
+    words: prev.held ? [] : ["locked"], cancel: false}
 }
 
 // Notification after unlock for requests cancelled while the screen was locked (a touch on a
@@ -511,9 +547,7 @@ function cardVisible(o) {
 }
 
 // How long a new request's window is held back while its companion confirms (spec v2.3).
-function lockProbeMs() {
-  return LOCK_PROBE_MS
-}
+function lockProbeMs() { return LOCK_PROBE_MS }
 
 function holdBackMs() {
   return HOLD_BACK_MS
@@ -589,6 +623,11 @@ if (typeof module !== "undefined") {
     sessionLockState: sessionLockState,
     approvePamFirstFromPamConfig: approvePamFirstFromPamConfig,
     lockedAction: lockedAction,
+    lockTransition: lockTransition,
+    noLockHold: noLockHold,
+    assumedLockHold: assumedLockHold,
+    provisionalHoldMs: provisionalHoldMs,
+    PROVISIONAL_HOLD_MS: PROVISIONAL_HOLD_MS,
     lockedHoldMs: lockedHoldMs,
     LOCKED_HOLD_MS: LOCKED_HOLD_MS,
     blockedWhileLockedText: blockedWhileLockedText,

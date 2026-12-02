@@ -138,15 +138,13 @@ Item {
   // nobody can see (confirmed 2026-09-16: /usr/bin/true ran as root 7.5 s before unlock). Labels of
   // blocked requests are shown in one notification after unlock.
   property var blockedWhileLocked: []
-  // Locked hold (docs/plans/2026-12-02-locked-host-seat-approval.md): when the polkit-1 stack starts
-  // with approve-pam, a request on a locked screen stays hidden for up to PolkitModel.lockedHoldMs()
-  // so a seat can approve it, instead of being cancelled at once. lockHoldStartMs is when this
-  // request's hold began (0: no hold); the companion hears `locked` once, `unlocked` when it ends.
-  // pam_u2f stays behind the root waiter meanwhile: the companion never says `turn` while locked.
-  // PolkitModel.lockedAction decides; lockStep wires it.
+  // Locked hold (docs/plans/2026-12-02-locked-host-seat-approval.md): with approve-pam leading the
+  // polkit-1 stack, a request on a locked screen stays hidden up to PolkitModel.lockedHoldMs() for a
+  // seat to approve it. The companion never says `turn` while locked, so the root waiter keeps pam_u2f
+  // back. PolkitModel.lockTransition decides everything; lockStep only wires it.
   property bool approvePamFirst: false
-  property real lockHoldStartMs: 0
-  readonly property bool lockHeld: lockHoldStartMs > 0 && !closing
+  property var lockHold: PolkitModel.noLockHold()
+  readonly property bool lockHeld: lockHold.held && !closing
   property bool securityKeyOrphanSeen: false
   // Name of another program holding the key (ssh, a fido2 tool): the card names it and suggests no
   // touch, since a touch would approve that program's request.
@@ -238,7 +236,8 @@ Item {
   }
 
   function resetSnapshot() {
-    lockHoldStartMs = 0
+    lockHold = PolkitModel.noLockHold()
+    lastLockState = ""
     companionState = ""
     companionToken = ""
     dismissedToken = ""
@@ -414,7 +413,9 @@ Item {
     passwordInput.text = ""
     refreshLidState()
     requestStartedMs = Date.now()
-    lockHoldStartMs = 0
+    lockHold = PolkitModel.noLockHold()
+    lastLockState = ""
+    provisionalHoldTimer.restart()
     pamSeen = false
     cardAppeared = false
     holdingBack = true
@@ -659,8 +660,11 @@ Item {
         interval: PolkitModel.lockProbeMs()
         running: !companion.lockKnown
         onTriggered: {
-          console.warn("omarchy polkit: no session lock reading in time, request allowed")
-          companion.startWith(false)
+          // No reading yet: start held (an unknown lock must not let the first tick promote), and let
+          // the first reading release it. Unknown means allowed only once a reading exists.
+          console.warn("omarchy polkit: no session lock reading in time, request held until one comes")
+          companion.startWith(true)
+          root.assumeLockHold(companion.cookie)
         }
       }
 
@@ -725,30 +729,44 @@ Item {
     keyCatcher.forceActiveFocus()
   }
 
-  // One lock reading for the active request: cancel (today's path), hold hidden for a seat, or carry
-  // on. The 500 ms poll calls it every time, so `locked` goes to the companion once per hold (when the
-  // hold starts) and `unlocked` once (when it ends). Unknown counts as unlocked, as it always did.
+  // One lock reading for the active request: the next hold, the companion's words (`locked` once per
+  // hold, `unlocked` once at its end: the 500 ms poll is idempotent) and whether to cancel.
+  property string lastLockState: ""
   function lockStep(lockState) {
     if (previewing || closing || !polkitAgent.isActive) return
-    var held = lockHoldStartMs > 0
+    lastLockState = lockState
     var c = currentCompanion()
-    var action = PolkitModel.lockedAction({lock: lockState, approvePam: approvePamFirst,
-      companion: c ? companionState : "none", pamSeen: pamSeen, cardAppeared: cardAppeared,
-      heldMs: held ? Date.now() - lockHoldStartMs : 0, holdMs: PolkitModel.lockedHoldMs()})
-    if (action === "cancel") {
-      blockWhileLocked()
-    } else if (action === "hold") {
-      if (held || !c) return
-      lockHoldStartMs = Date.now()
-      c.send("locked")
-    } else if (held) {
-      lockHoldStartMs = 0
-      if (c) c.send("unlocked")
-    }
+    var flow = polkitAgent.flow
+    var now = Date.now()
+    var r = PolkitModel.lockTransition(lockHold, {lock: lockState, approvePam: approvePamFirst,
+      cue: securityKeyCueConfigured, companion: c ? companionState : "none", pamSeen: pamSeen,
+      cardAppeared: cardAppeared, nowMs: now, requestAgeMs: now - requestStartedMs,
+      holdMs: PolkitModel.lockedHoldMs(), provisionalMs: PolkitModel.provisionalHoldMs(),
+      flowCompleted: !!(flow && flow.isCompleted)})
+    lockHold = r.hold
+    for (var i = 0; i < r.words.length; i++) if (c) c.send(r.words[i])
+    if (r.cancel) blockWhileLocked()
+  }
+
+  // The first reading timed out and the companion started held (its start line says so): take the
+  // hold without a word; the first reading that arrives decides.
+  function assumeLockHold(cookie) {
+    var flow = polkitAgent.flow
+    if (!flow || String(flow.cookie || "") !== cookie || lockHold.held || closing || !polkitAgent.isActive) return
+    lockHold = PolkitModel.assumedLockHold(Date.now())
+  }
+
+  // A hold not yet `waiting` is cancelled at its bound, between two polls.
+  Timer {
+    id: provisionalHoldTimer
+    interval: PolkitModel.provisionalHoldMs()
+    repeat: false
+    onTriggered: if (root.lockHeld) root.lockStep(root.lastLockState === "" ? "locked" : root.lastLockState)
   }
 
   function blockWhileLocked() {
     if (previewing || closing || !polkitAgent.isActive) return
+    if (polkitAgent.flow && polkitAgent.flow.isCompleted) return   // answered meanwhile: no cancel, no label
     var label = authorizationLabel(currentMessage)
     console.log("omarchy polkit: request cancelled while the session is locked: " + label)
     blockedWhileLocked = blockedWhileLocked.concat([label])

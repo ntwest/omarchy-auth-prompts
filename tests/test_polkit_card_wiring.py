@@ -183,27 +183,39 @@ def test_the_poll_and_the_first_reading_both_go_through_lock_step() -> None:
     assert "if (previewing || closing || !polkitAgent.isActive) return" in body("lockStep")
 
 
-def test_lock_step_follows_the_pure_decision_and_sends_each_word_once_per_hold() -> None:
+def test_lock_step_is_thin_wiring_for_the_pure_transition() -> None:
+    """The decision lives in PolkitModel.lockTransition (tested in test-model.js); the card passes the
+    inputs, stores the next hold, sends the words it returns and cancels when told."""
     step = body("lockStep")
-    assert "PolkitModel.lockedAction({lock: lockState, approvePam: approvePamFirst," in step
+    assert "PolkitModel.lockTransition(lockHold, {lock: lockState, approvePam: approvePamFirst," in step
+    assert "cue: securityKeyCueConfigured" in step
     assert 'companion: c ? companionState : "none"' in step           # no companion counts as `turn`
-    assert "pamSeen: pamSeen, cardAppeared: cardAppeared" in step
-    assert "holdMs: PolkitModel.lockedHoldMs()" in step
-    assert 'action === "cancel"' in step
-    assert "blockWhileLocked()" in step                                # today's cancel, with its notice
-    assert step.count('c.send("locked")') == 1
-    assert step.count('c.send("unlocked")') == 1
-    # the 500 ms poll is idempotent: `locked` only when no hold is running, `unlocked` only when one is
-    assert "if (held || !c) return" in step
-    assert step.index("if (held || !c) return") < step.index('c.send("locked")')
-    assert step.index("lockHoldStartMs = Date.now()") < step.index('c.send("locked")')
-    assert "} else if (held) {" in step
-    assert step.index("} else if (held) {") < step.index('c.send("unlocked")')
+    assert "pamSeen: pamSeen," in step
+    assert "cardAppeared: cardAppeared" in step
+    assert "holdMs: PolkitModel.lockedHoldMs(), provisionalMs: PolkitModel.provisionalHoldMs()" in step
+    assert "flowCompleted: !!(flow && flow.isCompleted)" in step
+    assert "lockHold = r.hold" in step
+    assert "c.send(r.words[i])" in step
+    assert step.index("lockHold = r.hold") < step.index("c.send(r.words[i])") < step.index("if (r.cancel) blockWhileLocked()")
+    for decision in ("lockedAction(", "Date.now() - lockHold", "=== \"cancel\"", "=== \"hold\""):
+        assert decision not in step                                    # no decision logic left in QML
+
+
+def test_a_completed_flow_is_never_blocked() -> None:
+    assert "polkitAgent.flow.isCompleted) return" in body("blockWhileLocked")
+
+
+def test_a_provisional_hold_is_rechecked_at_its_bound_between_polls() -> None:
+    assert "provisionalHoldTimer.restart()" in body("beginFlow")
+    timer = QML[QML.index("id: provisionalHoldTimer"):]
+    timer = timer[:timer.index("\n  }")]
+    assert "interval: PolkitModel.provisionalHoldMs()" in timer
+    assert "root.lockStep(" in timer
 
 
 def test_a_held_request_is_hidden_and_cancelled_by_turn_pam_or_a_dead_companion() -> None:
     assert "lockHeld: lockHeld})" in QML
-    assert "readonly property bool lockHeld: lockHoldStartMs > 0 && !closing" in QML
+    assert "readonly property bool lockHeld: lockHold.held && !closing" in QML
     assert 'lockStep("locked")' in body("companionSaid")
     assert 'lockStep("locked")' in body("pamEvent")
     exited = body("companionExited")
@@ -211,8 +223,9 @@ def test_a_held_request_is_hidden_and_cancelled_by_turn_pam_or_a_dead_companion(
 
 
 def test_the_hold_belongs_to_one_request() -> None:
-    assert "lockHoldStartMs = 0" in body("resetSnapshot")
-    assert "lockHoldStartMs = 0" in body("beginFlow")
+    for fn in ("resetSnapshot", "beginFlow"):
+        assert "lockHold = PolkitModel.noLockHold()" in body(fn)
+        assert 'lastLockState = ""' in body(fn)
 
 
 def test_the_pam_file_is_checked_for_a_leading_approve_pam() -> None:
@@ -233,8 +246,21 @@ def test_the_companion_starts_only_after_the_first_lock_reading_and_the_line_car
     assert 'command: ["omarchy-hyprland-session-locked"]' in probe
     assert 'companion.startWith(lockState === "locked")' in probe
     assert "root.companionLockRead(companion.cookie, lockState)" in probe
-    assert "companion.startWith(false)" in probe                      # timeout: unknown counts as unlocked
+    # timeout: start held and assume the hold; only a later reading releases it (unknown counts as
+    # unlocked only once a reading exists: the probe's own `unknown` starts the line with false)
+    assert "companion.startWith(true)" in probe
+    assert "root.assumeLockHold(companion.cookie)" in probe
+    assert "companion.startWith(false)" not in probe
     assert "interval: PolkitModel.lockProbeMs()" in probe
+
+
+def test_the_provisional_hold_is_under_the_companions_claim_wait() -> None:
+    import settings
+
+    model = (Path(__file__).resolve().parent.parent / "polkit-dialog/PolkitModel.js").read_text()
+    m = re.search(r"^var PROVISIONAL_HOLD_MS = (\d+)", model, re.MULTILINE)
+    assert m is not None
+    assert int(m.group(1)) / 1000 < settings.seconds("claim_wait")
 
 
 def test_the_cards_hold_matches_the_settings_default() -> None:
