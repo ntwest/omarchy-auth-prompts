@@ -80,7 +80,8 @@ its start-up overlaps the reading. Words the card sends before the line wait beh
 While a request is active the card polls the lock every 500 ms, as now. On `locked`:
 
 - **Hold** when all of these are true: the `polkit-1` file the card already reads starts with an
-  `approve-pam` line; the companion has not said `turn`; no PAM conversation event has arrived for
+  `approve-pam` line (a `pam_exec.so` line, control with `success=done`, `approve-pam` as the
+  pam_exec program) and its `pam_u2f` line has `cue`; the companion has not said `turn`; no PAM conversation event has arrived for
   this request; the hold for this request has not expired. The card stays hidden, sends `locked`
   to the companion once, and starts a hold clock.
 - **Cancel as today** otherwise (this includes a card that has already appeared: it is never hidden
@@ -147,6 +148,21 @@ fire during a hold.
 
 ## Risks
 
+- **A hold that is not yet protected.** The root waiter holds `pam_u2f` back only once the companion
+  has claimed the request's helper. Until the companion says `waiting` the hold is provisional: the
+  card cancels it if `waiting` has not come 1.5 s after the request began
+  (`PolkitModel.PROVISIONAL_HOLD_MS`, kept under `claim_wait`, 2 s, by a test). Without that bound a
+  fast `approve-pam` step-aside would let the waiter's `none` verdict run `pam_u2f` under the lock at
+  `claim_wait`. The companion says `waiting` during a hold only once a helper is claimed. Once a hold
+  has seen `waiting`, any other companion state cancels at once: `turn`, death, exit, or a return to
+  `starting`.
+- **No `cue`, no hold.** The tripwire for a key that starts anyway is the PAM conversation event, and
+  only `cue` makes `pam_u2f` send one before the key blinks. Without `cue` on the `pam_u2f` line the
+  card cancels as today.
+- **An unreadable lock state.** During a hold a transient `unknown` reading counts as `locked`; only
+  a real `unlocked` ends it. If the first reading never comes (800 ms), the companion is started held
+  and the card assumes the hold; the first reading that arrives decides, and `unknown` then releases it,
+  as `unknown` always allowed a request.
 - **A seat that never answers.** The request waits up to `locked_hold` hidden, then cancels. The
   owner at the lock screen sees nothing for that time, as today they see nothing at all.
 - **A slow first lock reading.** The companion's start waits for the reading, up to 800 ms. The
