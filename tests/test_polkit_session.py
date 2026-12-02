@@ -291,6 +291,21 @@ def test_a_pam_message_while_waiting_is_the_turn(tmp_path: Path) -> None:
     assert h.entry()["state"] == "turn"
 
 
+def test_a_pam_event_from_a_chatty_module_above_our_waiter_promotes_a_request_behind_a_busy_key(
+        tmp_path: Path) -> None:
+    """Why the approve-pam exemption needs `quiet`: without it pam_exec sends a pam_error on every
+    non-zero exit (the step-aside path), the card turns any PAM event into a `pam` word, and `go("pam")`
+    writes `turn` while Brave still holds the key: pam_u2f would start next to the other holder."""
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    assert h.states() == [("waiting", "")]
+    assert h.entry()["state"] == "waiting"
+    h.session.line("pam\n")                                   # a pam_error line from a module above
+    assert h.states()[-1] == ("turn", "pam")
+    assert h.entry()["state"] == "turn"                        # promoted, although the key is still busy
+    assert h.out[-1]["state"] == "turn"
+
+
 def test_our_helper_holding_the_lock_while_waiting_is_the_turn(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.tick(helpers=[MINE], busy=[BRAVE])

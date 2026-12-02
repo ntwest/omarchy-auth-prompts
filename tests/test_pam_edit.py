@@ -460,11 +460,13 @@ def test_a_continuation_is_judged_after_the_comment_is_stripped(text: str, conti
     assert pam_waiter.has_continuation(text) is continued
 
 
-APPROVE_DONE = "auth [success=done default=ignore] pam_exec.so /usr/local/lib/remote-approval/approve-pam"
+APPROVE_DONE = "auth [success=done default=ignore] pam_exec.so quiet /usr/local/lib/remote-approval/approve-pam"
 APPROVE_DIE = ("auth [success=die default=ignore] pam_exec.so quiet quiet_log "
                "/usr/local/lib/remote-approval/approve-pam --was-refused")
+# Main's first line today has no `quiet`: pam_exec then sends a pam_error on every non-zero exit.
+APPROVE_DONE_LIVE = APPROVE_DONE.replace(" quiet", "")
 # /etc/pam.d/polkit-1 on omarchy-main, read on 2 December 2026 (Legion and Asus carry the same head).
-MAIN_LIVE = f"""{APPROVE_DONE}
+MAIN_LIVE = f"""{APPROVE_DONE_LIVE}
 {APPROVE_DIE}
 auth      [success=1 default=ignore]  pam_exec.so quiet quiet_log /usr/local/lib/omarchy-auth-prompts/bin/auth-turn-pam
 auth      sufficient pam_u2f.so debug cue authfile=/etc/fido2/fido2
@@ -491,7 +493,10 @@ def test_the_two_approve_pam_lines_are_not_talkers(line: str) -> None:
     APPROVE_DONE.replace("pam_exec.so", "pam_exec.so stdout"),                         # may talk
     APPROVE_DIE.replace("quiet_log", "stdout"),
     APPROVE_DONE.replace("pam_exec.so", "pam_exec.so expose_authtok"),                 # reads the password
-    APPROVE_DONE.replace("pam_exec.so", "pam_exec.so quiet seteuid"),                  # any other option
+    APPROVE_DONE_LIVE,                                                                 # no quiet: pam_error on exit != 0
+    APPROVE_DIE.replace("quiet quiet_log", "quiet_log"),
+    APPROVE_DONE.replace("quiet", "quiet_log"),
+    APPROVE_DONE.replace("pam_exec.so quiet", "pam_exec.so quiet seteuid"),                  # any other option
     APPROVE_DONE.replace("pam_exec.so", "pam_exec.so log=/tmp/x"),
     APPROVE_DONE.replace("success=done", "success=1"),                                 # jumps into the stack
     APPROVE_DONE.replace("success=done", "success=2"),
@@ -517,7 +522,7 @@ def test_anything_else_near_approve_pam_is_not_the_exempt_shape(line: str) -> No
     assert not pam_edit.is_approve_pam_line(line)
 
 
-@pytest.mark.parametrize("line", [APPROVE_DONE.replace("success=done", "success=1"),
+@pytest.mark.parametrize("line", [APPROVE_DONE_LIVE, APPROVE_DONE.replace("success=done", "success=1"),
                                   APPROVE_DONE.replace("pam_exec.so", "pam_exec.so stdout"),
                                   APPROVE_DONE.replace("pam_exec.so", "pam_exec.so expose_authtok"),
                                   APPROVE_DONE + " --was-refused",
@@ -527,16 +532,25 @@ def test_a_near_miss_above_our_line_still_makes_a_talker_first(line: str) -> Non
     assert pam_edit.analyse(text).talker_first
 
 
-def test_approve_pam_lines_above_the_waiter_do_not_set_talker_first() -> None:
-    assert not pam_edit.analyse(MAIN_LIVE).talker_first
-    assert pam_edit.analyse(MAIN_LIVE).shape == "fido2"
+MAIN_LIVE_QUIET = MAIN_LIVE.replace(APPROVE_DONE_LIVE, APPROVE_DONE)      # remote-approval adds `quiet`
+
+
+def test_approve_pam_lines_with_quiet_above_the_waiter_do_not_set_talker_first() -> None:
+    assert not pam_edit.analyse(MAIN_LIVE_QUIET).talker_first
+    assert pam_edit.analyse(MAIN_LIVE_QUIET).shape == "fido2"
     bare = f"{APPROVE_DONE}\n{APPROVE_DIE}\n{TOWER}"
     state = pam_edit.analyse(bare)
     assert (state.planned, state.talker_first, pam_edit.install_problems(state)) == ("fido2", False, [])
     assert pam_edit.remove(pam_edit.insert(bare)) == bare
-    # Another jump next to them still counts, and so does one of them below our line's neighbours.
+    # Another jump next to them still counts.
     assert pam_edit.analyse(f"{APPROVE_DONE}\nauth [success=1 default=ignore] pam_succeed_if.so uid = 0\n{TOWER}"
                             ).talker_first
+
+
+def test_main_live_file_today_still_has_a_talker_first_until_quiet_is_written() -> None:
+    state = pam_edit.analyse(MAIN_LIVE)
+    assert state.talker_first
+    assert state.shape == "fido2"
 
 
 def test_the_waiter_judges_a_stack_with_approve_pam_above_as_it_does_without(
@@ -548,14 +562,16 @@ def test_the_waiter_judges_a_stack_with_approve_pam_above_as_it_does_without(
     assert pam_lands_on(MAIN_LIVE, waiter_line(1), 0) == "pam_unix.so"
 
 
-def test_main_live_pam_file_may_hide_on_the_8_1_build(fake: FakeSystem, tmp_path: Path,
-                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+def test_main_live_pam_file_cannot_hide_until_remote_approval_adds_quiet(
+        fake: FakeSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     systemctl_stub(tmp_path, monkeypatch)
     local = pacman(tmp_path, "0.3.2.r7.g2b4501a-8.1")
     pid = agent(fake, started_ticks=1_100 * os.sysconf("SC_CLK_TCK"))
-    assert system_checks.may_hide(MAIN_LIVE, local, pid) == (True, "")
-    # The old rule's verdict: one near-miss line brings back the refusal.
-    hide, why = system_checks.may_hide(MAIN_LIVE.replace("success=done", "success=1"), local, pid)
+    hide, why = system_checks.may_hide(MAIN_LIVE, local, pid)             # today's file: line 1 has no quiet
+    assert not hide
+    assert "runs before our line" in why
+    assert system_checks.may_hide(MAIN_LIVE_QUIET, local, pid) == (True, "")   # after the options-only edit
+    hide, why = system_checks.may_hide(MAIN_LIVE_QUIET.replace("success=done", "success=1"), local, pid)
     assert not hide
     assert "runs before our line" in why
 

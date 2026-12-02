@@ -60,8 +60,15 @@ its state, the evidence, and the next step. Items marked **owner** need a decisi
    The branch adds both builds to `PATCHED_QUICKSHELL`, and makes `pam_edit.is_approve_pam_line`
    exempt exactly the two `approve-pam` lines (`[success=done default=ignore]`, and
    `[success=die default=ignore]` with `--was-refused`; only `quiet`/`quiet_log`; the exact
-   path). Anything looser stays a talker. `pam_waiter.waiter_shape` and `judge` look only at our
+   path; `quiet` is required on both lines). Anything looser stays a talker. `pam_waiter.waiter_shape` and `judge` look only at our
    line and below, so they need no change.
+   Also needed on each host (main, Legion, Asus): remote-approval must add `quiet` to its first
+   PAM line (`[success=done default=ignore] pam_exec.so quiet /usr/local/lib/remote-approval/
+   approve-pam`), an options-only edit through `remote-approval-install` on each target. Without
+   `quiet`, pam_exec sends a pam_error on every non-zero exit, which is the step-aside path; the
+   card turns any PAM event into a `pam` word and the companion promotes a request hidden behind
+   a busy key (`test_a_pam_event_from_a_chatty_module_...`). Today's file has no `quiet` on line
+   1, so with this branch alone `may_hide` stays false (asserted in the tests) until that edit.
    Root reinstall: `lib/pam_edit.py` is a root-half file (`system_apply.FILES`), so after the
    branch is installed for the user, `install.py install --system --check` fails on it with
    "differs from the active release: run install.py install --system", until one `install.py
