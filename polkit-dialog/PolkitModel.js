@@ -567,8 +567,8 @@ if (typeof module !== "undefined") {
 // its own, once per value; never while a polkit request is active.
 var APPLY_HELPER = "/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply"
 var PKEXEC = "/usr/bin/pkexec"
-// The notifier the Python side runs (lib/settings.py TOOLS["notify"]), by absolute path, and the app
-// name Omarchy shows in Do Not Disturb (lib/events.py APP_NAME): critical drift and refusal notices
+// The notifier the Python side runs (authprompts/base/settings.py TOOLS["notify"]), by absolute path, and the app
+// name Omarchy shows in Do Not Disturb (authprompts/base/events.py APP_NAME): critical drift and refusal notices
 // must not be hidden there. Every notice of the plugin goes through notifyCommand.
 var NOTIFY = "/usr/share/omarchy/bin/omarchy-notification-send"
 var NOTIFY_APP = "omarchy-action"

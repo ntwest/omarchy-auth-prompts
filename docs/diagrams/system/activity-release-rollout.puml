@@ -6,7 +6,7 @@ start
 :just check (qmltestrunner tests);
 :Commit on master;
 |omarchy-auth-prompts|
-:Change lib/, plugins or install.py in a worktree;
+:Change authprompts/, plugins or install.py in a worktree;
 :make gate and make test;
 :Merge to master;
 |machine-configuration|

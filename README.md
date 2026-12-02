@@ -149,7 +149,7 @@ can approve the wrong request, and concurrent access wedges the FIDO applet for 
   the gate only sees the host and the key. Tailscale SSH, Teleport, AWS SSM and Cloudflare Access
   logins are only as strong as their own sign-in and do not use the key, so they take no turn;
   logins that use a security-key certificate still queue.
-- **The askpass** (`omarchy-ssh-askpass`, `lib/askpass.py`) only displays: the turn is the gate's.
+- **The askpass** (`omarchy-ssh-askpass`, `authprompts/ssh/askpass.py`) only displays: the turn is the gate's.
   It takes the label, root warning and PIN tries from the turn entry, and says "unverified host"
   when there is none. See [`ssh-askpass/README.md`](ssh-askpass/README.md).
 - **Session `SSH_ASKPASS`.** `--session-env` writes `~/.config/uwsm/env.d/50-omarchy-auth-prompts`

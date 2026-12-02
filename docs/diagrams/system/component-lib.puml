@@ -1,15 +1,15 @@
 @startuml component-lib
 !include <C4/C4_Component>
 !include ../names.puml
-title Python modules and their import direction (sprawl charters, 2026-12-01)
+title Python modules and their import direction (sprawl charters, 2026-12-02)
 LAYOUT_TOP_DOWN()
 
 System_Boundary(auth_prompts, $authPromptsLabel, $link="container.svg") {
   Component(lib_cli, "lib-cli", "auth_turn_cli.py", "auth-turn command line; dispatch only")
   Component(lib_ssh, "lib-ssh", "gate, watchdog, askpass, sshkey", "SSH's use of the key")
   Component(lib_polkit, "lib-polkit", "polkit_session, key_recovery, system_checks, pam_edit, system_apply, auth_apply", "Polkit's use of the key and the root install side")
-  Component(lib_turns, "lib-turns", "turns, pam_waiter, keys, keywatch, keyuse, busy, waiting, wrong_pin, ssh_args, agent_context", "The turn list and FIDO device watching")
-  Component(lib_base, "lib-base", "settings, procs, textutil, events, notices, diagnostics, requester, names", "Shared plumbing")
+  Component(lib_turns, "lib-turns", "turns, notices, pam_waiter, keys, keywatch, keyuse, busy, waiting, wrong_pin, ssh_args, agent_context", "The turn list and FIDO device watching")
+  Component(lib_base, "lib-base", "settings, procs, textutil, events, diagnostics, requester, names", "Shared plumbing")
   Component(install, "install", "install.py, bin/, scripts/", "Releases and launchers")
   Component(pd_helpers, "polkit-dialog-helpers", "fido_locks, security-key-status, pam-u2f-trace", "Key facts for the card")
 }
@@ -25,4 +25,9 @@ Rel(lib_turns, lib_base, "imports")
 Rel(lib_ssh, lib_base, "imports")
 Rel(lib_polkit, lib_base, "imports")
 Rel(lib_cli, lib_base, "imports")
+Rel(install, lib_ssh, "imports")
+Rel(install, lib_turns, "imports")
+Rel(install, lib_base, "imports")
+Rel(lib_turns, pd_helpers, "imports fido_locks")
+Rel(lib_polkit, pd_helpers, "imports fido_locks")
 @enduml
