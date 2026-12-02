@@ -3,7 +3,7 @@ kind: status
 status: active
 owner: ntw
 created: 2026-12-01
-last_verified: 2026-12-01
+last_verified: 2026-12-02
 ---
 
 # Open items and gaps, 1 December 2026
@@ -25,23 +25,23 @@ its state, the evidence, and the next step. Items marked **owner** need a decisi
 
 ## Rollout and release
 
-1. **Master is ahead of every installed release.** **Owner.** The four machines run
-   `5b8b864` from 1 December. Master since then removes the delegated askpass path (`5cc5fca`),
-   drops `confirm` mode (`e6c09e9`), and takes the card only from auth-cards (`09ab6b3`). The
-   auth-cards card is now `6057deb3dc02`; the live releases carry `1de1164ec912`. Next: install
-   with `--auth-card /mnt/work/projects/auth-cards/plugin/AuthCard.qml` on main, then Legion,
-   Asus and basement, copying the card to each laptop and to basement first. Restart the shell on
-   the three desktops with no `pkexec` in flight. Check each host with a labelled
-   `pkexec-queued /usr/bin/true APPROVE-RELEASE-<sha>-<host>`.
+1. **Release `03a7039` is on main and Legion only.** **Owner.** On 1 December main took
+   `03a7039-card-6057deb3dc02` and passed `APPROVE-RELEASE-03a7039-main`. Legion took the same
+   release and its shell restarted, but all three labelled checks ended "Request dismissed":
+   Legion's screen was locked, and the card cancels every request on a locked screen. The fix is on branch `locked-seat-hold`, awaiting review.
+   Asus and basement still run `5b8b864`. The bundle and card for them are in
+   `/mnt/scratch/omarchy-auth-prompts/deploy-03a7039/`. Master has since moved on to the
+   `authprompts` package (item 10), so the next release covers all four. Main's card now comes
+   from a fixed export of auth-cards `72ecf73`, `~/.local/share/auth-cards/72ecf73/plugin`, for
+   both this installer and remote-approval's seat link.
 2. **Basement's release has no card.** It was installed before the card became required, so its
    next install stops with the "no authentication card" message unless `--auth-card` is passed.
    That is expected. Copy `plugin/AuthCard.qml` from main.
 3. **The update-rollout check is ready for that release.** machine-configuration `fff0ec4`
    checks `ntw.ssh-askpass` as enabled instead of through the removed `ssh-askpass-seat` IPC
    target. Done on 1 December.
-4. **Nothing is pushed.** **Owner.** At the end of 1 December, master here is about 37 commits
-   ahead of `origin/master`, auth-cards 10 and remote-approval 17. The sprawl hygiene rule fails
-   above 30 unpushed commits, so this repository's check stays red until a push.
+4. **Pushed on 1 December.** This repository to `03a7039`, remote-approval to `b1db8f8`, auth-cards
+   to `72ecf73`. Commits made overnight on 2 December are local.
 5. **`approval-seat` `d24665b` is only on Legion.** Main and Asus still key Herdr pane choices
    without the server socket. Next: install remote-approval master on main and Asus, then set
    pane choices again.
@@ -49,6 +49,21 @@ its state, the evidence, and the next step. Items marked **owner** need a decisi
    `/usr/bin/ssh` and removes the `~/.bashrc` PATH helper. All four machines still have the old
    source line, the helper file and a dangling `~/.local/bin/ssh` link. They are harmless.
    **Owner** decides when to run `install-desktop-ssh.sh` on each host.
+6b. **Polkit cards never hide on main, Legion or Asus.** Found 2 December. `install.py install
+   --system --check` on main warns twice. First, the `approve-pam` lines run before our waiter and
+   jump (`success=done`), so `pam_edit.analyse` sets `talker_first`. Second, Quickshell
+   `0.3.2.r7.g2b4501a-8.1` is not in `PATCHED_QUICKSHELL`, although quickshell-arch `cdb34ff`
+   applies the same two polkit patches (`0001`, `0002`); `0003` was dropped as upstream. So
+   `may_hide` is false and every card shows at once instead of waiting hidden for its turn.
+   Next: allow the two `0.3.2.r7` builds, and let `_runs_first_unseen` pass the exact
+   `approve-pam` lines, which never talk. `pam_edit.py` is root-installed, so the second part
+   needs one `--system` reinstall per host.
+6c. **Reinstalling a seat closes every SSH connection without warning.** On 1 December
+   `remote-approval-install install --role seat` ran `ssh -O exit` for each host. Herdr's web
+   client and three background `BatchMode` checks reconnected at once and queued four touches.
+   The background ones gave up after about 14 s while their cards were still up. remote-approval
+   `b1db8f8` now tells the owner when a login gives up after its card was shown; it is not yet
+   installed on main's seat. Next: install it, and warn before a seat reinstall.
 
 ## Retirement plan
 
@@ -69,12 +84,15 @@ its state, the evidence, and the next step. Items marked **owner** need a decisi
 
 ## Modules and code structure
 
-10. **`lib/` is now the `authprompts` package.** **Owner.** **Built on branch `lib-package`, not yet
+10. **`lib/` is now the `authprompts` package.** **Owner.** **Merged 2 December (`1fc1b5f`), not yet
     released.** The sprawl charters split it by job into `lib-base`, `lib-turns`, `lib-ssh`,
     `lib-polkit` and `lib-cli`, and each now has a `may_import` list that sprawl checks. The
     [lib package plan](plans/2026-12-01-lib-package.md) is steps 1 to 5 plus the installer matrix test of
     step 6. Left: step 6's rollout, one host at a time. The eight installed root files are
-    byte-identical to the new release's, so it needs no root reinstall.
+    byte-identical to the new release's, so it needs no root reinstall. Sprawl now sees 48
+    cross-module imports for the first time and reports each as a new `edges` failure. All 48 go
+    the allowed way. **Owner:** accept them into the baseline; the tool asks for a reason per
+    edge, and hand edits to the baseline are not allowed.
 11. **`install.py` is split.** Done 1 December: 882 lines, with `authprompts/install/install_core.py`,
     `install_ssh_config.py` and `install_system.py`. The root-installed files did not change.
 12. **`polkit-dialog/` mixes shipped and investigation code.** The charters separate the plugin,
@@ -88,8 +106,10 @@ its state, the evidence, and the next step. Items marked **owner** need a decisi
     `polkit-dialog/fido-wait-free.py` and `fido-contention-watch.py` byte for byte, and were copied
     on 20 September by the `install-*.sh` scripts. Basement has no root half of this repository and
     no `auth-turn-pam`. Its `pam_u2f` line still names `origin=pam://office-tower-omarchy`, which
-    the enrolled keys need, so leave it. **Owner:** keep the September waiter on a headless target,
-    or replace it with `install.py install --system` at the next basement release.
+    the enrolled keys need, so leave it. The owner chose on 1 December to replace it. The steps, with a dry run first, are in
+    `/mnt/scratch/omarchy-auth-prompts/basement-replace/PROCEDURE.md`. Open question: with no
+    polkit card on basement, `auth-turn-pam` there only adds its 2-second claim wait, so removing
+    the two September programs may be all that is needed.
 
 ## Contracts between the repositories that nothing tests
 
