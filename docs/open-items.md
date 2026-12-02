@@ -39,9 +39,9 @@ its state, the evidence, and the next step. Items marked **owner** need a decisi
 3. **The update-rollout check is ready for that release.** machine-configuration `fff0ec4`
    checks `ntw.ssh-askpass` as enabled instead of through the removed `ssh-askpass-seat` IPC
    target. Done on 1 December.
-4. **Nothing is pushed.** **Owner.** Master is 29 commits ahead of `origin/master`; auth-cards
-   is 6 ahead and remote-approval 11. The sprawl hygiene rule fails above 30 unpushed commits, so
-   the next two commits here will turn the check red until a push.
+4. **Nothing is pushed.** **Owner.** At the end of 1 December, master here is about 37 commits
+   ahead of `origin/master`, auth-cards 10 and remote-approval 17. The sprawl hygiene rule fails
+   above 30 unpushed commits, so this repository's check stays red until a push.
 5. **`approval-seat` `d24665b` is only on Legion.** Main and Asus still key Herdr pane choices
    without the server socket. Next: install remote-approval master on main and Asus, then set
    pane choices again.
@@ -58,6 +58,12 @@ its state, the evidence, and the next step. Items marked **owner** need a decisi
 8. **Step 6, monitoring and the final matrix, is open.** Nothing in machine-configuration yet
    alerts on a retired unit returning, target trust or PAM drift, or a missing seat socket. The
    final release matrix needs the rollout in item 1 first.
+   Found 1 December: main's nightly update-rollout has been on hold since 2026-11-21
+   (`hold:update`), when `make test` failed in the old privilege install tests. Those tests are
+   deleted and `make test` passes. The stored copy of `/etc/pam.d/polkit-1` that the nightly check
+   compares was also missing remote-approval's two lines; machine-configuration `4636630` fixes
+   it. **Owner:** a passing `rollout test` lifts the hold and resumes nightly updates with their
+   reboots.
 9. **Root from Asus to basement is not configured.** Asus's seat has no `root-basement` login
    route. Decide whether Asus should reach `root@omarchy-basement` at all.
 
@@ -74,27 +80,24 @@ its state, the evidence, and the next step. Items marked **owner** need a decisi
     charter. That changes every import, `RELEASE_FILES`, the launchers, and the root waiter's
     `sys.path`, so it ships as its own release. The [lib package plan](proposals/2026-12-01-lib-package.md)
     keeps the five root-installed modules flat where they are, so it needs a user release only.
-11. **`install.py` is 1,200 lines.** Sprawl warns above 800. It holds four jobs: building a
-    release, activating and rolling back, the SSH include, and the root half. Next: move the root
-    half (`system_*`, about 280 lines) and the SSH include (about 110 lines) into their own files
-    when the package change in item 10 lands.
+11. **`install.py` is split.** Done 1 December: 882 lines, with `lib/install_core.py`,
+    `lib/install_ssh_config.py` and `lib/install_system.py`. The root-installed files did not change.
 12. **`polkit-dialog/` mixes shipped and investigation code.** The charters now separate the
     plugin, the three shipped helpers, and the never-installed live-test, stock and contention
     tools. Moving the never-installed ones under `tools/polkit/` would make the folder match.
 
 ## Contracts between the repositories that nothing tests
 
-13. **The `Tag no-auth-turn` ordering.** remote-approval's managed block tags each seat host
-    `no-auth-turn`, so this repository's SSH gate skips it and the seat key service takes the turn
-    instead. That works only if the managed block comes before this repository's `Include` line
-    in `~/.ssh/config`. On omarchy-main it does: lines 1–146 against line 193. Neither installer
-    checks it. If the order flips, an SSH login takes two turns and waits on itself until the
-    timeout. Next: have `install.py --ssh-config` refuse to add its `Include` above a
-    remote-approval block, and add a test.
-14. **The seat key service calls `~/.local/bin/auth-turn` by path.** `seat-agent-proxy` runs
-    `register`, `wait` and `release` and parses their output. Changes to that command line here
-    break the seat. There is no contract test on either side. Next: a test here that pins the
-    three subcommands' arguments and output.
+13. **The `Tag no-auth-turn` ordering.** Fixed 1 December. remote-approval's managed block tags
+    each seat host `no-auth-turn`, so this repository's SSH gate skips it and the seat key service
+    takes the turn. That works only when the block comes before this repository's `Include`. The
+    installer used to write the `Include` at the top of `~/.ssh/config`, so a fresh install would
+    have made seat logins take two turns. It now writes it after the block, and `install.py status`
+    reports an `Include` above the block as `ssh_config_problem`. On omarchy-main the order was
+    already right.
+14. **The seat key service calls `~/.local/bin/auth-turn` by path.** Tested here 1 December:
+    `tests/test_seat_proxy_contract.py` runs `register`, `wait` and `release` exactly as
+    `seat-agent-proxy` does. remote-approval still has no test against the real tool.
 15. **The card's packaged path.** This installer puts the auth-cards card at
     `AuthUi/AuthCard.qml` in both plugins, and both plugins import it by that name. auth-cards
     does not know about the path. Next: auth-cards documents the two consumers and the path.
@@ -104,6 +107,17 @@ its state, the evidence, and the next step. Items marked **owner** need a decisi
     remote-approval. Six of those plans have no inbound links. Both sister repositories point
     readers at the 22 November design here. Next: move them to remote-approval with a stub that
     links to the new place, after asking the owner, since links from the other repos change too.
+
+15b. **Main's seat card is the live auth-cards checkout.** **Owner.** `remote-approval-install`
+    links `--cards-plugin`, and main's link points at `/mnt/work/projects/auth-cards/plugin`. An
+    uncommitted edit there goes live on the next shell restart. Point it at a clean worktree of
+    auth-cards master instead.
+
+15c. **A basement approval stepped aside as "ambiguous request".** At 09:30:15 on 1 December the
+    first labelled check on basement stepped aside; the retry at 09:31 passed. `approve-pam` calls a
+    request ambiguous when two fresh records with live subjects are in its spool. Basement's journal
+    shows only the one request in that minute, and the spool is gone, so the cause is unknown.
+    Next: remote-approval logs the competing record's subject when it steps aside.
 
 ## Stale documents
 
