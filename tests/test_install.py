@@ -618,7 +618,7 @@ def test_removing_the_include_keeps_later_edits(home: Path) -> None:
     install.install("t1", home=home, out=Out(), ssh_config=True)
     cfg.write_text(cfg.read_text() + "Host added\n  User me\n")
     install.uninstall(home=home, out=Out())
-    assert cfg.read_text() == "\n" + USER_CONFIG + "Host added\n  User me\n"
+    assert cfg.read_text() == USER_CONFIG + "Host added\n  User me\n"
 
 
 REMOTE_APPROVAL_BLOCK = (
@@ -651,7 +651,7 @@ def test_include_goes_right_after_the_remote_approval_block(home: Path) -> None:
     install.install("t1", home=home, out=out, ssh_config=True)
     before, after = original.split(REMOTE_APPROVAL_BLOCK)
     comment, include = _include_lines(home)
-    assert cfg.read_text() == before + REMOTE_APPROVAL_BLOCK + f"{comment}\n{include}\n\n" + after
+    assert cfg.read_text() == before + REMOTE_APPROVAL_BLOCK + f"{comment}\nMatch all\n{include}\n\n" + after
     assert any("after the remote-approval block" in line for line in out.lines)
     assert install.status(home=home)["ssh_config_problem"] is None
 
@@ -662,7 +662,7 @@ def test_include_after_a_block_that_ends_the_file_without_a_newline(home: Path) 
     cfg.write_text(REMOTE_APPROVAL_BLOCK.rstrip("\n"))
     install.install("t1", home=home, out=Out(), ssh_config=True)
     comment, include = _include_lines(home)
-    assert cfg.read_text() == REMOTE_APPROVAL_BLOCK + f"{comment}\n{include}\n\n"
+    assert cfg.read_text() == REMOTE_APPROVAL_BLOCK + f"{comment}\nMatch all\n{include}\n\n"
 
 
 def test_an_include_above_the_remote_approval_block_is_left_and_warned_about(home: Path) -> None:
@@ -700,7 +700,53 @@ def test_removing_an_include_placed_after_the_block_keeps_later_edits(home: Path
     install.install("t1", home=home, out=Out(), ssh_config=True)
     cfg.write_text(cfg.read_text() + "Host added\n  User me\n")
     install.uninstall(home=home, ssh_config_only=True, out=Out())
-    assert cfg.read_text() == REMOTE_APPROVAL_BLOCK + "\n" + USER_CONFIG + "Host added\n  User me\n"
+    assert cfg.read_text() == REMOTE_APPROVAL_BLOCK + USER_CONFIG + "Host added\n  User me\n"
+
+
+def test_an_include_after_the_block_applies_to_every_host_not_just_the_last_stanza(home: Path) -> None:
+    cfg = home / ".ssh/config"
+    cfg.parent.mkdir(mode=0o700)
+    cfg.write_text(REMOTE_APPROVAL_BLOCK)
+    lay = install.Layout(home)
+    (home / ".ssh/omarchy-auth-prompts.conf").write_text("User gated\n")        # a bare option, no Match
+    cfg.write_bytes(install_ssh_config.with_include(cfg.read_bytes(), lay))
+
+    def resolved(host: str) -> dict[str, str]:
+        done = subprocess.run(["/usr/bin/ssh", "-F", str(cfg), "-G", host], capture_output=True, text=True,
+                              check=True, stdin=subprocess.DEVNULL)
+        return dict(row.split(" ", 1) for row in done.stdout.splitlines() if " " in row)
+
+    assert resolved("other")["user"] == "gated"
+    assert resolved("seat")["user"] == "gated"
+
+
+def test_an_unterminated_remote_approval_block_gets_no_include(home: Path) -> None:
+    cfg = home / ".ssh/config"
+    cfg.parent.mkdir(mode=0o700)
+    broken = "# >>> remote-approval (managed; remote-approval-install) >>>\nHost seat\n  Tag no-auth-turn\n"
+    cfg.write_text(broken)
+    out = Out()
+    install.install("t1", home=home, out=out, ssh_config=True)
+    assert cfg.read_text() == broken
+    assert any("warning" in line and "never ends" in line for line in out.lines)
+    assert "ssh_config" not in (install.load_manifest(install.Layout(home)) or {})
+    problem = install.status(home=home)["ssh_config_problem"]
+    assert isinstance(problem, str)
+    assert "never ends" in problem
+
+
+@pytest.mark.parametrize("block", ["", REMOTE_APPROVAL_BLOCK])
+def test_a_crlf_config_gets_crlf_lines_and_loses_them_again(home: Path, block: str) -> None:
+    cfg = home / ".ssh/config"
+    cfg.parent.mkdir(mode=0o700)
+    original = (block + USER_CONFIG).replace("\n", "\r\n").encode()
+    cfg.write_bytes(original)
+    install.install("t1", home=home, out=Out(), ssh_config=True)
+    edited = cfg.read_bytes()
+    assert edited.count(b"\n") == edited.count(b"\r\n")
+    cfg.write_bytes(edited + b"Host added\r\n  User me\r\n")               # a later edit: no hash restore
+    install.uninstall(home=home, ssh_config_only=True, out=Out())
+    assert cfg.read_bytes() == original + b"Host added\r\n  User me\r\n"
 
 
 def test_include_into_a_new_config_file(home: Path) -> None:
@@ -804,7 +850,7 @@ def test_removing_the_include_is_byte_exact_with_latin1_and_crlf(home: Path) -> 
     cfg.write_bytes(crlf)
     install.uninstall(home=home, out=Out())
     ours = (install_ssh_config.INCLUDE_COMMENT.encode() + b"\r\n", install_ssh_config.include_line(install.Layout(home)).encode() + b"\r\n")
-    expected = crlf.replace(ours[0], b"", 1).replace(ours[1], b"", 1)
+    expected = crlf.replace(ours[0], b"", 1).replace(ours[1] + b"\r\n", b"", 1)
     assert cfg.read_bytes() == expected
     assert b"caf\xe9" in expected
     assert b"Include" not in expected

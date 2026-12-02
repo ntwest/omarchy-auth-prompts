@@ -87,7 +87,7 @@ from install_core import (  # noqa: E402
     sha256,
     write_atomic,
 )
-from install_ssh_config import add_include, gate_dry_run, order_problem, remove_include  # noqa: E402
+from install_ssh_config import add_include, config_problem, gate_dry_run, remove_include  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -770,10 +770,10 @@ def uninstall(*, home: Path | None = None, ssh_config_only: bool = False, restar
     return kept
 
 
-def _ssh_config_problem(lay: Layout, path: str) -> str | None:
-    """Our Include line sits above remote-approval's block (so seat logins would wait on themselves)."""
+def _ssh_config_problem(lay: Layout, path: Path) -> str | None:
+    """What keeps the Include from working next to remote-approval's block (seat logins would wait on themselves)."""
     try:
-        return order_problem(Path(path).read_bytes(), lay, Path(path))
+        return config_problem(path.read_bytes(), lay, path)
     except OSError:
         return None
 
@@ -790,7 +790,7 @@ def status(*, home: Path | None = None) -> dict[str, object]:
     return {"installed": True, "current": m["current"], "releases": m["releases"], "drift": drift,
             "backups": m["backups"], "session_env": m["session_env"],
             "ssh_config": rec["path"] if rec else None,
-            "ssh_config_problem": _ssh_config_problem(lay, rec["path"]) if rec else None}
+            "ssh_config_problem": _ssh_config_problem(lay, Path(rec["path"]) if rec else lay.home / ".ssh/config")}
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:

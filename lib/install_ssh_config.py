@@ -23,6 +23,7 @@ INCLUDE_COMMENT = "# omarchy-auth-prompts (install.py): ssh logins take turns; T
 # remote-approval's installer writes its managed block between these two lines (matched by prefix).
 REMOTE_APPROVAL_BEGIN = b"# >>> remote-approval"
 REMOTE_APPROVAL_END = b"# <<< remote-approval"
+MATCH_ALL = "Match all"
 
 
 def include_line(lay: Layout) -> str:
@@ -42,18 +43,41 @@ def placed_after_block(original: bytes) -> bool:
     return bool(_marker_rows(original.splitlines(), REMOTE_APPROVAL_END))
 
 
+def _eol(original: bytes) -> bytes:
+    """The file's line ending: CRLF when most of its lines use it, else LF."""
+    crlf = original.count(b"\r\n")
+    return b"\r\n" if crlf > original.count(b"\n") - crlf else b"\n"
+
+
 def with_include(original: bytes, lay: Layout) -> bytes:
-    """`original` with our comment, Include and a blank line added: right after the last
-    remote-approval end marker if there is one, else at the top."""
-    block = f"{INCLUDE_COMMENT}\n{include_line(lay)}\n\n".encode()
+    """`original` with our comment, Include and a blank line added, in the file's own line ending.
+
+    With a remote-approval block they go right after its last end marker, behind a `Match all`
+    line: the block's last `Host` stanza would otherwise scope the Include to that host. Without
+    one they go at the top, where no stanza is open."""
+    eol = _eol(original)
     rows = original.splitlines(keepends=True)
     ends = _marker_rows(rows, REMOTE_APPROVAL_END)
+    lines = [INCLUDE_COMMENT, *([MATCH_ALL] if ends else []), include_line(lay), ""]
+    block = b"".join(row.encode() + eol for row in lines)
     if not ends:
         return block + original
     head = b"".join(rows[:ends[-1] + 1])
     if not head.endswith(b"\n"):
-        head += b"\n"
+        head += eol
     return head + block + b"".join(rows[ends[-1] + 1:])
+
+
+def unterminated_block(original: bytes, path: Path) -> str | None:
+    """A remote-approval begin marker with no end marker after it: there is no safe place to write."""
+    rows = original.splitlines()
+    begins = _marker_rows(rows, REMOTE_APPROVAL_BEGIN)
+    ends = _marker_rows(rows, REMOTE_APPROVAL_END)
+    if not begins or (ends and ends[-1] > begins[-1]):
+        return None
+    return (f"{path} has a remote-approval block that starts ({REMOTE_APPROVAL_BEGIN.decode()!r}) "
+            f"but never ends ({REMOTE_APPROVAL_END.decode()!r}); fix the block first, then add the Include "
+            "after it")
 
 
 def order_problem(original: bytes, lay: Layout, path: Path) -> str | None:
@@ -66,6 +90,11 @@ def order_problem(original: bytes, lay: Layout, path: Path) -> str | None:
     return (f"the Include line in {path} sits above the remote-approval block; it must come after it "
             f"(below the line starting {REMOTE_APPROVAL_END.decode()!r}), or a seat login takes two "
             "turns and waits on itself")
+
+
+def config_problem(original: bytes, lay: Layout, path: Path) -> str | None:
+    """Whatever stops the Include from working next to remote-approval's block, for status."""
+    return unterminated_block(original, path) or order_problem(original, lay, path)
 
 
 def config_hosts(text: str, limit: int = 5) -> list[str]:
@@ -135,8 +164,11 @@ def add_include(lay: Layout, m: Manifest, backup_dir: Path, out: Callable[[str],
     original = target.read_bytes() if target.exists() else b""
     if has_include(original, lay):
         out(f"  {target} already has the Include line")
-        if (problem := order_problem(original, lay, target)) is not None:
+        if (problem := config_problem(original, lay, target)) is not None:
             out(f"  warning: {problem}")
+        return
+    if (problem := unterminated_block(original, target)) is not None:
+        out(f"  warning: not adding the Include: {problem}")
         return
     mode = target.stat().st_mode & 0o777 if target.exists() else 0o600
     backup = ""
@@ -152,6 +184,27 @@ def add_include(lay: Layout, m: Manifest, backup_dir: Path, out: Callable[[str],
     save_manifest(lay, m)
     where = "after the remote-approval block in" if placed_after_block(original) else "the top of"
     out(f"  added the Include line at {where} {target}" + (f" (backup {backup})" if backup else ""))
+
+
+def _without_ours(data: bytes, line: bytes) -> list[bytes]:
+    """Every row but our comment, our Include, the `Match all` straight after the comment and the
+    blank row straight after the Include."""
+    keep: list[bytes] = []
+    dropped = ""
+    for row in data.splitlines(keepends=True):
+        body = row.rstrip(b"\r\n")
+        if body == INCLUDE_COMMENT.encode():
+            dropped = "comment"
+        elif body == line:
+            dropped = "include"
+        elif body == MATCH_ALL.encode() and dropped == "comment":
+            dropped = "match"
+        elif not body.strip() and dropped == "include":
+            dropped = ""
+        else:
+            keep.append(row)
+            dropped = ""
+    return keep
 
 
 def remove_include(lay: Layout, m: Manifest, out: Callable[[str], None]) -> None:
@@ -170,8 +223,7 @@ def remove_include(lay: Layout, m: Manifest, out: Callable[[str], None]) -> None
                 target.unlink()
             out(f"  restored {target} as it was before the Include")
         else:
-            ours = (rec["line"].encode(), INCLUDE_COMMENT.encode())
-            keep = [x for x in data.splitlines(keepends=True) if x.rstrip(b"\r\n") not in ours]
+            keep = _without_ours(data, rec["line"].encode())
             write_atomic(target, b"".join(keep), target.stat().st_mode & 0o777)
             out(f"  removed the Include line from {target}; your other edits are kept")
     del m["ssh_config"]
