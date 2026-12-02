@@ -50,6 +50,15 @@ its state, the evidence, and the next step. Items marked **owner** need a decisi
    source line, the helper file and a dangling `~/.local/bin/ssh` link. They are harmless.
    **Owner** decides when to run `install-desktop-ssh.sh` on each host.
 
+6a. **A locked host cannot yet be approved from a seat.** **Owner.** On branch `locked-seat-hold`,
+    awaiting owner review; nothing is merged or installed. The card cancels every request on a
+    locked screen, so `approve-pam` loses its race (1 December, Legion). The branch holds the request
+    hidden for up to 30 seconds when `approve-pam` leads the stack, with the companion never writing
+    `turn` while locked. It needs the first lock reading before the companion starts, because
+    `may_hide` is False on every target. Next: review the
+    [plan](plans/2026-12-02-locked-host-seat-approval.md), install on a machine, run the two live
+    checks in its step 5, then add the note to remote-approval's `docs/architecture.md` step 5.
+
 ## Retirement plan
 
 7. **Steps 2, 3 and 4 are ticked.** Fixed 1 December. Each box now names the plan section that

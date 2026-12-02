@@ -70,13 +70,21 @@ lets `pam_u2f` run. So the card's cancel stays the last word; the hold only dela
 
 ### Card
 
+Before anything else, the card takes its first lock reading for the request and only then writes the
+companion's start line, which carries `"locked": true|false` (unknown counts as `false`, as it always
+did). The reading is a one-shot `omarchy-hyprland-session-locked` run started with the companion
+object; if it has not answered after 800 ms (`PolkitModel.lockProbeMs`, under the 2 s the companion
+waits for a start line) the line is written with `false`. The companion process starts at once, so
+its start-up overlaps the reading. Words the card sends before the line wait behind it.
+
 While a request is active the card polls the lock every 500 ms, as now. On `locked`:
 
 - **Hold** when all of these are true: the `polkit-1` file the card already reads starts with an
   `approve-pam` line; the companion has not said `turn`; no PAM conversation event has arrived for
   this request; the hold for this request has not expired. The card stays hidden, sends `locked`
   to the companion once, and starts a hold clock.
-- **Cancel as today** otherwise, and also: when the hold clock passes `locked_hold` seconds
+- **Cancel as today** otherwise (this includes a card that has already appeared: it is never hidden
+  again), and also: when the hold clock passes `locked_hold` seconds
   (default 30: `approve-pam`'s 25 s challenge plus 5 s); when the companion says `turn` while the
   screen is locked; or when a PAM conversation event arrives while the screen is locked. A PAM
   event while held means PAM has gone past `approve-pam` and a module that talks to the user is
@@ -93,7 +101,19 @@ The decision is a pure function in `PolkitModel.js`, `lockedAction(...)`, return
 
 ### Companion
 
-Two new stdin words:
+**Why the start line needs the reading.** On every target today `system_checks.may_hide` is False:
+the `approve-pam` lines (`[success=done ...]`, `[success=die ...]`) sit above `auth-turn-pam`, so the
+analysis sees a talking module first (`talker_first`), and the running Quickshell is not in
+`PATCHED_QUICKSHELL`. The companion therefore takes the `not may_hide` branch on its first tick and
+says `turn` within milliseconds, before the card's first lock reading (an asynchronous process) could
+come back and before any `locked` word could reach it. The card would then see `turn` and cancel every
+time, so the hold would never happen. A start line with `"locked": true` makes the companion start
+held; the `locked` word is kept for a lock that begins later. This plan leaves `may_hide`,
+`PATCHED_QUICKSHELL` and the talker rule in `pam_edit` (root-installed) as they are: a held
+companion never promotes, whatever `may_hide` says (every promotion goes through `go`,
+`_claim(state="turn")` or the ready path, and each of them stops at `Session.settle`).
+
+A start line with `"locked": true` acts like a `locked` word heard first. Two new stdin words:
 
 - `locked`: the companion stops promoting. It never writes `turn` while locked, through `go`,
   `_claim(state="turn")` or the ready path; it stays or becomes `waiting`. It posts no waiting
@@ -110,11 +130,14 @@ fire during a hold.
 ## Steps
 
 1. `PolkitModel.lockedAction` and its tests in `test-model.js`.
-2. Companion `locked` / `unlocked` words and their tests in `tests/test_polkit_session.py`: a
-   held session never writes `turn`, posts no notice, and promotes after `unlocked`; `locked`
-   waiting on stdin wins over a ready promotion; `locked` after the turn changes nothing.
-3. `PolkitAgent.qml` wiring, the `locked_hold` setting next to the other card settings, and the
-   wiring test in `tests/test_polkit_card_wiring.py`.
+2. Companion `locked` / `unlocked` words and the start line's `locked` field, with their tests in
+   `tests/test_polkit_session.py`: a held session never writes `turn` (also with `may_hide` False and
+   a companion started locked), posts no notice, and promotes after `unlocked`; `locked` waiting on
+   stdin wins over a ready promotion; `locked` after the turn changes nothing.
+3. `PolkitAgent.qml` wiring (first lock reading before the start line, `lockStep`), the
+   `locked_hold` setting in `lib/settings.py` with the card's copy `PolkitModel.LOCKED_HOLD_MS`
+   (the card has no settings path; a test keeps them equal), and the wiring test in
+   `tests/test_polkit_card_wiring.py`.
 4. Docs: `docs/architecture/local-authentication.md` (the lock section), `docs/open-items.md`, and
    a note for remote-approval's `docs/architecture.md` step 5 once this is installed.
 5. Owner review, then install on main, Legion and Asus. Live check on a locked Legion with main
@@ -126,6 +149,9 @@ fire during a hold.
 
 - **A seat that never answers.** The request waits up to `locked_hold` hidden, then cancels. The
   owner at the lock screen sees nothing for that time, as today they see nothing at all.
+- **A slow first lock reading.** The companion's start waits for the reading, up to 800 ms. The
+  card's own hold-back is 1 s, so the window stays hidden meanwhile. A reading that fails or times out
+  counts as unlocked, as before.
 - **A companion that dies during a hold.** The waiter then sees the companion gone and runs
   `pam_u2f`. The card's next poll still sees `locked` and cancels, because the hold rules require a
   live companion that has not said `turn`; a dead companion counts as `turn`. The exposure is the
