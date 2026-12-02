@@ -139,18 +139,27 @@ const APPROVE = "auth [success=done default=ignore] pam_exec.so /usr/local/lib/r
 const WAS_REFUSED = "auth [success=die default=ignore] pam_exec.so quiet quiet_log /usr/local/lib/remote-approval/approve-pam --was-refused"
 const WAITER = "auth [success=1 default=ignore] pam_exec.so quiet quiet_log /usr/local/lib/omarchy-auth-prompts/bin/auth-turn-pam"
 const U2F = "auth sufficient pam_u2f.so debug cue authfile=/etc/fido2/fido2"
-check(m.approvePamFirstFromPamConfig([APPROVE, WAS_REFUSED, WAITER, U2F].join("\n")), true, "approve-pam leads")
-check(m.approvePamFirstFromPamConfig("auth [success=done default=ignore] pam_exec.so quiet log=/tmp/x type=auth /x/approve-pam"), true, "pam_exec options before the program")
-check(m.approvePamFirstFromPamConfig("auth [default=ignore success=done] /usr/lib/security/pam_exec.so /x/approve-pam"), true, "control order and module path")
+check(m.approvePamFirstFromPamConfig([APPROVE, WAS_REFUSED, WAITER, U2F].join("\n")), true, "main's live line 1 (no quiet) holds")
+for (const line of [APPROVE, APPROVE.replace("pam_exec.so", "pam_exec.so quiet"), APPROVE.replace("pam_exec.so", "pam_exec.so quiet_log quiet"),
+  APPROVE + "   # remote approval", "# note\n\n  " + APPROVE]) check(m.approvePamFirstFromPamConfig(line + "\n" + U2F), true, "accepted: " + line)
+// the near-miss lines of tests/test_pam_edit.py (cards-hide-again 4bb1de8), none of them the strict shape
+const NEAR = [
+  APPROVE.replace("/usr/local/lib", "/tmp"), APPROVE.replace("approve-pam", "approve-pam2"),
+  APPROVE.replace("pam_exec.so", "pam_exec.so stdout"), APPROVE.replace("pam_exec.so", "pam_exec.so expose_authtok"),
+  APPROVE.replace("pam_exec.so", "pam_exec.so quiet seteuid"), APPROVE.replace("pam_exec.so", "pam_exec.so log=/tmp/x"),
+  APPROVE.replace("pam_exec.so", "pam_exec.so type=auth"),
+  APPROVE.replace("success=done", "success=1"), APPROVE.replace("success=done", "success=2"),
+  APPROVE.replace("default=ignore", "default=done"), APPROVE.replace("[success=done default=ignore]", "[default=ignore success=done]"),
+  APPROVE.replace("[success=done default=ignore]", "sufficient"), APPROVE.replace("[success=done default=ignore]", "required"),
+  APPROVE.replace("[success=done default=ignore]", "[success=done]"),
+  APPROVE + " --was-refused", APPROVE + " extra", WAS_REFUSED,
+  APPROVE.replace("pam_exec.so", "pam_exec.so /bin/true"), APPROVE.replace("pam_exec.so", "pam_exec.so /usr/bin/true approve-pam"),
+  APPROVE.replace("pam_exec.so", "pam_u2f.so"), APPROVE.replace("pam_exec.so", "/lib/security/pam_exec.so"),
+  APPROVE.replace("auth ", "-auth "), APPROVE.replace("auth ", "account "), APPROVE.replace("auth ", "auth sufficient "),
+  "auth substack " + "/usr/local/lib/remote-approval/approve-pam", "auth include remote-approval", "# " + APPROVE, "",
+  "auth required pam_unix.so /x/approve-pam"]
+for (const line of NEAR) check(m.approvePamFirstFromPamConfig(line + "\n" + U2F), false, "rejected: " + line)
 check(m.approvePamFirstFromPamConfig([WAITER, APPROVE, U2F].join("\n")), false, "approve-pam not first")
-check(m.approvePamFirstFromPamConfig([WAS_REFUSED, U2F].join("\n")), false, "--was-refused alone is not the race")
-check(m.approvePamFirstFromPamConfig("auth [success=done default=ignore] pam_exec.so /x/not-approve-pam"), false, "another program")
-check(m.approvePamFirstFromPamConfig("auth [success=done default=ignore] pam_exec.so /usr/bin/true /x/approve-pam"), false, "approve-pam only as an argument")
-check(m.approvePamFirstFromPamConfig("auth [success=done default=ignore] pam_exec.so quiet /usr/bin/true approve-pam"), false, "approve-pam as an argument after options")
-check(m.approvePamFirstFromPamConfig("auth required pam_exec.so /x/approve-pam"), false, "a required control cannot end the stack")
-check(m.approvePamFirstFromPamConfig("auth [success=1 default=ignore] pam_exec.so /x/approve-pam"), false, "success=1 is not success=done")
-check(m.approvePamFirstFromPamConfig("account [success=done default=ignore] pam_exec.so /x/approve-pam"), false, "not an auth line")
-check(m.approvePamFirstFromPamConfig(""), false, "empty")
 
 // lockedAction: every branch
 const HOLD = m.lockedHoldMs()

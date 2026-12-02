@@ -55,7 +55,9 @@ its state, the evidence, and the next step. Items marked **owner** need a decisi
     locked screen, so `approve-pam` loses its race (1 December, Legion). The branch holds the request
     hidden for up to 30 seconds when `approve-pam` leads the stack, with the companion never writing
     `turn` while locked. It needs the first lock reading before the companion starts, because
-    `may_hide` is False on every target. Next: review the
+    `may_hide` is False on every target. The hold needs the strict `approve-pam` line and does not
+    require `quiet`, so it engages on main's live line today; a failed seat ends it at once through
+    pam_exec's failure message, as intended. Next: review the
     [plan](plans/2026-12-02-locked-host-seat-approval.md), install on a machine, run the two live
     checks in its step 5, then add the note to remote-approval's `docs/architecture.md` step 5.
 

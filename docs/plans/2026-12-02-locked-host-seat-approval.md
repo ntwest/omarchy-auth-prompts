@@ -80,8 +80,11 @@ its start-up overlaps the reading. Words the card sends before the line wait beh
 While a request is active the card polls the lock every 500 ms, as now. On `locked`:
 
 - **Hold** when all of these are true: the `polkit-1` file the card already reads starts with an
-  `approve-pam` line (a `pam_exec.so` line, control with `success=done`, `approve-pam` as the
-  pam_exec program) and its `pam_u2f` line has `cue`; the companion has not said `turn`; no PAM conversation event has arrived for
+  `approve-pam` line in exactly the strict shape of `is_approve_pam_line` in `lib/pam_edit.py` (on
+  branch cards-hide-again, 4bb1de8): `auth [success=done default=ignore] pam_exec.so`, optionally
+  `quiet` and `quiet_log`, then exactly `/usr/local/lib/remote-approval/approve-pam` with no argument;
+  `stdout`, `expose_authtok`, `seteuid`, `log=` and `type=` are refused; `quiet` is not required) and
+  its `pam_u2f` line has `cue`; the companion has not said `turn`; no PAM conversation event has arrived for
   this request; the hold for this request has not expired. The card stays hidden, sends `locked`
   to the companion once, and starts a hold clock.
 - **Cancel as today** otherwise (this includes a card that has already appeared: it is never hidden
@@ -156,6 +159,13 @@ fire during a hold.
   `claim_wait`. The companion says `waiting` during a hold only once a helper is claimed. Once a hold
   has seen `waiting`, any other companion state cancels at once: `turn`, death, exit, or a return to
   `starting`.
+- **Without `quiet`, a failed seat ends the hold at once.** The hold does not require `quiet` on the
+  `approve-pam` line, and main's live line 1 has none, so the hold engages there today. A seat approval
+  exits 0 and pam_exec sends nothing, so the hold works as designed. A failed or stepped-aside
+  `approve-pam` makes pam_exec print its failure message, which reaches the card as a PAM conversation
+  event; the card cancels the hold. That is intended: the hold only has to outlive a seat that is
+  still racing, and a cancel there is the safe outcome. Requiring `quiet` would only switch the hold
+  off on main, Legion and Asus.
 - **No `cue`, no hold.** The tripwire for a key that starts anyway is the PAM conversation event, and
   only `cue` makes `pam_u2f` send one before the key blinks. Without `cue` on the `pam_u2f` line the
   card cancels as today.

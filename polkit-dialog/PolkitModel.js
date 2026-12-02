@@ -258,20 +258,24 @@ function sessionLockState(exitCode) {
 }
 
 // A locked host may hold a request hidden so remote-approval's `approve-pam` can race the seats, only
-// when the first active polkit-1 line is `auth [... success=done ...] pam_exec.so [options] .../approve-pam`:
-// approve-pam is the pam_exec program (first word after pam_exec.so that is no pam_exec option) and
-// its success ends the stack. `--was-refused` is the second line. See docs/plans/2026-12-02-*.md.
-var PAM_EXEC_OPTIONS = ["debug", "expose_authtok", "quiet", "quiet_log", "stdout", "seteuid"]
+// when the first active polkit-1 line is exactly the strict shape of lib/pam_edit.py is_approve_pam_line
+// for the `success=done` line: `auth [success=done default=ignore] pam_exec.so [quiet] [quiet_log]
+// /usr/local/lib/remote-approval/approve-pam`, no argument after the program, no other option, a
+// trailing comment allowed. `quiet` is not required: without it pam_exec's failure message on a seat
+// that fails reaches the card as a PAM event, which cancels the hold, as intended. The `--was-refused`
+// line is the second line, never the first. See docs/plans/2026-12-02-*.md.
+var APPROVE_PAM = "/usr/local/lib/remote-approval/approve-pam"
+var APPROVE_PAM_CONTROL = "[success=done default=ignore]"
 
 function approvePamFirstFromPamConfig(raw) {
   var first = String(raw || "").split("\n").map(function(l) { return l.trim() })
     .filter(function(l) { return l !== "" && l.charAt(0) !== "#" })[0] || ""
-  var m = first.match(/^auth\s+(\[[^\]]*\]|\S+)\s+(\S*pam_exec\.so)\s+(.*)$/)
-  if (!m || !/\bsuccess=done\b/.test(m[1])) return false
-  var rest = m[3].split(/\s+/)
+  var m = first.split("#")[0].trim().match(/^auth\s+(\[[^\]]*\])\s+pam_exec\.so(?:\s+(.*))?$/)
+  if (!m || m[1].replace(/\s+/g, " ") !== APPROVE_PAM_CONTROL) return false
+  var rest = (m[2] || "").split(/\s+/).filter(function(t) { return t !== "" })
   var i = 0
-  while (i < rest.length && (PAM_EXEC_OPTIONS.indexOf(rest[i]) !== -1 || /^(log|type)=/.test(rest[i]))) i++
-  return i < rest.length && rest[i].replace(/^.*\//, "") === "approve-pam" && rest.indexOf("--was-refused") === -1
+  while (i < rest.length && (rest[i] === "quiet" || rest[i] === "quiet_log")) i++
+  return i === rest.length - 1 && rest[i] === APPROVE_PAM
 }
 
 // The hold: 25 s approve-pam challenge + 5 s. The card's copy of settings.py TIMINGS["locked_hold"]
