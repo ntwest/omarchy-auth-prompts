@@ -291,16 +291,24 @@ def test_a_pam_message_while_waiting_is_the_turn(tmp_path: Path) -> None:
     assert h.entry()["state"] == "turn"
 
 
-def test_a_pam_event_from_a_chatty_module_above_our_waiter_promotes_a_request_behind_a_busy_key(
+def test_a_pam_word_promotes_a_hidden_request_behind_a_busy_key_so_the_approve_line_needs_quiet(
         tmp_path: Path) -> None:
-    """Why the approve-pam exemption needs `quiet`: without it pam_exec sends a pam_error on every
-    non-zero exit (the step-aside path), the card turns any PAM event into a `pam` word, and `go("pam")`
-    writes `turn` while Brave still holds the key: pam_u2f would start next to the other holder."""
+    """A `pam` word promotes a hidden request even while another program holds the key. pam_exec
+    without `quiet` sends a pam_error on every non-zero exit (approve-pam's step-aside), and the card
+    turns any PAM event into `pam`. So only the approve-pam line with `quiet` may count as silent:
+    the line without it still sets `talker_first`, which keeps `may_hide` false."""
+    import pam_edit
+    waiter = pam_waiter.waiter_line(1)
+    tail = f"{waiter}\nauth sufficient pam_u2f.so cue\nauth required pam_unix.so\n"
+    loud = "auth [success=done default=ignore] pam_exec.so /usr/local/lib/remote-approval/approve-pam\n"
+    quiet = "auth [success=done default=ignore] pam_exec.so quiet /usr/local/lib/remote-approval/approve-pam\n"
+    assert pam_edit.analyse(loud + tail).talker_first
+    assert not pam_edit.analyse(quiet + tail).talker_first
     h = Harness(tmp_path)
     h.tick(helpers=[MINE], busy=[BRAVE])
     assert h.states() == [("waiting", "")]
     assert h.entry()["state"] == "waiting"
-    h.session.line("pam\n")                                   # a pam_error line from a module above
+    h.session.line("pam\n")
     assert h.states()[-1] == ("turn", "pam")
     assert h.entry()["state"] == "turn"                        # promoted, although the key is still busy
     assert h.out[-1]["state"] == "turn"
