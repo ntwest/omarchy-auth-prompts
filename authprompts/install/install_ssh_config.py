@@ -14,7 +14,13 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from install_core import Layout, Manifest, exists, save_manifest, write_atomic
+from authprompts.install.install_core import (
+    Layout,
+    Manifest,
+    exists,
+    save_manifest,
+    write_atomic,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable

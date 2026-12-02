@@ -12,12 +12,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-import turns
+
+from authprompts.turns import turns
 
 if TYPE_CHECKING:
     from conftest import FakeSystem
 
-LIB = Path(__file__).resolve().parent.parent / "lib"
+REPO = Path(__file__).resolve().parent.parent
 
 
 def me() -> int:
@@ -162,13 +163,12 @@ def test_lock_deadline_fails_open(tmp_path: Path) -> None:
 @pytest.mark.xdist_group("timing")
 def test_concurrent_registration_keeps_unique_increasing_seqs(tmp_path: Path) -> None:
     script = (
-        "import sys; sys.path[:0] = [sys.argv[1], sys.argv[2]];"
-        "import turns, pathlib, os;"
+        "import sys; sys.path[:0] = sys.argv[1].split(':');"
+        "from authprompts.turns import turns; import pathlib, os;"
         "tl = turns.TurnList(pathlib.Path(sys.argv[3]));"
         "print(tl.register('ssh', os.getpid(), 'x', 'y')['seq'])"
     )
-    dialog = str(LIB.parent / "polkit-dialog")
-    children = [subprocess.Popen([sys.executable, "-c", script, str(LIB), dialog, str(tmp_path / "q")],
+    children = [subprocess.Popen([sys.executable, "-c", script, f"{REPO}:{REPO / 'lib'}:{REPO / 'polkit-dialog'}", "", str(tmp_path / "q")],
                                  stdout=subprocess.PIPE, text=True) for _ in range(20)]
     seqs = sorted(int(p.communicate()[0]) for p in children)
     assert seqs == list(range(seqs[0], seqs[0] + 20))

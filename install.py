@@ -65,13 +65,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 REPO = Path(__file__).resolve().parent
-sys.path[:0] = [str(REPO / "lib"), str(REPO / "polkit-dialog")]
+sys.path[:0] = [str(REPO), str(REPO / "lib"), str(REPO / "polkit-dialog")]
 
-import askpass  # noqa: E402
-import install_system  # noqa: E402
-import procs  # noqa: E402
-import settings  # noqa: E402
-from install_core import (  # noqa: E402
+from authprompts.base import procs, settings  # noqa: E402
+from authprompts.install import install_system  # noqa: E402
+from authprompts.install.install_core import (  # noqa: E402
     NAME,
     PYTHON,
     InstallError,
@@ -87,7 +85,13 @@ from install_core import (  # noqa: E402
     sha256,
     write_atomic,
 )
-from install_ssh_config import add_include, config_problem, gate_dry_run, remove_include  # noqa: E402
+from authprompts.install.install_ssh_config import (  # noqa: E402
+    add_include,
+    config_problem,
+    gate_dry_run,
+    remove_include,
+)
+from authprompts.ssh import askpass  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -97,39 +101,11 @@ LOCAL_AUTH_CARD_MARKER = "LOCAL_AUTH_CARD"
 # Release contents, as globs relative to the repo. Later tasks add their files here.
 RELEASE_FILES: list[str] = [
     "install.py",
-    # The modules the retained programs import (checked by tests/test_install.py).
-    "lib/agent_context.py",
-    "lib/askpass.py",
-    "lib/auth_apply.py",
-    "lib/auth_turn_cli.py",
-    "lib/busy.py",
-    "lib/diagnostics.py",
-    "lib/events.py",
-    "lib/gate.py",
-    "lib/install_core.py",
-    "lib/install_ssh_config.py",
-    "lib/install_system.py",
-    "lib/key_recovery.py",
-    "lib/keys.py",
-    "lib/keyuse.py",
-    "lib/keywatch.py",
-    "lib/names.py",
-    "lib/notices.py",
-    "lib/pam_edit.py",
-    "lib/pam_waiter.py",
-    "lib/polkit_session.py",
-    "lib/procs.py",
-    "lib/requester.py",
-    "lib/settings.py",
-    "lib/ssh_args.py",
-    "lib/sshkey.py",
-    "lib/system_apply.py",
-    "lib/system_checks.py",
-    "lib/textutil.py",
-    "lib/turns.py",
-    "lib/waiting.py",
-    "lib/watchdog.py",
-    "lib/wrong_pin.py",
+    # The authprompts package, and the flat modules the root half installs (lib/, plus polkit-dialog/
+    # fido_locks.py). The import-trace test in tests/test_install.py proves every file the globs match
+    # is imported by an entry point.
+    "authprompts/**/*.py",
+    "lib/*.py",
     "polkit-dialog/fido_locks.py",
     "polkit-dialog/security-key-status.py",
     "polkit-dialog/pam-u2f-trace.py",

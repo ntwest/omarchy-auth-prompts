@@ -11,13 +11,18 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import busy
 import pam_edit
-import procs
-import settings
 import system_apply
-import system_checks
-from install_core import PYTHON, InstallError, Layout, active_release
+
+from authprompts.base import procs, settings
+from authprompts.install.install_core import (
+    PYTHON,
+    InstallError,
+    Layout,
+    active_release,
+)
+from authprompts.polkit import system_checks
+from authprompts.turns import busy
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -34,8 +39,11 @@ def system_half_installed() -> bool:
 
 
 def has_companion(release: Path) -> bool:
-    """A release with C2's polkit companion and waiter (what the root half talks to)."""
-    return (release / "lib/polkit_session.py").is_file() and (release / "bin/auth-turn-pam").is_file()
+    """A release with C2's polkit companion and waiter (what the root half talks to). A release from
+    before the package layout keeps the companion in lib/."""
+    companion = (release / "authprompts/polkit/polkit_session.py").is_file() \
+        or (release / "lib/polkit_session.py").is_file()
+    return companion and (release / "bin/auth-turn-pam").is_file()
 
 
 def system_half_text() -> str:
@@ -72,8 +80,7 @@ def agent_problems() -> list[str]:
 def system_problems(lay: Layout) -> list[str]:
     found: list[str] = []
     release = active_release(lay)
-    if release is None or not (release / "lib/polkit_session.py").is_file() \
-            or not (release / "bin/auth-turn-pam").is_file():
+    if release is None or not has_companion(release):
         found.append("install the user side first (install.py install), then restart the shell")
     if not system_checks.helper_socket_active():
         found.append("polkit-agent-helper.socket is not active: polkit runs its helper setuid here")

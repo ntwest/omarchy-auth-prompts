@@ -7,10 +7,11 @@ import subprocess
 from typing import TYPE_CHECKING, Any, cast
 
 import pam_trial
-import procs
 import pytest
-import turns
 from conftest import HELPER_UNIT_CAT
+
+from authprompts.base import procs
+from authprompts.turns import turns
 
 if TYPE_CHECKING:
     from pathlib import Path

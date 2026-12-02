@@ -26,11 +26,12 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in ("lib", "polkit-dialog")]
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in (".", "lib", "polkit-dialog")]
 
 import fido_locks  # noqa: E402
-import procs  # noqa: E402
-from keywatch import KeyWatch  # noqa: E402
+
+from authprompts.base import procs  # noqa: E402
+from authprompts.turns.keywatch import KeyWatch  # noqa: E402
 
 
 @dataclass(frozen=True)

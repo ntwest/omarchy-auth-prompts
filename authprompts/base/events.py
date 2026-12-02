@@ -1,5 +1,5 @@
 """The one notifier: events.log lines and the waiting
-notifications' low-level send and dismiss (lib/notices.py words and times them).
+notifications' low-level send and dismiss (authprompts/turns/notices.py words and times them).
 
 Omarchy's notifications draw no buttons: a left click runs the `--exec` command, a right click
 dismisses, non-critical toasts expire within 30 s, and a sender cannot close a toast; only the
@@ -14,8 +14,8 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import settings
-from textutil import clean, markup_escape
+from authprompts.base import settings
+from authprompts.base.textutil import clean, markup_escape
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

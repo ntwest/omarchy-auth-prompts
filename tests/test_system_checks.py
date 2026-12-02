@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from system_checks import approval_verification_setting
+
+from authprompts.polkit.system_checks import approval_verification_setting
 
 if TYPE_CHECKING:
     from pathlib import Path

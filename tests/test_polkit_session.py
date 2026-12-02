@@ -13,14 +13,12 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, override
 
-import keys
-import keyuse
-import notices
 import pam_waiter
-import polkit_session as ps
-import procs
 import pytest
-import turns
+
+from authprompts.base import procs
+from authprompts.polkit import polkit_session as ps
+from authprompts.turns import keys, keyuse, notices, turns
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -1343,9 +1341,11 @@ def test_a_nested_settle_with_eof_ends_without_the_turn(tmp_path: Path) -> None:
 RACE_LAUNCHER = """
 import os, select, sys, time
 from pathlib import Path
-sys.path[:0] = [{lib!r}, {dialog!r}]
-import keyuse, pam_waiter, procs, system_checks
-import polkit_session as ps
+sys.path[:0] = [{repo!r}, {lib!r}, {dialog!r}]
+import pam_waiter
+from authprompts.base import procs
+from authprompts.polkit import polkit_session as ps, system_checks
+from authprompts.turns import keyuse
 
 busy, scanning, agent = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])
 brave = keyuse.External(pid=4120, start=1, comm="brave", use="open", name="Brave",
@@ -1375,8 +1375,8 @@ def test_program_a_word_arriving_during_the_scan_wins_over_the_free_key(tmp_path
     """Review M4: the run loop itself: the key frees, the scan that sees it is still running when the
     lock screen's `cancel` (or the flow's end) arrives: no `turn` is ever written or said."""
     launcher = tmp_path / "race.py"
-    root = Path(ps.__file__).resolve().parent.parent
-    launcher.write_text(RACE_LAUNCHER.format(lib=str(root / "lib"), dialog=str(root / "polkit-dialog")))
+    repo = Path(ps.__file__).resolve().parents[2]
+    launcher.write_text(RACE_LAUNCHER.format(repo=str(repo), lib=str(repo / "lib"), dialog=str(repo / "polkit-dialog")))
     busy, scanning = tmp_path / "busy", tmp_path / "scanning"
     busy.touch()
     child = subprocess.Popen(["/usr/bin/python3", "-I", str(launcher), str(busy), str(scanning), str(os.getpid())],

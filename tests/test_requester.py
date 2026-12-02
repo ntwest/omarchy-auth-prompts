@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import requester
-import textutil
+from authprompts.base import requester, textutil
 
 if TYPE_CHECKING:
     from conftest import FakeSystem

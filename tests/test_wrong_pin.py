@@ -6,13 +6,11 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
-import events
-import keys
-import notices
 import pytest
-import turns
-import watchdog
-import wrong_pin
+
+from authprompts.base import events
+from authprompts.ssh import watchdog
+from authprompts.turns import keys, notices, turns, wrong_pin
 
 if TYPE_CHECKING:
     from collections.abc import Callable

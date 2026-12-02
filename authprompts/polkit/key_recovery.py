@@ -14,12 +14,12 @@ import time
 from pathlib import Path
 from typing import cast
 
-import events
 import fido_locks
-import keys
-import settings
 
-ENTRY = Path(__file__).resolve().parent.parent / "bin/auth-turn"
+from authprompts.base import events, settings
+from authprompts.turns import keys
+
+ENTRY = Path(__file__).resolve().parents[2] / "bin/auth-turn"
 QUEUE_ROOT = Path("/run/user")
 TARGET = Path('/sys/bus/usb/devices/1-2.4')
 PORTS = (Path('/sys/bus/usb/devices/1-2:1.0/1-2-port4/disable'),

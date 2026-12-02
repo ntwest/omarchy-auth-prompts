@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 import pam_edit
 import pam_waiter
 import pytest
-import system_checks
 from conftest import (
     FIDO2_AFTER_FINGERPRINT,
     FIDO2_ONLY,
@@ -26,6 +25,8 @@ from conftest import (
     systemctl_stub,
 )
 from pam_waiter import WAITER_LINE, waiter_line
+
+from authprompts.polkit import system_checks
 
 if TYPE_CHECKING:
     from pathlib import Path

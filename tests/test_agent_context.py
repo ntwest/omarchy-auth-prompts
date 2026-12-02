@@ -5,15 +5,15 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-import agent_context
-import turns
+from authprompts.turns import agent_context, turns
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import procs
     import pytest
     from conftest import FakeSystem
+
+    from authprompts.base import procs
 
 
 def test_parse_accepts_only_known_clean_display_fields() -> None:

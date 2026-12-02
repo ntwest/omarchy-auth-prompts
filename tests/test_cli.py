@@ -9,9 +9,10 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import auth_turn_cli
-import turns
 from test_keyuse import UNIT, World
+
+from authprompts.cli import auth_turn_cli
+from authprompts.turns import turns
 
 if TYPE_CHECKING:
     import pytest
@@ -234,7 +235,6 @@ def test_pam_settings_says_what_the_helpers_would_do(fake: FakeSystem, tmp_path:
     """Spec v2.4-v2.6 (review M3): the order and the PIN, whether each helper would change them (its
     own rules, its action installed), and the plugged-in key's PIN. The plugin never starts pkexec
     otherwise."""
-    import keys
     import pam_edit
     import system_apply
     from conftest import (
@@ -245,6 +245,8 @@ def test_pam_settings_says_what_the_helpers_would_do(fake: FakeSystem, tmp_path:
         OMARCHY_U2F,
         omarchy_setup_fido2,
     )
+
+    from authprompts.turns import keys
 
     pam, root = tmp_path / "polkit-1", tmp_path / "root"
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_PAM_FILE", str(pam))

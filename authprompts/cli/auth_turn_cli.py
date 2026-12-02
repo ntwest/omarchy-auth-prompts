@@ -24,21 +24,16 @@ import sys
 import tempfile
 from pathlib import Path
 
-import events
-import key_recovery
-import keys
-import keyuse
-import notices
 import pam_edit
-import polkit_session
-import settings
 import system_apply
-import system_checks
-import waiting
-import watchdog
-from gate import ssh_gate
-from requester import describe
-from turns import TurnList, places, ready, wait_turn
+
+from authprompts.base import events, settings
+from authprompts.base.requester import describe
+from authprompts.polkit import key_recovery, polkit_session, system_checks
+from authprompts.ssh import watchdog
+from authprompts.ssh.gate import ssh_gate
+from authprompts.turns import keys, keyuse, notices, waiting
+from authprompts.turns.turns import TurnList, places, ready, wait_turn
 
 USE_TEXT = {"lock": "holds the key", "open": "has the key open, not queued", "waiting": "waiting for the key"}
 

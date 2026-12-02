@@ -5,9 +5,8 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-import busy
-import events
-import procs
+from authprompts.base import events, procs
+from authprompts.turns import busy
 
 if TYPE_CHECKING:
     from pathlib import Path

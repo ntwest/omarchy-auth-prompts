@@ -18,16 +18,14 @@ import threading
 import time
 from typing import TYPE_CHECKING, Literal, override
 
-import events
-import procs
-import settings
-from textutil import clean
+from authprompts.base import events, procs, settings
+from authprompts.base.textutil import clean
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
-    from turns import AnyEntry, Verdict
+    from authprompts.turns.turns import AnyEntry, Verdict
 
 REPLUG_AT = 3   # spec: the replug reminder at 3 tries left or fewer
 WORD = {"polkit": "Authorization", "pkexec": "Authorization", "ssh": "SSH login"}

@@ -8,7 +8,7 @@ formatted (auth-turn list --json), so there is no JS twin of this table.
 
 from __future__ import annotations
 
-from textutil import clean
+from authprompts.base.textutil import clean
 
 FRIENDLY: dict[str, str] = {
     "brave": "Brave",

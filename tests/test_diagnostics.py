@@ -5,9 +5,10 @@ import signal
 import time
 from pathlib import Path
 
-import procs
 import pytest
-from diagnostics import DiagnosticRelay, emit
+
+from authprompts.base import procs
+from authprompts.base.diagnostics import DiagnosticRelay, emit
 
 
 def test_diagnostics_deliver_complete_normal_lines(capfd: pytest.CaptureFixture[str]) -> None:
@@ -37,7 +38,7 @@ def test_diagnostic_relay_death_is_detected_and_reaped() -> None:
 
 
 def test_diagnostic_input_setup_failure_cleans_started_child(monkeypatch: pytest.MonkeyPatch) -> None:
-    import diagnostics
+    from authprompts.base import diagnostics
 
     before = {entry.pid for entry in procs.scan().procs.values() if entry.ppid == os.getpid()}
     created: list[int] = []
@@ -56,7 +57,7 @@ def test_diagnostic_input_setup_failure_cleans_started_child(monkeypatch: pytest
 
 
 def test_emit_start_failure_returns_without_recursive_stderr_write(monkeypatch: pytest.MonkeyPatch) -> None:
-    import diagnostics
+    from authprompts.base import diagnostics
 
     def unavailable() -> None:
         raise OSError("relay unavailable")
@@ -109,13 +110,13 @@ def test_oversized_status_is_dropped_whole(capfd: pytest.CaptureFixture[str]) ->
 def test_relay_exits_after_caller_dies_with_full_sink(tmp_path: Path, death: signal.Signals) -> None:
     import subprocess
 
-    import diagnostics
+    from authprompts.base import diagnostics
 
     marker = tmp_path / "relay"
     caller = (
         "import sys,time\nfrom pathlib import Path\n"
-        f"sys.path.insert(0,{str(Path(diagnostics.__file__).parent)!r})\n"
-        "from diagnostics import DiagnosticRelay\nrelay=DiagnosticRelay()\n"
+        f"sys.path.insert(0,{str(Path(diagnostics.__file__).resolve().parents[2])!r})\n"
+        "from authprompts.base.diagnostics import DiagnosticRelay\nrelay=DiagnosticRelay()\n"
         "for _ in range(100): relay.write('x'*4000)\n"
         f"Path({str(marker)!r}).write_text(str(relay.process.pid))\n"
         "time.sleep(30)\n"

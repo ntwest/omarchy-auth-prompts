@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-import ssh_args
+
+from authprompts.turns import ssh_args
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

@@ -25,7 +25,8 @@ LIB = REPO / "lib"
 sys.path[:0] = [str(LIB), str(DIALOG), str(REPO), str(REPO / "tools")]
 
 import fido_locks  # noqa: E402
-import procs  # noqa: E402
+
+from authprompts.base import procs  # noqa: E402
 
 FIDO_DESCRIPTOR = bytes([0x06, 0xD0, 0xF1, 0x09, 0x01])
 KEYBOARD_DESCRIPTOR = bytes([0x05, 0x01, 0x09, 0x06])
@@ -100,6 +101,37 @@ def fallback_auth_card(request: pytest.FixtureRequest, tmp_path_factory: pytest.
             return card
 
     monkeypatch.setattr(install, "selected_auth_card", selected)
+
+
+# The last commit with the flat lib/ layout. Upgrade and rollback tests install a release built
+# from it, by that tree's own install.py, exactly as the owner's machines did.
+FLAT_LAYOUT_COMMIT = "03a7039"
+
+
+@pytest.fixture(scope="session")
+def flat_checkout(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A checkout of FLAT_LAYOUT_COMMIT (shared objects, no network), to build a flat-lib release."""
+    known = subprocess.run(["git", "-C", str(REPO), "cat-file", "-e", f"{FLAT_LAYOUT_COMMIT}^{{commit}}"],
+                           capture_output=True, check=False)
+    if known.returncode != 0:
+        pytest.skip(f"commit {FLAT_LAYOUT_COMMIT} (the flat lib/ layout) is not in this clone")
+    where = tmp_path_factory.mktemp("flat") / "checkout"
+    subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(REPO), str(where)], check=True)
+    subprocess.run(["git", "-C", str(where), "checkout", "-q", FLAT_LAYOUT_COMMIT], check=True)
+    return where
+
+
+def install_flat_release(checkout: Path, home: Path, tmp_path: Path) -> str:
+    """Run the flat checkout's own `install.py install` (test mode, this HOME); the version it made."""
+    card = tmp_path / "flat-card/AuthCard.qml"
+    card.parent.mkdir()
+    card.write_bytes(FIXTURE_AUTH_CARD)
+    done = subprocess.run(["/usr/bin/python3", "-I", str(checkout / "install.py"), "install", "--no-restart",
+                           "--auth-card", str(card)], capture_output=True, text=True, timeout=120, check=False,
+                          stdin=subprocess.DEVNULL)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (checkout / "lib/turns.py").is_file()
+    return (home / ".local/share/omarchy-auth-prompts/current").read_text().strip()
 
 
 def load_script(name: str) -> ModuleType:
@@ -266,13 +298,13 @@ WAITER_CHILD = (
 def waiter_child_argv(cfg: object, *, paths: list[Path] | None = None, launcher: Path | None = None,
                       extra: str = "") -> list[str]:
     """The argv of a waiter child: `cfg` is a pam_waiter.Config (asdict-able), `paths` go in front
-    of sys.path (the repo's lib and polkit-dialog by default, or an installed copy's lib), and
+    of sys.path (the repo root, lib/ and polkit-dialog/ by default, or an installed copy's lib), and
     `launcher` (a bin/auth-turn-pam) is run with its main() bound to `cfg`."""
     assert is_dataclass(cfg)
     assert not isinstance(cfg, type)
     fields = asdict(cfg)
     assert not str(fields["pam_dir"]).startswith("/etc"), "a test waiter never reads the real /etc/pam.d"
-    dirs = [str(p) for p in (paths if paths is not None else [LIB, DIALOG])]
+    dirs = [str(p) for p in (paths if paths is not None else [REPO, LIB, DIALOG])]
     return ["/usr/bin/python3", "-I", "-c", WAITER_CHILD.replace("{extra}", extra), json.dumps(dirs),
             json.dumps(fields), str(launcher or "")]
 

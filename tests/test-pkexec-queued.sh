@@ -99,8 +99,8 @@ grep -q "root@h" "$tmp/err6"; check "waiting line names the ssh login" "$?" 0
 #     Quickshell runs one flow at a time.
 : > "$tmp/log"
 sleep 2 & companion=$!
-/usr/bin/python3 -I -c 'import sys; sys.path[:0] = [sys.argv[1] + "/lib", sys.argv[1] + "/polkit-dialog"]
-import turns; turns.TurnList().register_polkit(int(sys.argv[2]), "Authentication is needed to mount", "", agent=(1, 1), token="auth-1", limit=60)' "$here" $companion
+/usr/bin/python3 -I -c 'import sys; sys.path[:0] = [sys.argv[1], sys.argv[1] + "/lib", sys.argv[1] + "/polkit-dialog"]
+from authprompts.turns import turns; turns.TurnList().register_polkit(int(sys.argv[2]), "Authentication is needed to mount", "", agent=(1, 1), token="auth-1", limit=60)' "$here" $companion
 "$tool" after-polkit 2>"$tmp/err6b" & p=$!
 sleep 0.7
 grep -q "^start after-polkit" "$tmp/log"; check "pkexec waits while a polkit request is live" "$?" 1

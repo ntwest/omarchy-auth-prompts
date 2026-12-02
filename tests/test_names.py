@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import names
 import pytest
-import ssh_args
+
+from authprompts.base import names
+from authprompts.turns import ssh_args
 
 
 @pytest.mark.parametrize(("comm", "short", "long"), [

@@ -32,35 +32,47 @@ The root install copies five Python files flat into `/usr/local/lib/omarchy-auth
 only each other and the standard library: `pam_waiter.py` imports `fido_locks`, `pam_edit.py`
 imports `pam_waiter`, and the two apply programs import `pam_edit`. The emergency
 way out, `python3 -I /usr/local/lib/omarchy-auth-prompts/lib/system_apply.py uninstall`, depends on
-that flat layout. So those five stay loose files in a `root/` folder that keeps today's import
-names, are listed in `[graph] loose`, and keep their installed paths. `system_apply.FILES` changes
-only its release-side paths, so an installed root half matches a new release byte for byte.
+that flat layout. So the four that already live in `lib/` stay there as loose files, and
+`fido_locks.py` stays in `polkit-dialog/`. All five keep their import names and their
+sources, and `system_apply.FILES` does not change. The three root launchers keep their
+`sys.path` too, so all eight installed root files are byte-identical to what a release carries:
+a user release needs no root reinstall and causes no `--system --check` drift.
+
+**Why `root/` was dropped (2 December).** The first draft moved the five modules to `root/` and
+changed only the release-side paths in `FILES`. But `FILES` lives in `system_apply.py`, which is
+itself installed, and the launchers name the folders they search. Four of the eight installed files
+would then differ from a release: `install.py install --system --check` would report drift, and
+an installed `system_apply.py` that still looks for `lib/pam_waiter.py` refuses a release that
+moved it. Keeping the folder name `lib/` avoids both, and the byte-identity test covers all eight.
 
 ## Target layout
 
 | Folder | Charter | Files today |
 | --- | --- | --- |
-| `root/` (loose, flat) | root-installed waiter and PAM editing | pam_waiter, pam_edit, system_apply, auth_apply, and fido_locks moved from polkit-dialog |
-| `authprompts/base/` | lib-base | settings, procs, textutil, events, notices, diagnostics, requester, names |
-| `authprompts/turns/` | lib-turns | turns, agent_context, keys, keywatch, keyuse, busy, ssh_args, wrong_pin, waiting |
+| `lib/` (loose, flat) | root-installed waiter and PAM editing | pam_waiter, pam_edit, system_apply, auth_apply (`fido_locks` stays in `polkit-dialog/`) |
+| `authprompts/base/` | lib-base | settings, procs, textutil, events, diagnostics, requester, names |
+| `authprompts/turns/` | lib-turns | turns, notices, agent_context, keys, keywatch, keyuse, busy, ssh_args, wrong_pin, waiting |
 | `authprompts/ssh/` | lib-ssh | gate, watchdog, askpass, sshkey |
 | `authprompts/polkit/` | lib-polkit | polkit_session, key_recovery, system_checks |
 | `authprompts/cli/` | lib-cli | auth_turn_cli |
 | `authprompts/install/` | install | the modules split out of install.py |
 
+`notices.py` moved from `base` to `turns`: it words turns, and sprawl counts its `TYPE_CHECKING`
+import of `turns`, so `base` could not import nothing internal.
+
 Each charter gets `may_import`: `cli` may import every other subpackage; `ssh` and `polkit`
-may import `turns` and `base`; `turns` may import `base`; `base` imports nothing internal. Every
-subpackage may import the loose `root/` modules, which is how `turns` reaches `pam_waiter` today.
+may import `turns` and `base`; `turns` may import `base`; `base` imports nothing internal. The
+loose `lib/` modules are not checked, which is how `turns` reaches `pam_waiter` today.
 
 ## Steps
 
 1. Move the files with `git mv` so history follows them, and rewrite imports to
    `from authprompts.turns import turns` style. One commit, no behaviour change.
-2. Launchers put the release root and `root/` on `sys.path` instead of `lib/` and `polkit-dialog/`.
-   `tests/conftest.py` does the same. `install.py` keeps working from a checkout.
+2. The user launchers put the release root, `lib/` and `polkit-dialog/` on `sys.path`; the root
+   launchers do not change. `tests/conftest.py` does the same. `install.py` keeps working from a checkout.
 3. `RELEASE_FILES` lists the new paths; the import-trace test in `tests/test_install.py` keeps it
-   honest. `system_apply.FILES` changes only release-side paths.
-4. Add `[graph] loose = ["root/*.py", "polkit-dialog/*.py", "tools/*.py", ...]` for the scripts that
+   honest. `system_apply.FILES` does not change.
+4. Add `[graph] loose = ["lib/*.py", "polkit-dialog/*.py", "tools/*.py", ...]` for the scripts that
    are meant to stay loose, `may_import` on each charter, and run
    `agent-practice-sprawl rules generate`. Check that sprawl now fails a planted wrong-way import,
    then remove the plant.
