@@ -61,7 +61,7 @@ class Toasts:
 
 
 class Harness:
-    def __init__(self, tmp_path: Path, *, may_hide: tuple[bool, str] = (True, "")) -> None:
+    def __init__(self, tmp_path: Path, *, may_hide: tuple[bool, str] = (True, ""), locked: bool = False) -> None:
         self.clock: Clock = Clock()                       # wall time
         self.mono: Clock = Clock()                        # monotonic time: never steps
         self.tl: turns.TurnList = turns.TurnList()
@@ -75,7 +75,7 @@ class Harness:
         self.session: ps.Session = ps.Session(self.tl, entry, may_hide=may_hide, notice=notice,
                                               emit=self.out.append, now=self.clock, mono=self.mono,
                                               claim_wait=2.0,
-                                              cancel_ack=1.0, bio=lambda: self.bio)
+                                              cancel_ack=1.0, bio=lambda: self.bio, locked=locked)
 
     def world(self, *, helpers: Sequence[tuple[int, int, int, int]] = (), busy: Sequence[keyuse.External] = (),
               locked: Sequence[tuple[int, int]] = (), no_waiter: Sequence[int] = ()) -> ps.World:
@@ -1452,3 +1452,220 @@ def test_the_loop_scans_fast_only_while_starting(tmp_path: Path) -> None:
     h.tick(helpers=[MINE], busy=[BRAVE])                       # confirmed: waiting
     assert h.session.state == "waiting"
     assert h.session.scan_every() == 0.25
+
+
+# ---- locked hold: the card holds a request hidden on a locked screen for a seat's approval ----------
+
+
+def test_a_held_request_that_is_ready_never_writes_turn_and_says_waiting(tmp_path: Path) -> None:
+    """`locked` before the first tick: the key is free and the request is ready, yet no `turn` is
+    written by the ready path, `go` or the claim; the helper is claimed and the entry stays `waiting`."""
+    h = Harness(tmp_path)
+    writes = Writes(h)
+    h.session.line("locked")
+    for _ in range(5):
+        h.tick(0.5, helpers=[MINE])
+    assert "turn" not in writes.states
+    assert h.entry()["state"] == "waiting"
+    assert h.entry()["helpers"] == [[7000, 5000, 41]]          # claimed: the waiter can find its entry
+    assert h.states() == [("waiting", "")]                     # said once
+    assert waiter_view(h) == "wait"
+    assert h.toasts.sent == []
+
+
+def test_a_held_request_is_promoted_after_unlocked(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.session.line("locked")
+    h.tick(0.5, helpers=[MINE])
+    h.tick(0.5, helpers=[MINE])
+    assert h.entry()["state"] == "waiting"
+    h.session.line("unlocked")
+    h.tick(0.5, helpers=[MINE])
+    assert h.entry()["state"] == "turn"
+    assert h.states()[-1] == ("turn", "ready")
+
+
+@pytest.mark.parametrize("promoter", ["entry gone", "no waiter running", "may not hide", "key in use by us"])
+def test_no_other_promotion_path_writes_turn_while_held(tmp_path: Path, promoter: str) -> None:
+    h = Harness(tmp_path, may_hide=(False, "no cue") if promoter == "may not hide" else (True, ""))
+    writes = Writes(h)
+    h.session.line("locked")
+    if promoter == "entry gone":
+        h.tl.update_polkit(h.session.seq, state="done", ended=h.clock())
+        h.tick(0.5, helpers=[MINE])
+    elif promoter == "no waiter running":
+        h.tick(2.5, helpers=[MINE], busy=[BRAVE], no_waiter=[7000])
+        h.tick(2.5, helpers=[MINE], busy=[BRAVE], no_waiter=[7000])
+    elif promoter == "key in use by us":
+        h.tick(0.5, helpers=[MINE], busy=[BRAVE], locked=[(7000, 5000)])
+    else:
+        h.tick(0.5, helpers=[MINE], busy=[BRAVE])
+    assert "turn" not in writes.states
+    assert h.session.state != "turn"
+
+
+def test_a_held_request_behind_another_stays_waiting_and_a_pam_word_does_not_promote(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    writes = Writes(h)
+    hidden_behind_brave(h)
+    h.session.line("locked")
+    h.session.line("pam")
+    h.tick(0.5, helpers=[MINE])                                 # Brave let go
+    assert "turn" not in writes.states
+    assert h.session.state == "waiting"
+    assert h.entry()["state"] == "waiting"
+
+
+def test_a_buffered_locked_wins_over_the_key_coming_free(tmp_path: Path) -> None:
+    """Live fix 3 for `locked`: it is on stdin when the scan sees the key free."""
+    h = Harness(tmp_path)
+    hidden_behind_brave(h)
+    writes = Writes(h)
+    h.session.inbox = buffered((["locked"], False))
+    h.tick(0.1, helpers=[MINE])
+    assert "turn" not in writes.states
+    assert h.entry()["state"] == "waiting"
+    assert waiter_view(h) == "wait"
+
+
+def test_a_nested_settle_takes_locked_out_of_order_so_pam_does_not_promote(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    hidden_behind_brave(h)
+    writes = Writes(h)
+    heard = Heard(h)
+    h.session.inbox = buffered((["pam", "restart", "locked", "shown"], False))
+    h.session.settle()
+    assert "turn" not in writes.states
+    assert heard.words[0] == ("pam", "waiting")
+    assert ("locked", "waiting") in heard.words
+    assert h.session.locked
+    assert h.out[-1]["state"] == "waiting"
+
+
+def test_a_nested_settle_takes_locked_then_unlocked_in_order(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    hidden_behind_brave(h)
+    h.session.inbox = buffered((["pam", "locked", "unlocked"], False))
+    h.session.settle()
+    assert not h.session.locked
+    assert h.out[-1]["state"] == "turn"
+
+
+def test_locked_after_the_turn_changes_nothing(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE])
+    assert h.entry()["state"] == "turn"
+    before = list(h.out)
+    h.session.line("locked")
+    h.tick(0.5, helpers=[MINE])
+    assert not h.session.locked
+    assert h.session.state == "turn"
+    assert h.entry()["state"] == "turn"
+    assert h.out == before
+
+
+def test_locked_dismisses_a_posted_waiting_notice_and_none_is_posted_while_held(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.session.notice.update(5.0, "Waiting", "behind Brave")      # one already up
+    assert len(h.toasts.sent) == 1
+    h.session.line("locked")
+    h.session.notice.join()
+    assert h.toasts.dismissed == ["auth-0b1c"]
+    for _ in range(4):
+        h.tick(1.0, helpers=[MINE], busy=[BRAVE])
+    assert len(h.toasts.sent) == 1                                # nothing new while held
+
+
+def test_a_held_request_reads_no_key_tries(tmp_path: Path) -> None:
+    reads: list[int] = []
+    h = Harness(tmp_path)
+    h.session.pin = True
+    h.session.read_key = lambda: reads.append(1)
+    h.session.line("locked")
+    h.tick(0.5, helpers=[MINE])
+    assert reads == []
+    h.session.line("unlocked")
+    h.tick(0.5, helpers=[MINE])
+    assert reads == [1]
+
+
+def test_a_held_request_whose_card_is_gone_still_hits_the_deadline(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.session.line("locked")
+    h.tick(0.5, helpers=[MINE])
+    h.tick(61.0, helpers=[MINE])
+    assert h.out[-1]["state"] == "cancelled"
+    assert h.out[-1]["reason"] == "limit"
+    assert h.entry()["state"] != "turn"
+
+
+def test_a_cancel_while_held_marks_the_entry_and_the_waiter_skips(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    writes = Writes(h)
+    h.session.line("locked")
+    h.tick(0.5, helpers=[MINE])
+    h.session.line("cancel")
+    h.session.end()
+    assert "turn" not in writes.states
+    assert (h.entry()["state"], h.entry()["cancelled"]) == ("waiting", True)
+    assert waiter_view(h) == "skip"
+
+
+def test_the_locked_hold_setting_is_30_seconds_and_under_the_polkit_limit() -> None:
+    import settings
+    assert settings.TIMINGS["locked_hold"] == (30.0, "OMARCHY_AUTH_TURN_LOCKED_HOLD")
+    assert settings.seconds("locked_hold") < settings.seconds("polkit_limit")
+
+
+@pytest.mark.parametrize("may_hide", [(True, ""), (False, "the running Quickshell is not the patched build")])
+def test_a_companion_started_locked_never_writes_turn_whatever_may_hide_says(tmp_path: Path,
+                                                                           may_hide: tuple[bool, str]) -> None:
+    """On today's targets may_hide is False (approve-pam is a talker above the waiter; the running
+    Quickshell is not in PATCHED_QUICKSHELL), so the first tick would promote: the start line's
+    `locked: true` must already hold it."""
+    h = Harness(tmp_path, may_hide=may_hide, locked=True)
+    writes = Writes(h)
+    for after in (0.0, 0.3, 2.5, 5.0):
+        h.tick(after, helpers=[MINE])
+        h.tick(after, helpers=[MINE], busy=[BRAVE])
+        h.tick(after)                                            # no helper claimed yet either
+    assert "turn" not in writes.states
+    assert h.entry()["state"] == "waiting"
+    assert {m["state"] for m in h.out} == {"waiting"}
+    assert h.toasts.sent == []
+
+
+@pytest.mark.parametrize("may_hide", [(True, ""), (False, "the running Quickshell is not the patched build")])
+def test_a_companion_started_locked_promotes_after_unlocked(tmp_path: Path, may_hide: tuple[bool, str]) -> None:
+    h = Harness(tmp_path, may_hide=may_hide, locked=True)
+    h.tick(0.3, helpers=[MINE])
+    assert h.entry()["state"] == "waiting"
+    h.session.line("unlocked")
+    h.tick(0.3, helpers=[MINE])
+    assert h.entry()["state"] == "turn"
+    assert h.out[-1]["state"] == "turn"
+
+
+def test_program_started_locked_says_waiting_not_turn_and_promotes_on_unlocked(tmp_path: Path) -> None:
+    child = start()
+    assert child.stdin is not None
+    child.stdin.write(json.dumps({"cookie": "c1", "label": LABEL, "actionId": "org.x", "locked": True}).encode() + b"\n")
+    child.stdin.flush()
+    assert read_line(child)["state"] == "waiting"               # the key is free, yet no turn
+    [entry] = turns.TurnList().entries()
+    assert entry["state"] == "waiting"
+    child.stdin.write(b"unlocked\n")
+    child.stdin.flush()
+    assert read_line(child)["state"] == "turn"
+    child.stdin.close()
+    assert child.wait(timeout=10) == 0
+
+
+def test_program_started_unlocked_or_unknown_promotes_as_before(tmp_path: Path) -> None:
+    child = start()
+    assert child.stdin is not None
+    child.stdin.write(json.dumps({"cookie": "c1", "label": LABEL, "locked": False}).encode() + b"\n")
+    child.stdin.flush()
+    assert read_line(child)["state"] == "turn"
+    child.stdin.close()
+    assert child.wait(timeout=10) == 0

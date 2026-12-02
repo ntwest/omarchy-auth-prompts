@@ -53,6 +53,7 @@ TIMINGS: dict[str, tuple[float, str]] = {
     "polkit_limit": (60.0, "OMARCHY_AUTH_TURN_POLKIT_LIMIT"),  # polkit total waiting time: cancel
     "claim_wait": (2.0, "OMARCHY_AUTH_TURN_CLAIM_WAIT"),  # companion: no helper claimed: show the card
     "tombstone_max": (30.0, "OMARCHY_AUTH_TURN_TOMBSTONE_MAX"),  # a tombstone outlives its helpers at most this
+    "locked_hold": (30.0, "OMARCHY_AUTH_TURN_LOCKED_HOLD"),  # card: locked screen, hold a request this long for a seat
     "cancel_ack": (1.0, "OMARCHY_AUTH_TURN_CANCEL_ACK"),  # companion: wait for the flow to end after a cancel
 }
 
