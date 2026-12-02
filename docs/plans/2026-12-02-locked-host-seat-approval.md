@@ -150,8 +150,8 @@ fire during a hold.
 
 - **A hold that is not yet protected.** The root waiter holds `pam_u2f` back only once the companion
   has claimed the request's helper. Until the companion says `waiting` the hold is provisional: the
-  card cancels it if `waiting` has not come 1.5 s after the request began
-  (`PolkitModel.PROVISIONAL_HOLD_MS`, kept under `claim_wait`, 2 s, by a test). Without that bound a
+  card cancels it if `waiting` has not come 1 s after the request began
+  (`PolkitModel.PROVISIONAL_HOLD_MS`, kept at least 0.5 s under `claim_wait`, 2 s, by a test, because PAM starts before the card's request clock). Without that bound a
   fast `approve-pam` step-aside would let the waiter's `none` verdict run `pam_u2f` under the lock at
   `claim_wait`. The companion says `waiting` during a hold only once a helper is claimed. Once a hold
   has seen `waiting`, any other companion state cancels at once: `turn`, death, exit, or a return to

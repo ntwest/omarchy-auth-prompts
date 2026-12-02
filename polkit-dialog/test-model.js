@@ -156,8 +156,8 @@ check(m.approvePamFirstFromPamConfig(""), false, "empty")
 const HOLD = m.lockedHoldMs()
 const PROV = m.provisionalHoldMs()
 check(HOLD, 30000, "hold is 30 s")
-check(PROV, 1500, "provisional hold is 1.5 s")
-check(PROV < 2000, true, "provisional hold is under claim_wait (2 s)")
+check(PROV, 1000, "provisional hold is 1 s")
+check(PROV <= 1500, true, "provisional hold keeps 0.5 s under claim_wait (2 s)")
 function act(o) {
   return m.lockedAction(Object.assign({lock: "locked", approvePam: true, cue: true, companion: "waiting", pamSeen: false,
     cardAppeared: false, confirmed: false, requestAgeMs: 100, heldMs: 0, holdMs: HOLD, provisionalMs: PROV}, o))
@@ -205,6 +205,7 @@ check(show(step(waiting.hold, {nowMs: 10000 + HOLD, flowCompleted: true})), JSON
 check(show(step(NO, {flowCompleted: true, approvePam: false})), JSON.stringify([false, 0, false, [], false]), "completed flow, no hold: left alone")
 // assumed hold: the first reading timed out and the companion was started held
 const assumed = m.assumedLockHold(5000)
+check(show(step(assumed, {lock: "", nowMs: 99999, requestAgeMs: 99999, companion: "starting"})), JSON.stringify([true, 5000, false, [], false]), "assumed hold, timer before any reading: kept, no word, no cancel")
 check(show(step(assumed, {lock: "unknown", nowMs: 5500, companion: "starting"})), JSON.stringify([false, 0, false, ["unlocked"], false]), "assumed hold: unknown reading releases it")
 check(show(step(assumed, {lock: "unlocked", nowMs: 5500, companion: "starting"})), JSON.stringify([false, 0, false, ["unlocked"], false]), "assumed hold: unlocked reading releases it")
 check(show(step(assumed, {lock: "locked", nowMs: 5500, companion: "waiting"})), JSON.stringify([true, 5000, true, [], false]), "assumed hold: locked reading makes it real, no second word")

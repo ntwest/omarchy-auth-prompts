@@ -761,7 +761,7 @@ Item {
     id: provisionalHoldTimer
     interval: PolkitModel.provisionalHoldMs()
     repeat: false
-    onTriggered: if (root.lockHeld) root.lockStep(root.lastLockState === "" ? "locked" : root.lastLockState)
+    onTriggered: if (root.lockHeld && root.lastLockState !== "") root.lockStep(root.lastLockState)   // no reading yet: wait for one
   }
 
   function blockWhileLocked() {

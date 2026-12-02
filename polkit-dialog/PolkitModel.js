@@ -279,9 +279,9 @@ function approvePamFirstFromPamConfig(raw) {
 var LOCKED_HOLD_MS = 30000
 // A hold is provisional until the companion says `waiting` (helper claimed, so the waiter holds
 // pam_u2f back). Before that a fast approve-pam step-aside would let the waiter's `none` verdict at
-// claim_wait (2 s) run pam_u2f under the lock: cancel a hold not `waiting` this long after the request
-// began. A test keeps it under settings claim_wait.
-var PROVISIONAL_HOLD_MS = 1500
+// claim_wait (2 s) run pam_u2f under the lock: cancel a hold not `waiting` this long after the card
+// began the request (PAM started earlier). A test keeps 0.5 s of margin under settings claim_wait.
+var PROVISIONAL_HOLD_MS = 1000
 
 function lockedHoldMs() { return LOCKED_HOLD_MS }
 
@@ -318,7 +318,7 @@ function assumedLockHold(nowMs) { return {held: true, startMs: nowMs, confirmed:
 //  - `locked` goes out once when a hold begins, `unlocked` once when it ends;
 //  - a cancel leaves the hold as it is: the card resets it when the request is torn down.
 function lockTransition(prev, o) {
-  if (o.flowCompleted) return {hold: prev, words: [], cancel: false}
+  if (o.flowCompleted || o.lock === "") return {hold: prev, words: [], cancel: false}   // "": no reading yet
   var lock = prev.held && !prev.assumed && o.lock === "unknown" ? "locked" : o.lock
   var action = lockedAction({lock: lock, approvePam: o.approvePam, cue: o.cue, companion: o.companion,
     pamSeen: o.pamSeen, cardAppeared: o.cardAppeared, confirmed: prev.confirmed,

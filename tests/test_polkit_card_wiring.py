@@ -211,6 +211,7 @@ def test_a_provisional_hold_is_rechecked_at_its_bound_between_polls() -> None:
     timer = timer[:timer.index("\n  }")]
     assert "interval: PolkitModel.provisionalHoldMs()" in timer
     assert "root.lockStep(" in timer
+    assert 'root.lastLockState !== ""' in timer                       # no reading yet: do nothing
 
 
 def test_a_held_request_is_hidden_and_cancelled_by_turn_pam_or_a_dead_companion() -> None:
@@ -260,7 +261,8 @@ def test_the_provisional_hold_is_under_the_companions_claim_wait() -> None:
     model = (Path(__file__).resolve().parent.parent / "polkit-dialog/PolkitModel.js").read_text()
     m = re.search(r"^var PROVISIONAL_HOLD_MS = (\d+)", model, re.MULTILINE)
     assert m is not None
-    assert int(m.group(1)) / 1000 < settings.seconds("claim_wait")
+    # PAM starts before the card's request clock does, so the real margin is smaller than this one
+    assert settings.seconds("claim_wait") - int(m.group(1)) / 1000 >= 0.5
 
 
 def test_the_cards_hold_matches_the_settings_default() -> None:
