@@ -806,8 +806,12 @@ def test_the_plan_says_which_polkit_actions_it_installs(user_side: Sys, dry_run:
 
 
 # ---- the root half across the package layout -------------------------------------------------------
-# The package release moves only user-side code. Each of the eight files the root half installs is
-# byte-identical to what a flat-lib release installs, so the user release needs no root reinstall.
+# The package release moves only user-side code. Each file the root half installs is byte-identical
+# to what a flat-lib release installs, so the user release needs no root reinstall, except the files
+# named in ROOT_EDITED_SINCE_FLAT: changed on purpose since the flat release, they need one
+# `install.py install --system` per host, which `--check` says.
+
+ROOT_EDITED_SINCE_FLAT = frozenset({"lib/pam_edit.py"})   # cards-hide-again: approve-pam is not a talker
 
 
 def check_lines(system: Sys) -> tuple[int, list[str]]:
@@ -827,17 +831,26 @@ def test_the_installed_root_half_needs_no_reinstall_for_the_package_release(
 
     install.install("pkg", home=system.home, out=Out())                   # user release only
     for rel, (src, _) in system_apply.FILES.items():                      # == what the package release carries
-        assert installed[rel] == (install.REPO / src).read_bytes(), rel
+        same = installed[rel] == (install.REPO / src).read_bytes()
+        assert same is (rel not in ROOT_EDITED_SINCE_FLAT), rel
     code, lines = check_lines(system)
-    assert code == 0, lines
-    assert not [line for line in lines if line.startswith("FAIL")]
+    failed = [line for line in lines if line.startswith("FAIL")]
+    assert (code == 0) is (not ROOT_EDITED_SINCE_FLAT), lines
+    assert len(failed) == len(ROOT_EDITED_SINCE_FLAT), failed             # only the edited files, each named
+    for rel in ROOT_EDITED_SINCE_FLAT:
+        assert any(rel in line and "differs from the active release: run install.py install --system" in line
+                   for line in failed), failed
+
+    install_system.system_install(home=system.home, out=Out())            # the one root reinstall
+    assert check_lines(system)[0] == 0
 
     install.rollback(home=system.home, out=Out())                         # and back to the flat release
     assert install.Layout(system.home).current.read_text().strip() == flat
-    assert check_lines(system)[0] == 0
+    assert (check_lines(system)[0] == 0) is (not ROOT_EDITED_SINCE_FLAT)  # the root copy is now ahead of it
     install.install("pkg-again", home=system.home, out=Out())
     assert check_lines(system)[0] == 0
-    assert {rel: (system.target / rel).read_bytes() for rel in system_apply.FILES} == installed
+    for rel, (src, _) in system_apply.FILES.items():                      # root copies == the package release
+        assert (system.target / rel).read_bytes() == (install.REPO / src).read_bytes(), rel
     install_system.system_uninstall(home=system.home, out=Out())
     assert not system.target.exists()
     assert system.pam.read_text() == TOWER
