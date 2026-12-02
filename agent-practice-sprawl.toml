@@ -87,7 +87,7 @@ name = "polkit-dialog-diagnostics"
 paths = ["polkit-dialog/live-test/**", "polkit-dialog/research/**", "polkit-dialog/stock/**", "polkit-dialog/fido-contention-watch.py", "polkit-dialog/fido-wait-free.py", "polkit-dialog/install-*.sh"]
 budget_lines = 1529
 reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
-owns = "Investigation tools that are never installed by a release: the live-test scripts, the stock Omarchy polkit plugin kept for comparison, FIDO contention watchers and their one-off installers, and research scripts."
+owns = "Tools no release installs: the live-test scripts, the stock Omarchy polkit plugin kept for comparison, and research scripts. Two of them run on omarchy-basement as root, copied by hand in September 2026: fido-wait-free in its polkit-1 stack and the fido-contention-watch service. Their install-*.sh scripts put them there."
 capabilities = ["subprocess"]
 consumers = []
 

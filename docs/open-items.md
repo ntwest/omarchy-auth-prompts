@@ -82,9 +82,19 @@ its state, the evidence, and the next step. Items marked **owner** need a decisi
     keeps the five root-installed modules flat where they are, so it needs a user release only.
 11. **`install.py` is split.** Done 1 December: 882 lines, with `lib/install_core.py`,
     `lib/install_ssh_config.py` and `lib/install_system.py`. The root-installed files did not change.
-12. **`polkit-dialog/` mixes shipped and investigation code.** The charters now separate the
-    plugin, the three shipped helpers, and the never-installed live-test, stock and contention
-    tools. Moving the never-installed ones under `tools/polkit/` would make the folder match.
+12. **`polkit-dialog/` mixes shipped and investigation code.** The charters separate the plugin,
+    the three shipped helpers, and the tools no release installs. Leave the files where they are:
+    two of those tools are live on omarchy-basement (item 12a).
+
+12a. **Basement runs a September waiter, not this repository's.** Checked 1 December over the
+    existing SSH connection. Basement's `polkit-1` is `approve-pam`, `approve-pam --was-refused`,
+    `pam_exec /usr/local/bin/fido-wait-free`, then `pam_u2f` and `pam_unix`. The
+    `fido-contention-watch` service is enabled and active. Both files match
+    `polkit-dialog/fido-wait-free.py` and `fido-contention-watch.py` byte for byte, and were copied
+    on 20 September by the `install-*.sh` scripts. Basement has no root half of this repository and
+    no `auth-turn-pam`. Its `pam_u2f` line still names `origin=pam://office-tower-omarchy`, which
+    the enrolled keys need, so leave it. **Owner:** keep the September waiter on a headless target,
+    or replace it with `install.py install --system` at the next basement release.
 
 ## Contracts between the repositories that nothing tests
 

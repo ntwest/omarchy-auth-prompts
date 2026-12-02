@@ -17,7 +17,7 @@ Deployment_Node(asus, "omarchy-asus-l203m", "Laptop, seat and target") {
   Container(a_ra, $remoteApprovalLabel, "seat + target", "Seat key service, approve-pam")
 }
 Deployment_Node(basement, "omarchy-basement", "Headless tower, target only") {
-  Container(b_ap, $authPromptsLabel, "release 5b8b864, no card", "No card yet; no monitor")
+  Container(b_ap, $authPromptsLabel, "release 5b8b864, no card", "No card yet; no monitor. polkit-1 uses the September fido-wait-free waiter, not auth-turn-pam")
   Container(b_ra, $remoteApprovalLabel, "target", "approve-pam races the desktop seats")
 }
 
