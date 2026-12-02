@@ -1,14 +1,14 @@
 ---
 kind: plan
-status: proposed
+status: active
 owner: ntw
 created: 2026-12-01
-last_verified: 2026-12-01
+last_verified: 2026-12-02
 ---
 
 # Make lib/ a package so its module boundaries are checked
 
-**Proposed, not started. Needs the owner's go-ahead.** It sits in `docs/proposals/` until then; it moves to `docs/plans/` with the owner's approval of the over-budget row. The sprawl charters split `lib/` into
+**Approved by the owner on 1 December 2026.** The sprawl charters split `lib/` into
 five jobs on 1 December, and the imports already flow one way. Nothing enforces that direction,
 because the 33 files are loose modules on `sys.path` and sprawl reads no import graph for them. This
 plan turns the user-side modules into one package with a subpackage per charter, keeps the five
@@ -86,6 +86,10 @@ subpackage may import the loose `root/` modules, which is how `turns` reaches `p
 | New protocols or wire formats | 0 | 0 | 0 | |
 | New abstraction layers or wrappers around a framework | 0 | 0 | 0 | |
 | New lines, estimated | unset | 80 | 0 | |
+
+The owner answered "yes" to "Make lib/ a real package as proposed?".
+
+Owner approved over-budget items: 2026-12-01: "yes"
 
 ## Library search
 
