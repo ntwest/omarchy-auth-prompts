@@ -430,13 +430,16 @@ class Session:
 
     def _hold(self, world: World, v: Verdict) -> None:
         """The card holds the request on a locked screen: claim its helpers (so the waiter finds the
-        entry), say `waiting`, never `turn`, and read no key. The deadline still ends a hold whose
-        card is gone."""
+        entry), never say `turn`, and read no key. It says `waiting` only once a helper is claimed
+        (the card cancels a hold that never gets there); until then it stays `starting`. The deadline
+        still ends a hold whose card is gone."""
         self._claim(world)
         if self.now() >= self.entry["deadline"]:
             self.cancel("limit", v)
-        else:
+        elif self.entry["helpers"]:
             self._wait(v)
+        else:
+            self.show("held on a locked screen: no helper claimed yet")
 
     def _wait(self, v: Verdict) -> None:
         self.state = "waiting"

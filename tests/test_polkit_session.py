@@ -1564,16 +1564,15 @@ def test_locked_after_the_turn_changes_nothing(tmp_path: Path) -> None:
     assert h.out == before
 
 
-def test_locked_dismisses_a_posted_waiting_notice_and_none_is_posted_while_held(tmp_path: Path) -> None:
+def test_locked_dismisses_a_waiting_notice_already_posted(tmp_path: Path) -> None:
+    """The companion posts no waiting notice itself (nothing calls `notice.update` in it), so there is
+    no post path to drive while held; this covers the dismiss of one that is up."""
     h = Harness(tmp_path)
     h.session.notice.update(5.0, "Waiting", "behind Brave")      # one already up
     assert len(h.toasts.sent) == 1
     h.session.line("locked")
     h.session.notice.join()
     assert h.toasts.dismissed == ["auth-0b1c"]
-    for _ in range(4):
-        h.tick(1.0, helpers=[MINE], busy=[BRAVE])
-    assert len(h.toasts.sent) == 1                                # nothing new while held
 
 
 def test_a_held_request_reads_no_key_tries(tmp_path: Path) -> None:
@@ -1646,12 +1645,12 @@ def test_a_companion_started_locked_promotes_after_unlocked(tmp_path: Path, may_
     assert h.out[-1]["state"] == "turn"
 
 
-def test_program_started_locked_says_waiting_not_turn_and_promotes_on_unlocked(tmp_path: Path) -> None:
+def test_program_started_locked_says_starting_not_turn_and_promotes_on_unlocked(tmp_path: Path) -> None:
     child = start()
     assert child.stdin is not None
     child.stdin.write(json.dumps({"cookie": "c1", "label": LABEL, "actionId": "org.x", "locked": True}).encode() + b"\n")
     child.stdin.flush()
-    assert read_line(child)["state"] == "waiting"               # the key is free, yet no turn
+    assert read_line(child)["state"] == "starting"              # the key is free, yet no turn (no helper claimed)
     [entry] = turns.TurnList().entries()
     assert entry["state"] == "waiting"
     child.stdin.write(b"unlocked\n")
@@ -1669,3 +1668,16 @@ def test_program_started_unlocked_or_unknown_promotes_as_before(tmp_path: Path) 
     assert read_line(child)["state"] == "turn"
     child.stdin.close()
     assert child.wait(timeout=10) == 0
+
+
+def test_a_held_request_says_starting_until_a_helper_is_claimed_then_waiting(tmp_path: Path) -> None:
+    h = Harness(tmp_path, locked=True)
+    writes = Writes(h)
+    h.tick(0.1)                                                  # no helper yet
+    h.tick(0.1)
+    assert h.states() == [("starting", "held on a locked screen: no helper claimed yet")]
+    assert h.session.state == "starting"
+    h.tick(0.1, helpers=[MINE])
+    assert h.states()[-1] == ("waiting", "")
+    assert h.session.state == "waiting"
+    assert "turn" not in writes.states
