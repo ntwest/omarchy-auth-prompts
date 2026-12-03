@@ -275,6 +275,9 @@ class Session:
                    "token": self.notice.token, "requestingProcess": requesting_process,
                    "deadlineUnix": self.entry["deadline"], "host": HOST})
 
+    def _own_helpers(self) -> frozenset[tuple[int, int]]:
+        return frozenset((pid, start) for pid, start, _ in self.entry["helpers"])
+
     def _ours_use_the_key(self, world: World) -> bool:
         """The scan classifies any key use for one of this request's listed helpers (F07): its flock,
         a queued flock, or an open node, whatever the label (a root helper's fds are not readable;
@@ -402,7 +405,7 @@ class Session:
             return
         if self.state == "turn":
             self._claim(world)
-            taken = world.look.taken(frozenset((pid, start) for pid, start, _ in self.entry["helpers"]))
+            taken = world.look.taken(self._own_helpers())
             if taken and self._ours_use_the_key(world):
                 self.cancel("taken", taker=taken[0].name)
             return

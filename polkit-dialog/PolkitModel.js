@@ -505,9 +505,13 @@ function companionMessage(line) {
           waitedMs: Number(m.waitedMs) || 0, reason: String(m.reason || ""), bio: m.bio === true,
           pinRetries: Number.isInteger(m.pinRetries) && m.pinRetries >= 0 && m.pinRetries < 100 ? m.pinRetries : -1}
   if (Object.prototype.hasOwnProperty.call(m, "requestingProcess")) parsed.requestingProcess = m.requestingProcess
-  parsed.deadlineUnix = typeof m.deadlineUnix === "number" && isFinite(m.deadlineUnix) && m.deadlineUnix > 0 ? m.deadlineUnix : 0
+  parsed.deadlineUnix = validDeadline(m.deadlineUnix)
   parsed.host = shownText(m.host, 64)
   return parsed
+}
+
+function validDeadline(v) {
+  return typeof v === "number" && isFinite(v) && v > 0 ? v : 0
 }
 
 // A value the companion read from another program (a pkexec command line, a host name), made
@@ -872,6 +876,26 @@ function localPresentation(options) {
 
 if (typeof module !== "undefined") module.exports.localPresentation = localPresentation
 
+// The time left, as the remote card shows it, only where the card's deadline applies.
+function countdownText(o) {
+  var counting = (o.mode === "key" || o.mode === "waiting") && !o.submitted && !o.failed
+  return counting && o.secondsLeft > 0 ? " \u00b7 " + o.secondsLeft + " s" : ""
+}
+
+// What the remote card shows about a request, from the linked pkexec and this host: the remote
+// card's "as <user>" line with the host (polkit's own message when neither is known), the command,
+// and their rows.
+function requestFacts(o, fallback) {
+  var p = o.process || {}
+  var command = shownText(p.command, 512), runAs = shownText(p.runAs, 64), host = shownText(o.host, 64)
+  var rows = []
+  if (host) rows.push({text:"Host: " + host})
+  if (runAs) rows.push({text:"User: " + runAs})
+  if (command) rows.push({text:"Command: " + command})
+  var where = host ? (runAs ? " on " : "on ") + host : ""
+  return {command:command, rows:rows, subtitle:(runAs ? "as " + runAs : "") + where || fallback}
+}
+
 function presentation(options) {
   var o = options || {}
   var context = o.context || {}
@@ -893,19 +917,12 @@ function presentation(options) {
   else if (o.mode === "waiting") status = status || "Waiting for authentication"
   else if (o.submitted) status = "Checking authentication…"
   else if (o.failed) status = "Authentication failed. Try again."
-  // The time left, as the remote card shows it, only where the card's deadline applies.
-  if ((o.mode === "key" || o.mode === "waiting") && !o.submitted && !o.failed && o.secondsLeft > 0)
-    status += " \u00b7 " + o.secondsLeft + " s"
-  var p = o.process || {}
-  var command = shownText(p.command, 512), runAs = shownText(p.runAs, 64), host = shownText(o.host, 64)
-  if (host) details.push({text:"Host: " + host})
-  if (runAs) details.push({text:"User: " + runAs})
-  if (command) details.push({text:"Command: " + command})
+  status += countdownText(o)
+  var facts = requestFacts(o, originalAction)
+  details = details.concat(facts.rows)
   details.push({text:"Authentication: " + (context.method || "Local authentication")})
   if (o.actionId) details.push({text:"Polkit action: " + o.actionId})
-  // The remote card's "as <user>" line, with this host; with neither known, polkit's own message.
-  var subtitle = (runAs ? "as " + runAs : "") + (host ? (runAs ? " on " : "on ") + host : "") || originalAction
-  return {title:title, subtitle:subtitle, command:command, status:status, iconOnly:!o.submitted && !o.failed && ["key","fingerprint"].indexOf(o.mode) !== -1, warning:warnings.join("\n"), details:details,
+  return {title:title, subtitle:facts.subtitle, command:facts.command, status:status, iconOnly:!o.submitted && !o.failed && ["key","fingerprint"].indexOf(o.mode) !== -1, warning:warnings.join("\n"), details:details,
     promptLabel:o.mode === "pin" ? "Local authorization security-key PIN" : "Account password",
     showInput:["key","fingerprint","waiting"].indexOf(o.mode) === -1,
     showSubmit:["key","fingerprint","waiting"].indexOf(o.mode) === -1,
