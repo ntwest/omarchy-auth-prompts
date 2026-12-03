@@ -905,8 +905,8 @@ function countdownText(o) {
 // What the remote card shows about a request, from polkit's message and this host: the remote
 // card's "as <user>" line with the host (polkit's own message when neither is known), the command,
 // and their rows.
-function requestFacts(o, fallback) {
-  var run = runCommand(fallback)
+function requestFacts(o, action, fallback) {
+  var run = runCommand(action)
   var command = shownText(run.command, 512), runAs = shownText(run.runAs, 64), host = shownText(o.host, 64)
   var rows = []
   if (host) rows.push({text:"Host: " + host})
@@ -921,7 +921,9 @@ function presentation(options) {
   var context = o.context || {}
   var messages = o.messages || []
   var warnings = [], details = [], status = ""
-  var originalAction = String(context.action || "Authorize local action")
+  // polkit's message names the requester's program path: drawn escaped, like the command.
+  var rawAction = String(context.action || "Authorize local action")
+  var originalAction = shownText(rawAction, 512)
   var title = displayTitle(originalAction)
   details.push({text:"Requested action: " + originalAction})
   for (var i = 0; i < messages.length; i++) {
@@ -938,7 +940,7 @@ function presentation(options) {
   else if (o.submitted) status = "Checking authentication…"
   else if (o.failed) status = "Authentication failed. Try again."
   status += countdownText(o)
-  var facts = requestFacts(o, originalAction)
+  var facts = requestFacts(o, rawAction, originalAction)
   details = details.concat(facts.rows)
   details.push({text:"Authentication: " + (context.method || "Local authentication")})
   if (o.actionId) details.push({text:"Polkit action: " + o.actionId})

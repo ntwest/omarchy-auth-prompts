@@ -599,6 +599,12 @@ check(m.presentation({context: {action: "Authorize a command"}, mode: "pin", mes
   const sneaky = m.runCommand("Authentication is needed to run `rm -rf /‮evil​­͏ㅤ⠀️\u{E0041}x' as the super user")
   check(m.shownText(sneaky.command, 512), "rm -rf /\\u{202e}evil\\u{200b}\\u{ad}\\u{34f}\\u{3164}\\u{2800}\\u{fe0f}\\u{e0041}x",
         "bidi, zero-width, soft hyphen, joiner, Hangul and Braille blanks, selectors and tags shown")
+  const hostile = m.presentation({context: {action: "Authentication is needed to run `/tmp/‮fdp.exe' as the super user"},
+                                  mode: "key", messages: []})
+  check(hostile.title.includes("\u202e") || hostile.subtitle.includes("\u202e")
+        || hostile.details.some(d => d.text.includes("\u202e")), false, "no raw bidi mark anywhere on the card")
+  check(hostile.details[0].text, "Requested action: Authentication is needed to run `/tmp/\\u{202e}fdp.exe' as the super user",
+        "the requested action row is escaped")
   check(m.shownText("a\nb\tc", 10), "a b c", "control characters flattened")
   check(m.shownText("x".repeat(600), 512), "x".repeat(512) + "… 88 more characters", "long text cut with a count")
   check(m.shownText(42, 10), "", "non-text is empty")
