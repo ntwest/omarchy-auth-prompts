@@ -637,12 +637,13 @@ function presentation(options) {
   else if (o.mode === "waiting") status = status || "Waiting for authentication"
   else if (o.submitted) status = "Checking authentication…"
   else if (o.failed) status = "Authentication failed. Try again."
-  status += countdownText(o)
+  var countdown = countdownText(o)
+  status += countdown
   var facts = requestFacts(o, rawAction, originalAction)
   details = details.concat(facts.rows)
   details.push({text:"Authentication: " + (context.method || "Local authentication")})
   if (o.actionId) details.push({text:"Polkit action: " + o.actionId})
-  return {title:title, subtitle:facts.subtitle, command:facts.command, status:status, iconOnly:!o.submitted && !o.failed && ["key","fingerprint"].indexOf(o.mode) !== -1, warning:warnings.join("\n"), details:details,
+  return {title:title, subtitle:facts.subtitle, command:facts.command, status:status, iconOnly:!countdown && !o.submitted && !o.failed && ["key","fingerprint"].indexOf(o.mode) !== -1, warning:warnings.join("\n"), details:details,
     promptLabel:o.mode === "pin" ? "Local authorization security-key PIN" : "Account password",
     showInput:["key","fingerprint","waiting"].indexOf(o.mode) === -1,
     showSubmit:["key","fingerprint","waiting"].indexOf(o.mode) === -1,

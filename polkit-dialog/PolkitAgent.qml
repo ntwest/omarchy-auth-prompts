@@ -1031,7 +1031,7 @@ Item {
       width: Math.min(authCard.implicitWidth, panel.width - Style.gapsOut * 2)
       height: Math.min(implicitHeight, panel.height - y - Style.space(16))
       opacity: root.cardShown ? 1 : 0
-      requestKind: "pkexec"
+      // Use the polkit action as the heading. Process attribution stays in Details.
       title: root.presentation.title
       subtitle: root.presentation.subtitle
       command: root.presentation.command

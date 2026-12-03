@@ -15,6 +15,9 @@ console.log('Shared auth presentation tests pass')
 
 
 assert.equal(local.iconOnly, true)
+const counting = polkit.presentation({context:{action:"Install software"},mode:"key",secondsLeft:27})
+assert.equal(counting.iconOnly, false)
+assert.match(counting.status, /27 s$/)
 const longAction='Authentication is needed to run `/usr/bin/true\' as the super user'
 const shortLocal=polkit.presentation({context:{action:longAction},mode:'key',messages:[]})
 assert.equal(shortLocal.title,"Authorize running '/usr/bin/true'")
