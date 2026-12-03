@@ -103,6 +103,15 @@ capabilities = ["subprocess"]
 consumers = []
 
 [[module]]
+name = "polkit-dialog-key"
+paths = ["polkit-dialog/SecurityKey.js"]
+budget_lines = 311
+reason = "Split from polkit-dialog on 2026-12-02 at the owner's request: the security key's rules leave the card model; budget is current size plus 15%."
+owns = "The security key's side of the polkit card: what the PAM file says about the key, the key's status and who holds it, and the hints, glyphs and texts drawn from them. Pure functions, no calls into the card model."
+capabilities = []
+consumers = []
+
+[[module]]
 name = "polkit-dialog"
 paths = ["polkit-dialog/**"]
 budget_lines = 1345

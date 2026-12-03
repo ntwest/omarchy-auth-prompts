@@ -1,7 +1,7 @@
 // Unit tests for PolkitModel.js security key additions: `node test-model.js`.
 const assert = require("assert")
 const fs = require("fs")
-const m = require("./PolkitModel.js")
+const m = Object.assign({}, require("./PolkitModel.js"), require("./SecurityKey.js"))
 
 let passed = 0
 function check(actual, expected, name) {

@@ -6,6 +6,7 @@ import Quickshell.Wayland
 import qs.Commons
 import qs.Ui
 import "PolkitModel.js" as PolkitModel
+import "SecurityKey.js" as SecurityKey
 import "InstallPaths.js" as InstallPaths
 import "AuthUi" as SharedAuth
 
@@ -169,16 +170,16 @@ Item {
   readonly property bool cardShown: !securityKeyPending || pendingRevealed || securityKeyOrphanSeen || securityKeyOtherHolder !== "" || securityKeyRiskyOpener !== ""
   // The dimmed key while a plugged-in key is not confirmed yet: held by something else, or slow.
   readonly property bool securityKeyWaitingGlyph: securityKeyPending && securityKeyDeviceCount > 0 && (securityKeyOrphanSeen || securityKeyOtherHolder !== "" || securityKeyRiskyOpener !== "" || pendingRevealed)
-  readonly property bool showSecurityKeyGlyph: securityKeyMode && (!fingerprintMode || PolkitModel.messageLooksSecurityKey(currentSupplementary))
+  readonly property bool showSecurityKeyGlyph: securityKeyMode && (!fingerprintMode || SecurityKey.messageLooksSecurityKey(currentSupplementary))
   // Icon and hint come from [polkit] in shell.toml, like the dialog's colours:
   // security-key-icon = "U+F43D" (or the glyph), security-key-hint = "text" or none.
   // A machine-level ~/.config/omarchy/shell.toml overrides the theme's.
-  readonly property string securityKeyGlyph: PolkitModel.glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
+  readonly property string securityKeyGlyph: SecurityKey.glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
   // FIDO devices plugged in, refreshed per request, to word the default hint.
   property int securityKeyDeviceCount: 0
-  readonly property string securityKeyHint: PolkitModel.securityKeyHint(Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount, companionBio)
+  readonly property string securityKeyHint: SecurityKey.securityKeyHint(Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount, companionBio)
   // One line under the key: the touch hint in key mode (if enabled), or a status while pending.
-  readonly property string statusText: PolkitModel.securityKeyStatusText({
+  readonly property string statusText: SecurityKey.securityKeyStatusText({
     keyMode: showSecurityKeyGlyph,
     hint: securityKeyHint,
     pending: securityKeyPending,
@@ -191,7 +192,7 @@ Item {
   })
   readonly property bool showStatusText: waitingMode && statusText.length > 0
   // Under the password field: why PAM skipped a plugged-in key without asking for a touch.
-  readonly property string passwordNote: PolkitModel.securityKeyPasswordNote({
+  readonly property string passwordNote: SecurityKey.securityKeyPasswordNote({
     passwordPrompt: responseRequired && !pinRequested && securityKeyConfigured,
     riskyOpener: securityKeyRiskyOpener,
     cueSeen: securityKeyCueSeen,
@@ -199,9 +200,9 @@ Item {
   })
   readonly property bool showPasswordNote: !waitingMode && passwordNote.length > 0
   // security-key-icon-blink = always | multiple | never (default multiple).
-  readonly property bool blinkSecurityKeyIcon: showSecurityKeyGlyph && PolkitModel.securityKeyBlink(Color.shellValues["polkit.security-key-icon-blink"], securityKeyDeviceCount)
+  readonly property bool blinkSecurityKeyIcon: showSecurityKeyGlyph && SecurityKey.securityKeyBlink(Color.shellValues["polkit.security-key-icon-blink"], securityKeyDeviceCount)
   // pam_u2f asks for the key's PIN before the touch when PIN verification is on.
-  readonly property bool pinRequested: responseRequired && PolkitModel.promptLooksSecurityKeyPin(currentPrompt)
+  readonly property bool pinRequested: responseRequired && SecurityKey.promptLooksSecurityKeyPin(currentPrompt)
   // Two card sizes only: a square that frames the key or fingerprint icon, and a wide input card
   // (room for a long passphrase; longer input scrolls). Everything else the card says goes in the
   // message box under it.
@@ -230,9 +231,9 @@ Item {
   }
 
   function loadPamConfig(raw) {
-    fingerprintConfigured = PolkitModel.fingerprintConfiguredFromPamConfig(raw)
-    securityKeyConfigured = PolkitModel.securityKeyConfiguredFromPamConfig(raw)
-    securityKeyCueConfigured = PolkitModel.securityKeyCueConfiguredFromPamConfig(raw)
+    fingerprintConfigured = SecurityKey.fingerprintConfiguredFromPamConfig(raw)
+    securityKeyConfigured = SecurityKey.securityKeyConfiguredFromPamConfig(raw)
+    securityKeyCueConfigured = SecurityKey.securityKeyCueConfiguredFromPamConfig(raw)
     approvePamFirst = PolkitModel.approvePamFirstFromPamConfig(raw)
   }
 
@@ -290,8 +291,8 @@ Item {
 
   function reportKeyFallback() {
     if (previewing || keyFallbackReported || !securityKeyConfigured || securityKeyCueSeen ||
-        !responseRequired || PolkitModel.promptLooksSecurityKeyPin(currentPrompt) ||
-        PolkitModel.promptLooksFingerprint(currentPrompt) || securityKeyDeviceCount !== 1) return
+        !responseRequired || SecurityKey.promptLooksSecurityKeyPin(currentPrompt) ||
+        SecurityKey.promptLooksFingerprint(currentPrompt) || securityKeyDeviceCount !== 1) return
     var companion = currentCompanion()
     if (companion) { companion.send("key-fallback"); keyFallbackReported = true }
   }
@@ -308,7 +309,7 @@ Item {
     failed = !!flow.failed
 
     // Spec v2.5: PAM moved on after a PIN answer: the companion re-reads the tries (wrong-PIN notice).
-    if (PolkitModel.pinAnswerFailed({pinSubmitted: pinSubmitted, responseRequired: responseRequired,
+    if (SecurityKey.pinAnswerFailed({pinSubmitted: pinSubmitted, responseRequired: responseRequired,
                                      prompt: currentPrompt, failed: failed, message: currentSupplementary})) {
       pinSubmitted = false
       var pc = currentCompanion()
@@ -320,13 +321,13 @@ Item {
       pinSubmitted = false
       // A password prompt before pam_u2f reached a plugged-in key: find out who has the key, so the
       // field can say why (a browser request makes pam_u2f fail within ~0.1 s).
-      if (securityKeyConfigured && !securityKeyCueSeen && !PolkitModel.promptLooksSecurityKeyPin(currentPrompt))
+      if (securityKeyConfigured && !securityKeyCueSeen && !SecurityKey.promptLooksSecurityKeyPin(currentPrompt))
         refreshSecurityKeyStatus()
     }
 
     // pam_u2f sends its touch message or PIN prompt only for a registered key
     // that is plugged in.
-    if (securityKeyConfigured && ((currentSupplementary && !PolkitModel.promptLooksFingerprint(currentSupplementary)) || PolkitModel.promptLooksSecurityKeyPin(currentPrompt))) {
+    if (securityKeyConfigured && ((currentSupplementary && !SecurityKey.promptLooksFingerprint(currentSupplementary)) || SecurityKey.promptLooksSecurityKeyPin(currentPrompt))) {
       if (!securityKeyCueSeen) {
         var keyCompanion = currentCompanion()
         if (keyCompanion) keyCompanion.send("key-cue")
@@ -976,7 +977,7 @@ Item {
         console.warn("omarchy polkit: security key count failed (exit " + exitCode + ")")
         return
       }
-      root.securityKeyDeviceCount = PolkitModel.fidoDeviceCount(text)
+      root.securityKeyDeviceCount = SecurityKey.fidoDeviceCount(text)
       root.securityKeyDevicesCounted = true
       root.reportKeyFallback()
     }
@@ -988,12 +989,12 @@ Item {
     stdout: StdioCollector { id: securityKeyStatusOut; waitForEnd: true }
     onExited: {
       if (root.previewing || !root.dialogVisible || root.securityKeyCueSeen) return
-      var status = PolkitModel.securityKeyStatusFromJson(securityKeyStatusOut.text)
-      root.securityKeyInUseBy = PolkitModel.securityKeyInUseBy(status)
-      root.securityKeyRiskyOpener = PolkitModel.securityKeyRiskyOpener(status)
+      var status = SecurityKey.securityKeyStatusFromJson(securityKeyStatusOut.text)
+      root.securityKeyInUseBy = SecurityKey.securityKeyInUseBy(status)
+      root.securityKeyRiskyOpener = SecurityKey.securityKeyRiskyOpener(status)
       if (!root.securityKeyPending) return
-      root.securityKeyOrphanSeen = PolkitModel.securityKeyOrphaned(status, Date.now() - root.requestStartedMs, 300)
-      root.securityKeyOtherHolder = PolkitModel.securityKeyOtherHolder(status)
+      root.securityKeyOrphanSeen = SecurityKey.securityKeyOrphaned(status, Date.now() - root.requestStartedMs, 300)
+      root.securityKeyOtherHolder = SecurityKey.securityKeyOtherHolder(status)
     }
   }
 

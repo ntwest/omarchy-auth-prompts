@@ -41,7 +41,7 @@ def test_the_companions_bio_words_the_key_hint() -> None:
     assert said.index("String(flow.cookie || \"\") !== cookie) return") < said.index("companionBio = msg.bio")
     assert "companionBio = false" in body("resetSnapshot")
     assert "companionBio = st.bio" in body("preview")
-    assert ('PolkitModel.securityKeyHint(Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount, '
+    assert ('SecurityKey.securityKeyHint(Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount, '
             'companionBio)') in QML
 
 

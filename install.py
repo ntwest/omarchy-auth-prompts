@@ -111,6 +111,7 @@ RELEASE_FILES: list[str] = [
     "polkit-dialog/pam-u2f-trace.py",
     "polkit-dialog/PolkitAgent.qml",
     "polkit-dialog/PolkitModel.js",
+    "polkit-dialog/SecurityKey.js",
     "polkit-dialog/manifest.json",
     "bin/pkexec-queued",
     "bin/auth-turn",
@@ -141,7 +142,7 @@ LAUNCHERS: dict[str, str] = {
 RETIRED_SEAT_LAUNCHERS = frozenset({"ssh-seat-job", "ssh-seat-remote", "ssh-seat-session"})
 # ~/.config/omarchy/plugins/<id> -> (release directory, files copied from it).
 PLUGINS: dict[str, tuple[str, list[str]]] = {
-    "ntw.polkit": ("polkit-dialog", ["PolkitAgent.qml", "PolkitModel.js", "fido_locks.py",
+    "ntw.polkit": ("polkit-dialog", ["PolkitAgent.qml", "PolkitModel.js", "SecurityKey.js", "fido_locks.py",
                                      "security-key-status.py", "pam-u2f-trace.py", "manifest.json",
                                      "AuthUi/AuthCard.qml"]),
     "ntw.ssh-askpass": ("ssh-askpass/plugin", ["shell.qml", "manifest.json", "AskpassModel.js",
