@@ -8,14 +8,18 @@ from pathlib import Path
 
 import pytest
 
-QML = (Path(__file__).resolve().parent.parent / "polkit-dialog/PolkitAgent.qml").read_text()
+DIALOG = Path(__file__).resolve().parent.parent / "polkit-dialog"
+QML = (DIALOG / "PolkitAgent.qml").read_text()
+# The request's companion process and the [polkit] settings applier, split out of the card.
+COMPANION = (DIALOG / "Companion.qml").read_text()
+AUTH_SETTINGS = (DIALOG / "AuthSettings.qml").read_text()
 
 
-def body(name: str) -> str:
+def body(name: str, text: str = QML) -> str:
     """The text of a QML/JS function or handler, up to the next one."""
-    m = re.search(rf"function {name}\(|{name}:\s*\{{", QML)
+    m = re.search(rf"function {name}\(|{name}:\s*\{{", text)
     assert m is not None, name
-    rest = QML[m.end():]
+    rest = text[m.end():]
     nxt = re.search(r"\n\s*(function \w+\(|on\w+:\s*[\{\w])", rest)
     return rest[: nxt.start()] if nxt else rest
 
@@ -52,10 +56,10 @@ def test_one_companion_per_cookie_and_flows_active_at_load() -> None:
 
 
 def test_the_cookie_travels_on_stdin_and_the_start_line_goes_first() -> None:
-    assert 'command: [InstallPaths.authTurn, "polkit-session"]' in QML
-    write_start = body("writeStart")
+    assert 'command: [InstallPaths.authTurn, "polkit-session"]' in COMPANION
+    write_start = body("writeStart", COMPANION)
     assert write_start.index("proc.write(startLine)") < write_start.index("pending[i]")
-    assert "if (startWritten) proc.write(word" in body("send")
+    assert "if (startWritten) proc.write(word" in body("send", COMPANION)
 
 
 def test_hidden_means_no_window_and_the_lock_check_runs_while_active() -> None:
@@ -88,8 +92,9 @@ def test_the_companion_hears_cancel_before_the_flow_is_cancelled() -> None:
 
 
 def test_a_companion_that_never_started_is_cleaned_up_and_state_resets() -> None:
-    assert "onRunningChanged" in QML
-    assert "!running && !companion.startWritten" in QML
+    assert "onRunningChanged" in COMPANION
+    assert "!running && !companion.startWritten" in COMPANION
+    assert "onProcessEnded: function(cookie) { root.companionExited(cookie) }" in QML
     reset = body("resetSnapshot")
     assert 'companionState = ""' in reset
     assert "pamSeen = false" in reset
@@ -238,19 +243,21 @@ def test_the_companion_starts_only_after_the_first_lock_reading_and_the_line_car
     """On today's targets may_hide is False, so a companion that started before the reading would say
     `turn` on its first tick: the start line is written after the reading (or its timeout)."""
     assert "message: String(flow.message" in body("startCompanion")
-    start = body("startWith")
+    start = body("startWith", COMPANION)
     assert "PolkitModel.companionStartLine(cookie, message, actionId, locked)" in start
     assert start.index("lockKnown = true") < start.index("writeStart()")
-    assert "!lockKnown" in body("writeStart")
-    assert "lockProbe.running = true" in QML
-    probe = QML[QML.index("id: lockProbe"):QML.index("id: proc")]
+    assert "!lockKnown" in body("writeStart", COMPANION)
+    assert "lockProbe.running = true" in COMPANION
+    probe = COMPANION[COMPANION.index("id: lockProbe"):COMPANION.index("id: proc")]
     assert 'command: ["omarchy-hyprland-session-locked"]' in probe
     assert 'companion.startWith(lockState === "locked")' in probe
-    assert "root.companionLockRead(companion.cookie, lockState)" in probe
+    assert "companion.lockRead(companion.cookie, lockState)" in probe
+    assert "onLockRead: function(cookie, lockState) { root.companionLockRead(cookie, lockState) }" in QML
     # timeout: start held and assume the hold; only a later reading releases it (unknown counts as
     # unlocked only once a reading exists: the probe's own `unknown` starts the line with false)
     assert "companion.startWith(true)" in probe
-    assert "root.assumeLockHold(companion.cookie)" in probe
+    assert "companion.lockAssumed(companion.cookie)" in probe
+    assert "onLockAssumed: function(cookie) { root.assumeLockHold(cookie) }" in QML
     assert "companion.startWith(false)" not in probe
     assert "interval: PolkitModel.lockProbeMs()" in probe
 

@@ -633,108 +633,11 @@ Item {
   Component {
     id: companionComponent
 
-    Item {
-      id: companion
-      property var flowObj: null
-      property string cookie: ""
-      property string startLine: ""
-      property string said: ""   // the last state it said (an Item's own `state` is taken)
-      property bool ended: false
-      property bool startWritten: false
-      property var pending: []
-      property string message: ""
-      property string actionId: ""
-      // The start line carries the card's first lock reading, so it is written only after one (or its
-      // timeout, which counts as unlocked, as today): a companion that started before the reading
-      // could promote on its first tick, before any `locked` word reached it.
-      property bool lockKnown: false
-
-      function startWith(locked) {
-        if (lockKnown) return
-        lockKnown = true
-        startLine = PolkitModel.companionStartLine(cookie, message, actionId, locked)
-        writeStart()
-      }
-
-      // The start line goes first, then any word sent before it (a PAM event or a cancel can come
-      // before the process has started): Process.write is dropped until the process exists.
-      function writeStart() {
-        if (startWritten || !lockKnown || !proc.running) return
-        startWritten = true
-        proc.write(startLine)
-        for (var i = 0; i < pending.length; i++) proc.write(pending[i] + "\n")
-        pending = []
-        if (ended) proc.stdinEnabled = false
-      }
-
-      function send(word) {
-        if (ended) return
-        if (startWritten) proc.write(word + "\n")
-        else pending = pending.concat([word])
-      }
-
-      function finish() {
-        if (ended) return
-        ended = true
-        if (startWritten) proc.stdinEnabled = false   // EOF: the request is over
-      }
-
-      Process {
-        id: lockProbe
-        command: ["omarchy-hyprland-session-locked"]
-        onExited: function(exitCode) {
-          var lockState = PolkitModel.sessionLockState(exitCode)
-          companion.startWith(lockState === "locked")
-          root.companionLockRead(companion.cookie, lockState)
-        }
-      }
-
-      Timer {
-        interval: PolkitModel.lockProbeMs()
-        running: !companion.lockKnown
-        onTriggered: {
-          // No reading yet: start held (an unknown lock must not let the first tick promote), and let
-          // the first reading release it. Unknown means allowed only once a reading exists.
-          console.warn("omarchy polkit: no session lock reading in time, request held until one comes")
-          companion.startWith(true)
-          root.assumeLockHold(companion.cookie)
-        }
-      }
-
-      Process {
-        id: proc
-        command: [InstallPaths.authTurn, "polkit-session"]
-        stdinEnabled: true
-        stdout: SplitParser {
-          onRead: function(data) { root.companionSaid(companion.cookie, data) }
-        }
-        onStarted: companion.writeStart()
-        onExited: root.companionExited(companion.cookie)
-        // A process that fails to start never exits: clean it up here.
-        onRunningChanged: if (!running && !companion.startWritten) root.companionExited(companion.cookie)
-      }
-
-      Connections {
-        target: companion.flowObj
-        ignoreUnknownSignals: true
-        function onIsCompletedChanged() {
-          if (companion.flowObj && companion.flowObj.isCompleted) companion.finish()
-        }
-      }
-
-      // The flow object can go away without a last isCompleted change reaching us.
-      Timer {
-        interval: 1000
-        repeat: true
-        running: !companion.ended
-        onTriggered: if (!companion.flowObj || companion.flowObj.isCompleted) companion.finish()
-      }
-
-      Component.onCompleted: {
-        lockProbe.running = true
-        proc.running = true
-        writeStart()   // the process object exists at once unless the shell is still reloading
-      }
+    Companion {
+      onHeard: function(cookie, line) { root.companionSaid(cookie, line) }
+      onProcessEnded: function(cookie) { root.companionExited(cookie) }
+      onLockRead: function(cookie, lockState) { root.companionLockRead(cookie, lockState) }
+      onLockAssumed: function(cookie) { root.assumeLockHold(cookie) }
     }
   }
 
@@ -1028,100 +931,10 @@ Item {
   // fire again: begin it (and start its companion) here.
   Component.onCompleted: if (polkitAgent.isActive && polkitAgent.flow) beginFlow()
 
-  // Spec v2.4/v2.6: the [polkit] settings in the user's own ~/.config/omarchy/shell.toml (never a
-  // theme's: Color.userShellValues), applied by a root helper. Checked shortly after the plugin
-  // loads, when a setting changes and when a request ends: one probe (`auth-turn pam-settings`, as
-  // the user), then the next step (PolkitModel.nextAuthStep), then a new probe, until nothing is
-  // left. Never while a polkit request is active; each value once; results are logged.
-  readonly property string authOrderSetting: PolkitModel.authOrderSetting(Color.userShellValues["polkit.auth-order"])
-  readonly property string authPinSetting: PolkitModel.pinSetting(Color.userShellValues["polkit.security-key-pin"])
-  property var authApplied: ({})
-  property bool authRefusalPending: false
-  property var authAttempted: ({})
-  property var authStep: ({})
-  property bool authStepStarted: false
-  onAuthOrderSettingChanged: checkAuthSettings()
-  onAuthPinSettingChanged: {
-    authApplied = PolkitModel.forgetPin(authApplied)
-    authAttempted = PolkitModel.forgetPin(authAttempted)
-    checkAuthSettings()
-  }
-
-  function authSettings() {
-    return {order: authOrderSetting, pin: authPinSetting}
-  }
-
-  function checkAuthSettings() {
-    if (InstallPaths.authTurn === "" || polkitAgent.isActive) return
-    if (authProbe.running || authStepProc.running) return
-    authProbe.running = true
-  }
-
-  function logAuthNotice(n) {
-    console.log("omarchy polkit: " + n.summary + " — " + n.body)
-  }
-
-  function runAuthStep(step) {
-    if (!step.kind) return
-    var done = Object.assign({}, authAttempted)
-    done[step.key] = step.value
-    authAttempted = done
-    authStep = step
-    if (step.kind === "notify") {
-      logAuthNotice(step.notice)
-      Qt.callLater(checkAuthSettings)
-      return
-    }
-    authStepStarted = false
-    authStepProc.command = step.command
-    authStepProc.running = true
-  }
-
-  Timer {
-    interval: 3000
-    running: true
-    repeat: false
-    onTriggered: root.checkAuthSettings()
-  }
-
-  // A PIN refusal waits for the key's reading to change (a PIN set, then an ssh login reads it).
-  Timer {
-    interval: 60000
-    running: root.authRefusalPending
-    repeat: true
-    onTriggered: root.checkAuthSettings()
-  }
-
-  Process {
-    id: authProbe
-    command: [InstallPaths.authTurn, "pam-settings"]
-    stdout: StdioCollector { id: authProbeOut; waitForEnd: true }
-    onExited: {
-      var state = {settings: root.authSettings(), probe: PolkitModel.authProbe(authProbeOut.text),
-                   active: polkitAgent.isActive, attempted: root.authAttempted, applied: root.authApplied}
-      root.authRefusalPending = PolkitModel.pinRefusalPending(state)
-      root.runAuthStep(PolkitModel.nextAuthStep(state))
-    }
-  }
-
-  Process {
-    id: authStepProc
-    onStarted: root.authStepStarted = true
-    onExited: (exitCode, exitStatus) => {
-      console.log("omarchy polkit: " + root.authStep.command.join(" ") + ": exit " + exitCode)
-      if (exitCode === 0) {
-        var ok = Object.assign({}, root.authApplied)
-        ok[root.authStep.key] = root.authStep.value
-        root.authApplied = ok
-      }
-      root.logAuthNotice(PolkitModel.authStepNotice(root.authStep, exitCode))
-      Qt.callLater(root.checkAuthSettings)
-    }
-    // A program that cannot be started emits no exited: say so, and go on with the next step.
-    onRunningChanged: if (!running && !root.authStepStarted) {
-      root.logAuthNotice(PolkitModel.authStepNotice(root.authStep, -1))
-      Qt.callLater(root.checkAuthSettings)
-    }
+  // The [polkit] settings in the user's own shell.toml, applied by a root helper between requests.
+  AuthSettings {
+    id: authSettings
+    requestActive: polkitAgent.isActive
   }
 
   PolkitAgent {
@@ -1143,7 +956,7 @@ Item {
         root.holdingBack = true
         root.begunFlow = null
         if (!root.closing) root.resetSnapshot()
-        root.checkAuthSettings()
+        Qt.callLater(authSettings.check)   // after requestActive has followed isActive
       }
     }
     onIsRegisteredChanged: {

@@ -555,9 +555,10 @@ def test_polkit_plugin_starts_the_installed_companion(home: Path) -> None:
     install.install("t1", home=home, out=Out())
     paths = home / ".config/omarchy/plugins/ntw.polkit/InstallPaths.js"
     assert paths.read_text() == f'// Written by install.py: the installed launchers.\nvar authTurn = "{home}/.local/bin/auth-turn"\n'
-    qml = (home / ".config/omarchy/plugins/ntw.polkit/PolkitAgent.qml").read_text()
+    qml = (home / ".config/omarchy/plugins/ntw.polkit/Companion.qml").read_text()
     assert 'import "InstallPaths.js" as InstallPaths' in qml
     assert '[InstallPaths.authTurn, "polkit-session"]' in qml
+    assert (home / ".config/omarchy/plugins/ntw.polkit/AuthSettings.qml").is_file()
 
 
 
