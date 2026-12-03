@@ -9,6 +9,8 @@ import pam_edit
 import pam_waiter
 import pytest
 from conftest import (
+    ASUS_POLKIT,
+    ASUS_SYSTEM_AUTH,
     FIDO2_AFTER_FINGERPRINT,
     FIDO2_ONLY,
     FINGERPRINT_AND_FIDO2,
@@ -38,6 +40,50 @@ FINGERPRINT = FINGERPRINT_AND_FIDO2
 OMARCHY = [("fido2", FIDO2_ONLY, 1, "pam_u2f.so"), ("fingerprint", FINGERPRINT_ONLY, 2, "pam_exec.so"),
            ("fingerprint+fido2", FINGERPRINT_AND_FIDO2, 3, "pam_exec.so"),
            ("fido2+fingerprint", FIDO2_AFTER_FINGERPRINT, 3, "pam_u2f.so")]
+
+
+def test_asus_checked_system_auth_fallback_installs_and_removes_without_bypassing_it() -> None:
+    """The waiter skips only pam_u2f, then PAM enters the checked system-auth fallback."""
+    state = pam_edit.analyse(ASUS_POLKIT, ASUS_SYSTEM_AUTH)
+    assert (state.planned, state.shape, pam_edit.install_problems(state)) == ("fido2+system-auth", None, [])
+    installed = pam_edit.insert(ASUS_POLKIT, ASUS_SYSTEM_AUTH)
+    assert installed.count(waiter_line(1)) == 1
+    assert installed.index(waiter_line(1)) < installed.index("pam_u2f.so")
+    assert pam_waiter.waiter_shape(installed, ASUS_SYSTEM_AUTH) == "fido2+system-auth"
+    assert pam_lands_on(installed, waiter_line(1), 0) == "system-auth"
+    assert pam_edit.after_install_problems(installed, ASUS_SYSTEM_AUTH) == []
+    assert pam_edit.remove(installed) == ASUS_POLKIT
+    assert pam_edit.after_remove_problems(ASUS_POLKIT) == []
+
+
+@pytest.mark.parametrize("system_auth", [None, ASUS_SYSTEM_AUTH.replace("pam_systemd_home.so", "pam_deny.so", 1),
+                                           ASUS_SYSTEM_AUTH.replace("auth       optional                    pam_permit.so\n", "", 1),
+                                           ASUS_SYSTEM_AUTH + "@include common-auth\n"])
+def test_asus_system_auth_include_fails_closed_when_its_content_changes(system_auth: str | None) -> None:
+    state = pam_edit.analyse(ASUS_POLKIT, system_auth)
+    assert state.planned is None
+    assert pam_edit.insert(ASUS_POLKIT, system_auth) == ASUS_POLKIT
+    installed = f"{waiter_line(1)}\n{ASUS_POLKIT}"
+    assert pam_waiter.waiter_shape(installed, system_auth) is None
+
+
+@pytest.mark.parametrize("include", ["auth include common-auth", "auth substack system-auth",
+                                       "auth include system-auth extra"])
+def test_asus_unknown_auth_includes_are_not_fallbacks(include: str) -> None:
+    polkit = ASUS_POLKIT.replace("auth       include      system-auth", include)
+    assert pam_edit.analyse(polkit, ASUS_SYSTEM_AUTH).planned is None
+    assert pam_edit.insert(polkit, ASUS_SYSTEM_AUTH) == polkit
+
+
+def test_may_hide_accepts_asus_only_with_the_checked_system_auth(
+        fake: FakeSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    systemctl_stub(tmp_path, monkeypatch)
+    pid = agent(fake, started_ticks=1_100 * os.sysconf("SC_CLK_TCK"))
+    installed = pam_edit.insert(ASUS_POLKIT, ASUS_SYSTEM_AUTH)
+    assert system_checks.may_hide(installed, pacman(tmp_path, "0.3.1-1.1"), pid, ASUS_SYSTEM_AUTH) == (True, "")
+    hide, why = system_checks.may_hide(installed, pacman(tmp_path, "0.3.1-1.1"), pid)
+    assert not hide
+    assert why == "the PAM waiter is not installed"
 
 
 @pytest.mark.parametrize(("shape", "original", "n"), [o[:3] for o in OMARCHY])

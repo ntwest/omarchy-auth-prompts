@@ -2,7 +2,8 @@
 
 Our line goes directly above the lines that ask the user, which must be one of the known shapes
 (pam_waiter.SHAPES): pam_u2f alone, or Omarchy's clamshell gate and pam_fprintd, with or without
-pam_u2f right after or right before them; pam_unix follows directly. Its `[success=N default=ignore]`, N the
+pam_u2f right after or right before them; a direct pam_unix or checked system-auth fallback follows.
+Its `[success=N default=ignore]`, N the
 shape's length, skips exactly those lines. No package owns the file and Omarchy's setup/remove
 scripts edit it with sed, so the edit is a single inserted line and uninstall removes exactly that
 line (a backup restore would undo Omarchy's later edits).
@@ -22,6 +23,7 @@ from pam_waiter import (
     has_jump,
     is_fprintd_line,
     is_gate_line,
+    is_system_auth_include,
     is_u2f_line,
     is_unix_line,
     is_waiter_line,
@@ -48,6 +50,7 @@ SHAPE_TEXT: dict[Shape, str] = {
     "fido2+fingerprint": "pam_u2f, the clamshell gate and pam_fprintd",
     "fingerprint": "the clamshell gate and pam_fprintd",
     "fido2": "pam_u2f",
+    "fido2+system-auth": "pam_u2f",
 }
 # How many clamshell gate, pam_fprintd and pam_u2f lines the whole file has in each shape.
 _COUNTS: dict[Shape, tuple[int, int, int]] = {
@@ -55,16 +58,18 @@ _COUNTS: dict[Shape, tuple[int, int, int]] = {
     "fido2+fingerprint": (1, 1, 1),
     "fingerprint": (1, 1, 0),
     "fido2": (0, 0, 1),
+    "fido2+system-auth": (0, 0, 1),
 }
 KNOWN = ("pam_u2f alone, or the clamshell gate and pam_fprintd with or without pam_u2f right after or right "
-         "before them, followed directly by pam_unix; pam_u2f and pam_fprintd `auth sufficient`")
+         "before them, followed directly by pam_unix, or pam_u2f followed by checked `auth include system-auth`; "
+         "pam_u2f and pam_fprintd `auth sufficient`")
 
 
 @dataclass(frozen=True)
 class PamState:
     u2f: int            # active pam_u2f auth lines
     cue: bool           # exactly one pam_u2f line, and it has `cue` (pam_u2f speaks before the key blinks)
-    unix: bool          # an active pam_unix auth line
+    fallback: bool      # an active pam_unix auth line or exact auth include system-auth
     ours: int           # lines that are exactly ours (any N)
     foreign: int        # other active lines naming auth-turn-pam (an edited copy of ours)
     shape: Shape | None     # pam_waiter.waiter_shape: our one line, right above a known shape (the waiter's rule)
@@ -113,7 +118,7 @@ def _runs_first_unseen(line: str) -> bool:
     return f[1] in ("include", "substack") or module(line) in TALKERS
 
 
-def analyse(text: str) -> PamState:
+def analyse(text: str, system_auth: str | None = None) -> PamState:
     stack = stack_lines(text)
     bare = [line for line in stack if not is_waiter_line(line)]
     first = next((i for i, line in enumerate(bare) if asks_user(line)), None)
@@ -124,11 +129,11 @@ def analyse(text: str) -> PamState:
     return PamState(
         u2f=len(u2f),
         cue=len(u2f) == 1 and "cue" in u2f[0][3],
-        unix=any(is_unix_line(line) for line in stack),
+        fallback=any(is_unix_line(line) or is_system_auth_include(line) for line in stack),
         ours=sum(is_waiter_line(line) for line in stack),
         foreign=sum(MARK in line and not is_waiter_line(line) for line in stack),
-        shape=waiter_shape(text),
-        planned=shape_at(bare, first) if first is not None else None,
+        shape=waiter_shape(text, system_auth),
+        planned=shape_at(bare, first, system_auth) if first is not None else None,
         fprintd=sum(module(line) == "pam_fprintd.so" for line in stack),
         gate=sum(names_gate(line) for line in stack),
         talker_first=any(_runs_first_unseen(line) for line in above),
@@ -151,7 +156,7 @@ def shape_problems(state: PamState, shape: Shape) -> list[str]:
 def describe(shape: Shape) -> str:
     n = len(SHAPES[shape])
     return (f"shape {shape}: our line is directly above {SHAPE_TEXT[shape]} and skips {n} "
-            f"line{'s' if n > 1 else ''} to pam_unix")
+            f"line{'s' if n > 1 else ''} to {'checked system-auth' if shape == 'fido2+system-auth' else 'pam_unix'}")
 
 
 def install_problems(state: PamState) -> list[str]:
@@ -164,8 +169,8 @@ def install_problems(state: PamState) -> list[str]:
         found += shape_problems(state, state.planned)
     if state.continued:
         found.append("a line ends in a backslash (PAM joins it with the next line)")
-    if not state.unix:
-        found.append("no pam_unix auth line")
+    if not state.fallback:
+        found.append("no pam_unix auth line or auth include system-auth fallback")
     if state.foreign:
         found.append("a line naming auth-turn-pam that is not exactly ours")
     if state.ours > 1 or (state.ours == 1 and state.shape != state.planned and not state.foreign):
@@ -175,11 +180,11 @@ def install_problems(state: PamState) -> list[str]:
     return found
 
 
-def insert(text: str) -> str:
+def insert(text: str, system_auth: str | None = None) -> str:
     """Our line, with the planned shape's N, directly above that shape's first line. Unchanged when it
     is already there, when a line of ours is anywhere, or with no known shape (install_problems
     refuses those first)."""
-    state = analyse(text)
+    state = analyse(text, system_auth)
     if state.ours or state.planned is None or state.continued:
         return text
     out: list[str] = []
@@ -197,10 +202,10 @@ def remove(text: str) -> str:
     return "".join(line for line in text.splitlines(keepends=True) if not is_waiter_line(line))
 
 
-def after_install_problems(text: str) -> list[str]:
-    s = analyse(text)
+def after_install_problems(text: str, system_auth: str | None = None) -> list[str]:
+    s = analyse(text, system_auth)
     found = [] if text.strip() else ["the file is empty"]
-    if not s.unix:
+    if not s.fallback:
         found.append("pam_unix is missing")
     if not (s.ours == 1 and s.shape is not None and s.shape == s.planned):
         found.append("our line is not directly above a known shape")
@@ -213,17 +218,17 @@ _ORDER_LINES: dict[Order, tuple[str, ...]] = {"key-first": ("u2f", "gate", "fpri
                                               "finger-first": ("gate", "fprintd", "u2f")}
 
 
-def order_of(text: str) -> Order | None:
+def order_of(text: str, system_auth: str | None = None) -> Order | None:
     """The file's key / fingerprint order, from the shape where our line goes (our line itself is not
     needed); None without both a key and a reader in a known shape."""
-    planned = analyse(text).planned
+    planned = analyse(text, system_auth).planned
     return next((order for order, shape in ORDERS.items() if shape == planned), None)
 
 
-def needs_apply_action(text: str) -> bool:
+def needs_apply_action(text: str, system_auth: str | None = None) -> bool:
     """Whether the apply helper has anything it could do to this file (its polkit action is installed
     only then): a key / fingerprint order to choose, or a pam_u2f whose PIN can be turned on."""
-    return order_of(text) is not None or pin_of(text) is not None
+    return order_of(text, system_auth) is not None or pin_of(text, system_auth) is not None
 
 
 # Spec v2.5: [polkit] security-key-pin. "required" is exactly this option on the pam_u2f line (which
@@ -237,10 +242,10 @@ def _u2f_index(lines: list[str]) -> int | None:
     return found[0] if len(found) == 1 else None
 
 
-def pin_of(text: str) -> Pin | None:
+def pin_of(text: str, system_auth: str | None = None) -> Pin | None:
     """The pam_u2f line's PIN: "required" (`pinverification=1`), "off" (no pinverification option),
     or None (no single pam_u2f in a known shape, or another pinverification value)."""
-    state = analyse(text)
+    state = analyse(text, system_auth)
     if state.planned is None or not _COUNTS[state.planned][2] or state.u2f != 1:
         return None
     fields = next(f for line in text.splitlines() if is_u2f_line(line) and (f := pam_fields(line)) is not None)
@@ -381,7 +386,7 @@ def _others_moved(before: list[str], after: list[str]) -> bool:
 def after_remove_problems(text: str) -> list[str]:
     s = analyse(text)
     found = [] if text.strip() else ["the file is empty"]
-    if not s.unix:
+    if not s.fallback:
         found.append("pam_unix is missing")
     if s.ours or s.foreign:
         found.append("a line of ours is still there")

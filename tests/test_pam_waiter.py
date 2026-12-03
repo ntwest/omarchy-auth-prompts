@@ -18,9 +18,12 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import pam_edit
 import pam_waiter as w
 import pytest
 from conftest import (
+    ASUS_POLKIT,
+    ASUS_SYSTEM_AUTH,
     FIDO2_AFTER_FINGERPRINT,
     FINGERPRINT_AND_FIDO2,
     FINGERPRINT_BEFORE_GATE,
@@ -42,6 +45,7 @@ if TYPE_CHECKING:
 REPO = Path(__file__).resolve().parent.parent
 UID = os.getuid()
 PAM_OK = f"{w.WAITER_LINE}\nauth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth      required pam_unix.so\n"
+ASUS_PAM_OK = pam_edit.insert(ASUS_POLKIT, ASUS_SYSTEM_AUTH)
 CGROUP = f"0::/system.slice/system-polkit\\x2dagent\\x2dhelper.slice/polkit-agent-helper@41-81921-1139633_1113947-{UID}.service\n"
 HELPER, HELPER_START, COMPANION, COMPANION_START = 7000, 5000, 7100, 4900
 
@@ -130,6 +134,19 @@ def test_waiter_shape(pam: str, shape: str | None) -> None:
     assert w.waiter_shape(pam) == shape
 
 
+def test_waiter_accepts_only_the_checked_asus_system_auth_fallback() -> None:
+    assert w.waiter_shape(ASUS_PAM_OK, ASUS_SYSTEM_AUTH) == "fido2+system-auth"
+    assert w.waiter_shape(ASUS_PAM_OK) is None
+    assert w.waiter_shape(ASUS_PAM_OK, ASUS_SYSTEM_AUTH.replace("pam_unix.so", "pam_deny.so", 1)) is None
+
+
+def test_waiter_refuses_a_capped_system_auth_prefix(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path, pam=ASUS_PAM_OK)
+    (tmp_path / "pam.d" / "system-auth").write_text(ASUS_SYSTEM_AUTH + "x" * 65536)
+    entry(cfg, cancelled=True)
+    assert run_waiter(cfg) == 1
+
+
 def test_our_line_and_its_n() -> None:
     assert w.waiter_line(1) == w.WAITER_LINE
     assert [w.waiter_skip(w.waiter_line(n)) for n in (1, 2, 3)] == [1, 2, 3]
@@ -152,6 +169,13 @@ def test_a_cancelled_request_skips_only_a_known_shape(fake: FakeSystem, tmp_path
     cfg = setup(fake, tmp_path, pam=pam)
     entry(cfg, cancelled=True)
     assert run_waiter(cfg) == status
+
+
+def test_a_cancelled_request_skips_asus_u2f_and_runs_system_auth(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path, pam=ASUS_PAM_OK)
+    (tmp_path / "pam.d" / "system-auth").write_text(ASUS_SYSTEM_AUTH)
+    entry(cfg, cancelled=True)
+    assert run_waiter(cfg) == 0
 
 
 @pytest.mark.parametrize("between", ["@include common-auth", "auth include"])

@@ -94,7 +94,8 @@ def system_problems(lay: Layout) -> list[str]:
         found += agent_problems()
     if (why := system_apply.pam_file_problem(settings.file("pam-polkit"))) is not None:
         found.append(f"/etc/pam.d/polkit-1: {why}")
-    found += [f"/etc/pam.d/polkit-1: {p}" for p in pam_edit.install_problems(pam_edit.analyse(system_checks.pam_text()))]
+    found += [f"/etc/pam.d/polkit-1: {p}" for p in pam_edit.install_problems(
+        pam_edit.analyse(system_checks.pam_text(), system_checks.system_auth_text()))]
     running = auth_turn_processes()
     if running:
         found.append(f"finish these first (an older auth-turn ignores polkit requests): {', '.join(running)}")
@@ -152,7 +153,8 @@ def system_install(*, home: Path | None = None, dry_run: bool = False,
     release = active_release(lay)
     assert release is not None
     text = system_checks.pam_text()
-    diff = difflib.unified_diff(text.splitlines(keepends=True), pam_edit.insert(text).splitlines(keepends=True),
+    system_auth = system_checks.system_auth_text()
+    diff = difflib.unified_diff(text.splitlines(keepends=True), pam_edit.insert(text, system_auth).splitlines(keepends=True),
                                 "/etc/pam.d/polkit-1", "/etc/pam.d/polkit-1 (new)")
     out("Dry run: /etc/pam.d/polkit-1 would change like this:" if dry_run
         else "Planned change to /etc/pam.d/polkit-1:")
@@ -160,7 +162,7 @@ def system_install(*, home: Path | None = None, dry_run: bool = False,
         out("  " + line.rstrip("\n"))
     out(f"and {', '.join(system_apply.FILES)} would be installed root-owned under /{SYSTEM_TARGET}/ "
         f"from {release}.")
-    wanted = system_apply.wanted_actions(pam_edit.insert(text))
+    wanted = system_apply.wanted_actions(pam_edit.insert(text, system_auth), system_auth)
     if wanted:
         out("and these polkit actions (/usr/share/polkit-1/actions):")
     for action, (helper, active, _) in system_apply.ACTIONS.items():
@@ -251,7 +253,7 @@ def system_check(*, home: Path | None = None, out: Callable[[str], None] = print
     for problem in system_checks.helper_sandbox_problems():
         out(f"FAIL {problem}")
         bad += 1
-    state = pam_edit.analyse(system_checks.pam_text())
+    state = pam_edit.analyse(system_checks.pam_text(), system_checks.system_auth_text())
     problems = pam_edit.shape_problems(state, state.shape) if state.shape is not None else []
     if state.shape is not None and state.shape == state.planned and not problems:
         out(f"ok   /etc/pam.d/polkit-1: {pam_edit.describe(state.shape)}")

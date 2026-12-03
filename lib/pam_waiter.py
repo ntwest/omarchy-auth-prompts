@@ -8,8 +8,9 @@ RUNS AS ROOT IN EVERY POLKIT AUTHENTICATION. pam_exec returns PAM_SUCCESS only f
 and the line is `auth [success=N default=ignore] pam_exec.so quiet quiet_log <waiter>`, N the
 number of lines of the known shape below it (SHAPES), so:
 
-  exit 0  skip those N lines (every module that asks the user); the stack goes on to pam_unix,
-          which fails at once on the cancelled request's closed socket. Reached from ONE line in
+  exit 0  skip those N lines (every module that asks the user); the stack goes on to the direct
+          pam_unix fallback, or Asus's checked system-auth include, which retains its normal
+          faillock, pam_systemd_home and pam_unix path. Reached from ONE line in
           main(), and only after
           decide() has seen the same answer twice: this helper's entry is cancelled or a tombstone,
           or this helper is not the newest one of its entry (an orphan), and exactly one entry
@@ -24,7 +25,7 @@ Skipping those lines can only lead to a password prompt; it never grants anythin
 
 It reads: /proc/self/cgroup (the agent's uid from the helper's unit name, which systemd sets from
 the socket peer, not PAM_USER), the PAM file (exactly one line of ours, followed directly by a known
-shape and pam_unix: waiter_shape),
+shape and checked password fallback: waiter_shape),
 /proc/<pid>/stat, the user's runtime directory through directory fds (owner and mode 0700
 checked, no symlinks; entries must be regular single-link files of the user, at most 4 KiB, at
 most 256 names), and for the safety check /proc/locks, /proc/*/fd and sysfs. It writes nothing,
@@ -67,7 +68,8 @@ _UNIT = re.compile(r"^(?P<prefix>polkit-agent-helper|auth-turn-trial)@(?P<nr>\d+
                    r"(?P<uid>\d+)\.service$")
 
 type Verdict = Literal["none", "wait", "turn", "skip", "release"]
-type Shape = Literal["fingerprint+fido2", "fido2+fingerprint", "fingerprint", "fido2"]
+type Shape = Literal["fingerprint+fido2", "fido2+fingerprint", "fingerprint", "fido2", "fido2+system-auth"]
+type PamFields = tuple[str, str, str, list[str]]
 
 
 class Refused(Exception):
@@ -128,7 +130,7 @@ def parse_helper_unit(cgroup_text: str, prefix: str = "polkit-agent-helper") -> 
     return None
 
 
-def pam_fields(line: str) -> tuple[str, str, str, list[str]] | None:
+def pam_fields(line: str) -> PamFields | None:
     """(type, control, module, arguments) of one PAM line; None for blanks and comments."""
     text = line.split("#", 1)[0].strip()
     if not text:
@@ -226,6 +228,41 @@ def is_unix_line(line: str) -> bool:
     return f is not None and f[0] == "auth" and module(line) == "pam_unix.so"
 
 
+def is_system_auth_include(line: str) -> bool:
+    """Exactly Asus's auth fallback. Other includes are unbounded, so they are never a shape."""
+    return pam_fields(line) == ("auth", "include", "system-auth", [])
+
+
+_SYSTEM_AUTH: tuple[PamFields, ...] = (
+    ("auth", "required", "pam_faillock.so", ["preauth", "silent", "deny=10", "unlock_time=120"]),
+    ("-auth", "[success=2 default=ignore]", "pam_systemd_home.so", []),
+    ("auth", "[success=1 default=bad]", "pam_unix.so", ["try_first_pass", "nullok"]),
+    ("auth", "[default=die]", "pam_faillock.so", ["authfail", "deny=10", "unlock_time=120"]),
+    ("auth", "optional", "pam_permit.so", []),
+    ("auth", "required", "pam_env.so", []),
+    ("auth", "required", "pam_faillock.so", ["authsucc"]),
+)
+
+
+def is_system_auth(text: str | None) -> bool:
+    """Whether system-auth has the exact Asus auth fallback sequence.
+
+    The non-auth groups are intentionally not part of polkit authentication. The `-auth`
+    pam_systemd_home line is still an auth entry and therefore must be present in its observed
+    position. An unreadable or altered include is not safe to hide behind.
+    """
+    if text is None or has_continuation(text):
+        return False
+    entries: list[PamFields] = []
+    for line in stack_lines(text):
+        fields = pam_fields(line)
+        if fields is None:
+            return False
+        if fields[0] in ("auth", "-auth"):
+            entries.append(fields)
+    return entries == list(_SYSTEM_AUTH)
+
+
 # The known shapes of the lines that ask the user, longest first. Our line's N is the shape's length.
 # "fido2+fingerprint" is what Omarchy's scripts write when FIDO2 is set up after the reader (its
 # `sed 1i` puts pam_u2f on top); the gate's own jump then still skips only pam_fprintd.
@@ -234,6 +271,7 @@ SHAPES: dict[Shape, tuple[Callable[[str], bool], ...]] = {
     "fido2+fingerprint": (is_u2f_shape_line, is_gate_line, is_fprintd_line),
     "fingerprint": (is_gate_line, is_fprintd_line),
     "fido2": (is_u2f_shape_line,),
+    "fido2+system-auth": (is_u2f_shape_line,),
 }
 
 
@@ -243,28 +281,33 @@ def stack_lines(text: str) -> list[str]:
     return [line for line in text.splitlines() if line.split("#", 1)[0].strip()]
 
 
-def shape_at(lines: Sequence[str], start: int) -> Shape | None:
-    """The known shape whose lines are lines[start:], followed directly by an auth pam_unix line."""
+def shape_at(lines: Sequence[str], start: int, system_auth: str | None = None) -> Shape | None:
+    """The known shape at ``start``, followed by its checked password fallback."""
     for name, parts in SHAPES.items():
         end = start + len(parts)
-        if end < len(lines) and all(match(lines[start + i]) for i, match in enumerate(parts)) \
-                and is_unix_line(lines[end]):
+        if end >= len(lines) or not all(match(lines[start + i]) for i, match in enumerate(parts)):
+            continue
+        if name == "fido2+system-auth":
+            if is_system_auth_include(lines[end]) and is_system_auth(system_auth):
+                return name
+        elif is_unix_line(lines[end]):
             return name
     return None
 
 
-def waiter_shape(text: str) -> Shape | None:
+def waiter_shape(text: str, system_auth: str | None = None) -> Shape | None:
     """THE PAM rule, shared by this waiter, the installer (pam_edit.analyse) and may_hide: exactly one
     line is ours, no other line names auth-turn-pam, the lines PAM may act on right below ours are a
-    known shape followed directly by pam_unix, and our N is that shape's length. So exit 0 skips
-    exactly the modules that ask the user and lands on pam_unix. None for anything else (another
-    module in between, a second copy, an include, a different N): the waiter then falls back."""
+    known shape followed directly by pam_unix or the checked exact system-auth include, and our N
+    is that shape's length. So exit 0 skips exactly the modules that ask the user and lands on the
+    password fallback. None for anything else (another module in between, a second copy, an
+    unrecognised include or its contents, a different N): the waiter then falls back."""
     lines = stack_lines(text)
     ours = [i for i, line in enumerate(lines) if is_waiter_line(line)]
     if len(ours) != 1 or any(MARK in line and not is_waiter_line(line) for line in lines) \
             or has_continuation(text):
         return None
-    shape = shape_at(lines, ours[0] + 1)
+    shape = shape_at(lines, ours[0] + 1, system_auth)
     if shape is None or waiter_skip(lines[ours[0]]) != len(SHAPES[shape]):
         return None
     # Every line that asks the user is inside the matched shape: none above, none below.
@@ -277,7 +320,8 @@ def _read_text(path: str, limit: int = 65536) -> str | None:
     except OSError:
         return None
     try:
-        return os.read(fd, limit).decode(errors="replace")
+        data = os.read(fd, limit + 1)
+        return None if len(data) > limit else data.decode(errors="replace")
     except OSError:
         return None
     finally:
@@ -466,7 +510,9 @@ def decide(cfg: Config) -> bool:
     signal.alarm(cfg.first_alarm)
     fido_locks.PROC, fido_locks.LOCKS_PATH = cfg.proc, f"{cfg.proc}/locks"
     fido_locks.SYSFS_HIDRAW, fido_locks.DEV_DIR = cfg.sys_hidraw, cfg.dev
-    if waiter_shape(_read_text(f"{cfg.pam_dir}/{cfg.service}") or "") is None:
+    pam = _read_text(f"{cfg.pam_dir}/{cfg.service}") or ""
+    system_auth = _read_text(f"{cfg.pam_dir}/system-auth")
+    if waiter_shape(pam, system_auth) is None:
         _log(cfg, "the lines below ours are not a known shape: not waiting")
         return False
     prefix = "auth-turn-trial" if cfg.service == "auth-turn-trial" else "polkit-agent-helper"

@@ -364,6 +364,43 @@ FIDO2_AFTER_FINGERPRINT = omarchy_setup_fido2(FINGERPRINT_ONLY)
 # A fingerprint setup from before the migration added the gate: pam_fprintd alone on top.
 FINGERPRINT_BEFORE_GATE = f"{OMARCHY_FPRINTD}\n{FIDO2_ONLY}"
 
+# Asus's observed polkit-1 and system-auth fallback. The ignored systemd-home entry is an auth
+# stack entry, between faillock preauth and pam_unix, so it remains in this raw fixture even though
+# the password fallback is reached through the one-line system-auth include.
+ASUS_POLKIT = """#%PAM-1.0
+
+auth [success=done default=ignore] pam_exec.so quiet /usr/local/lib/remote-approval/approve-pam
+auth [success=die default=ignore] pam_exec.so quiet quiet_log /usr/local/lib/remote-approval/approve-pam --was-refused
+auth       sufficient   pam_u2f.so cue authfile=/etc/fido2/fido2 origin=pam://omarchy-asus-l203m appid=pam://omarchy-asus-l203m
+auth       include      system-auth
+account    include      system-auth
+password   include      system-auth
+session    include      system-auth
+"""
+ASUS_SYSTEM_AUTH = """#%PAM-1.0
+
+auth       required                    pam_faillock.so preauth silent deny=10 unlock_time=120
+-auth      [success=2 default=ignore] pam_systemd_home.so
+auth       [success=1 default=bad]     pam_unix.so try_first_pass nullok
+auth       [default=die]               pam_faillock.so authfail deny=10 unlock_time=120
+auth       optional                    pam_permit.so
+auth       required                    pam_env.so
+auth       required                    pam_faillock.so authsucc
+
+account    required                    pam_unix.so
+-account   [success=2 default=ignore] pam_systemd_home.so
+account    optional                    pam_permit.so
+
+password   required                    pam_unix.so try_first_pass nullok
+-password  [success=2 default=ignore] pam_systemd_home.so
+password   optional                    pam_permit.so
+
+session    required                    pam_limits.so
+session    required                    pam_unix.so
+-session   optional                    pam_systemd_home.so
+session    optional                    pam_permit.so
+"""
+
 
 def pam_lands_on(text: str, line: str, status: int) -> str:
     """Linux-PAM's next entry of the auth stack after `line` (only `auth`/`-auth` lines are entries of

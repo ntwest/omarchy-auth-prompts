@@ -121,19 +121,19 @@ def policy_text(action: str) -> str:
 """
 
 
-def wanted_actions(polkit: str) -> set[str]:
+def wanted_actions(polkit: str, system_auth: str | None = None) -> set[str]:
     """The actions whose helper has something to do in this polkit-1."""
     wanted: set[str] = set()
-    if pam_edit.needs_apply_action(polkit):
+    if pam_edit.needs_apply_action(polkit, system_auth):
         wanted.add(APPLY_ACTION)
-    if pam_edit.pin_of(polkit) is not None:
+    if pam_edit.pin_of(polkit, system_auth) is not None:
         wanted.add(PIN_OFF_ACTION)
     return wanted
 
 
-def write_policies(root: Path, polkit: str) -> None:
+def write_policies(root: Path, polkit: str, system_auth: str | None = None) -> None:
     """Each helper's polkit action while it has something to do in polkit-1; the others removed."""
-    wanted = wanted_actions(polkit)
+    wanted = wanted_actions(polkit, system_auth)
     for action in ACTIONS:
         path = root / policy_path(action)
         if action not in wanted:
@@ -395,6 +395,17 @@ def main(argv: list[str]) -> int:
         return 1
 
 
+def system_auth(root: Path) -> str | None:
+    """The root-owned system-auth text, or None so an include cannot become a known shape."""
+    try:
+        path = root / "etc/pam.d/system-auth"
+        if pam_file_problem(path) is not None:
+            return None
+        return read_pam(path)[0]
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 def run(args: argparse.Namespace, root: Path, polkit: str, as_root: bool) -> int:
     if args.action == "trial-remove":
         unlink_synced(root / TRIAL)
@@ -408,24 +419,25 @@ def run(args: argparse.Namespace, root: Path, polkit: str, as_root: bool) -> int
         if release is None or not (release / "lib/pam_waiter.py").is_file():
             print("system_apply.py: --release must name an installed release", file=sys.stderr)
             return 2
-        found = pam_edit.install_problems(pam_edit.analyse(polkit))
+        found = pam_edit.install_problems(pam_edit.analyse(polkit, system_auth(root)))
         if found:
             print(f"system_apply.py: refusing: {'; '.join(found)}", file=sys.stderr)
             return 1
         install_files(release, root, as_root)
         print(f"{root / TARGET}: installed")
         if args.action == "trial":
-            text = pam_edit.insert(polkit)
-            found = pam_edit.after_install_problems(text)
+            text = pam_edit.insert(polkit, system_auth(root))
+            found = pam_edit.after_install_problems(text, system_auth(root))
             if found:
                 print(f"system_apply.py: the trial service would be wrong: {'; '.join(found)}", file=sys.stderr)
                 return 1
             write_synced(root / TRIAL, text)
             print(f"{root / TRIAL}: written (a copy of polkit-1 with our line)")
             return 0
-        if not edit_pam(root, pam_edit.insert, pam_edit.after_install_problems, print):
+        if not edit_pam(root, lambda text: pam_edit.insert(text, system_auth(root)),
+                        lambda text: pam_edit.after_install_problems(text, system_auth(root)), print):
             return 1
-        write_policies(root, (root / PAM).read_text(encoding="utf-8"))
+        write_policies(root, (root / PAM).read_text(encoding="utf-8"), system_auth(root))
         return 0
     if not edit_pam(root, pam_edit.remove, pam_edit.after_remove_problems, print):
         return 1

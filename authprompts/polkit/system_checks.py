@@ -178,6 +178,14 @@ def pam_text() -> str:
         return ""
 
 
+def system_auth_text() -> str | None:
+    """The password fallback that polkit-1 includes on Asus, or None when it cannot be read."""
+    try:
+        return settings.file("pam-polkit").with_name("system-auth").read_text(errors="replace")
+    except OSError:
+        return None
+
+
 def helper_setuid() -> bool | None:
     """The polkit helper binary has the setuid bit (a polkit without socket activation)."""
     try:
@@ -199,7 +207,8 @@ def helper_socket_active() -> bool:
     return done.stdout.strip() == "active"
 
 
-def may_hide(text: str | None = None, local: Path | None = None, agent: int | None = None) -> tuple[bool, str]:
+def may_hide(text: str | None = None, local: Path | None = None, agent: int | None = None,
+             system_auth: str | None = None) -> tuple[bool, str]:
     """Whether a polkit card may stay hidden while its request waits: the waiter is installed right
     above a known shape (pam_waiter.waiter_shape), nothing else in the file asks the user, a pam_u2f
     has `cue` (PAM speaks before the key blinks, and the card shows), no module that talks to the
@@ -207,7 +216,8 @@ def may_hide(text: str | None = None, local: Path | None = None, agent: int | No
     patched build and the running agent is that build, and the helper's sandbox lets the waiter see
     the turn list. The reason when not. (The companion also needs its helper claimed and its waiter
     running.)"""
-    state = pam_edit.analyse(pam_text() if text is None else text)
+    state = pam_edit.analyse(pam_text() if text is None else text,
+                             system_auth_text() if system_auth is None else system_auth)
     if state.shape is None:
         return False, "the PAM waiter is not installed"
     if problems := pam_edit.shape_problems(state, state.shape):

@@ -17,6 +17,8 @@ import pam_edit
 import pytest
 import system_apply
 from conftest import (
+    ASUS_POLKIT,
+    ASUS_SYSTEM_AUTH,
     FIDO2_AFTER_FINGERPRINT,
     FIDO2_ONLY,
     FINGERPRINT_AND_FIDO2,
@@ -220,6 +222,29 @@ def test_install_check_and_uninstall_with_the_fingerprint_reader(user_side: Sys,
     assert f"ok   /etc/pam.d/polkit-1: {pam_edit.describe(shape)}" in out.lines   # --check names the shape
     install_system.system_uninstall(home=user_side.home, out=Out())
     assert user_side.pam.read_text() == original
+    assert not user_side.target.exists()
+
+
+def test_install_check_and_uninstall_with_asus_checked_system_auth(user_side: Sys) -> None:
+    user_side.pam.write_text(ASUS_POLKIT)
+    (user_side.root / "etc/pam.d/system-auth").write_text(ASUS_SYSTEM_AUTH)
+    out = Out()
+    install_system.system_install(home=user_side.home, out=out)
+    assert user_side.pam.read_text() == pam_edit.insert(ASUS_POLKIT, ASUS_SYSTEM_AUTH)
+    assert "ok   /etc/pam.d/polkit-1: shape fido2+system-auth" in out.text()
+    (user_side.root / "etc/pam.d/system-auth").unlink()       # recovery must still remove our exact line
+    install_system.system_uninstall(home=user_side.home, out=Out())
+    assert user_side.pam.read_text() == ASUS_POLKIT
+    assert not user_side.target.exists()
+
+
+def test_root_install_refuses_an_altered_asus_system_auth_fallback(user_side: Sys) -> None:
+    user_side.pam.write_text(ASUS_POLKIT)
+    (user_side.root / "etc/pam.d/system-auth").write_text(ASUS_SYSTEM_AUTH + "@include common-auth\n")
+    release = install_core.active_release(install.Layout(user_side.home))
+    assert release is not None
+    assert system_apply.main(["install", "--release", str(release), "--root", str(user_side.root)]) == 1
+    assert user_side.pam.read_text() == ASUS_POLKIT
     assert not user_side.target.exists()
 
 
@@ -811,7 +836,11 @@ def test_the_plan_says_which_polkit_actions_it_installs(user_side: Sys, dry_run:
 # named in ROOT_EDITED_SINCE_FLAT: changed on purpose since the flat release, they need one
 # `install.py install --system` per host, which `--check` says.
 
-ROOT_EDITED_SINCE_FLAT = frozenset({"lib/pam_edit.py"})   # cards-hide-again: approve-pam is not a talker
+ROOT_EDITED_SINCE_FLAT = frozenset({
+    "lib/pam_edit.py",       # checked system-auth fallback shape
+    "lib/pam_waiter.py",     # runtime checks the included fallback before it can skip pam_u2f
+    "lib/system_apply.py",   # root rechecks the included fallback before and after editing
+})
 
 
 def check_lines(system: Sys) -> tuple[int, list[str]]:
