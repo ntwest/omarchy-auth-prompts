@@ -657,7 +657,8 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
 
         session = Session(tl, entry, may_hide=system_checks.may_hide(agent=agent.pid),
                           notice=notices.WaitingNotice(token, click), emit=emit, quiet=quiet,
-                          bio=keys.plugged_bio, pin=pam_edit.pin_of(system_checks.pam_text()) == "required",
+                          bio=keys.plugged_bio,
+                          pin=pam_edit.pin_of(system_checks.pam_text(), system_checks.system_auth_text()) == "required",
                           inbox=inbox.take, locked=first.get("locked", "").lower() == "true")
         uid = os.getuid()
         debounce = keyuse.Debounce()

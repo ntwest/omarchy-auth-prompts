@@ -57,15 +57,51 @@ def apply(order: Order | None, root: Path = Path("/"), owner: int = 0, out: Call
         if problem:
             out(f"{pam}: {problem}; nothing changed")
             return 1
-        if order is not None and _step(pam, root, owner, out, pam_edit.order_problems,
-                                       lambda t: pam_edit.reorder(t, order),
-                                       lambda before, new: pam_edit.after_order_problems(before, new, order)) != 0:
+        if order is not None and _step(
+                pam, root, owner, out, lambda text: _order_problems(text, root),
+                lambda text: _reorder(text, order, root),
+                lambda before, new: _after_order_problems(before, new, order, root)) != 0:
             return 1
-        if pin is not None and _step(pam, root, owner, out, lambda t: pin_off_problems(t, root, owner) if pin == "off"
-                                     else pam_edit.pin_problems(t), lambda t: pam_edit.set_pin(t, pin),
-                                     lambda before, new: pam_edit.after_pin_problems(before, new, pin)) != 0:
+        if pin is not None and _step(
+                pam, root, owner, out,
+                lambda text: pin_off_problems(text, root, owner, system_apply.system_auth(root)) if pin == "off"
+                else _pin_problems(text, root),
+                lambda text: _set_pin(text, pin, root),
+                lambda before, new: _after_pin_problems(before, new, pin, root)) != 0:
             return 1
     return 0
+
+
+def _order_problems(text: str, root: Path) -> list[str]:
+    system_auth = system_apply.system_auth(root)
+    return pam_edit.order_problems(text) if system_auth is None else pam_edit.order_problems(text, system_auth)
+
+
+def _reorder(text: str, order: Order, root: Path) -> str:
+    system_auth = system_apply.system_auth(root)
+    return pam_edit.reorder(text, order) if system_auth is None else pam_edit.reorder(text, order, system_auth)
+
+
+def _after_order_problems(before: str, after: str, order: Order, root: Path) -> list[str]:
+    system_auth = system_apply.system_auth(root)
+    return (pam_edit.after_order_problems(before, after, order) if system_auth is None
+            else pam_edit.after_order_problems(before, after, order, system_auth))
+
+
+def _pin_problems(text: str, root: Path) -> list[str]:
+    system_auth = system_apply.system_auth(root)
+    return pam_edit.pin_problems(text) if system_auth is None else pam_edit.pin_problems(text, system_auth)
+
+
+def _set_pin(text: str, pin: Pin, root: Path) -> str:
+    system_auth = system_apply.system_auth(root)
+    return pam_edit.set_pin(text, pin) if system_auth is None else pam_edit.set_pin(text, pin, system_auth)
+
+
+def _after_pin_problems(before: str, after: str, pin: Pin, root: Path) -> list[str]:
+    system_auth = system_apply.system_auth(root)
+    return (pam_edit.after_pin_problems(before, after, pin) if system_auth is None
+            else pam_edit.after_pin_problems(before, after, pin, system_auth))
 
 
 def needs_pin(data: str) -> bool:
@@ -79,11 +115,11 @@ def needs_pin(data: str) -> bool:
     return False
 
 
-def pin_off_problems(text: str, root: Path, owner: int) -> list[str]:
+def pin_off_problems(text: str, root: Path, owner: int, system_auth: str | None = None) -> list[str]:
     """pin_problems, and the authfile: a credential registered with `+pin` needs the PIN whatever the
     line says, so turning it off would only claim to. The authfile is read as root (it is 0600). Per-user
     u2f_keys files (a line without `authfile=`) are not checked."""
-    found = pam_edit.pin_problems(text)
+    found = pam_edit.pin_problems(text, system_auth)
     path = pam_edit.authfile_of(text)
     if found or path is None:
         return found

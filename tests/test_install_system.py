@@ -837,6 +837,7 @@ def test_the_plan_says_which_polkit_actions_it_installs(user_side: Sys, dry_run:
 # `install.py install --system` per host, which `--check` says.
 
 ROOT_EDITED_SINCE_FLAT = frozenset({
+    "lib/auth_apply.py",     # privileged settings recheck the included fallback
     "lib/pam_edit.py",       # checked system-auth fallback shape
     "lib/pam_waiter.py",     # runtime checks the included fallback before it can skip pam_u2f
     "lib/system_apply.py",   # root rechecks the included fallback before and after editing

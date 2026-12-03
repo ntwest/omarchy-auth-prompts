@@ -16,6 +16,8 @@ import pam_edit
 import pytest
 import system_apply
 from conftest import (
+    ASUS_POLKIT,
+    ASUS_SYSTEM_AUTH,
     FIDO2_AFTER_FINGERPRINT,
     FIDO2_ONLY,
     FINGERPRINT_AND_FIDO2,
@@ -438,6 +440,22 @@ def test_pin_off_takes_out_only_the_option_and_keeps_the_rest_verbatim(u2f: str)
     assert off.replace(line, u2f) == text                                   # nothing else changed
     again = pam_edit.set_pin(off, "required")                               # back on: at the end of the options
     assert [x for x in again.splitlines() if "pam_u2f" in x] == [f"{line} pinverification=1"]
+
+
+def test_asus_pin_helper_uses_the_checked_system_auth_fallback_and_refuses_drift(tmp_path: Path) -> None:
+    off = pam_edit.insert(ASUS_POLKIT, ASUS_SYSTEM_AUTH)
+    root = pam_root(tmp_path, off)
+    fallback = root / "etc/pam.d/system-auth"
+    fallback.write_text(ASUS_SYSTEM_AUTH)
+    authfile(root)
+    assert auth_apply.apply(None, root, owner=os.getuid(), out=lambda _: None, pin="required") == 0
+    on = (root / system_apply.PAM).read_text()
+    assert pam_edit.pin_of(on, ASUS_SYSTEM_AUTH) == "required"
+    fallback.write_text(ASUS_SYSTEM_AUTH + "@include common-auth\n")
+    said: list[str] = []
+    assert auth_apply.apply(None, root, owner=os.getuid(), out=said.append, pin="off") == 1
+    assert (root / system_apply.PAM).read_text() == on
+    assert "not a known shape" in said[0]
 
 
 def test_pin_goes_before_a_trailing_comment() -> None:

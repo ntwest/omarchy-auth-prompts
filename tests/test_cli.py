@@ -238,6 +238,8 @@ def test_pam_settings_says_what_the_helpers_would_do(fake: FakeSystem, tmp_path:
     import pam_edit
     import system_apply
     from conftest import (
+        ASUS_POLKIT,
+        ASUS_SYSTEM_AUTH,
         FIDO2_AFTER_FINGERPRINT,
         FIDO2_ONLY,
         FINGERPRINT_AND_FIDO2,
@@ -281,6 +283,14 @@ def test_pam_settings_says_what_the_helpers_would_do(fake: FakeSystem, tmp_path:
     on = fido2.replace(OMARCHY_U2F, OMARCHY_U2F + " pinverification=1")
     assert said(on) == {"order": None, "orderReady": False, "pin": "required", "pinOnReady": False,
                         "pinOffReady": True, **nothing}
+    asus = pam_edit.insert(ASUS_POLKIT, ASUS_SYSTEM_AUTH)
+    pam.with_name("system-auth").write_text(ASUS_SYSTEM_AUTH)
+    assert said(asus) == {"order": None, "orderReady": False, "pin": "off", "pinOnReady": True,
+                          "pinOffReady": False, **nothing}
+    pam.with_name("system-auth").write_text(ASUS_SYSTEM_AUTH + "@include common-auth\n")
+    assert said(asus) == {"order": None, "orderReady": False, "pin": None, "pinOnReady": False,
+                          "pinOffReady": False, **nothing}
+    pam.with_name("system-auth").unlink()
     assert said(FINGERPRINT_ONLY)["pin"] is None
     # the review's case: FIDO2 set up over a fingerprint-only install: the helper would refuse both
     late = said(omarchy_setup_fido2(pam_edit.insert(FINGERPRINT_ONLY)))

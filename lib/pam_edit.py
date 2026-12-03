@@ -267,22 +267,22 @@ def authfile_of(text: str) -> str | None:
     return None
 
 
-def pin_problems(text: str) -> list[str]:
+def pin_problems(text: str, system_auth: str | None = None) -> list[str]:
     """Why the PIN option cannot be changed (an empty list: it can)."""
-    state = analyse(text)
+    state = analyse(text, system_auth)
     found = install_problems(state)
     if state.planned is not None and not _COUNTS[state.planned][2]:
         found.append(f"no pam_u2f line to set a PIN on (this file: {state.planned})")
-    elif not found and pin_of(text) is None:
+    elif not found and pin_of(text, system_auth) is None:
         found.append("the pam_u2f line has a pinverification value other than 1, or a `[` argument: change it by hand")
     return found
 
 
-def set_pin(text: str, pin: Pin) -> str:
+def set_pin(text: str, pin: Pin, system_auth: str | None = None) -> str:
     """Exactly `pinverification=1` added at the end of the pam_u2f line's options (before a trailing
     comment) or taken out; nothing else on that line or in the file changes. Unchanged when it is
     already so, or when pin_problems finds anything."""
-    if pin_problems(text) or pin_of(text) == pin:
+    if pin_problems(text, system_auth) or pin_of(text, system_auth) == pin:
         return text
     lines = text.splitlines(keepends=True)
     i = _u2f_index(lines)
@@ -298,14 +298,14 @@ def set_pin(text: str, pin: Pin) -> str:
     return "".join(lines)
 
 
-def after_pin_problems(before: str, after: str, pin: Pin) -> list[str]:
+def after_pin_problems(before: str, after: str, pin: Pin, system_auth: str | None = None) -> list[str]:
     """Post-conditions of a PIN change: the PIN asked for, our line still right (or still absent),
     the shape unchanged, and nothing else changed: every other line identical, the pam_u2f line
     identical once the option is taken out."""
-    found = after_install_problems(after) if analyse(before).ours else after_remove_problems(after)
-    if pin_of(after) != pin:
+    found = after_install_problems(after, system_auth) if analyse(before, system_auth).ours else after_remove_problems(after)
+    if pin_of(after, system_auth) != pin:
         found.append(f"the PIN is not {pin}")
-    if analyse(after).planned != analyse(before).planned:
+    if analyse(after, system_auth).planned != analyse(before, system_auth).planned:
         found.append("the shape changed")
 
     def bare(text: str) -> list[str]:
@@ -316,10 +316,10 @@ def after_pin_problems(before: str, after: str, pin: Pin) -> list[str]:
     return found
 
 
-def order_problems(text: str) -> list[str]:
+def order_problems(text: str, system_auth: str | None = None) -> list[str]:
     """Why the file's order cannot be changed (an empty list: it can): the installer's own checks,
     and both a key and a reader."""
-    state = analyse(text)
+    state = analyse(text, system_auth)
     found = install_problems(state)
     if state.planned is not None and state.planned not in ORDERS.values():
         found.append(f"only a file with both pam_u2f and the fingerprint reader has an order (this one: {state.planned})")
@@ -336,11 +336,11 @@ def _kind(line: str) -> str:
     return "fprintd" if is_fprintd_line(line) else ""
 
 
-def reorder(text: str, order: Order) -> str:
+def reorder(text: str, order: Order, system_auth: str | None = None) -> str:
     """The key / fingerprint lines in `order`, our line (when there) directly above them with the new
     shape's N. Every line outside that block stays unchanged and in place; comments or blanks between
     the known lines keep their order and go below them. Unchanged when order_problems finds anything."""
-    if order_problems(text):
+    if order_problems(text, system_auth):
         return text
     lines = text.splitlines(keepends=True)
     at = [i for i, line in enumerate(lines) if _kind(line)]
@@ -351,12 +351,12 @@ def reorder(text: str, order: Order) -> str:
     return "".join([*lines[: at[0]], *new, *(line for line in block if not _kind(line)), *lines[at[-1] + 1 :]])
 
 
-def after_order_problems(before: str, after: str, order: Order) -> list[str]:
+def after_order_problems(before: str, after: str, order: Order, system_auth: str | None = None) -> list[str]:
     """Post-conditions of a reorder: the order asked for, our line still right (or still absent), the
     known lines verbatim (only moved), every line outside their block identical and in place, and the
     comments or blanks inside it in their order (reorder puts them below the known lines)."""
-    found = after_install_problems(after) if analyse(before).ours else after_remove_problems(after)
-    if order_of(after) != order:
+    found = after_install_problems(after, system_auth) if analyse(before, system_auth).ours else after_remove_problems(after)
+    if order_of(after, system_auth) != order:
         found.append(f"the order is not {order}")
     if _others_moved(before.splitlines(), after.splitlines()):
         found.append("a line other than ours changed or moved")

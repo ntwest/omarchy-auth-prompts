@@ -142,14 +142,16 @@ def pam_settings() -> dict[str, object]:
     setting, whether turning it on would succeed, whether the pin-off helper is installed, and the
     plugged-in key's PIN state and plug (the refusal is re-checked when either changes)."""
     text = system_checks.pam_text()
+    system_auth = system_checks.system_auth_text()
     root = settings.file("system-root")
     apply_ready = system_apply.action_ready(root, system_apply.APPLY_ACTION)
-    pin = pam_edit.pin_of(text)
+    pin = pam_edit.pin_of(text, system_auth)
     reading = keys.plugged_reading()
-    return {"order": pam_edit.order_of(text),
-            "orderReady": apply_ready and pam_edit.order_of(text) is not None and not pam_edit.order_problems(text),
+    return {"order": pam_edit.order_of(text, system_auth),
+            "orderReady": (apply_ready and pam_edit.order_of(text, system_auth) is not None
+                           and not pam_edit.order_problems(text, system_auth)),
             "pin": pin,
-            "pinOnReady": apply_ready and pin == "off" and not pam_edit.pin_problems(text),
+            "pinOnReady": apply_ready and pin == "off" and not pam_edit.pin_problems(text, system_auth),
             "pinOffReady": system_apply.action_ready(root, system_apply.PIN_OFF_ACTION) and pin == "required",
             "keyPin": {True: "set", False: "unset", None: "unknown"}[reading[1] if reading else None],
             "keyPlug": reading[0] if reading else ""}
