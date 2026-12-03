@@ -570,4 +570,40 @@ check(m.presentation({context: {action: "Authentication is required to manage sy
   "Manage system service or unit files", "presentation title is the operation")
 check(m.presentation({context: {action: "Authorize a command"}, mode: "pin", messages: []}).promptLabel,
   "Local authorization security-key PIN", "PIN prompt names local authorization")
+// The standard card shows what the remote card shows: who, where, the command and the time left.
+{
+  const proc = {pid: 1, start: 2, program: "pkexec-queued", requester: "bash", source: "local process",
+                command: "/usr/bin/true APPROVE-1", runAs: "root"}
+  const shown = m.presentation({context: {action: "Authorize running '/usr/bin/true APPROVE-1'"}, mode: "key",
+                                messages: [], process: proc, host: "omarchy-main", secondsLeft: 42})
+  check(shown.status, "Touch your security key · 42 s", "key status counts down")
+  check(shown.subtitle, "as root on omarchy-main", "subtitle names the user and the host")
+  check(shown.command, "/usr/bin/true APPROVE-1", "command on the face")
+  const rows = shown.details.map(d => d.text)
+  for (const row of ["Host: omarchy-main", "User: root", "Command: /usr/bin/true APPROVE-1"])
+    check(rows.includes(row), true, "details row " + row)
+  const typing = m.presentation({context: {}, mode: "password", messages: [], process: proc, host: "h", secondsLeft: 42})
+  check(typing.status.includes(" s"), false, "no countdown while typing a password")
+  const bare = m.presentation({context: {}, mode: "key", messages: []})
+  check(bare.subtitle, "Authorize local action", "without a linked pkexec or host: polkit's message")
+  check(bare.command, "", "no command invented without a linked pkexec")
+  check(bare.status, "Touch your security key", "no countdown without a deadline")
+  const sneaky = m.presentation({context: {}, mode: "key", messages: [],
+                                 process: {command: "rm -rf /‮evil​\nx", runAs: "root"}})
+  check(sneaky.command, "rm -rf /\\u202eevil\\u200b x", "bidi and zero-width marks shown, newline flattened")
+  check(m.shownText("x".repeat(600), 512), "x".repeat(512) + "… 88 more characters", "long text cut with a count")
+  check(m.shownText(42, 10), "", "non-text is empty")
+  check(m.secondsLeft(100.2, 50), 51, "seconds left round up")
+  check(m.secondsLeft(100, 150), 0, "past the deadline is 0")
+  check(m.secondsLeft(0, 50), 0, "no deadline is 0")
+  check(m.expiresNow("key", 100, 100), true, "a key prompt expires at the deadline")
+  check(m.expiresNow("key", 100, 99.9), false, "not before it")
+  check(m.expiresNow("password", 100, 200), false, "a password prompt never expires")
+  check(m.expiresNow("waiting", 100, 200), false, "a waiting request is the companion's to cancel")
+  check(m.expiresNow("key", 0, 200), false, "no deadline, no expiry")
+  const msg = m.companionMessage(JSON.stringify({state: "turn", deadlineUnix: 1764720000.5, host: "omarchy-‮main"}))
+  check(msg.deadlineUnix, 1764720000.5, "deadline parsed")
+  check(msg.host, "omarchy-\\u202emain", "host cleaned")
+  check(m.companionMessage(JSON.stringify({state: "turn", deadlineUnix: "soon"})).deadlineUnix, 0, "bad deadline ignored")
+}
 console.log(passed + " model tests pass")

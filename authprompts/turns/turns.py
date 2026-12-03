@@ -261,6 +261,20 @@ def place_key(entry: AnyEntry) -> tuple[int, int]:
 _PKEXEC_VALUE_OPTS = frozenset({"--user", "-u"})
 
 
+def pkexec_target(label: str) -> tuple[str, str] | None:
+    """The user and the command a pkexec entry's label ("pkexec [--user NAME] /usr/bin/true a") runs:
+    ("root", "/usr/bin/true a"); None for any other label or one with no program."""
+    words = label.split()
+    if words[:1] != ["pkexec"]:
+        return None
+    user, i = "root", 1
+    while i < len(words) and words[i].startswith("-"):
+        if words[i] in _PKEXEC_VALUE_OPTS and i + 1 < len(words):
+            user = words[i + 1]
+        i += 2 if words[i] in _PKEXEC_VALUE_OPTS else 1
+    return (user, " ".join(words[i:])) if i < len(words) else None
+
+
 def program_of(label: str) -> str | None:
     """The program a pkexec entry ("pkexec [--user root] /usr/bin/true a") or a polkit request
     ("Authorize running '/usr/bin/true a'") runs, as a base name; None for anything else."""

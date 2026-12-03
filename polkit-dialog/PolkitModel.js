@@ -505,7 +505,33 @@ function companionMessage(line) {
           waitedMs: Number(m.waitedMs) || 0, reason: String(m.reason || ""), bio: m.bio === true,
           pinRetries: Number.isInteger(m.pinRetries) && m.pinRetries >= 0 && m.pinRetries < 100 ? m.pinRetries : -1}
   if (Object.prototype.hasOwnProperty.call(m, "requestingProcess")) parsed.requestingProcess = m.requestingProcess
+  parsed.deadlineUnix = typeof m.deadlineUnix === "number" && isFinite(m.deadlineUnix) && m.deadlineUnix > 0 ? m.deadlineUnix : 0
+  parsed.host = shownText(m.host, 64)
   return parsed
+}
+
+// A value the companion read from another program (a pkexec command line, a host name), made
+// safe to draw: one line, bidirectional and zero-width marks shown as \uXXXX so they cannot reorder
+// or hide text, and at most `max` characters, with a count of the rest (as the remote card does).
+function shownText(value, max) {
+  var text = flattenText(typeof value === "string" ? value : "")
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u061c]/g,
+             function (c) { return "\\u" + ("000" + c.charCodeAt(0).toString(16)).slice(-4) })
+  var chars = Array.from(text)
+  var limit = max || 512
+  return chars.length > limit ? chars.slice(0, limit).join("") + "\u2026 " + (chars.length - limit) + " more characters" : text
+}
+
+// Whole seconds left before `deadlineUnix` at `nowUnix` (both wall clock seconds); 0 with none.
+function secondsLeft(deadlineUnix, nowUnix) {
+  return deadlineUnix > 0 ? Math.max(0, Math.ceil(deadlineUnix - nowUnix)) : 0
+}
+
+// The card's deadline is the companion's: a request waiting for its turn is cancelled there; one
+// asking the key is cancelled by the card, as a remote card nobody answers expires. Typing a
+// password or a PIN never expires.
+function expiresNow(mode, deadlineUnix, nowUnix) {
+  return mode === "key" && deadlineUnix > 0 && nowUnix >= deadlineUnix
 }
 
 // The companion's waiting-notice token: exactly notices.new_token's form (`auth-` + 4 lowercase
@@ -867,12 +893,23 @@ function presentation(options) {
   else if (o.mode === "waiting") status = status || "Waiting for authentication"
   else if (o.submitted) status = "Checking authentication…"
   else if (o.failed) status = "Authentication failed. Try again."
+  // The time left, as the remote card shows it, only where the card's deadline applies.
+  if ((o.mode === "key" || o.mode === "waiting") && !o.submitted && !o.failed && o.secondsLeft > 0)
+    status += " \u00b7 " + o.secondsLeft + " s"
+  var p = o.process || {}
+  var command = shownText(p.command, 512), runAs = shownText(p.runAs, 64), host = shownText(o.host, 64)
+  if (host) details.push({text:"Host: " + host})
+  if (runAs) details.push({text:"User: " + runAs})
+  if (command) details.push({text:"Command: " + command})
   details.push({text:"Authentication: " + (context.method || "Local authentication")})
   if (o.actionId) details.push({text:"Polkit action: " + o.actionId})
-  return {title:title, subtitle:originalAction, status:status, iconOnly:!o.submitted && !o.failed && ["key","fingerprint"].indexOf(o.mode) !== -1, warning:warnings.join("\n"), details:details,
+  // The remote card's "as <user>" line, with this host; with neither known, polkit's own message.
+  var subtitle = (runAs ? "as " + runAs : "") + (host ? (runAs ? " on " : "on ") + host : "") || originalAction
+  return {title:title, subtitle:subtitle, command:command, status:status, iconOnly:!o.submitted && !o.failed && ["key","fingerprint"].indexOf(o.mode) !== -1, warning:warnings.join("\n"), details:details,
     promptLabel:o.mode === "pin" ? "Local authorization security-key PIN" : "Account password",
     showInput:["key","fingerprint","waiting"].indexOf(o.mode) === -1,
     showSubmit:["key","fingerprint","waiting"].indexOf(o.mode) === -1,
     submitLabel:"Authorize"}
 }
 if (typeof module !== "undefined" && module.exports) module.exports.presentation = presentation
+if (typeof module !== "undefined") Object.assign(module.exports, {shownText: shownText, secondsLeft: secondsLeft, expiresNow: expiresNow})

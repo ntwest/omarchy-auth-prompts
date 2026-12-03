@@ -37,11 +37,19 @@ Item {
   property alias passwordInput: authCard.input
   property alias keyCatcher: authCard.focusTarget
   property var requestingProcess: null
+  // The companion's deadline for this request (wall clock seconds, 0 for none) and this host's
+  // name: the card counts down to the deadline as the remote card does, and names the host.
+  property real companionDeadline: 0
+  property string companionHost: ""
+  property real nowUnix: Date.now() / 1000
   readonly property string requestIdentity: polkitAgent.flow ? String(polkitAgent.flow.cookie || "") : ""
+  readonly property string presentationMode: pinRequested ? "pin" : showSecurityKeyGlyph ? "key" : fingerprintMode ? "fingerprint" : waitingMode ? "waiting" : "password"
   readonly property var presentation: PolkitModel.presentation({context: localContext,
-    mode: pinRequested ? "pin" : showSecurityKeyGlyph ? "key" : fingerprintMode ? "fingerprint" : waitingMode ? "waiting" : "password",
+    mode: presentationMode,
     bio: companionBio, messages: messages, submitted: submitted, failed: errorFlash || failed,
-    actionId: polkitAgent.flow ? String(polkitAgent.flow.actionId || "") : ""})
+    actionId: polkitAgent.flow ? String(polkitAgent.flow.actionId || "") : "",
+    process: requestingProcess, host: companionHost,
+    secondsLeft: PolkitModel.secondsLeft(companionDeadline, nowUnix)})
   property string currentPrompt: ""
   property string currentSupplementary: ""
   property bool responseRequired: false
@@ -245,6 +253,8 @@ Item {
     shownTold = false
     companionBio = false
     requestingProcess = null
+    companionDeadline = 0
+    companionHost = ""
     companionPinRetries = -1
     pamSeen = false
     currentMessage = ""
@@ -392,6 +402,8 @@ Item {
     closing = false
     submitted = false
     requestingProcess = null
+    companionDeadline = 0
+    companionHost = ""
     pinSubmitted = false
     // A queued request can start while the previous one was flashing "Wrong",
     // and the previous request's device count must not drive the hint or pulse.
@@ -470,6 +482,8 @@ Item {
     if (!flow || String(flow.cookie || "") !== cookie) return
     companionBio = msg.bio
     requestingProcess = msg.requestingProcess || null
+    companionDeadline = msg.deadlineUnix
+    companionHost = msg.host
     companionPinRetries = msg.pinRetries
     if (msg.state === "cancelled") cancelFromCompanion(msg.reason)
     else companionState = PolkitModel.companionStateAfter(companionState, msg.state, cardAppeared)
@@ -585,6 +599,20 @@ Item {
     dismissWaitingNotice()
     armInputGuard()
     Qt.callLater(refocus)
+  }
+
+  // The countdown: once a second while a card with a deadline is up. A key prompt still unanswered
+  // at the deadline is cancelled here, as a remote card expires; typing a password never is.
+  Timer {
+    id: countdownTimer
+    interval: 1000
+    repeat: true
+    triggeredOnStart: true
+    running: root.dialogVisible && !root.closing && !root.previewing && root.companionDeadline > 0
+    onTriggered: {
+      root.nowUnix = Date.now() / 1000
+      if (PolkitModel.expiresNow(root.presentationMode, root.companionDeadline, root.nowUnix)) root.cancelRequest()
+    }
   }
 
   Timer {
@@ -1187,6 +1215,8 @@ Item {
       opacity: root.cardShown ? 1 : 0
       requestKind: "pkexec"
       title: root.presentation.title
+      subtitle: root.presentation.subtitle
+      command: root.presentation.command
       iconOnly: root.presentation.iconOnly === true
       status: root.presentation.status
       warning: root.presentation.warning

@@ -103,6 +103,7 @@ import json
 import os
 import select
 import signal
+import socket
 import sys
 import time
 from collections import deque
@@ -123,6 +124,7 @@ from authprompts.turns.turns import (
     TurnList,
     Verdict,
     is_tombstone,
+    pkexec_target,
     ready,
 )
 
@@ -136,6 +138,8 @@ ENTRY = Path(__file__).resolve().parents[2] / "bin/auth-turn"
 FIRST_LINE_WAIT = 2.0
 # Words the card sends that settle() takes out of stdin's order, even inside a word's own promotion.
 OUT_OF_ORDER = ("cancel", "locked", "unlocked")
+# This machine's name, for the card's "on <host>" (the remote card names the host it approves on).
+HOST = socket.gethostname()
 
 
 @dataclass(frozen=True)
@@ -154,6 +158,8 @@ class RequestingProcess(TypedDict):
     program: str
     requester: str
     source: str
+    command: NotRequired[str]       # what pkexec runs, from the pkexec entry's label
+    runAs: NotRequired[str]         # the user it runs as: root unless --user
     agentContext: NotRequired[AgentContext]
 
 
@@ -250,6 +256,9 @@ class Session:
             return None
         result: RequestingProcess = {"pid": proc.pid, "start": proc.start, "program": proc.comm,
                                      "requester": entry["requester"], "source": "local process"}
+        target = pkexec_target(entry["label"])
+        if target is not None:
+            result["runAs"], result["command"] = target
         if "agent_context" in entry:
             result["agentContext"] = entry["agent_context"]
         return result
@@ -263,7 +272,8 @@ class Session:
         self.shown = (state, place, blocked_by, reason, bio, tries, requesting_process)
         self.emit({"state": state, "place": place, "blockedBy": blocked_by,
                    "waitedMs": round(self._waited() * 1000), "reason": reason, "bio": bio, "pinRetries": tries,
-                   "token": self.notice.token, "requestingProcess": requesting_process})
+                   "token": self.notice.token, "requestingProcess": requesting_process,
+                   "deadlineUnix": self.entry["deadline"], "host": HOST})
 
     def _ours_use_the_key(self, world: World) -> bool:
         """The scan classifies any key use for one of this request's listed helpers (F07): its flock,
