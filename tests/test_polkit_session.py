@@ -268,6 +268,22 @@ def test_never_hides_without_the_waiter(tmp_path: Path) -> None:
     assert h.states() == [("turn", "the PAM waiter is not installed")]
 
 
+def test_without_the_waiter_our_own_helper_on_the_key_never_cancels(tmp_path: Path) -> None:
+    """Asus, 2 December: no root waiter, so the companion says `turn` at once and pam_u2f opens the
+    key before the helper is claimed. That scan names the helper "an earlier authorization"; the same
+    tick claims it. It is this request's own helper, so the request goes on."""
+    own = keyuse.External(pid=MINE[0], start=MINE[1], comm="polkit-agent-he", use="lock",
+                          name=keyuse.EARLIER_REQUEST, long_name=f"{keyuse.EARLIER_REQUEST} (polkit-agent-he, pid 7000)")
+    h = Harness(tmp_path, may_hide=(False, "the PAM waiter is not installed"))
+    h.tick(busy=[own], locked=[MINE[:2]])                       # before the helper is listed
+    h.tick(0.3, helpers=[MINE], busy=[own], locked=[MINE[:2]], no_waiter=[MINE[0]])
+    h.tick(0.3, helpers=[MINE], busy=[own], locked=[MINE[:2]], no_waiter=[MINE[0]])
+    assert all(state != "cancelled" for state, _ in h.states())
+    h.tick(0.3, helpers=[MINE], busy=[own, BRAVE], locked=[MINE[:2]], no_waiter=[MINE[0]])
+    assert h.states()[-1] == ("cancelled", "taken")             # anyone else on the key still cancels
+    assert h.out[-1]["blockedBy"] == "Brave"
+
+
 def test_waiting_card_then_turn_without_toast(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.tick(helpers=[MINE], busy=[BRAVE])

@@ -392,7 +392,7 @@ class Session:
             return
         if self.state == "turn":
             self._claim(world)
-            taken = world.look.taken()
+            taken = world.look.taken(frozenset((pid, start) for pid, start, _ in self.entry["helpers"]))
             if taken and self._ours_use_the_key(world):
                 self.cancel("taken", taker=taken[0].name)
             return

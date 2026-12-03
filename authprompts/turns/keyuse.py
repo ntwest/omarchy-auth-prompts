@@ -233,9 +233,11 @@ class Look:
         """What keeps the key from being free now: `lock` and `open` users (`waiting` ones queue)."""
         return [e.key_busy() for e in self.externals if e.use in ("lock", "open")]
 
-    def taken(self) -> list[KeyBusy]:
-        """`lock` and `open` users that are really there (debounced): only these cancel a request."""
-        return [e.key_busy() for e in self.steady if e.use in ("lock", "open")]
+    def taken(self, mine: frozenset[tuple[int, int]] = frozenset()) -> list[KeyBusy]:
+        """`lock` and `open` users that are really there (debounced): only these cancel a request.
+        `mine` are the asking request's own helpers (pid, start): a helper claimed after this scan
+        was taken is still named here as another request, and must never cancel its own request."""
+        return [e.key_busy() for e in self.steady if e.use in ("lock", "open") and (e.pid, e.start) not in mine]
 
 
 def look(entries: Sequence[AnyEntry], uid: int, *, debounce: Debounce | None = None,
