@@ -145,7 +145,7 @@ def test_message_reports_a_live_linked_pkexec_process(tmp_path: Path) -> None:
 
     assert h.out[-1]["requestingProcess"] == {"pid": proc.pid, "start": proc.start,
                                                 "program": proc.comm, "requester": requester,
-                                                "source": "local process", "runAs": "root", "command": "/usr/bin/true"}
+                                                "source": "local process"}
 
 
 def test_message_relays_snapshotted_agent_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -166,8 +166,7 @@ def test_message_relays_snapshotted_agent_context(tmp_path: Path, monkeypatch: p
     assert isinstance(requesting_process, dict)
     assert requesting_process == {"pid": proc.pid, "start": proc.start,
                                  "program": proc.comm, "requester": "codex",
-                                 "source": "local process", "runAs": "root", "command": "/usr/bin/true",
-                                 "agentContext": {"agent": "Codex", "session": "ui"}}
+                                 "source": "local process", "agentContext": {"agent": "Codex", "session": "ui"}}
 
 
 def test_message_rejects_a_linked_pkexec_entry_after_its_pid_is_reused(
@@ -290,7 +289,7 @@ def test_waiting_card_then_turn_without_toast(tmp_path: Path) -> None:
     h.tick(helpers=[MINE], busy=[BRAVE])
     assert h.out == [{"state": "waiting", "place": 1, "blockedBy": "Brave (brave, pid 4120)", "waitedMs": 0,
                       "reason": "", "bio": False, "pinRetries": -1, "token": "auth-0b1c",
-                      "requestingProcess": None, "deadlineUnix": h.entry()["deadline"], "host": ps.HOST}]
+                      "requestingProcess": None, "host": ps.HOST}]
     h.tick(1.0, helpers=[MINE], busy=[BRAVE])
     assert h.toasts.sent == []                                # within the 1.5 s grace
     assert len(h.out) == 1                                    # nothing changed: nothing said

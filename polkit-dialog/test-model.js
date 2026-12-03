@@ -572,38 +572,45 @@ check(m.presentation({context: {action: "Authorize a command"}, mode: "pin", mes
   "Local authorization security-key PIN", "PIN prompt names local authorization")
 // The standard card shows what the remote card shows: who, where, the command and the time left.
 {
-  const proc = {pid: 1, start: 2, program: "pkexec-queued", requester: "bash", source: "local process",
-                command: "/usr/bin/true APPROVE-1", runAs: "root"}
-  const shown = m.presentation({context: {action: "Authorize running '/usr/bin/true APPROVE-1'"}, mode: "key",
-                                messages: [], process: proc, host: "omarchy-main", secondsLeft: 42})
-  check(shown.status, "Touch your security key · 42 s", "key status counts down")
+  const action = "Authentication is needed to run `/usr/bin/true APPROVE-1' as the super user"
+  const shown = m.presentation({context: {action}, mode: "key", messages: [], host: "omarchy-main", secondsLeft: 25})
+  check(shown.status, "Touch your security key · 25 s", "touch prompt counts down")
   check(shown.subtitle, "as root on omarchy-main", "subtitle names the user and the host")
-  check(shown.command, "/usr/bin/true APPROVE-1", "command on the face")
+  check(shown.command, "/usr/bin/true APPROVE-1", "command on the face, from polkit's message")
   const rows = shown.details.map(d => d.text)
   for (const row of ["Host: omarchy-main", "User: root", "Command: /usr/bin/true APPROVE-1"])
     check(rows.includes(row), true, "details row " + row)
-  const typing = m.presentation({context: {}, mode: "password", messages: [], process: proc, host: "h", secondsLeft: 42})
-  check(typing.status.includes(" s"), false, "no countdown while typing a password")
+  // A requester's own label never reaches the face: only polkit's message does.
+  const linked = m.presentation({context: {action}, mode: "key", messages: [], host: "h",
+                                 process: {command: "/usr/bin/apt update", runAs: "root"}})
+  check(linked.command, "/usr/bin/true APPROVE-1", "a linked pkexec label cannot change the command")
+  check(m.runCommand("Authentication is needed to run `/usr/bin/id' as user Alice (alice)").runAs, "Alice (alice)", "another user")
+  check(m.runCommand("Authentication is required to mount the disk").command, "", "not a pkexec message")
+  for (const mode of ["password", "waiting", "fingerprint", "pin"])
+    check(m.presentation({context: {action}, mode, messages: [], secondsLeft: 25}).status.includes(" s"), false,
+          "no countdown in " + mode + ": only a touch prompt expires")
+  check(m.presentation({context: {action}, mode: "key", messages: [], submitted: true, secondsLeft: 25}).status.includes("25 s"),
+        false, "no countdown once submitted")
   const bare = m.presentation({context: {}, mode: "key", messages: []})
-  check(bare.subtitle, "Authorize local action", "without a linked pkexec or host: polkit's message")
-  check(bare.command, "", "no command invented without a linked pkexec")
+  check(bare.subtitle, "Authorize local action", "without a pkexec message or host: polkit's message")
+  check(bare.command, "", "no command invented")
   check(bare.status, "Touch your security key", "no countdown without a deadline")
-  const sneaky = m.presentation({context: {}, mode: "key", messages: [],
-                                 process: {command: "rm -rf /‮evil​\nx", runAs: "root"}})
-  check(sneaky.command, "rm -rf /\\u202eevil\\u200b x", "bidi and zero-width marks shown, newline flattened")
+  // Every invisible or blank character is shown, so two commands never look alike.
+  const sneaky = m.runCommand("Authentication is needed to run `rm -rf /‮evil​­͏ㅤ⠀️\u{E0041}x' as the super user")
+  check(m.shownText(sneaky.command, 512), "rm -rf /\\u{202e}evil\\u{200b}\\u{ad}\\u{34f}\\u{3164}\\u{2800}\\u{fe0f}\\u{e0041}x",
+        "bidi, zero-width, soft hyphen, joiner, Hangul and Braille blanks, selectors and tags shown")
+  check(m.shownText("a\nb\tc", 10), "a b c", "control characters flattened")
   check(m.shownText("x".repeat(600), 512), "x".repeat(512) + "… 88 more characters", "long text cut with a count")
   check(m.shownText(42, 10), "", "non-text is empty")
   check(m.secondsLeft(100.2, 50), 51, "seconds left round up")
   check(m.secondsLeft(100, 150), 0, "past the deadline is 0")
   check(m.secondsLeft(0, 50), 0, "no deadline is 0")
-  check(m.expiresNow("key", 100, 100), true, "a key prompt expires at the deadline")
+  check(m.KEY_TOUCH_S, 30, "a touch prompt waits 30 s")
+  check(m.expiresNow("key", 100, 100), true, "a touch prompt expires at its deadline")
   check(m.expiresNow("key", 100, 99.9), false, "not before it")
-  check(m.expiresNow("password", 100, 200), false, "a password prompt never expires")
-  check(m.expiresNow("waiting", 100, 200), false, "a waiting request is the companion's to cancel")
+  for (const mode of ["password", "pin", "waiting", "fingerprint"])
+    check(m.expiresNow(mode, 100, 200), false, mode + " never expires")
   check(m.expiresNow("key", 0, 200), false, "no deadline, no expiry")
-  const msg = m.companionMessage(JSON.stringify({state: "turn", deadlineUnix: 1764720000.5, host: "omarchy-‮main"}))
-  check(msg.deadlineUnix, 1764720000.5, "deadline parsed")
-  check(msg.host, "omarchy-\\u202emain", "host cleaned")
-  check(m.companionMessage(JSON.stringify({state: "turn", deadlineUnix: "soon"})).deadlineUnix, 0, "bad deadline ignored")
+  check(m.companionMessage(JSON.stringify({state: "turn", host: "omarchy-‮main"})).host, "omarchy-\\u{202e}main", "host cleaned")
 }
 console.log(passed + " model tests pass")

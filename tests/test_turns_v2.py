@@ -190,17 +190,6 @@ def test_program_of(label: str, program: str | None) -> None:
     assert turns.program_of(label) == program
 
 
-@pytest.mark.parametrize(("label", "target"), [
-    ("pkexec /usr/bin/true a b", ("root", "/usr/bin/true a b")),
-    ("pkexec --user ntw /usr/bin/id", ("ntw", "/usr/bin/id")),
-    ("pkexec --keep-cwd -u alice ls -l", ("alice", "ls -l")),
-    ("pkexec --user", None), ("pkexec", None),
-    ("Authorize running '/usr/bin/true a'", None), ("root@h", None),
-])
-def test_pkexec_target(label: str, target: tuple[str, str] | None) -> None:
-    assert turns.pkexec_target(label) == target
-
-
 def test_request_cancel_only_while_waiting_and_by_start_time(tmp_path: Path) -> None:
     tl = turns.TurnList(tmp_path / "q")
     e = tl.register("ssh", me(), "root@h", "x")

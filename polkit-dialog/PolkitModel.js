@@ -505,37 +505,57 @@ function companionMessage(line) {
           waitedMs: Number(m.waitedMs) || 0, reason: String(m.reason || ""), bio: m.bio === true,
           pinRetries: Number.isInteger(m.pinRetries) && m.pinRetries >= 0 && m.pinRetries < 100 ? m.pinRetries : -1}
   if (Object.prototype.hasOwnProperty.call(m, "requestingProcess")) parsed.requestingProcess = m.requestingProcess
-  parsed.deadlineUnix = validDeadline(m.deadlineUnix)
   parsed.host = shownText(m.host, 64)
   return parsed
 }
 
-function validDeadline(v) {
-  return typeof v === "number" && isFinite(v) && v > 0 ? v : 0
+// Characters that draw as nothing or as blank space, so two different texts could look the same:
+// format characters (bidirectional and zero-width marks among them), the combining grapheme joiner,
+// Hangul and Braille blanks, variation selectors and tags. [first, last] code points.
+var INVISIBLE = [[0x00ad, 0x00ad], [0x034f, 0x034f], [0x0600, 0x0605], [0x061c, 0x061c], [0x06dd, 0x06dd],
+  [0x070f, 0x070f], [0x0890, 0x0891], [0x08e2, 0x08e2], [0x115f, 0x1160], [0x17b4, 0x17b5],
+  [0x180b, 0x180f], [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x206f], [0x2800, 0x2800],
+  [0x3164, 0x3164], [0xfe00, 0xfe0f], [0xfeff, 0xfeff], [0xffa0, 0xffa0], [0xfff9, 0xfffb],
+  [0x110bd, 0x110bd], [0x110cd, 0x110cd], [0x13430, 0x1343f], [0x1bca0, 0x1bca3], [0x1d173, 0x1d17a],
+  [0xe0000, 0xe007f], [0xe0100, 0xe01ef]]
+
+function invisible(code) {
+  for (var i = 0; i < INVISIBLE.length; i++)
+    if (code >= INVISIBLE[i][0] && code <= INVISIBLE[i][1]) return true
+  return false
 }
 
-// A value the companion read from another program (a pkexec command line, a host name), made
-// safe to draw: one line, bidirectional and zero-width marks shown as \uXXXX so they cannot reorder
-// or hide text, and at most `max` characters, with a count of the rest (as the remote card does).
+// Text from outside polkit's own fields (a host name) or a command, made safe to draw: one line,
+// every invisible character shown as \u{X} so two texts never look alike, and at most `max`
+// characters, with a count of the rest (as the remote card does).
 function shownText(value, max) {
-  var text = flattenText(typeof value === "string" ? value : "")
-    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u061c]/g,
-             function (c) { return "\\u" + ("000" + c.charCodeAt(0).toString(16)).slice(-4) })
-  var chars = Array.from(text)
+  var chars = Array.from(flattenText(typeof value === "string" ? value : "")).map(function (c) {
+    var code = c.codePointAt(0)
+    return invisible(code) ? "\\u{" + code.toString(16) + "}" : c
+  })
   var limit = max || 512
-  return chars.length > limit ? chars.slice(0, limit).join("") + "\u2026 " + (chars.length - limit) + " more characters" : text
+  return chars.length > limit ? chars.slice(0, limit).join("") + "\u2026 " + (chars.length - limit) + " more characters" : chars.join("")
 }
 
-// Whole seconds left before `deadlineUnix` at `nowUnix` (both wall clock seconds); 0 with none.
-function secondsLeft(deadlineUnix, nowUnix) {
-  return deadlineUnix > 0 ? Math.max(0, Math.ceil(deadlineUnix - nowUnix)) : 0
+// How long the card waits for a touch, counted from when it asks for one, like the remote card's
+// wait (remote-approval's card_secs is 27 s). An unanswered touch prompt is then cancelled.
+var KEY_TOUCH_S = 30
+
+// Whole seconds left before `deadline` at `now` (both wall clock seconds); 0 with none.
+function secondsLeft(deadline, now) {
+  return deadline > 0 ? Math.max(0, Math.ceil(deadline - now)) : 0
 }
 
-// The card's deadline is the companion's: a request waiting for its turn is cancelled there; one
-// asking the key is cancelled by the card, as a remote card nobody answers expires. Typing a
-// password or a PIN never expires.
-function expiresNow(mode, deadlineUnix, nowUnix) {
-  return mode === "key" && deadlineUnix > 0 && nowUnix >= deadlineUnix
+// Only a touch prompt expires; typing a password or a PIN never does.
+function expiresNow(mode, deadline, now) {
+  return mode === "key" && deadline > 0 && now >= deadline
+}
+
+// The command and the user from polkit's own pkexec message ("Authentication is needed to run
+// `X' as the super user" or "... as user Y"): polkitd writes it, so no requester can change it.
+function runCommand(message) {
+  var m = flattenText(message).match(/^Authentication is (?:needed|required) to run [`']([^`']+)[`'] as (the super user|user (.+?))\.?$/i)
+  return m ? {command: m[1], runAs: m[3] || "root"} : {command: "", runAs: ""}
 }
 
 // The companion's waiting-notice token: exactly notices.new_token's form (`auth-` + 4 lowercase
@@ -876,18 +896,18 @@ function localPresentation(options) {
 
 if (typeof module !== "undefined") module.exports.localPresentation = localPresentation
 
-// The time left, as the remote card shows it, only where the card's deadline applies.
+// The time left, as the remote card shows it, only on a touch prompt: the one the card cancels.
 function countdownText(o) {
-  var counting = (o.mode === "key" || o.mode === "waiting") && !o.submitted && !o.failed
+  var counting = o.mode === "key" && !o.submitted && !o.failed
   return counting && o.secondsLeft > 0 ? " \u00b7 " + o.secondsLeft + " s" : ""
 }
 
-// What the remote card shows about a request, from the linked pkexec and this host: the remote
+// What the remote card shows about a request, from polkit's message and this host: the remote
 // card's "as <user>" line with the host (polkit's own message when neither is known), the command,
 // and their rows.
 function requestFacts(o, fallback) {
-  var p = o.process || {}
-  var command = shownText(p.command, 512), runAs = shownText(p.runAs, 64), host = shownText(o.host, 64)
+  var run = runCommand(fallback)
+  var command = shownText(run.command, 512), runAs = shownText(run.runAs, 64), host = shownText(o.host, 64)
   var rows = []
   if (host) rows.push({text:"Host: " + host})
   if (runAs) rows.push({text:"User: " + runAs})
@@ -929,4 +949,5 @@ function presentation(options) {
     submitLabel:"Authorize"}
 }
 if (typeof module !== "undefined" && module.exports) module.exports.presentation = presentation
-if (typeof module !== "undefined") Object.assign(module.exports, {shownText: shownText, secondsLeft: secondsLeft, expiresNow: expiresNow})
+if (typeof module !== "undefined") Object.assign(module.exports, {shownText: shownText, secondsLeft: secondsLeft, expiresNow: expiresNow,
+                                                         runCommand: runCommand, KEY_TOUCH_S: KEY_TOUCH_S})

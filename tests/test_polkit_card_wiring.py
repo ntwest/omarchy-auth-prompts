@@ -272,3 +272,20 @@ def test_the_cards_hold_matches_the_settings_default() -> None:
     m = re.search(r"^var LOCKED_HOLD_MS = (\d+)", model, re.MULTILINE)
     assert m is not None
     assert int(m.group(1)) / 1000 == settings.TIMINGS["locked_hold"][0]
+
+
+def test_each_request_and_each_touch_prompt_gets_its_own_touch_deadline() -> None:
+    """Review 2 December: a deadline must never carry over from an earlier request or an earlier
+    phase. It is set again whenever the card's mode changes and whenever a request begins or ends."""
+    assert re.search(r"onPresentationModeChanged:\s*armKeyDeadline\(\)", QML)
+    arm = body("armKeyDeadline")
+    assert 'presentationMode === "key" ? nowUnix + PolkitModel.KEY_TOUCH_S : 0' in arm
+    for name in ("resetSnapshot", "beginFlow"):
+        assert "armKeyDeadline()" in body(name), name
+
+
+def test_only_an_unanswered_touch_prompt_on_screen_is_cancelled() -> None:
+    timer = QML[QML.index("id: countdownTimer"):]
+    timer = timer[: timer.index("\n  }\n")]
+    assert "running: root.dialogVisible && !root.closing && !root.previewing && root.keyDeadline > 0" in timer
+    assert "PolkitModel.expiresNow(root.presentationMode, root.keyDeadline, root.nowUnix)) root.cancelRequest()" in timer

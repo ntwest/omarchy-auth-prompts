@@ -18,7 +18,7 @@ assert.equal(local.iconOnly, true)
 const longAction='Authentication is needed to run `/usr/bin/true\' as the super user'
 const shortLocal=polkit.presentation({context:{action:longAction},mode:'key',messages:[]})
 assert.equal(shortLocal.title,"Authorize running '/usr/bin/true'")
-assert.equal(shortLocal.subtitle,longAction)
+assert.equal(shortLocal.subtitle,'as root')
 assert.ok(shortLocal.details.some(x=>x.text.includes(longAction)))
 const unitAction='Authentication is required to manage system service or unit files.'
 const unitCard=polkit.presentation({context:{action:unitAction},mode:'key',messages:[],actionId:'org.freedesktop.systemd1.manage-unit-files'})
