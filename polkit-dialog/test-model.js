@@ -590,7 +590,9 @@ check(m.presentation({context: {action: "Authorize a command"}, mode: "pin", mes
     check(m.presentation({context: {action}, mode, messages: [], secondsLeft: 25}).status.includes(" s"), false,
           "no countdown in " + mode + ": only a touch prompt expires")
   check(m.presentation({context: {action}, mode: "key", messages: [], submitted: true, secondsLeft: 25}).status.includes("25 s"),
-        false, "no countdown once submitted")
+        true, "the next touch counts down after submission")
+  check(m.presentation({context: {}, mode: "key", failed: true, secondsLeft: 24, messages: []}).status,
+        "Touch your security key · 24 s", "the touch retry counts down after a failed response")
   const bare = m.presentation({context: {}, mode: "key", messages: []})
   check(bare.subtitle, "Authorize local action", "without a pkexec message or host: polkit's message")
   check(bare.command, "", "no command invented")

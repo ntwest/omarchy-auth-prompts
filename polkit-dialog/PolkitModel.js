@@ -596,7 +596,7 @@ if (typeof module !== "undefined") module.exports.localPresentation = localPrese
 
 // The time left, as the remote card shows it, only on a touch prompt: the one the card cancels.
 function countdownText(o) {
-  var counting = o.mode === "key" && !o.submitted && !o.failed
+  var counting = o.mode === "key"
   return counting && o.secondsLeft > 0 ? " \u00b7 " + o.secondsLeft + " s" : ""
 }
 

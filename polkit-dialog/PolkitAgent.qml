@@ -977,7 +977,16 @@ Item {
 
     function onInputPromptChanged() { root.pamEvent(); root.syncFromFlow() }
     function onResponseVisibleChanged() { root.pamEvent(); root.syncFromFlow() }
-    function onSupplementaryMessageChanged() { root.pamEvent(); root.syncFromFlow() }
+    function onSupplementaryMessageChanged() {
+      root.pamEvent()
+      root.syncFromFlow()
+      // A fresh PAM touch instruction starts another wait after a password or PIN.
+      if (!polkitAgent.flow || polkitAgent.flow.supplementaryIsError ||
+          !SecurityKey.messageLooksSecurityKey(root.currentSupplementary) ||
+          !/\btouch\b/i.test(root.currentSupplementary)) return
+      root.submitted = false
+      root.armKeyDeadline()
+    }
     function onSupplementaryIsErrorChanged() { root.pamEvent() }
     function onFailedChanged() { root.pamEvent(); root.syncFromFlow() }
 
