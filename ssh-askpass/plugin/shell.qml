@@ -16,8 +16,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
-import qs.Commons
-import qs.Ui
+import qs.Commons as Commons
 import "AskpassModel.js" as AskpassModel
 import "InstallPaths.js" as InstallPaths
 import "AuthUi" as SharedAuth
@@ -29,27 +28,27 @@ Item {
   property var shell: null
   property var manifest: null
 
-  property string fontFamily: Style.font.menuFamily
+  property string fontFamily: Commons.Style.font.menuFamily
   // Same surfaces as the polkit dialog, but its own accent, so a remote SSH login never looks
   // like a local root prompt: the polkit accent's opposite hue follows the theme. Grey themes
   // use blue. A colliding or low-contrast theme override selects another visible accent.
   // Override with [ssh-askpass] accent / border in shell.toml.
   property color preferredAccent: {
-    var override = Color.pick("ssh-askpass.accent", "")
+    var override = Commons.Color.pick("ssh-askpass.accent", "")
     if (override) return override
-    var a = Color.polkit.accent
+    var a = Commons.Color.polkit.accent
     if (a.hslSaturation < 0.2) return "#3fa7d6"
     return Qt.hsla((a.hslHue + 0.5) % 1, Math.min(a.hslSaturation, 0.85), Math.min(Math.max(a.hslLightness, 0.58), 0.72), 1)
   }
-  property color background: Color.polkit.background
-  property color foreground: Color.polkit.text
-  readonly property color ordinaryAccent: selectAccent(preferredAccent, [Color.polkit.accent])
+  property color background: Commons.Color.polkit.background
+  property color foreground: Commons.Color.polkit.text
+  readonly property color ordinaryAccent: selectAccent(preferredAccent, [Commons.Color.polkit.accent])
   property color accent: ordinaryAccent
-  property var borderSpec: Border.surfaceSpec("ssh-askpass", "border", accent, Math.max(1, Style.space(2)), "border-alpha")
-  property color scrim: Color.polkit.scrim
-  readonly property int cornerRadius: Style.cornerRadius
-  property int contentMargin: Style.spacing.panelPadding
-  property int fieldHeight: Math.max(Style.space(42), Style.spacing.controlHeight)
+  property var borderSpec: Commons.Border.surfaceSpec("ssh-askpass", "border", accent, Math.max(1, Commons.Style.space(2)), "border-alpha")
+  property color scrim: Commons.Color.polkit.scrim
+  readonly property int cornerRadius: Commons.Style.cornerRadius
+  property int contentMargin: Commons.Style.spacing.panelPadding
+  property int fieldHeight: Math.max(Commons.Style.space(42), Commons.Style.spacing.controlHeight)
 
   property bool opened: false
   property string mode: "pin"
@@ -95,12 +94,12 @@ Item {
   property int keyCount: 0
   // [polkit] security-key-icon-blink, shared with the polkit dialog: always | multiple | never.
   readonly property bool blinkKey: {
-    var s = String(Color.shellValues["polkit.security-key-icon-blink"] || "").trim().toLowerCase()
+    var s = String(Commons.Color.shellValues["polkit.security-key-icon-blink"] || "").trim().toLowerCase()
     if (s === "always") return true
     if (s === "never" || s === "none" || s === "off") return false
     return keyCount > 1
   }
-  readonly property bool labelReversed: (labelStyleOverride || Color.pick("ssh-askpass.label-style", "reverse")) !== "plain"
+  readonly property bool labelReversed: (labelStyleOverride || Commons.Color.pick("ssh-askpass.label-style", "reverse")) !== "plain"
   readonly property bool touchMode: mode === "touch"
   // The key view: a touch, or holding for ssh's next prompt (dimmed key, no field, like polkit's).
   readonly property bool keyView: touchMode || waiting
@@ -115,18 +114,18 @@ Item {
   // every other answer (PIN, server password, key passphrase) is masked.
   readonly property bool clearText: AskpassModel.showClear(mode, serverPrompt, prompt, clearPrompt)
   // Same glyph and hint as the polkit dialog: [polkit] security-key-icon / -hint in shell.toml.
-  readonly property string securityKeyGlyph: glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
+  readonly property string securityKeyGlyph: glyphFromSetting(Commons.Color.shellValues["polkit.security-key-icon"], "U+F43D")
   // Always shown (unlike polkit's optional hint): say what the touch is for.
   readonly property string touchHint: AskpassModel.keyHint(waiting, keyCount, bio)
   readonly property string sshAction: waiting ? "Waiting for SSH login" : touchMode ? touchHint :
     mode === "pin" ? "Enter PIN to log in" : "Answer to log in"
   // Keep the action control below the complete route and context. The control still uses the polkit-sized key square or a wide input field.
   readonly property int cardHeight: fieldHeight + contentMargin * 2
-  readonly property int inputCardWidth: Math.min(Style.space(540), panel.width - Style.gapsOut * 2)
+  readonly property int inputCardWidth: Math.min(Commons.Style.space(540), panel.width - Commons.Style.gapsOut * 2)
   readonly property int cardWidth: keyView ? cardHeight : inputCardWidth
   // Whether the question fits the field, measured with the field's font against its width (the
   // input card's width less its margins and the padlock column).
-  readonly property bool questionFits: questionMetrics.advanceWidth <= inputCardWidth - contentMargin * 2 - Style.space(40)
+  readonly property bool questionFits: questionMetrics.advanceWidth <= inputCardWidth - contentMargin * 2 - Commons.Style.space(40)
   readonly property string placeholder: AskpassModel.placeholder(mode, prompt, serverPrompt, questionFits)
   // The lines above the question (host, fingerprint), shown in full under the card.
   readonly property string promptDetail: AskpassModel.promptDetail(mode, prompt, serverPrompt, questionFits)
@@ -339,7 +338,7 @@ Item {
   TextMetrics {
     id: questionMetrics
     font.family: root.fontFamily
-    font.pixelSize: Style.font.body
+    font.pixelSize: Commons.Style.font.body
     text: AskpassModel.question(root.prompt, root.serverPrompt)
   }
 
@@ -355,8 +354,8 @@ Item {
     Rectangle { anchors.fill: parent; color: root.scrim }
     Rectangle {
       visible: root.preview && root.previewOpts.backdrop
-      anchors.horizontalCenter: parent.horizontalCenter
-      y: Math.max(Style.space(16), (panel.height - authCard.anchorHeight) / 2)
+      anchors.horizontalCenter: authCard.parent.horizontalCenter
+      y: Math.max(Commons.Style.space(16), (panel.height - authCard.anchorHeight) / 2)
       width: AskpassModel.PREVIEW_BACKDROP.width
       height: AskpassModel.PREVIEW_BACKDROP.height
       color: root.background
@@ -367,10 +366,10 @@ Item {
     SharedAuth.AuthCard {
       id: authCard
       objectName: "authCard"
-      anchors.horizontalCenter: parent.horizontalCenter
-      y: Math.max(Style.space(16), (panel.height - authCard.anchorHeight) / 2)
-      width: Math.min(authCard.implicitWidth, panel.width - Style.gapsOut * 2)
-      height: Math.min(implicitHeight, panel.height - y - Style.space(16))
+      anchors.horizontalCenter: authCard.parent.horizontalCenter
+      y: Math.max(Commons.Style.space(16), (panel.height - authCard.anchorHeight) / 2)
+      width: Math.min(authCard.implicitWidth, panel.width - Commons.Style.gapsOut * 2)
+      height: Math.min(authCard.implicitHeight, panel.height - authCard.y - Commons.Style.space(16))
       requestKind: root.kind === "git" ? "Git" : "SSH"
       title: root.presentation.title
       subtitle: root.presentation.subtitle
@@ -400,7 +399,7 @@ Item {
       blinkIcon: root.touchMode && root.blinkKey
       dimIcon: root.waiting
       onSubmitRequested: {
-        if (root.presentation.hostQuestion) answerInput.text = "yes"
+        if (root.presentation.hostQuestion) root.answerInput.text = "yes"
         root.submitResponse()
       }
       onCancelRequested: root.dismiss()

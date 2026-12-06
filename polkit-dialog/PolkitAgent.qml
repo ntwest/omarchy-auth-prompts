@@ -1,10 +1,10 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import Quickshell.Io
 import Quickshell.Services.Polkit
 import Quickshell.Wayland
-import qs.Commons
-import qs.Ui
+import qs.Commons as Commons
 import "PolkitModel.js" as PolkitModel
 import "SecurityKey.js" as SecurityKey
 import "InstallPaths.js" as InstallPaths
@@ -13,24 +13,24 @@ import "AuthUi" as SharedAuth
 Item {
   id: root
 
-  property string fontFamily: Style.font.menuFamily
-  // Bound to the central [polkit] section in shell.toml via Color.qml.
-  property color accent: Color.polkit.accent
-  property color background: Color.polkit.background
-  property color foreground: Color.polkit.text
-  property color border: Color.polkit.border
-  property color borderError: Color.polkit.borderError
-  property var borderSpec: Border.surfaceSpec("polkit", errorFlash ? "border-error" : "border", errorFlash ? borderError : border, Math.max(1, Style.space(2)), "border-alpha")
-  property color scrim: Color.polkit.scrim
+  property string fontFamily: Commons.Style.font.menuFamily
+  // Bound to the central [polkit] section in shell.toml via Commons.Color.qml.
+  property color accent: Commons.Color.polkit.accent
+  property color background: Commons.Color.polkit.background
+  property color foreground: Commons.Color.polkit.text
+  property color border: Commons.Color.polkit.border
+  property color borderError: Commons.Color.polkit.borderError
+  property var borderSpec: Commons.Border.surfaceSpec("polkit", errorFlash ? "border-error" : "border", errorFlash ? borderError : border, Math.max(1, Commons.Style.space(2)), "border-alpha")
+  property color scrim: Commons.Color.polkit.scrim
   // [polkit] label-style = "reverse" in shell.toml: the "Authorize running ..." label as a solid
   // accent box with dark or light bold text, whichever reads better on the accent (added
   // 2026-10-05, from ntw.ssh-askpass). Default "plain" is the stock look.
-  readonly property bool labelReversed: (previewing && previewOpts.labelStyle ? previewOpts.labelStyle : Color.pick("polkit.label-style", "plain")) === "reverse"
+  readonly property bool labelReversed: (previewing && previewOpts.labelStyle ? previewOpts.labelStyle : Commons.Color.pick("polkit.label-style", "plain")) === "reverse"
   readonly property real accentLuminance: 0.2126 * linear(accent.r) + 0.7152 * linear(accent.g) + 0.0722 * linear(accent.b)
   readonly property color reversedLabelText: accentLuminance > 0.18 ? "#141414" : "#ffffff"
-  readonly property int cornerRadius: Style.cornerRadius
-  property int contentMargin: Style.spacing.panelPadding
-  property int fieldHeight: Math.max(Style.space(42), Style.spacing.controlHeight)
+  readonly property int cornerRadius: Commons.Style.cornerRadius
+  property int contentMargin: Commons.Style.spacing.panelPadding
+  property int fieldHeight: Math.max(Commons.Style.space(42), Commons.Style.spacing.controlHeight)
 
   property bool closing: false
   property bool submitted: false
@@ -174,10 +174,10 @@ Item {
   // Icon and hint come from [polkit] in shell.toml, like the dialog's colours:
   // security-key-icon = "U+F43D" (or the glyph), security-key-hint = "text" or none.
   // A machine-level ~/.config/omarchy/shell.toml overrides the theme's.
-  readonly property string securityKeyGlyph: SecurityKey.glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
+  readonly property string securityKeyGlyph: SecurityKey.glyphFromSetting(Commons.Color.shellValues["polkit.security-key-icon"], "U+F43D")
   // FIDO devices plugged in, refreshed per request, to word the default hint.
   property int securityKeyDeviceCount: 0
-  readonly property string securityKeyHint: SecurityKey.securityKeyHint(Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount, companionBio)
+  readonly property string securityKeyHint: SecurityKey.securityKeyHint(Commons.Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount, companionBio)
   // One line under the key: the touch hint in key mode (if enabled), or a status while pending.
   readonly property string statusText: SecurityKey.securityKeyStatusText({
     keyMode: showSecurityKeyGlyph,
@@ -200,7 +200,7 @@ Item {
   })
   readonly property bool showPasswordNote: !waitingMode && passwordNote.length > 0
   // security-key-icon-blink = always | multiple | never (default multiple).
-  readonly property bool blinkSecurityKeyIcon: showSecurityKeyGlyph && SecurityKey.securityKeyBlink(Color.shellValues["polkit.security-key-icon-blink"], securityKeyDeviceCount)
+  readonly property bool blinkSecurityKeyIcon: showSecurityKeyGlyph && SecurityKey.securityKeyBlink(Commons.Color.shellValues["polkit.security-key-icon-blink"], securityKeyDeviceCount)
   // pam_u2f asks for the key's PIN before the touch when PIN verification is on.
   readonly property bool pinRequested: responseRequired && SecurityKey.promptLooksSecurityKeyPin(currentPrompt)
   // Two card sizes only: a square that frames the key or fingerprint icon, and a wide input card
@@ -215,7 +215,7 @@ Item {
     fingerprintMode ? "Scan your finger to authorize this local action" :
     responseRequired ? "Enter password to authorize this local action" : "Waiting for local authentication"
   readonly property int cardHeight: fieldHeight + contentMargin * 2
-  readonly property int inputCardWidth: Math.min(Style.space(540), panel.width - Style.gapsOut * 2)
+  readonly property int inputCardWidth: Math.min(Commons.Style.space(540), panel.width - Commons.Style.gapsOut * 2)
   readonly property int cardWidth: waitingMode ? cardHeight : inputCardWidth
   readonly property var messages: PolkitModel.cardMessages({status: statusText, showStatus: showStatusText,
                                                             note: passwordNote, showNote: showPasswordNote,
@@ -626,7 +626,7 @@ Item {
     repeat: false
     onTriggered: {
       root.inputGuard = false
-      passwordInput.text = ""
+      root.passwordInput.text = ""
     }
   }
 
@@ -754,8 +754,8 @@ Item {
     interval: 300
     repeat: false
     onTriggered: {
-      closing = false
-      resetSnapshot()
+      root.closing = false
+      root.resetSnapshot()
     }
   }
 
@@ -971,7 +971,7 @@ Item {
     function onIsResponseRequiredChanged() {
       root.pamEvent()
       root.syncFromFlow()
-      if (!polkitAgent.flow || !polkitAgent.flow.isResponseRequired) passwordInput.text = ""
+      if (!polkitAgent.flow || !polkitAgent.flow.isResponseRequired) root.passwordInput.text = ""
       Qt.callLater(root.refocus)
     }
 
@@ -1022,8 +1022,8 @@ Item {
     Rectangle { anchors.fill: parent; color: root.scrim }
     Rectangle {
       visible: root.previewing && root.previewOpts.backdrop
-      anchors.horizontalCenter: parent.horizontalCenter
-      y: Math.max(Style.space(16), (panel.height - authCard.anchorHeight) / 2)
+      anchors.horizontalCenter: authCard.parent.horizontalCenter
+      y: Math.max(Commons.Style.space(16), (panel.height - authCard.anchorHeight) / 2)
       width: PolkitModel.PREVIEW_BACKDROP.width
       height: PolkitModel.PREVIEW_BACKDROP.height
       color: root.background
@@ -1034,11 +1034,11 @@ Item {
     SharedAuth.AuthCard {
       id: authCard
       objectName: "authCard"
-      anchors.horizontalCenter: parent.horizontalCenter
-      y: Math.max(Style.space(16), (panel.height - authCard.anchorHeight) / 2)
+      anchors.horizontalCenter: authCard.parent.horizontalCenter
+      y: Math.max(Commons.Style.space(16), (panel.height - authCard.anchorHeight) / 2)
       anchors.horizontalCenterOffset: root.shakeOffset
-      width: Math.min(authCard.implicitWidth, panel.width - Style.gapsOut * 2)
-      height: Math.min(implicitHeight, panel.height - y - Style.space(16))
+      width: Math.min(authCard.implicitWidth, panel.width - Commons.Style.gapsOut * 2)
+      height: Math.min(authCard.implicitHeight, panel.height - authCard.y - Commons.Style.space(16))
       opacity: root.cardShown ? 1 : 0
       // Use the polkit action as the heading. Process attribution stays in Details.
       title: root.presentation.title
