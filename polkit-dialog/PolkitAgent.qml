@@ -35,6 +35,18 @@ Item {
   property bool closing: false
   property bool submitted: false
   property string currentMessage: ""
+  // What a command asked its next prompt to say (omarchy.polkit expect): one
+  // prompt, for that program, within a minute.
+  property var expected: null
+  property string currentExpectedLabel: ""
+  // Coding agent behind a pkexec prompt ({ mark, name, light }), via Omarchy's requester.py.
+  property var currentAgent: null
+  property bool requesterPending: false
+  property int requestSerial: 0
+  // Encrypted drive unlock (omarchy.polkit unlockDrive), queued one card at a time.
+  property string driveDevice: ""
+  property string driveLabel: ""
+  property var driveQueue: []
   property alias passwordInput: authCard.input
   property alias keyCatcher: authCard.focusTarget
   property var requestingProcess: null
@@ -44,13 +56,16 @@ Item {
   property string companionHost: ""
   property real nowUnix: Date.now() / 1000
   readonly property string requestIdentity: polkitAgent.flow ? String(polkitAgent.flow.cookie || "") : ""
-  readonly property string presentationMode: pinRequested ? "pin" : showSecurityKeyGlyph ? "key" : fingerprintMode ? "fingerprint" : waitingMode ? "waiting" : "password"
+  readonly property string presentationMode: driveDevice !== "" ? "password" : (pinRequested ? "pin" : showSecurityKeyGlyph ? "key" : fingerprintMode ? "fingerprint" : waitingMode ? "waiting" : "password")
   readonly property var presentation: PolkitModel.presentation({context: localContext,
     mode: presentationMode,
     bio: companionBio, messages: messages, submitted: submitted, failed: errorFlash || failed,
     actionId: polkitAgent.flow ? String(polkitAgent.flow.actionId || "") : "",
     process: requestingProcess, host: companionHost,
-    secondsLeft: PolkitModel.secondsLeft(keyDeadline, nowUnix)})
+    secondsLeft: PolkitModel.secondsLeft(keyDeadline, nowUnix),
+    driveDevice: driveDevice, driveLabel: driveLabel,
+    expectedLabel: currentExpectedLabel,
+    agentName: currentAgent ? currentAgent.name : ""})
   onPresentationModeChanged: armKeyDeadline()
   function armKeyDeadline() {
     nowUnix = Date.now() / 1000
@@ -113,7 +128,7 @@ Item {
   property var companions: ({})
   property string queueText: ""
   readonly property bool dialogVisible: PolkitModel.cardVisible({previewing: previewing, closing: closing,
-    shownBeforeClose: shownBeforeClose, active: polkitAgent.isActive, pamSeen: pamSeen,
+    shownBeforeClose: shownBeforeClose, driveActive: driveDevice !== "", active: polkitAgent.isActive, pamSeen: pamSeen,
     companion: companionState, holding: holdingBack, lockHeld: lockHeld})
   // We show one method at a time. Fingerprint owns the dialog while PAM is
   // waiting on the reader (lid open, sensor enrolled); the moment PAM asks for
@@ -249,6 +264,67 @@ Item {
     if (securityKeyConfigured && !securityKeyDevicesProc.running) securityKeyDevicesProc.running = true
   }
 
+  function clearRequester() {
+    currentAgent = null
+    requesterPending = false
+    requesterTimeout.stop()
+    requestSerial++
+  }
+
+  function findRequester() {
+    clearRequester()
+    requesterPending = PolkitModel.promptProgram(currentMessage) !== ""
+    if (!requesterPending) return
+    requesterTimeout.restart()
+    lookUpRequester()
+  }
+
+  function lookUpRequester() {
+    if (requesterProc.running) return
+    var omarchyPath = Quickshell.env("OMARCHY_PATH") || "/usr/share/omarchy"
+    requesterProc.forSerial = requestSerial
+    requesterProc.command = ["/usr/bin/python3", omarchyPath + "/shell/plugins/polkit/requester.py", PolkitModel.promptProgram(currentMessage)]
+    requesterProc.running = true
+  }
+
+  function queueDrive(device, label) {
+    if (!device || device === driveDevice || driveQueue.some(function(d) { return d.device === device })) return
+    driveQueue = driveQueue.concat([{ device: device, label: label }])
+    nextDrive()
+  }
+
+  function nextDrive() {
+    if (driveDevice !== "" || polkitAgent.isActive || driveQueue.length === 0) return
+    var next = driveQueue[0]
+    driveQueue = driveQueue.slice(1)
+    beginDrive(next.device, next.label)
+  }
+
+  function beginDrive(device, label) {
+    if (previewing) endPreview()
+    closeTimer.stop()
+    closing = false
+    resetSnapshot()
+    driveDevice = device
+    driveLabel = label
+    responseRequired = true
+    Qt.callLater(refocus)
+  }
+
+  function driveChecked(device, exitCode, error) {
+    if (exitCode === 0) driveQueue = driveQueue.filter(function(d) { return d.device !== device })
+    if (device !== driveDevice) return
+    if (exitCode !== 0 && /Incorrect passphrase|No passphrase/.test(error)) {
+      triggerFailureFeedback()
+      return
+    }
+    if (exitCode !== 0) console.warn("omarchy drive unlock failed: " + error.trim())
+    driveDevice = ""
+    driveLabel = ""
+    resetSnapshot()
+    nextDrive()
+  }
+
   function resetSnapshot() {
     lockHold = PolkitModel.noLockHold()
     lastLockState = ""
@@ -264,6 +340,8 @@ Item {
     companionPinRetries = -1
     pamSeen = false
     currentMessage = ""
+    currentExpectedLabel = ""
+    clearRequester()
     currentPrompt = ""
     currentSupplementary = ""
     responseRequired = false
@@ -396,6 +474,18 @@ Item {
     function endPreview(): string { return root.endPreview() }
   }
 
+  ShellIpc {
+    target: "omarchy.polkit"
+    function expect(program: string, label: string): string {
+      root.expected = { program: program, label: label, until: Date.now() + 60000 }
+      return "ok"
+    }
+    function unlockDrive(device: string, label: string): string {
+      root.queueDrive(device, label)
+      return "ok"
+    }
+  }
+
   // The flow beginFlow last ran for: the header must name the request a touch approves, whatever
   // order Quickshell signals a queued request in (docs/architecture/local-authentication.md).
   property var begunFlow: null
@@ -403,6 +493,11 @@ Item {
   function beginFlow() {
     if (!PolkitModel.shouldBegin(begunFlow, polkitAgent.flow)) return
     begunFlow = polkitAgent.flow
+    if (driveDevice !== "") {
+      driveQueue = [{ device: driveDevice, label: driveLabel }].concat(driveQueue)
+      driveDevice = ""
+      driveLabel = ""
+    }
     if (previewing) endPreview()  // a real request always wins
     closeTimer.stop()
     closing = false
@@ -447,6 +542,9 @@ Item {
     shownTold = false
     refreshSecurityKeyDevices()
     syncFromFlow()
+    currentExpectedLabel = PolkitModel.expectedLabel(currentMessage, expected, Date.now())
+    if (currentExpectedLabel !== "") expected = null
+    findRequester()
     // Quickshell starts PAM before QML hears of the request: it may have spoken already.
     if (PolkitModel.pamSpoke(polkitAgent.flow)) pamEvent()
     if (dialogVisible) {    // up at once (PAM spoke, no companion): no change signal
@@ -655,6 +753,19 @@ Item {
 
   function submitResponse() {
     if (previewing || inputGuard) return
+    if (driveDevice !== "") {
+      if (submitted) return
+      submitted = true
+      errorFlash = false
+      driveUnlock.secret = passwordInput.text
+      driveUnlock.device = driveDevice
+      driveUnlock.command = ["udisksctl", "unlock", "--no-user-interaction", "--block-device", driveDevice, "--key-file", "/dev/stdin"]
+      driveUnlock.stdinEnabled = true
+      driveUnlock.running = true
+      passwordInput.text = ""
+      keyCatcher.forceActiveFocus()
+      return
+    }
     var flow = polkitAgent.flow
     if (!flow || !flow.isResponseRequired) return
     pinSubmitted = pinRequested
@@ -721,6 +832,13 @@ Item {
   function cancelRequest(lockedCancel) {
     if (previewing) {
       endPreview()
+      return
+    }
+    if (driveDevice !== "") {
+      driveDevice = ""
+      driveLabel = ""
+      resetSnapshot()
+      nextDrive()
       return
     }
     if (!lockedCancel) {
@@ -937,6 +1055,45 @@ Item {
     requestActive: polkitAgent.isActive
   }
 
+  Process {
+    id: requesterProc
+    property int forSerial: 0
+    stdout: StdioCollector { id: requesterOut; waitForEnd: true }
+    onExited: {
+      if (forSerial === root.requestSerial) {
+        requesterTimeout.stop()
+        if (root.dialogVisible) root.currentAgent = PolkitModel.parseRequester(requesterOut.text)
+        root.requesterPending = false
+      } else if (root.requesterPending) {
+        Qt.callLater(root.lookUpRequester)
+      }
+    }
+  }
+
+  Timer {
+    id: requesterTimeout
+    interval: 1000
+    repeat: false
+    onTriggered: {
+      root.requestSerial++
+      root.requesterPending = false
+    }
+  }
+
+  // The password goes over stdin, never argv, and closing stdin ends it.
+  Process {
+    id: driveUnlock
+    property string secret: ""
+    property string device: ""
+    stderr: StdioCollector { id: driveUnlockError; waitForEnd: true }
+    onStarted: {
+      write(secret)
+      secret = ""
+      stdinEnabled = false
+    }
+    onExited: function(exitCode) { root.driveChecked(device, exitCode, String(driveUnlockError.text || "")) }
+  }
+
   PolkitAgent {
     id: polkitAgent
     path: "/org/omarchy/PolkitAgent"
@@ -955,7 +1112,10 @@ Item {
         root.cardAppeared = false
         root.holdingBack = true
         root.begunFlow = null
-        if (!root.closing) root.resetSnapshot()
+        if (!root.closing && root.driveDevice === "") {
+          root.resetSnapshot()
+          root.nextDrive()
+        }
         Qt.callLater(authSettings.check)   // after requestActive has followed isActive
       }
     }
@@ -1017,7 +1177,7 @@ Item {
     color: "transparent"
     WlrLayershell.namespace: "omarchy-polkit"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
+    WlrLayershell.keyboardFocus: root.closing ? WlrKeyboardFocus.None : WlrKeyboardFocus.Exclusive
     exclusionMode: ExclusionMode.Ignore
     Rectangle { anchors.fill: parent; color: root.scrim }
     Rectangle {

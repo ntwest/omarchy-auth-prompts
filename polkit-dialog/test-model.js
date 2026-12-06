@@ -620,5 +620,38 @@ check(m.presentation({context: {action: "Authorize a command"}, mode: "pin", mes
     check(m.expiresNow(mode, 100, 200), false, mode + " never expires")
   check(m.expiresNow("key", 0, 200), false, "no deadline, no expiry")
   check(m.companionMessage(JSON.stringify({state: "turn", host: "omarchy-‮main"})).host, "omarchy-\\u{202e}main", "host cleaned")
+
+  // Omarchy 4.6: drive unlock, expectedLabel, requester parsing, udisks format label
+  check(m.promptProgram("Authentication is needed to run `/usr/bin/pacman -S foo' as the super user"), "/usr/bin/pacman -S foo", "promptProgram extracts command")
+  check(m.promptProgram("Authentication is required to format /dev/sdb1"), "", "promptProgram empty for non-pkexec")
+  check(m.singleLine("a\n  b\tc"), "a b c", "singleLine collapses whitespace")
+  check(m.expectedLabel("Authentication is needed to run `/usr/bin/pacman -S foo' as the super user",
+        {program: "/usr/bin/pacman -S foo", label: "Install Foo", until: 2000}, 1000), "Install Foo", "expectedLabel matches exact program")
+  check(m.expectedLabel("Authentication is needed to run `/usr/bin/pacman -S foo' as the super user",
+        {program: "pacman -S foo", label: "Install Foo", until: 2000}, 1000), "Install Foo", "expectedLabel matches basename")
+  check(m.expectedLabel("Authentication is needed to run `/usr/bin/pacman -S foo' as the super user",
+        {program: "/usr/bin/pacman -S foo", label: "Install Foo", until: 500}, 1000), "", "expectedLabel ignores expired")
+  const req = m.parseRequester("claude\tClaude\t1\n")
+  check(req && req.mark, "claude", "parseRequester parses mark")
+  check(req && req.name, "Claude", "parseRequester parses name")
+  check(req && req.light, true, "parseRequester parses light flag")
+  check(m.parseRequester("BAD!\tClaude\t0"), null, "parseRequester rejects invalid mark")
+  check(m.parseRequester(""), null, "parseRequester rejects empty")
+  check(m.authorizationLabel("Authentication is needed to run `/usr/bin/true' as the super user", "Claude"),
+        "Authorize Claude to run '/usr/bin/true'", "authorizationLabel includes agent name")
+  check(m.authorizationLabel("Authentication is required to format /dev/sdb1"),
+        "Authorize formatting of /dev/sdb1", "authorizationLabel formats udisks format prompt")
+  check(m.cardVisible({previewing: false, closing: false, driveActive: true, active: false}), true, "cardVisible true for active drive unlock")
+  const drivePres = m.presentation({driveDevice: "/dev/sdb1", driveLabel: "Backup · 1T", submitted: false, failed: false})
+  check(drivePres.title, "Unlock Backup · 1T", "drive presentation title")
+  check(drivePres.promptLabel, "Drive passphrase", "drive presentation promptLabel")
+  check(drivePres.submitLabel, "Unlock", "drive presentation submitLabel")
+  check(drivePres.showInput, true, "drive presentation shows input")
+  const expPres = m.presentation({context: {action: "Authentication is needed to run `/usr/bin/true' as the super user"},
+        mode: "password", expectedLabel: "Install Foo", agentName: "Claude", messages: []})
+  check(expPres.title, "Install Foo", "expectedLabel overrides default title")
+  const agentPres = m.presentation({context: {action: "Authentication is needed to run `/usr/bin/true' as the super user"},
+        mode: "password", agentName: "Claude", messages: []})
+  check(agentPres.title, "Authorize Claude to run '/usr/bin/true'", "agentName enriches pkexec title")
 }
 console.log(passed + " model tests pass")

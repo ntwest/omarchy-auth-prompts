@@ -110,10 +110,66 @@ function escapeStyled(text) {
 
 
 
-function authorizationLabel(message) {
+// pkexec's prompt, with its command line between a backtick and a quote. The
+// line can hold quotes of its own, so it runs to the last one before " as".
+var pkexecPrompt = /^Authentication is (?:needed|required) to run [`']([\s\S]+)[`'] as (?:the super user|user )/i
+
+function promptProgram(message) {
+  var match = String(message || "").match(pkexecPrompt)
+  return match ? match[1] : ""
+}
+
+function promptLine(line) {
+  var text = String(line || "")
+  return text.length > 80 ? text.slice(0, 38) + " ... " + text.slice(-37) : text
+}
+
+function matchesProgram(shown, want) {
+  if (!shown || !want) return false
+  if (want.charAt(0) === "/") return shown === want || shown === promptLine(want)
+  var clean = want.replace(/^\.\//, "")
+  var bare = "/" + clean
+  if (shown.slice(-bare.length) === bare && shown.slice(0, shown.length - bare.length).indexOf(" ") === -1) return true
+  if (shown.length !== 80 || shown.indexOf(" ... ") !== 38) return false
+  var head = shown.slice(0, 38)
+  var tail = shown.slice(-37)
+  if (bare.length < 37 || tail !== bare.slice(-37)) return false
+  var wantExe = "/" + clean.split(" ")[0]
+  if (head.indexOf(" ") !== -1) return head.split(" ")[0].slice(-wantExe.length) === wantExe
+  var lastSlash = head.lastIndexOf("/")
+  return lastSlash !== -1 && wantExe.indexOf(head.slice(lastSlash)) === 0
+}
+
+function expectedLabel(message, expected, nowMs) {
+  if (!expected || !expected.label || nowMs > expected.until) return ""
+  return matchesProgram(promptProgram(message), String(expected.program || "")) ? String(expected.label) : ""
+}
+
+function parseRequester(text) {
+  var parts = String(text || "").trim().split("\t")
+  if (parts.length < 2) return null
+  var mark = parts[0]
+  var name = parts[1].trim()
+  if (!/^[a-z0-9-]+$/.test(mark) || name === "") return null
+  return { mark: mark, name: name, light: parts[2] === "1" }
+}
+
+function singleLine(text) {
+  return String(text || "").replace(/\s+/g, " ").trim()
+}
+
+function authorizationLabel(message, agentName) {
   var text = String(message || "")
-  var match = text.match(/^Authentication is (?:needed|required) to run [`']([^`']+)[`'] as /i)
-  return match ? "Authorize running '" + match[1] + "'" : text
+  var match = text.match(pkexecPrompt)
+  if (match) {
+    var name = singleLine(agentName)
+    if (name !== "") return "Authorize " + name + " to run '" + match[1] + "'"
+    return "Authorize running '" + match[1] + "'"
+  }
+  var clean = singleLine(text)
+  match = clean.match(/^Authentication is required to format (.+)$/i)
+  if (match) return "Authorize formatting of " + match[1]
+  return text
 }
 
 // Heading when the requesting process is unknown. The operation comes from the action text.
@@ -128,10 +184,10 @@ function shortenTitle(phrase) {
   return cut.replace(/[.,;:\s]+$/, "") + "…"
 }
 
-function displayTitle(message) {
+function displayTitle(message, agentName) {
   var text = flattenText(message)
   if (!text || text === "Authorize local action") return "Authorize"
-  var labeled = authorizationLabel(text)
+  var labeled = authorizationLabel(text, agentName)
   if (labeled !== text) return shortenTitle(labeled)
   var authenticate = text.match(/^To (.+), you need to authenticate\.?$/i)
   var phrase = authenticate ? authenticate[1] : text.replace(/\.+$/, "").replace(ACTION_LEAD, "")
@@ -326,6 +382,7 @@ function companionStateAfter(current, said, appeared) {
 function cardVisible(o) {
   if (o.previewing) return true
   if (o.closing) return !!o.shownBeforeClose
+  if (o.driveActive) return true
   if (!o.active) return false
   if (o.lockHeld) return false   // held hidden on a locked screen for a seat's approval (lockedAction)
   if (o.pamSeen) return true
@@ -616,13 +673,32 @@ function requestFacts(o, action, fallback) {
 
 function presentation(options) {
   var o = options || {}
+  if (o.driveLabel) {
+    var driveStatus = o.submitted ? "Unlocking drive…" : (o.failed ? "Incorrect passphrase. Try again." : "")
+    var driveDetails = []
+    if (o.driveDevice) driveDetails.push({text: "Device: " + shownText(o.driveDevice, 256)})
+    return {
+      title: shortenTitle("Unlock " + singleLine(o.driveLabel)),
+      subtitle: "",
+      command: "",
+      status: driveStatus,
+      iconOnly: false,
+      warning: "",
+      details: driveDetails,
+      promptLabel: "Drive passphrase",
+      showInput: true,
+      showSubmit: true,
+      submitLabel: "Unlock"
+    }
+  }
   var context = o.context || {}
   var messages = o.messages || []
   var warnings = [], details = [], status = ""
   // polkit's message names the requester's program path: drawn escaped, like the command.
   var rawAction = String(context.action || "Authorize local action")
   var originalAction = shownText(rawAction, 512)
-  var title = displayTitle(originalAction)
+  var exp = singleLine(o.expectedLabel)
+  var title = exp !== "" ? shortenTitle(exp) : displayTitle(originalAction, o.agentName)
   details.push({text:"Requested action: " + originalAction})
   for (var i = 0; i < messages.length; i++) {
     var item = messages[i]
@@ -651,4 +727,6 @@ function presentation(options) {
 }
 if (typeof module !== "undefined" && module.exports) module.exports.presentation = presentation
 if (typeof module !== "undefined") Object.assign(module.exports, {shownText: shownText, secondsLeft: secondsLeft, expiresNow: expiresNow,
-                                                         runCommand: runCommand, KEY_TOUCH_S: KEY_TOUCH_S})
+                                                         runCommand: runCommand, KEY_TOUCH_S: KEY_TOUCH_S,
+                                                         promptProgram: promptProgram, expectedLabel: expectedLabel,
+                                                         parseRequester: parseRequester, singleLine: singleLine})
