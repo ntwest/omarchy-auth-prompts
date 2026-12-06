@@ -17,7 +17,7 @@ shared this source since 2026-10-05; it now supplies both laptops as well. Each 
 repo records its installed state and points here.
 
 | Machine | Role | Notes |
-|---|---|---|
+| --- | --- | --- |
 | `omarchy-main` | Main desktop, approval seat and target | [`machines/omarchy-main.md`](machines/omarchy-main.md) |
 | `omarchy-legion-laptop` | Approval seat and target | [`machines/omarchy-legion-laptop.md`](machines/omarchy-legion-laptop.md) |
 | `omarchy-basement` | Basement server (Jellyfin, Immich) and command target | [`machines/omarchy-basement.md`](machines/omarchy-basement.md) |
@@ -33,7 +33,7 @@ checks that remain. Their old architecture is in `docs/_archive/retired-privileg
 Proposed work: [screen unlock and USB/YubiKey boot unlock](docs/plans/2026-10-25-screen-and-boot-unlock.md), drafted 2026-10-25 and reviewed 2026-11-25. The proposal is plan-only. It does not authorize an auth rollout.
 
 | Path | What |
-|---|---|
+| --- | --- |
 | `polkit-dialog/` | `ntw.polkit`, a clone of Omarchy's `omarchy.polkit` shell plugin: YubiKey touch/PIN states, orphan and contention detection, optional reversed label. Plus the helpers it ships with (`security-key-status.py`, `fido_locks.py`, `pam-u2f-trace.py`) and the September diagnostics `fido-wait-free` and `fido-contention-watch`, which no machine runs since 2026-12-05 |
 | `ssh-askpass/` | `ntw.ssh-askpass` shell plugin and `omarchy-ssh-askpass`: password, passphrase and security-key prompts for ssh in a polkit-style dialog. |
 | `plans/` | The [roadmap](plans/README.md) and open design notes and investigations (device contention, key-only failures, LUKS, upstream reports, ...). Built behavior is in [docs/architecture/](docs/architecture.md) |
@@ -172,7 +172,7 @@ when no prompt is live. Rolling back to a release older than the `omarchy-auth-p
 launcher; use the checkout then.
 
 Tests run in test mode (`OMARCHY_AUTH_PROMPTS_TEST=1` plus a runtime override): temporary
-directories, a fake `pkexec`, no notifier, no shell. `make test` sets it. Outside test mode the
+directories, a fake `pkexec`, no notifier, no shell. `just test` sets it. Outside test mode the
 variables change nothing.
 
 ### Previewing the dialogs
@@ -205,3 +205,18 @@ Only the paired port-4 controls are cycled for two seconds; both are restored
 if cycling fails. Changed devices or unsupported ports are refused. Other
 machines get the replug advice without a reset action. Physical voltage cutoff
 and recovery of an actively stuck applet remain unverified.
+
+The local gate is `just ci`. Run `just setup` first in a new checkout. Ruff and basedpyright
+use `uv.lock`; ShellCheck 0.11.0, shfmt 3.14.1 and Taplo 0.10.0 use `mise.toml`. The gate
+uses ESLint 9.39.1, markdownlint-cli2 0.20.0 and yamllint 1.37.1 at exact versions. QML lint
+requires Qt 6.8 or later and Quickshell type metadata; this branch was checked with Qt 6.12.0.
+The QML interface stubs cover host settings and the separately packaged AuthCard.
+
+`just test` runs every suite even when one fails. Options go to pytest, for example
+`just test -k "install or rollback"`. Sprawl stays advisory in observe mode; pending edges
+still need the owner. Both sprawl recipes use `--no-update`.
+
+Build and test temporary files default to `/mnt/scratch`. An ignored `.env.just` can set
+`BUILD_SCRATCH_ROOT`. `just install-worktree-hook` registers a post-checkout command to copy
+that file into new worktrees. `just clean` removes only this project’s marked, unlocked
+scratch runs. Make gate and test targets delegate to Just.

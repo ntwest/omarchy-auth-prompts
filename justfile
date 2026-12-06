@@ -103,5 +103,5 @@ clean:
     @scripts/clean-build-scratch
 
 install-worktree-hook:
-    git config --local --get-all core.hooksPath && { echo 'Existing hooksPath: configure copy-build-scratch-env manually' >&2; exit 1; } || true
-    git config --local --add core.hooks.post-checkout.command 'common=$(git rev-parse --path-format=absolute --git-common-dir); script=${common%/.git}/scripts/copy-build-scratch-env; test ! -x "$script" || "$script" "$@"'
+    git config --local hook.copy-build-scratch-env.event post-checkout
+    git config --local hook.copy-build-scratch-env.command 'common=$(git rev-parse --path-format=absolute --git-common-dir); script=${common%/.git}/scripts/copy-build-scratch-env; test ! -x "$script" || "$script" "$@"'

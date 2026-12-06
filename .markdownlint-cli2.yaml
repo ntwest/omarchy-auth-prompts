@@ -1,6 +1,8 @@
 ---
 config:
   MD013: false
+  # Open-item numbers stay stable across section headings.
+  MD029: false
 ignores:
   - docs/_archive/**
   - .venv/**
