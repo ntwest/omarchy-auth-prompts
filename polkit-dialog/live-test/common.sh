@@ -10,7 +10,10 @@ state_root="${FIDO_TEST_STATE:-$HOME/.local/state/fido-dialog-test}"
 shell_path=/usr/share/omarchy/shell
 
 say() { echo "== $*"; }
-fail() { echo "${0##*/}: $*" >&2; exit 1; }
+fail() {
+  echo "${0##*/}: $*" >&2
+  exit 1
+}
 now() { date +%FT%T.%3N; }
 
 # The Omarchy shell's quickshell process (the PID changes on every shell restart).

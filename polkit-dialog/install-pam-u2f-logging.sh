@@ -30,7 +30,10 @@ dropin_dir=/etc/systemd/system/polkit-agent-helper@.service.d
 dropin=$dropin_dir/pam-u2f-log-filter.conf
 stamp=$(date +%Y%m%d-%H%M%S)
 
-grep -q 'pam_u2f\.so' "$pam" || { echo "no pam_u2f line in $pam -- nothing to do" >&2; exit 1; }
+grep -q 'pam_u2f\.so' "$pam" || {
+  echo "no pam_u2f line in $pam -- nothing to do" >&2
+  exit 1
+}
 
 # Remove debug options from the pam_u2f line only, longest option first so that the ` debug`
 # prefix inside ` debug_file=` can never be stripped on its own (which would leave `_file=...`
@@ -79,7 +82,7 @@ echo "  removed pam-u2f-digest units, /usr/local/bin/pam-u2f-trace, /var/log/pam
 
 echo "== journald filter on polkit-agent-helper@.service"
 install -d -m 0755 "$dropin_dir"
-cat > "$dropin" <<'EOF'
+cat >"$dropin" <<'EOF'
 # ALLOW-list. A deny-list was tried first and was the wrong shape: `debug` on the PAM line also
 # sets FIDO_DEBUG, so libfido2 hexdumps every CTAP frame, and those frames carry the credential ID
 # in hex -- 36 contiguous copies of it per authentication. The deny-list removed the *labelled*

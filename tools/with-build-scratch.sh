@@ -2,17 +2,17 @@
 set -eu
 
 if [ "${BUILD_SCRATCH_ROOT+x}" != x ]; then
-	exec "$@"
+  exec "$@"
 fi
 
 if [ -z "$BUILD_SCRATCH_ROOT" ] || ! root=$(CDPATH='' cd -P -- "$BUILD_SCRATCH_ROOT" 2>/dev/null && pwd -P) || [ ! -w "$root" ]; then
-	printf 'BUILD_SCRATCH_ROOT is missing or unwritable: %s\n' "${BUILD_SCRATCH_ROOT:-<empty>}" >&2
-	exit 1
+  printf 'BUILD_SCRATCH_ROOT is missing or unwritable: %s\n' "${BUILD_SCRATCH_ROOT:-<empty>}" >&2
+  exit 1
 fi
 
 if ! run_dir=$(mktemp -d -- "$root/x.XXXXXX"); then
-	printf 'Cannot create a build scratch directory under %s\n' "$root" >&2
-	exit 1
+  printf 'Cannot create a build scratch directory under %s\n' "$root" >&2
+  exit 1
 fi
 
 touch "$run_dir/.nobackup"

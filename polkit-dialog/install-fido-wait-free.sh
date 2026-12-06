@@ -20,19 +20,28 @@ if [[ ${1:-} == --uninstall ]]; then
   # only content was this line would leave it 0 bytes -- and an empty /etc/pam.d/polkit-1 falls
   # back to /etc/pam.d/other, which is pam_deny: a total polkit lockout.
   cp -a "$pam" "$pam.bak-$stamp"
-  sed '\|pam_exec\.so quiet /usr/local/bin/fido-wait-free|d' "$pam" > "$pam.new"
+  sed '\|pam_exec\.so quiet /usr/local/bin/fido-wait-free|d' "$pam" >"$pam.new"
   if [[ ! -s $pam.new ]] || ! grep -q 'pam_unix\.so' "$pam.new"; then
-    rm -f "$pam.new"; echo "refusing: result would not be a usable PAM stack" >&2; exit 1
+    rm -f "$pam.new"
+    echo "refusing: result would not be a usable PAM stack" >&2
+    exit 1
   fi
   chmod --reference="$pam" "$pam.new"
   mv "$pam.new" "$pam"
   rm -f "$bin" /usr/local/bin/fido_locks.py
-  echo "removed (backup: $pam.bak-$stamp):"; sed 's/^/  /' "$pam"
+  echo "removed (backup: $pam.bak-$stamp):"
+  sed 's/^/  /' "$pam"
   exit 0
 fi
 
-[[ -f /usr/lib/security/pam_exec.so ]] || { echo "pam_exec.so not found" >&2; exit 1; }
-grep -q 'pam_u2f\.so' "$pam" || { echo "no pam_u2f line in $pam" >&2; exit 1; }
+[[ -f /usr/lib/security/pam_exec.so ]] || {
+  echo "pam_exec.so not found" >&2
+  exit 1
+}
+grep -q 'pam_u2f\.so' "$pam" || {
+  echo "no pam_u2f line in $pam" >&2
+  exit 1
+}
 
 install -m 0755 "$here/fido-wait-free.py" "$bin"
 install -m 0644 "$here/fido_locks.py" /usr/local/bin/fido_locks.py
@@ -45,17 +54,23 @@ else
   # Insert immediately before the pam_u2f line, so the wait happens first.
   # Anchored to a live auth line: an unanchored match on a *commented* pam_u2f further down the
   # file inserted the wait line after pam_unix, where it does nothing, while reporting success.
-  awk -v line="$line" '/^[[:space:]]*auth[[:space:]].*pam_u2f\.so/ && !done { print line; done=1 } { print }' "$pam" > "$pam.new"
+  awk -v line="$line" '/^[[:space:]]*auth[[:space:]].*pam_u2f\.so/ && !done { print line; done=1 } { print }' "$pam" >"$pam.new"
   # Sanity: the new file must have every original line plus exactly one more.
   # grep -c '' counts a final unterminated line, which wc -l does not.
-  before=$(grep -c '' "$pam"); after=$(grep -c '' "$pam.new")
-  if (( after != before + 1 )); then
-    rm -f "$pam.new"; echo "line count sanity check failed ($before -> $after); not installing" >&2; exit 1
+  before=$(grep -c '' "$pam")
+  after=$(grep -c '' "$pam.new")
+  if ((after != before + 1)); then
+    rm -f "$pam.new"
+    echo "line count sanity check failed ($before -> $after); not installing" >&2
+    exit 1
   fi
   if ! grep -q 'pam_u2f\.so' "$pam.new" || ! grep -q 'pam_unix\.so' "$pam.new"; then
-    rm -f "$pam.new"; echo "refusing: result lost a required module" >&2; exit 1
+    rm -f "$pam.new"
+    echo "refusing: result lost a required module" >&2
+    exit 1
   fi
   chmod --reference="$pam" "$pam.new"
   mv "$pam.new" "$pam"
 fi
-echo "  $pam now:"; sed 's/^/    /' "$pam"
+echo "  $pam now:"
+sed 's/^/    /' "$pam"
