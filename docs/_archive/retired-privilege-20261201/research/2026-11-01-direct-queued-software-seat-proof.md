@@ -1,10 +1,12 @@
 ---
 kind: research
-status: active
+status: retired
 last_verified: 2026-11-01
 ---
 
 # Direct queued command proof in an isolated guest
+
+> **Retired 2026-12-05.** This describes the privilege broker, seat signer or patched OpenSSH, whose source was removed in commit 9955e36. Links into `lib/`, `bin/`, `privilege/` and `ssh/seat-agent/` point at files that no longer exist; read them at commit 5b8b864. Current state: [the retirement plan](../../../plans/2026-11-29-legacy-privilege-retirement.md).
 
 Five fresh guests on source commit `982306a7b43d096fc28d775c78c94888e4164117` demonstrate a Broker-owned original-requester command path. The bounded software-seat proof covers approval, native execution, retained stdout and stderr, and durable outcome and authentication settlement. It does not certify a live rollout or physical approval.
 

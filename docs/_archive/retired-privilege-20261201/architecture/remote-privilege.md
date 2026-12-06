@@ -17,7 +17,7 @@ The broker command and the ordinary SSH handoff are drawn in [the handoff pictur
 ## Agent Index
 
 - Read when: changing direct queued commands, approval ownership, output binding, inbox registration, lifecycle operations, checked transport reuse, or the begin-to-probe age.
-- Evidence: the source and tests named under each section, and the [bounded guest proof](../../../proof/2026-11-01-direct-queued-software-seat-proof.md).
+- Evidence: the source and tests named under each section, and the [bounded guest proof](../research/2026-11-01-direct-queued-software-seat-proof.md).
 - Remaining work: [roadmap](../../../../plans/README.md) and [intent map](../../../context/intent-map.md).
 - Boundary: component implementation, guest acceptance, physical acceptance, and deployment are separate results.
 - Operating evidence: [installed topology and acceptance](remote-privilege-deployment.md).
@@ -237,7 +237,7 @@ The [October 31 lifecycle record](../../handoff/2026-10-31-203512-activation-pre
 
 ## Five guests establish the bounded direct proof
 
-Five isolated guests on one frozen source proved the Broker-owned direct path with software keys. They covered a successful command, retained nonempty output with a nonzero exit, original-owner and frontend loss before commit, and frontend loss after commit with the root child surviving. The [proof report](../../../proof/2026-11-01-direct-queued-software-seat-proof.md) and its [manifest](../../../proof/2026-11-01-direct-queued-attempts.sha256) own the source hash, cases and archive paths.
+Five isolated guests on one frozen source proved the Broker-owned direct path with software keys. They covered a successful command, retained nonempty output with a nonzero exit, original-owner and frontend loss before commit, and frontend loss after commit with the root child surviving. The [proof report](../research/2026-11-01-direct-queued-software-seat-proof.md) and its [manifest](../research/2026-11-01-direct-queued-attempts.sha256) own the source hash, cases and archive paths.
 
 That proof used software keys, no-NIC guests and reviewed guest policy. It establishes no physical-key, real-SSH, onward, crash/reboot or deployment acceptance.
 

@@ -1,12 +1,14 @@
 ---
 kind: plan
-status: draft
+status: retired
 owner: ntw
 created: 2026-11-18
 last_verified: 2026-11-18
 ---
 
 # Approval verification choice Implementation Plan
+
+> **Retired 2026-12-05.** This describes the privilege broker, seat signer or patched OpenSSH, whose source was removed in commit 9955e36. Links into `lib/`, `bin/`, `privilege/` and `ssh/seat-agent/` point at files that no longer exist; read them at commit 5b8b864. Current state: [the retirement plan](../../../plans/2026-11-29-legacy-privilege-retirement.md).
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -16,7 +18,7 @@ last_verified: 2026-11-18
 
 **Tech Stack:** C (reviewed OpenSSH helper `privilege/crypto/approval-helper.c`), C++23 (`privilege/native/gate.sh`), `/usr/bin/python3` stdlib through `uv run --python /usr/bin/python3`.
 
-**Spec:** [Target chooses PIN plus touch, or touch only](../_archive/retired-privilege-20261201/specs/2026-11-18-approval-verification-design.md).
+**Spec:** [Target chooses PIN plus touch, or touch only](../specs/2026-11-18-approval-verification-design.md).
 
 ## Global Constraints
 

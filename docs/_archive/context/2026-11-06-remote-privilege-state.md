@@ -62,7 +62,7 @@ The updated contact sheet is `/home/ntw/Pictures/shared-auth-ui-2026-11-04/conta
 
 The [remote privilege architecture](../../architecture/remote-privilege.md) records direct ownership, output, authentication settlement, checked transport reuse, and lifecycle prerequisites. The [seat-signing architecture](../../architecture/seat-signing.md) records the separate implemented SSH job/session service.
 
-The [accepted proof report](../../proof/2026-11-01-direct-queued-software-seat-proof.md) covers five same-source guests. Its retained gates passed 75 native tests per guest and 3,745 Python tests with 171 skips, plus JavaScript, shell, Ruff, and basedpyright checks. These results belong to that frozen source. The documentation migration ran no new source suite.
+The [accepted proof report](../retired-privilege-20261201/research/2026-11-01-direct-queued-software-seat-proof.md) covers five same-source guests. Its retained gates passed 75 native tests per guest and 3,745 Python tests with 171 skips, plus JavaScript, shell, Ruff, and basedpyright checks. These results belong to that frozen source. The documentation migration ran no new source suite.
 
 Earlier failed component guests remain failed. Their stdout-duplication problem is historical evidence, not the present direct-path blocker. The installed Broker now binds the original requester's output in the accepted bounded proof.
 

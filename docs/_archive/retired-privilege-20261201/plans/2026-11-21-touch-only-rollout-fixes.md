@@ -83,7 +83,7 @@ The [cold lifecycle checks](../../privilege/native/lifecycle_cold_runtime.cpp) a
 
 - [ ] Correlate the login prompt, seat card presentation, signer mode and PIN claim, target polkit authority request, commit, and signed exit. Give each card an origin and stage in the UI. Record a displayed PIN field independently from a PIN claim. Compare the display sequence with the owner’s observations.
 - [ ] Reproduce successful touch signing followed by signed target exit using the direct helper and then the borrowed path. Verify presence, request binding, target execution once, and receipt verification. Fix the stage that produces a redundant PIN card or loses settlement once reproduced. Preserve target authorization policy and prove that any target-side polkit exchange is associated with the approved command.
-- [ ] Keep genuine PIN fallback and legacy PIN mode. Exercise touch success, definite PIN fallback, timeout or cancellation, and provider error separately. The [approval verification plan](../../../plans/2026-11-18-approval-verification.md) documents ambiguous helper results. Preserve that ambiguity in diagnostics. Require an explicit tested fallback rule before showing a PIN card for a failure shared with missed touch or device error.
+- [ ] Keep genuine PIN fallback and legacy PIN mode. Exercise touch success, definite PIN fallback, timeout or cancellation, and provider error separately. The [approval verification plan](2026-11-18-approval-verification.md) documents ambiguous helper results. Preserve that ambiguity in diagnostics. Require an explicit tested fallback rule before showing a PIN card for a failure shared with missed touch or device error.
 
 ### P2. Finish the existing notice change and validate release preflight
 

@@ -14,7 +14,7 @@ The four targets have retired the broker. The repository still ships it. Fix `pk
 
 **Goal.** A fresh release and an upgrade both leave local polkit working, send remote approvals through the target’s PAM stack, and install only the helpers their callers still need.
 
-**Ownership.** This repository owns the local queue, polkit companion, installer and local card integration. `auth-cards` supplies the presentation. `remote-approval` owns `approve-pam`, the SSH session agent, seat key service and its two sockets. Machine configuration owns SSH aliases, the Herdr keeper, rollout and monitoring. Read the [local polkit decision](../adr/0001-local-polkit-shares-auth-card.md) and [seat key service design](../specs/2026-11-24-seat-key-service-design.md) for their interfaces.
+**Ownership.** This repository owns the local queue, polkit companion, installer and local card integration. `auth-cards` supplies the presentation. `remote-approval` owns `approve-pam`, the SSH session agent, seat key service and its two sockets. Machine configuration owns SSH aliases, the Herdr keeper, rollout and monitoring. Read the [local polkit decision](../adr/0001-local-polkit-shares-auth-card.md) and [seat key service design](/mnt/work/projects/remote-approval/docs/specs/2026-11-24-seat-key-service-design.md) for their interfaces.
 
 **Scope budget.** Add no packages, services or runtime dependencies. Reuse system OpenSSH, polkit, the existing approval services and the current installer. Remove a helper after its last caller has moved.
 

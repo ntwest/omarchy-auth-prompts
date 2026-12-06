@@ -15,7 +15,7 @@ Completed implementation plans now yield to architecture docs. Unfinished produc
 - Context: old architecture and roadmap text still described a failed Launcher output experiment after the bounded Broker-owned proof passed.
 - Decision: promote implemented remote privilege and seat-signing behavior into [remote privilege architecture](../_archive/retired-privilege-20261201/architecture/remote-privilege.md) and [seat-signing architecture](../_archive/retired-privilege-20261201/architecture/seat-signing.md). Keep broader plans partial and maintain the [remaining-work list](intent-map.md).
 - Rationale: component source, bounded guest evidence, narrow live evidence, complete physical acceptance, and rollout are different results.
-- Evidence: source `982306a7b43d096fc28d775c78c94888e4164117`, the [A–K proof report](../proof/2026-11-01-direct-queued-software-seat-proof.md), [archive manifest](../proof/2026-11-01-direct-queued-attempts.sha256), [October 29 live record](../_archive/handoff/2026-10-29-085836-reusable-connection-live-verified.md), completed plan checklists, source/test inspection, and the retained component-review ledger.
+- Evidence: source `982306a7b43d096fc28d775c78c94888e4164117`, the [A–K proof report](../_archive/retired-privilege-20261201/research/2026-11-01-direct-queued-software-seat-proof.md), [archive manifest](../_archive/retired-privilege-20261201/research/2026-11-01-direct-queued-attempts.sha256), [October 29 live record](../_archive/handoff/2026-10-29-085836-reusable-connection-live-verified.md), completed plan checklists, source/test inspection, and the retained component-review ledger.
 - Remaining work: inbox/PICV, ordinary CLI, interactive/status composition, real SSH, onward, lifecycle fault/reboot acceptance, physical matrix, and supervised release. The separate SSH-signing physical runbook remains open.
 
 ## 2026-11-02 — Retired implementation plans
@@ -228,3 +228,30 @@ Also archived, not deleted: the [November 7 documentation review](../_archive/co
 - Decision: Main's root broker and seat run the five-second begin window. Legion, basement and Asus stay on their last recorded release `1343a9f`. Main's user release stays `1343a9f`. Key choice stays off. The three unknown main-to-Asus checks are not replayed and are not accepted.
 - Evidence: the installer exited 0 at 14:49 EST on 2026-11-16. It printed generation 4, an unchanged profile, `routes_raised` 0, quiesced with no committed jobs, and key choice off. Broker process 1904297 and seat process 1904329 started at 14:49:43 EST. Capsule SHA-256 `1a02b12285a531dd477d4ae9bd011e65fe9fc1000266942d23640224409ea3e7`. Candidate manifest SHA-256 `a4cbb103feba7ae46739fcc0c53056b8ef9be231aaed0465d73133815b2f349b`. Source `7838fd7`. The user release file on main still reads `1343a9f`. The change was not pushed.
 - This entry follows [the same day's promotion](#2026-11-16--promoted-the-five-second-begin-window). That entry recorded the source rule before this install.
+
+### 2026-12-05 Moved: remote-approval designs and plans to the remote-approval repository
+
+- Old paths: `docs/specs/2026-11-22-remote-approval-design.md`, `docs/specs/2026-11-24-seat-key-service-design.md`, and the eight plans `docs/plans/2026-11-22-remote-approval-spike-and-core.md`, `2026-11-23-remote-approval-modularize.md`, `2026-11-23-remote-approval-slice3.md`, `2026-11-23-remote-approval-slice4.md`, `2026-11-23-remote-approval-slices-5-6.md`, `2026-11-23-remote-approval-slice-9.md`, `2026-11-24-remote-approval-slices-7-10.md`, `2026-11-24-seat-key-service.md`.
+- Outcome: moved; the code they describe lives in remote-approval. The seat key service design is marked built there.
+- Superseded by: `/mnt/work/projects/remote-approval/docs/specs/` and `/mnt/work/projects/remote-approval/docs/plans/` (remote-approval commit `5231eab`).
+- Removal commit: the `docs/cleanup-20261205` merge.
+- Rationale kept: the moved files, unchanged apart from their spec links and the seat key service status line.
+- Remaining work: none here; remote-approval's `docs/open-items.md` owns its open items.
+
+### 2026-12-05 Retired: broker-era plan and proof
+
+- Old paths: `docs/plans/2026-11-18-approval-verification.md` (draft, never needed after the broker was removed) and `docs/proof/2026-11-01-direct-queued-software-seat-proof.md` with its `.sha256` manifest and source-commit record.
+- Outcome: superseded; the privilege broker they describe was removed in `9955e36`.
+- Superseded by: `docs/plans/2026-11-29-legacy-privilege-retirement.md`.
+- Removal commit: the `docs/cleanup-20261205` merge.
+- Rationale kept: archived under `docs/_archive/retired-privilege-20261201/` (`plans/` and `research/`) with a retirement banner, beside the approval-verification spec.
+- Remaining work: none.
+
+### 2026-12-05 Retired: two finished handoffs
+
+- Old paths: `docs/handoff/2026-11-28-150611-seat-key-service-next-steps.md` and `docs/handoff/2026-12-03-132526-card-fixes-merge-and-four-host-install.md`.
+- Outcome: implemented. Card waits are configurable (remote-approval `c64b370`), the local card was rebuilt, the old signer was retired on 1 December, and release `323aa3d` runs on all four machines.
+- Superseded by: `docs/context/current-state.md`.
+- Removal commit: the `docs/cleanup-20261205` merge.
+- Rationale kept: archived under `docs/_archive/handoff/`.
+- Remaining work: none. Still open from the 3 December handoff and tracked in `docs/open-items.md`: the locked-host live checks and the missing "timed out" notice.

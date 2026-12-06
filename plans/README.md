@@ -112,7 +112,7 @@ These do not block the rollout and cleanup work above.
 Historical proof records keep exact versions and results: the
 [November 13–14 rollout](../docs/proof/2026-11-13-unified-ssh-touch-rollout.md), the
 [November 7 cancellation acceptance](../docs/proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md),
-and the [November 1 software-seat proof](../docs/proof/2026-11-01-direct-queued-software-seat-proof.md).
+and the [November 1 software-seat proof](../docs/_archive/retired-privilege-20261201/research/2026-11-01-direct-queued-software-seat-proof.md).
 The [decision log](../docs/context/decisions.md) records why plans were retired. The
 [November 6 roadmap](../docs/_archive/roadmap/2026-11-06-authentication-roadmap.md) is archived,
 and the [retirement plan](../docs/plans/2026-11-29-legacy-privilege-retirement.md) holds the

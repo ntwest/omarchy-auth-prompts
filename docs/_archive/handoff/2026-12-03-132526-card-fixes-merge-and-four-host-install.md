@@ -1,6 +1,6 @@
 ---
-kind: handoff
-status: "active"
+kind: archive
+status: retired
 created: "2026-12-03"
 created_at: "2026-12-03T13:25:26Z"
 owner: ntw
@@ -14,6 +14,8 @@ host: claude-code
 ---
 
 # Merge card-fixes, then install it on all four hosts
+
+> **Retired 2026-12-05: done.** `card-fixes` merged on 3 December and release `323aa3d` is installed on all four machines. Current state: [current-state.md](../../context/current-state.md).
 
 ## Goal
 

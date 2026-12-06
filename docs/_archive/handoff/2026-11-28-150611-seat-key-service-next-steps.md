@@ -1,6 +1,6 @@
 ---
-kind: handoff
-status: "active"
+kind: archive
+status: retired
 created: "2026-11-28"
 created_at: "2026-11-28T15:06:11Z"
 owner: ntw
@@ -14,6 +14,8 @@ host: grok
 ---
 
 # Seat key service: card waits, then the local card
+
+> **Retired 2026-12-05: done.** The card wait is configurable (`remote-approval` `c64b370`, 27 s on main), the local card was rebuilt on `auth-cards`, and the old seat signer, askpass and `yk-has-cred` were retired on 1 December. Current state: [current-state.md](../../context/current-state.md).
 
 ## Goal
 

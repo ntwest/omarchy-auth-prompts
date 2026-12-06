@@ -1,6 +1,15 @@
+---
+kind: research
+status: active
+owner: ntw
+created: 2026-10-07
+last_verified: 2026-12-05
+---
+
 # Proposal: Omarchy owns its PAM files and renders them from a profile
 
-Status: an idea for Omarchy upstream, not built here. This project (omarchy-auth-prompts, C2 spec
+Status: an idea for Omarchy upstream, not built here. Rechecked 2026-12-05: Omarchy's setup and
+remove scripts still edit the files with `sed` as described below. This project (omarchy-auth-prompts, C2 spec
 amendment v2.4) works with the files as Omarchy's scripts leave them today, and documents here how
 the same result could be had more simply if Omarchy rendered them itself.
 
@@ -20,7 +29,7 @@ Omarchy configures authentication by editing PAM files in place with `sed`:
 What follows from that:
 
 - **The order is an accident of history.** FIDO2 set up first and then the reader gives `gate, pam_fprintd, pam_u2f`. The other way round, `1i` puts `pam_u2f` on top: `pam_u2f, gate, pam_fprintd`. The user never chose either.
-- **Nobody owns the file.** `/etc/pam.d/polkit-1` belongs to no package; the polkit package ships `/usr/lib/pam.d/polkit-1`, and `/etc` shadows it once anything writes there. Every tool that wants a line (this project's queue waiter, a future PIN option) must recognise every shape the scripts can leave, and must survive later `sed` edits made under it. `install.py --system` here does exactly that: it recognises four known shapes and refuses the rest.
+- **Nobody owns the file.** `/etc/pam.d/polkit-1` belongs to no package; the polkit package ships `/usr/lib/pam.d/polkit-1`, and `/etc` shadows it once anything writes there. Every tool that wants a line (this project's queue waiter, a future PIN option) must recognise every shape the scripts can leave, and must survive later `sed` edits made under it. `install.py --system` here does exactly that: it recognises five known shapes and refuses the rest.
 - **Removal is a pattern delete.** A `/pam_u2f\.so/d` also takes out any other line that mentions the module, such as a commented example or a second, deliberately different entry.
 - **There is no record of intent.** The file is the only state, so no tool can answer "what did the user ask for", and nothing can repair drift.
 

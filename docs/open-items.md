@@ -19,9 +19,9 @@ state, the evidence, and the next step. Items marked **owner** need a decision o
 
 - Read when: picking the next piece of work in this repository, or checking whether something is
   already done.
-- Evidence: `git log` on `master` (`9156d53`, 3 commits ahead of `origin/master` `cd78670`), the
+- Evidence: `git log` on `master` (`323aa3d` and later), the
   [retirement plan](plans/2026-11-29-legacy-privilege-retirement.md),
-  `docs/handoff/2026-12-03-132526-card-fixes-merge-and-four-host-install.md`,
+  the 5 December `323aa3d` rollout,
   `agent-practice-sprawl check`, and `/etc/pam.d/polkit-1` on omarchy-main.
 - Remaining work: everything below.
 - Boundary: this page installs nothing and changes no machine.
