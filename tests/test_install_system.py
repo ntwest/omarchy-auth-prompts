@@ -1105,6 +1105,8 @@ def test_the_plan_says_which_polkit_actions_it_installs(
 
 ROOT_EDITED_SINCE_FLAT = frozenset(
     {
+        "bin/auth-prompts-apply",  # Ruff formatting changes the installed bytes
+        "bin/auth-prompts-pin-off",  # Ruff formatting changes the installed bytes
         "bin/auth-turn-pam",  # Ruff formatting changes the installed bytes
         "lib/fido_locks.py",  # Ruff formatting changes the installed bytes
         "lib/auth_apply.py",  # privileged settings recheck the included fallback

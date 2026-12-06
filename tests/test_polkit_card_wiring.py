@@ -57,7 +57,7 @@ def test_the_companions_bio_words_the_key_hint() -> None:
     assert "companionBio = false" in body("resetSnapshot")
     assert "companionBio = st.bio" in body("preview")
     assert (
-        'SecurityKey.securityKeyHint(Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount, '
+        'SecurityKey.securityKeyHint(Commons.Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount, '
         "companionBio)"
     ) in QML
 

@@ -43,7 +43,7 @@ def test_one_probe_then_one_step_then_a_new_probe() -> None:
     assert (
         step.count("Qt.callLater(root.check)") == 2
     )  # after an exit, and a failed start
-    assert "if (!running && !root.authStepStarted)" in step
+    assert "if (!authStepProc.running && !root.authStepStarted)" in step
     assert "Qt.callLater(authSettings.check)" in body(
         "onIsActiveChanged"
     )  # requestActive updated first
