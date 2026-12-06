@@ -33,7 +33,7 @@ if [[ ${OMARCHY_AUTH_PROMPTS_TEST:-} == 1 ]]; then
   dir=$rt
   pkexec_bin=${PKEXEC:?pkexec-queued: test mode needs PKEXEC (a stub)}
 fi
-mkdir -p -m 700 "$dir" && chmod 700 "$dir" || exit 1
+mkdir -p "$dir" && chmod 700 "$dir" || exit 1
 lock=$dir/pkexec.lock
 wait_s=${PKEXEC_QUEUED_WAIT:-600}
 

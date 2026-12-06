@@ -52,8 +52,9 @@ else
   if (( after != before + 1 )); then
     rm -f "$pam.new"; echo "line count sanity check failed ($before -> $after); not installing" >&2; exit 1
   fi
-  grep -q 'pam_u2f\.so' "$pam.new" && grep -q 'pam_unix\.so' "$pam.new" || {
-    rm -f "$pam.new"; echo "refusing: result lost a required module" >&2; exit 1; }
+  if ! grep -q 'pam_u2f\.so' "$pam.new" || ! grep -q 'pam_unix\.so' "$pam.new"; then
+    rm -f "$pam.new"; echo "refusing: result lost a required module" >&2; exit 1
+  fi
   chmod --reference="$pam" "$pam.new"
   mv "$pam.new" "$pam"
 fi

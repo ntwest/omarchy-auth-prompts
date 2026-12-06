@@ -135,6 +135,8 @@ check "fallback when auth-turn is missing" "$order" "start-fb-first end-fb-first
 # 8. auth-turn crashes (a traceback, exit 1): falls back and still runs; 75 only on a timeout.
 : > "$tmp/log"
 mkdir "$tmp/broken"; cp "$tool" "$tmp/broken/pkexec-queued"
+# The generated script expands its arguments when executed.
+# shellcheck disable=SC2016
 printf '#!/bin/sh\ncase $1 in register) echo 5 ;; wait) echo Traceback >&2; exit 1 ;; esac\nexit 0\n' > "$tmp/broken/auth-turn"
 chmod +x "$tmp/broken/auth-turn"
 "$tmp/broken/pkexec-queued" crashed 2>/dev/null; rc=$?
@@ -144,6 +146,8 @@ grep -q "^start crashed" "$tmp/log"; check "pkexec ran after the crash" "$?" 0
 # 9. auth-turn wait says timeout (75): exit 75, pkexec never runs.
 : > "$tmp/log"
 mkdir "$tmp/late"; cp "$tool" "$tmp/late/pkexec-queued"
+# The generated script expands its arguments when executed.
+# shellcheck disable=SC2016
 printf '#!/bin/sh\ncase $1 in register) echo 5 ;; wait) exit 75 ;; esac\nexit 0\n' > "$tmp/late/auth-turn"
 chmod +x "$tmp/late/auth-turn"
 "$tmp/late/pkexec-queued" timed-out 2>/dev/null; rc=$?
@@ -200,6 +204,8 @@ check "repair keeps serialisation" "$(awk '{print $1"-"$2}' "$tmp/log" | tr '\n'
 #     runs), and pkexec still runs.
 : > "$tmp/log"
 mkdir "$tmp/nomark"; cp "$tool" "$tmp/nomark/pkexec-queued"
+# The generated script expands its arguments when executed.
+# shellcheck disable=SC2016
 printf '#!/bin/sh\necho "$*" >> %s\ncase $1 in register) echo 5 ;; mark) exit 1 ;; esac\nexit 0\n' "$tmp/nomark/calls" > "$tmp/nomark/auth-turn"
 chmod +x "$tmp/nomark/auth-turn"
 "$tmp/nomark/pkexec-queued" unmarked 2>/dev/null; rc=$?
@@ -214,4 +220,5 @@ SSH_CONNECTION="127.0.0.1 12345 127.0.0.1 22" SSH_AUTH_SOCK="$tmp/forwarded.sock
 check "pkexec refusal reaches SSH caller" "$rc" 126
 cmp -s "$tmp/expected-argv" "$tmp/argv"; check "pkexec receives exact argv once" "$?" 0
 
-echo; [[ $fails == 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }
+echo
+if [[ $fails == 0 ]]; then echo "all passed"; else echo "$fails failed"; exit 1; fi
