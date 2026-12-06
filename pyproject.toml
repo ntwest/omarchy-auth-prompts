@@ -10,9 +10,11 @@ dependencies = []
 
 [dependency-groups]
 dev = [
+    "basedpyright==1.40.2",
     "pytest>=8",
     "pytest-timeout>=2",
     "pytest-xdist>=3",
+    "ruff==0.17.6",
 ]
 
 [tool.uv]
