@@ -27,7 +27,9 @@ from typing import TYPE_CHECKING, TypedDict
 if TYPE_CHECKING:
     from collections.abc import Iterable, Set
 
-FIDO_USAGE_PAGE = bytes([0x06, 0xD0, 0xF1])  # HID item: Usage Page (vendor-defined 0xF1D0, FIDO)
+FIDO_USAGE_PAGE = bytes(
+    [0x06, 0xD0, 0xF1]
+)  # HID item: Usage Page (vendor-defined 0xF1D0, FIDO)
 LOCKS_PATH = "/proc/locks"
 # Roots of the trees read below; tests point them at a fake tree.
 SYSFS_HIDRAW = "/sys/class/hidraw"
@@ -82,7 +84,9 @@ def fido_nodes() -> tuple[Nodes, int]:
     return nodes, unreadable
 
 
-def parse_locks(nodes: Nodes, lines: Iterable[str] | None = None) -> list[tuple[int, str, bool]]:
+def parse_locks(
+    nodes: Nodes, lines: Iterable[str] | None = None
+) -> list[tuple[int, str, bool]]:
     """[(pid, path, waiting)] for flock holders and waiters on any of these nodes.
 
     Tokens are read from the front after stripping the ordinal and an optional "->", never by a
@@ -98,10 +102,10 @@ def parse_locks(nodes: Nodes, lines: Iterable[str] | None = None) -> list[tuple[
         tokens = line.split()
         if not tokens:
             continue
-        if tokens[0].endswith(":"):          # the ordinal, "1:"
+        if tokens[0].endswith(":"):  # the ordinal, "1:"
             tokens = tokens[1:]
         waiting = False
-        if tokens and tokens[0] == "->":     # blocked waiter on the lock above
+        if tokens and tokens[0] == "->":  # blocked waiter on the lock above
             waiting = True
             tokens = tokens[1:]
         # Only flock(2) matters: libfido2 takes one, and only an flock holder serialises safely.
@@ -113,7 +117,7 @@ def parse_locks(nodes: Nodes, lines: Iterable[str] | None = None) -> list[tuple[
             key = (int(major, 16), int(minor, 16), int(inode))
         except ValueError:
             continue
-        if pid <= 0:                          # OFD locks report -1; no owning pid to blame
+        if pid <= 0:  # OFD locks report -1; no owning pid to blame
             continue
         if key in nodes:
             found.append((pid, nodes[key], waiting))
@@ -127,8 +131,11 @@ def process_name(pid: int) -> str:
         return "?"
 
 
-def openers(nodes: Nodes, exclude: Set[int] = frozenset(),
-            locking: Set[tuple[int, str]] = frozenset()) -> tuple[list[Opener], int]:
+def openers(
+    nodes: Nodes,
+    exclude: Set[int] = frozenset(),
+    locking: Set[tuple[int, str]] = frozenset(),
+) -> tuple[list[Opener], int]:
     """Processes with a FIDO node open, each tagged with whether they also lock *that* node.
 
     `locking` is a set of (pid, path): a process may hold an flock on one key while having a
@@ -153,6 +160,13 @@ def openers(nodes: Nodes, exclude: Set[int] = frozenset(),
         except OSError:
             unreadable += 1
             continue
-        found.extend({"pid": pid, "comm": process_name(pid), "hidraw": path,
-                      "locked": (pid, path) in locking} for path in sorted(links & wanted))
+        found.extend(
+            {
+                "pid": pid,
+                "comm": process_name(pid),
+                "hidraw": path,
+                "locked": (pid, path) in locking,
+            }
+            for path in sorted(links & wanted)
+        )
     return found, unreadable

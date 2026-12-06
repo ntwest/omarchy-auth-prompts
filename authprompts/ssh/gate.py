@@ -39,8 +39,26 @@ if TYPE_CHECKING:
 SSH = "/usr/bin/ssh"
 PYTHON = "/usr/bin/python3"
 ENTRY = Path(__file__).resolve().parents[2] / "bin/auth-turn"
-SHELLS = frozenset({"sh", "bash", "dash", "zsh", "fish", "nu", "auth-turn", "python3", "ksh", "mksh",
-                    "ash", "csh", "tcsh", "xonsh", "elvish", "pwsh"})
+SHELLS = frozenset(
+    {
+        "sh",
+        "bash",
+        "dash",
+        "zsh",
+        "fish",
+        "nu",
+        "auth-turn",
+        "python3",
+        "ksh",
+        "mksh",
+        "ash",
+        "csh",
+        "tcsh",
+        "xonsh",
+        "elvish",
+        "pwsh",
+    }
+)
 
 
 def find_ssh(pid: int) -> procs.Proc | None:
@@ -61,9 +79,15 @@ def resolve(argv: list[str]) -> dict[str, str]:
 
     Safe to run from the gate: the gate exits at once for -G."""
     try:
-        done = subprocess.run([SSH, "-G", *argv[1:]], capture_output=True, text=True,
-                              timeout=5, check=False, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
+        done = subprocess.run(
+            [SSH, "-G", *argv[1:]],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except OSError, subprocess.TimeoutExpired:
         return {}
     if done.returncode != 0:
         return {}
@@ -82,7 +106,10 @@ def label_for(resolved: Mapping[str, str], fallback: str) -> str:
 def control_master_alive(resolved: Mapping[str, str]) -> bool:
     """True when this ssh will be a mux client of a live master: it never authenticates."""
     path = resolved.get("controlpath", "none")
-    if path in ("", "none") or resolved.get("controlmaster", "false") in ("true", "ask"):
+    if path in ("", "none") or resolved.get("controlmaster", "false") in (
+        "true",
+        "ask",
+    ):
         return False  # no ControlPath, or ControlMaster yes/ask: ssh never tries an existing master
     s = socket.socket(socket.AF_UNIX)
     s.settimeout(1)
@@ -117,7 +144,10 @@ def server_unreachable(resolved: Mapping[str, str]) -> bool:
     port proves nothing: all count as reachable, as before the probe existed. A host that comes up
     between the probe and ssh's own connect logs in without a turn; that window is accepted.
     """
-    if resolved.get("proxycommand", "none") != "none" or resolved.get("proxyjump", "none") != "none":
+    if (
+        resolved.get("proxycommand", "none") != "none"
+        or resolved.get("proxyjump", "none") != "none"
+    ):
         return False
     host, port_text = resolved.get("hostname", ""), resolved.get("port", "")
     if not host or not port_text.isdigit() or not 0 < int(port_text) < 65536:
@@ -138,19 +168,29 @@ def server_unreachable(resolved: Mapping[str, str]) -> bool:
     prober = threading.Thread(target=attempt, name="ssh-gate-probe", daemon=True)
     prober.start()
     prober.join(timeout)
-    return outcome in ([], ["failed"])  # nothing yet at the deadline counts as unreachable
+    return outcome in (
+        [],
+        ["failed"],
+    )  # nothing yet at the deadline counts as unreachable
 
 
 def ancestor_holds_turn(tl: TurnList, ssh: procs.Proc) -> bool:
     """ProxyJump's inner `ssh -W` is a child of the outer ssh, which already has the turn."""
-    return any(p.comm == "ssh" and tl.find_pid(p.pid, p.start) is not None
-               for p in procs.ancestors(ssh.ppid))
+    return any(
+        p.comm == "ssh" and tl.find_pid(p.pid, p.start) is not None
+        for p in procs.ancestors(ssh.ppid)
+    )
 
 
 def _spawn_watchdog(seq: int, ssh: procs.Proc) -> None:
-    subprocess.Popen([PYTHON, "-I", str(ENTRY), "watchdog", str(seq), str(ssh.pid), str(ssh.start)],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True, close_fds=True)
+    subprocess.Popen(
+        [PYTHON, "-I", str(ENTRY), "watchdog", str(seq), str(ssh.pid), str(ssh.start)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
 
 
 def _stop_ssh(pid: int, start: int) -> None:
@@ -165,18 +205,30 @@ def _log(seq: int, ssh: procs.Proc, label: str) -> None:
             fh.write(f"register {seq} {ssh.pid} {label}\n")
 
 
-def _wait(tl: TurnList, seq: int, label: str,
-          turn_timeout: float) -> tuple[str, Verdict | None]:
+def _wait(
+    tl: TurnList, seq: int, label: str, turn_timeout: float
+) -> tuple[str, Verdict | None]:
     """Wait for the turn (the shared loop); the outcome and the last verdict for the limit."""
-    return waiting.wait_for_turn(tl, seq, timeout=turn_timeout,
-                                 line=lambda v: notices.gate_line(label, v), ready=ready, wait_turn=wait_turn)
+    return waiting.wait_for_turn(
+        tl,
+        seq,
+        timeout=turn_timeout,
+        line=lambda v: notices.gate_line(label, v),
+        ready=ready,
+        wait_turn=wait_turn,
+    )
 
 
-def _refuse_batch_mode(ssh: procs.Proc, resolved: Mapping[str, str], fallback_label: str) -> None:
+def _refuse_batch_mode(
+    ssh: procs.Proc, resolved: Mapping[str, str], fallback_label: str
+) -> None:
     """Stop an SSH that cannot present its security-key prompt."""
     label = label_for(resolved, fallback_label)
-    print(f"auth-turn: refusing a BatchMode ssh to {label}: it cannot prompt, "
-          "open the connection with plain ssh first", file=sys.stderr)
+    print(
+        f"auth-turn: refusing a BatchMode ssh to {label}: it cannot prompt, "
+        "open the connection with plain ssh first",
+        file=sys.stderr,
+    )
     _stop_ssh(ssh.pid, ssh.start)
 
 
@@ -215,12 +267,16 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
         return
     label = label_for(resolved, fallback_label)
     who = describe(ssh.ppid)
-    seq = tl.register("ssh", ssh.pid, label, who, requesting_machine=socket.gethostname())["seq"]
+    seq = tl.register(
+        "ssh", ssh.pid, label, who, requesting_machine=socket.gethostname()
+    )["seq"]
     try:
         _log(seq, ssh, label)
         me = procs.stat(os.getpid())
         token = notices.new_token()
-        tl.update(seq, token=token, add_owner=(me.pid, me.start) if me is not None else None)
+        tl.update(
+            seq, token=token, add_owner=(me.pid, me.start) if me is not None else None
+        )
         outcome, last = _wait(tl, seq, label, turn_timeout)
         if outcome == "gone":
             return
@@ -230,25 +286,40 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
             _stop_ssh(ssh.pid, ssh.start)
             return
         if outcome == "turn" and control_master_alive(resolved):
-            tl.remove(seq)  # a master came up while we queued: this ssh is a mux client, no auth
+            tl.remove(
+                seq
+            )  # a master came up while we queued: this ssh is a mux client, no auth
             return
         if outcome == "timeout":
             entry = tl.get(seq)
             tl.remove(seq)
             if entry is not None:
-                summary = notices.limit_summary(entry, last or Verdict(ready=False, place=1), turn_timeout)
+                summary = notices.limit_summary(
+                    entry, last or Verdict(ready=False, place=1), turn_timeout
+                )
                 events.event("ssh-turn-timeout", summary, f"SSH login to {label}", who)
             print(notices.gave_up_line(label, turn_timeout), file=sys.stderr)
             _stop_ssh(ssh.pid, ssh.start)
             return
         reading = keys.single_device_reading()
         if reading is not None:
-            tl.update(seq, pin_retries=reading.retries, pin_plug=reading.plug, bio=reading.bio,
-                      uv_retries=reading.uv_retries)
+            tl.update(
+                seq,
+                pin_retries=reading.retries,
+                pin_plug=reading.plug,
+                bio=reading.bio,
+                uv_retries=reading.uv_retries,
+            )
             if keys.check_replug(reading):
-                events.event("ssh-pin-blocked", "Unplug and replug the security key", f"SSH {label}",
-                             who, detail="Three wrong PINs in a row: the key refuses PINs until it is "
-                             "unplugged and plugged in again.", urgency="critical")
+                events.event(
+                    "ssh-pin-blocked",
+                    "Unplug and replug the security key",
+                    f"SSH {label}",
+                    who,
+                    detail="Three wrong PINs in a row: the key refuses PINs until it is "
+                    "unplugged and plugged in again.",
+                    urgency="critical",
+                )
         _spawn_watchdog(seq, ssh)
     except BaseException:
         with contextlib.suppress(Exception):
@@ -256,11 +327,22 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
         raise
 
 
-def ssh_gate(fallback_label: str, original_host: str, port: str, *,
-             tl: TurnList | None = None, turn_timeout: float | None = None) -> int:
+def ssh_gate(
+    fallback_label: str,
+    original_host: str,
+    port: str,
+    *,
+    tl: TurnList | None = None,
+    turn_timeout: float | None = None,
+) -> int:
     """Always 1. `original_host` and `port` are first-pass values, kept for the record only."""
     del original_host, port
-    with contextlib.suppress(BaseException):  # a broken gate, even Ctrl-C, leaves ssh as it was
-        _gate(fallback_label, tl or TurnList(),
-              settings.seconds("turn_timeout") if turn_timeout is None else turn_timeout)
+    with contextlib.suppress(
+        BaseException
+    ):  # a broken gate, even Ctrl-C, leaves ssh as it was
+        _gate(
+            fallback_label,
+            tl or TurnList(),
+            settings.seconds("turn_timeout") if turn_timeout is None else turn_timeout,
+        )
     return 1

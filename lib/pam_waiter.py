@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
 WAITER = "/usr/local/lib/omarchy-auth-prompts/bin/auth-turn-pam"
-MARK = "auth-turn-pam"     # any line naming it that is not exactly one of our lines is an edited copy
+MARK = "auth-turn-pam"  # any line naming it that is not exactly one of our lines is an edited copy
 # Omarchy's clamshell gate (omarchy-setup-security-fingerprint, migration 1784818437): directly above
 # pam_fprintd, it skips the reader while the lid is shut.
 GATE = "/usr/bin/omarchy-hw-laptop-closed"
@@ -64,11 +64,19 @@ SERVICES = frozenset({"polkit-1", "auth-turn-trial"})
 MAX_ENTRIES = 256
 MAX_BYTES = 4096
 _ENTRY_NAME = re.compile(r"^[0-9]{1,12}\.json$")
-_UNIT = re.compile(r"^(?P<prefix>polkit-agent-helper|auth-turn-trial)@(?P<nr>\d+)-(?:\d+-)?(?P<peer>\d+)(?:_\d+)?-"
-                   r"(?P<uid>\d+)\.service$")
+_UNIT = re.compile(
+    r"^(?P<prefix>polkit-agent-helper|auth-turn-trial)@(?P<nr>\d+)-(?:\d+-)?(?P<peer>\d+)(?:_\d+)?-"
+    r"(?P<uid>\d+)\.service$"
+)
 
 type Verdict = Literal["none", "wait", "turn", "skip", "release"]
-type Shape = Literal["fingerprint+fido2", "fido2+fingerprint", "fingerprint", "fido2", "fido2+system-auth"]
+type Shape = Literal[
+    "fingerprint+fido2",
+    "fido2+fingerprint",
+    "fingerprint",
+    "fido2",
+    "fido2+system-auth",
+]
 type PamFields = tuple[str, str, str, list[str]]
 
 
@@ -84,11 +92,13 @@ class Config:
     service: str = "polkit-1"
     sys_hidraw: str = "/sys/class/hidraw"
     dev: str = "/dev"
-    parent: int = 0               # 0: os.getppid(), the polkit helper
+    parent: int = 0  # 0: os.getppid(), the polkit helper
     poll: float = 0.1
-    claim_wait: float = 2.0       # not listed by then: go on
-    safety_max: float = 2.0       # a root-only lock-free opener delays the release this long at most
-    first_alarm: int = 90         # before the entry's deadline is known
+    claim_wait: float = 2.0  # not listed by then: go on
+    safety_max: float = (
+        2.0  # a root-only lock-free opener delays the release this long at most
+    )
+    first_alarm: int = 90  # before the entry's deadline is known
     max_alarm: int = 600
     log: bool = True
 
@@ -100,9 +110,9 @@ class Config:
 
 @dataclass(frozen=True)
 class HelperUnit:
-    nr: int      # the helper socket's connection counter
-    peer: int    # the agent (our Quickshell)
-    uid: int     # the agent's uid
+    nr: int  # the helper socket's connection counter
+    peer: int  # the agent (our Quickshell)
+    uid: int  # the agent's uid
 
 
 @dataclass(frozen=True)
@@ -115,10 +125,14 @@ class Seen:
     cancelled: bool
     deadline: float
     helpers: tuple[tuple[int, int, int], ...]
-    cancel_requested: bool = False   # the companion is cancelling: `turn` is not the turn yet
+    cancel_requested: bool = (
+        False  # the companion is cancelling: `turn` is not the turn yet
+    )
 
 
-def parse_helper_unit(cgroup_text: str, prefix: str = "polkit-agent-helper") -> HelperUnit | None:
+def parse_helper_unit(
+    cgroup_text: str, prefix: str = "polkit-agent-helper"
+) -> HelperUnit | None:
     """polkit-agent-helper@<n>-[<socket cookie>-]<peer pid>[_<pidfd id>]-<uid>.service from a
     /proc/<pid>/cgroup text (systemd 261 writes the long form, older ones the short one). The
     pamtester trial runs in a transient auth-turn-trial@... unit named the same way."""
@@ -155,14 +169,18 @@ def waiter_line(skip: int) -> str:
     return f"auth      [success={skip} default=ignore]  pam_exec.so quiet quiet_log {WAITER}"
 
 
-WAITER_LINE = waiter_line(1)        # the FIDO2-only shape
+WAITER_LINE = waiter_line(1)  # the FIDO2-only shape
 
 
 def waiter_skip(line: str) -> int | None:
     """N of one of our lines (`[success=N default=ignore]`, otherwise exactly WAITER_LINE); None for
     any other line."""
     f = pam_fields(line)
-    if f is None or (f[0], f[2], f[3]) != ("auth", "pam_exec.so", ["quiet", "quiet_log", WAITER]):
+    if f is None or (f[0], f[2], f[3]) != (
+        "auth",
+        "pam_exec.so",
+        ["quiet", "quiet_log", WAITER],
+    ):
         return None
     m = _SKIP.match(f[1])
     return int(m[1]) if m else None
@@ -175,7 +193,9 @@ def is_waiter_line(line: str) -> bool:
 def module(line: str) -> str:
     """The module of an auth line ("pam_u2f.so"), "" for anything else."""
     f = pam_fields(line)
-    return f[2].rsplit("/", 1)[-1] if f is not None and f[0] in ("auth", "-auth") else ""
+    return (
+        f[2].rsplit("/", 1)[-1] if f is not None and f[0] in ("auth", "-auth") else ""
+    )
 
 
 def names_gate(line: str) -> bool:
@@ -200,7 +220,9 @@ def has_continuation(text: str) -> bool:
     """Whether an active line ends in a backslash: Linux-PAM joins it with the next one, which no
     line-by-line rule here models. As Linux-PAM does, the `#` comment is cut off first: `x \\ # y`
     continues, `x # y \\` does not."""
-    return any(line.split("#", 1)[0].rstrip().endswith("\\") for line in stack_lines(text))
+    return any(
+        line.split("#", 1)[0].rstrip().endswith("\\") for line in stack_lines(text)
+    )
 
 
 def is_u2f_line(line: str) -> bool:
@@ -220,7 +242,11 @@ def is_gate_line(line: str) -> bool:
 
 def is_fprintd_line(line: str) -> bool:
     f = pam_fields(line)
-    return f is not None and f[:2] == ("auth", "sufficient") and module(line) == "pam_fprintd.so"
+    return (
+        f is not None
+        and f[:2] == ("auth", "sufficient")
+        and module(line) == "pam_fprintd.so"
+    )
 
 
 def is_unix_line(line: str) -> bool:
@@ -234,10 +260,20 @@ def is_system_auth_include(line: str) -> bool:
 
 
 _SYSTEM_AUTH: tuple[PamFields, ...] = (
-    ("auth", "required", "pam_faillock.so", ["preauth", "silent", "deny=10", "unlock_time=120"]),
+    (
+        "auth",
+        "required",
+        "pam_faillock.so",
+        ["preauth", "silent", "deny=10", "unlock_time=120"],
+    ),
     ("-auth", "[success=2 default=ignore]", "pam_systemd_home.so", []),
     ("auth", "[success=1 default=bad]", "pam_unix.so", ["try_first_pass", "nullok"]),
-    ("auth", "[default=die]", "pam_faillock.so", ["authfail", "deny=10", "unlock_time=120"]),
+    (
+        "auth",
+        "[default=die]",
+        "pam_faillock.so",
+        ["authfail", "deny=10", "unlock_time=120"],
+    ),
     ("auth", "optional", "pam_permit.so", []),
     ("auth", "required", "pam_env.so", []),
     ("auth", "required", "pam_faillock.so", ["authsucc"]),
@@ -281,11 +317,15 @@ def stack_lines(text: str) -> list[str]:
     return [line for line in text.splitlines() if line.split("#", 1)[0].strip()]
 
 
-def shape_at(lines: Sequence[str], start: int, system_auth: str | None = None) -> Shape | None:
+def shape_at(
+    lines: Sequence[str], start: int, system_auth: str | None = None
+) -> Shape | None:
     """The known shape at ``start``, followed by its checked password fallback."""
     for name, parts in SHAPES.items():
         end = start + len(parts)
-        if end >= len(lines) or not all(match(lines[start + i]) for i, match in enumerate(parts)):
+        if end >= len(lines) or not all(
+            match(lines[start + i]) for i, match in enumerate(parts)
+        ):
             continue
         if name == "fido2+system-auth":
             if is_system_auth_include(lines[end]) and is_system_auth(system_auth):
@@ -304,14 +344,19 @@ def waiter_shape(text: str, system_auth: str | None = None) -> Shape | None:
     unrecognised include or its contents, a different N): the waiter then falls back."""
     lines = stack_lines(text)
     ours = [i for i, line in enumerate(lines) if is_waiter_line(line)]
-    if len(ours) != 1 or any(MARK in line and not is_waiter_line(line) for line in lines) \
-            or has_continuation(text):
+    if (
+        len(ours) != 1
+        or any(MARK in line and not is_waiter_line(line) for line in lines)
+        or has_continuation(text)
+    ):
         return None
     shape = shape_at(lines, ours[0] + 1, system_auth)
     if shape is None or waiter_skip(lines[ours[0]]) != len(SHAPES[shape]):
         return None
     # Every line that asks the user is inside the matched shape: none above, none below.
-    return shape if sum(asks_user(line) for line in lines) == len(SHAPES[shape]) else None
+    return (
+        shape if sum(asks_user(line) for line in lines) == len(SHAPES[shape]) else None
+    )
 
 
 def _read_text(path: str, limit: int = 65536) -> str | None:
@@ -336,7 +381,7 @@ def _start(proc: str, pid: int) -> int | None:
     fields = raw[raw.rindex(")") + 2 :].split()
     try:
         return None if fields[0] == "Z" else int(fields[19])
-    except (IndexError, ValueError):
+    except IndexError, ValueError:
         return None
 
 
@@ -359,8 +404,19 @@ def parse_entry(data: bytes) -> Seen | None:
     if e.get("v") != 2 or e.get("kind") != "polkit":
         return None
     pid, start, state, cancelled, deadline, helpers = (
-        e.get("pid"), e.get("pid_start"), e.get("state"), e.get("cancelled"), e.get("deadline"), e.get("helpers"))
-    if type(pid) is not int or type(start) is not int or not isinstance(state, str) or type(cancelled) is not bool:
+        e.get("pid"),
+        e.get("pid_start"),
+        e.get("state"),
+        e.get("cancelled"),
+        e.get("deadline"),
+        e.get("helpers"),
+    )
+    if (
+        type(pid) is not int
+        or type(start) is not int
+        or not isinstance(state, str)
+        or type(cancelled) is not bool
+    ):
         return None
     if type(deadline) not in (int, float) or not isinstance(helpers, list):
         return None
@@ -374,9 +430,18 @@ def parse_entry(data: bytes) -> Seen | None:
         items = cast("list[object]", h)
         if len(items) != 3 or not all(type(x) is int for x in items):
             return None
-        found.append((cast("int", items[0]), cast("int", items[1]), cast("int", items[2])))
-    return Seen(pid=pid, pid_start=start, state=state, cancelled=cancelled,
-                deadline=float(cast("float", deadline)), helpers=tuple(found), cancel_requested=requested)
+        found.append(
+            (cast("int", items[0]), cast("int", items[1]), cast("int", items[2]))
+        )
+    return Seen(
+        pid=pid,
+        pid_start=start,
+        state=state,
+        cancelled=cancelled,
+        deadline=float(cast("float", deadline)),
+        helpers=tuple(found),
+        cancel_requested=requested,
+    )
 
 
 def open_turns(cfg: Config, uid: int) -> int | None:
@@ -400,12 +465,16 @@ def open_turns(cfg: Config, uid: int) -> int | None:
                 os.close(fd)
             fd = nxt
             st = os.fstat(fd)
-            if not stat_mod.S_ISDIR(st.st_mode) or st.st_uid != uid or stat_mod.S_IMODE(st.st_mode) != 0o700:
+            if (
+                not stat_mod.S_ISDIR(st.st_mode)
+                or st.st_uid != uid
+                or stat_mod.S_IMODE(st.st_mode) != 0o700
+            ):
                 raise Refused(name)
-        turns, fd = fd, user              # handed to the caller: not closed below
+        turns, fd = fd, user  # handed to the caller: not closed below
         return turns
     finally:
-        if fd != user:                    # every path but the return: the intermediate level too
+        if fd != user:  # every path but the return: the intermediate level too
             os.close(fd)
         os.close(user)
 
@@ -413,7 +482,9 @@ def open_turns(cfg: Config, uid: int) -> int | None:
 def read_entries(turns_fd: int, uid: int) -> list[Seen]:
     """The polkit entries in the turns directory, read relative to its fd."""
     with os.scandir(turns_fd) as it:
-        names = [d.name for d in itertools.islice(it, MAX_ENTRIES + 1)]   # never the whole listing
+        names = [
+            d.name for d in itertools.islice(it, MAX_ENTRIES + 1)
+        ]  # never the whole listing
     if len(names) > MAX_ENTRIES:
         raise Refused("too many names")
     found: list[Seen] = []
@@ -421,15 +492,23 @@ def read_entries(turns_fd: int, uid: int) -> list[Seen]:
         if not _ENTRY_NAME.match(name):
             continue
         try:
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=turns_fd)
+            fd = os.open(
+                name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=turns_fd,
+            )
         except FileNotFoundError:
-            continue                      # replaced or removed between the listing and the open
+            continue  # replaced or removed between the listing and the open
         except OSError as e:
             raise Refused(name) from e
         try:
             st = os.fstat(fd)
-            if (not stat_mod.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1
-                    or st.st_size > MAX_BYTES):
+            if (
+                not stat_mod.S_ISREG(st.st_mode)
+                or st.st_uid != uid
+                or st.st_nlink != 1
+                or st.st_size > MAX_BYTES
+            ):
                 raise Refused(name)
             data = os.read(fd, MAX_BYTES + 1)
         finally:
@@ -449,8 +528,12 @@ def current_key(helper: tuple[int, int, int]) -> tuple[int, int]:
     return helper[1], helper[2]
 
 
-def judge(entries: Sequence[Seen], me: tuple[int, int], proc: str) -> tuple[Verdict, Seen | None]:
-    mine = [e for e in entries if any((pid, start) == me for pid, start, _ in e.helpers)]
+def judge(
+    entries: Sequence[Seen], me: tuple[int, int], proc: str
+) -> tuple[Verdict, Seen | None]:
+    mine = [
+        e for e in entries if any((pid, start) == me for pid, start, _ in e.helpers)
+    ]
     if not mine:
         return "none", None
     if len(mine) > 1:
@@ -460,12 +543,12 @@ def judge(entries: Sequence[Seen], me: tuple[int, int], proc: str) -> tuple[Verd
         return "skip", e
     newest = max(e.helpers, key=current_key)
     if (newest[0], newest[1]) != me:
-        return "skip", e                  # an orphan: a wrong password or identity switch left it
+        return "skip", e  # an orphan: a wrong password or identity switch left it
     if _start(proc, e.pid) != e.pid_start:
-        return "release", e               # the companion died without a tombstone
+        return "release", e  # the companion died without a tombstone
     if e.state == "turn" and not e.cancel_requested:
         return "turn", e
-    return "wait", e                      # waiting, or a turn being cancelled: the mark decides
+    return "wait", e  # waiting, or a turn being cancelled: the mark decides
 
 
 def alarm_seconds(cfg: Config, deadline: float, now: float) -> int:
@@ -489,7 +572,9 @@ def safety_check(cfg: Config, uid: int, skip: set[int]) -> None:
             return
         locking = {(pid, path) for pid, path, _ in fido_locks.parse_locks(nodes)}
         found, _ = fido_locks.openers(nodes, skip, locking)
-        if not [o for o in found if not o["locked"] and _uid(cfg.proc, o["pid"]) != uid]:
+        if not [
+            o for o in found if not o["locked"] and _uid(cfg.proc, o["pid"]) != uid
+        ]:
             return
         time.sleep(cfg.poll)
 
@@ -515,7 +600,9 @@ def decide(cfg: Config) -> bool:
     if waiter_shape(pam, system_auth) is None:
         _log(cfg, "the lines below ours are not a known shape: not waiting")
         return False
-    prefix = "auth-turn-trial" if cfg.service == "auth-turn-trial" else "polkit-agent-helper"
+    prefix = (
+        "auth-turn-trial" if cfg.service == "auth-turn-trial" else "polkit-agent-helper"
+    )
     unit = parse_helper_unit(_read_text(f"{cfg.proc}/self/cgroup") or "", prefix)
     if unit is None:
         _log(cfg, "not in a polkit helper unit: not waiting")
@@ -548,7 +635,10 @@ def decide(cfg: Config) -> bool:
             if verdict == "skip" and turns_fd is not None:
                 again, _ = judge(read_entries(turns_fd, unit.uid), me, cfg.proc)
                 if again == "skip":
-                    _log(cfg, "request cancelled or superseded: skipping the modules that ask the user")
+                    _log(
+                        cfg,
+                        "request cancelled or superseded: skipping the modules that ask the user",
+                    )
                     return True
             elif verdict == "turn":
                 safety_check(cfg, unit.uid, {os.getpid(), parent})
@@ -571,7 +661,7 @@ def decide(cfg: Config) -> bool:
 def main(cfg: Config | None = None) -> NoReturn:
     try:
         if decide(cfg or Config.real()):
-            os._exit(0)   # the only exit 0: skip the modules that ask the user
+            os._exit(0)  # the only exit 0: skip the modules that ask the user
     except BaseException:  # every failure, signal exception or exit request goes on
         pass
     os._exit(1)

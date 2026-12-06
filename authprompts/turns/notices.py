@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
     from authprompts.turns.turns import AnyEntry, Verdict
 
-REPLUG_AT = 3   # spec: the replug reminder at 3 tries left or fewer
+REPLUG_AT = 3  # spec: the replug reminder at 3 tries left or fewer
 WORD = {"polkit": "Authorization", "pkexec": "Authorization", "ssh": "SSH login"}
 
 
@@ -39,7 +39,11 @@ def ordinal(place: int) -> str:
     """1 -> "next in line", 2 -> "2nd in line", 11 -> "11th in line"."""
     if place <= 1:
         return "next in line"
-    suffix = "th" if 10 <= place % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(place % 10, "th")
+    suffix = (
+        "th"
+        if 10 <= place % 100 <= 20
+        else {1: "st", 2: "nd", 3: "rd"}.get(place % 10, "th")
+    )
     return f"{place}{suffix} in line"
 
 
@@ -50,11 +54,17 @@ def span(seconds: float) -> str:
 
 def action(entry: AnyEntry) -> str:
     """What the request does, as the user knows it."""
-    return f"SSH login to {entry['label']}" if entry["kind"] == "ssh" else entry["label"]
+    return (
+        f"SSH login to {entry['label']}" if entry["kind"] == "ssh" else entry["label"]
+    )
 
 
 def describe(entry: AnyEntry) -> str:
-    return f"{action(entry)} ({entry['requester']})" if entry["requester"] else action(entry)
+    return (
+        f"{action(entry)} ({entry['requester']})"
+        if entry["requester"]
+        else action(entry)
+    )
 
 
 def blocker(v: Verdict) -> str:
@@ -79,7 +89,9 @@ def pkexec_line(v: Verdict) -> str:
     return f"pkexec-queued: waiting for another authentication to finish: {what}"
 
 
-def waiting_summary(entry: AnyEntry, place: int, *, ahead: AnyEntry | None = None) -> str:
+def waiting_summary(
+    entry: AnyEntry, place: int, *, ahead: AnyEntry | None = None
+) -> str:
     head = f"{WORD[entry['kind']]} waiting · {ordinal(place)}"
     if ahead is not None and connection_pending(ahead):
         head += " · SSH connection pending"
@@ -117,8 +129,10 @@ def waiting_body(entry: AnyEntry, v: Verdict) -> str:
         head = f"Security key in use by {clean(v.busy.name, 160)}. Click to cancel."
     elif v.ahead is not None:
         if connection_pending(v.ahead):
-            head = (f"Waiting for {clean(describe(v.ahead), 240)}. SSH is not responding yet. "
-                    "No authentication prompt is open. Click to cancel.")
+            head = (
+                f"Waiting for {clean(describe(v.ahead), 240)}. SSH is not responding yet. "
+                "No authentication prompt is open. Click to cancel."
+            )
         else:
             head = f"Waiting for {clean(describe(v.ahead), 240)} to finish. Click to cancel."
     else:
@@ -129,7 +143,9 @@ def waiting_body(entry: AnyEntry, v: Verdict) -> str:
 def limit_summary(entry: AnyEntry, v: Verdict, waited: float) -> str:
     word = WORD[entry["kind"]]
     if v.busy is not None:
-        return f"{word} cancelled: {v.busy.name} had your security key for {span(waited)}"
+        return (
+            f"{word} cancelled: {v.busy.name} had your security key for {span(waited)}"
+        )
     if v.ahead is not None:
         return f"{word} cancelled: {action(v.ahead)} kept its turn for {span(waited)}"
     return f"{word} cancelled after {span(waited)}"
@@ -160,19 +176,26 @@ def replug_detail(retries: int) -> str:
 
 def replug_reminder(retries: int) -> str:
     """Shown with a wrong-PIN notice once 3 or fewer tries are left."""
-    return (f"Only {retries} {'try' if retries == 1 else 'tries'} left: after three wrong PINs in a row "
-            "the key needs unplugging and replugging before the next try.")
+    return (
+        f"Only {retries} {'try' if retries == 1 else 'tries'} left: after three wrong PINs in a row "
+        "the key needs unplugging and replugging before the next try."
+    )
 
 
 def _markers() -> Path:
     return settings.runtime_dir() / "notices"
 
 
-MARKER_MAX_AGE = 24 * 3600      # a marker older than this is dropped (its toast is long gone)
-SWEEP_MAX = 20                  # dismisses tried per sweep, so a shell that never confirms costs little
+MARKER_MAX_AGE = (
+    24 * 3600
+)  # a marker older than this is dropped (its toast is long gone)
+SWEEP_MAX = 20  # dismisses tried per sweep, so a shell that never confirms costs little
 
 
-def sweep(alive: Callable[[int, int], bool] = procs.alive, now: Callable[[], float] = time.time) -> None:
+def sweep(
+    alive: Callable[[int, int], bool] = procs.alive,
+    now: Callable[[], float] = time.time,
+) -> None:
     """Dismiss the toasts of waiters that died without taking theirs down (a companion SIGKILLed by
     a plugin reload, a killed gate): each posted token leaves a marker naming its process until
     its dismiss was confirmed. Critical toasts survive a shell restart, so this is their only way
@@ -187,7 +210,7 @@ def sweep(alive: Callable[[int, int], bool] = procs.alive, now: Callable[[], flo
         try:
             pid, start = (int(x) for x in marker.read_text().split())
             age = now() - marker.stat().st_mtime
-        except (OSError, ValueError):
+        except OSError, ValueError:
             pid, start, age = 0, 0, 0.0
         if (pid and alive(pid, start)) or not marker.name.startswith("auth-"):
             continue
@@ -210,11 +233,17 @@ class WaitingNotice:
     holds up the caller; the next send (or `join`) waits for it first, so a late dismiss never
     takes down a newer toast with the same token."""
 
-    def __init__(self, token: str, click: Sequence[str], *, grace: float | None = None,
-                 send: Callable[..., int | None] = events.send,
-                 dismiss: Callable[[str], bool] = events.dismiss,
-                 sleep: Callable[[float], None] = time.sleep,
-                 urgency: Literal["critical", "normal"] = "critical") -> None:
+    def __init__(
+        self,
+        token: str,
+        click: Sequence[str],
+        *,
+        grace: float | None = None,
+        send: Callable[..., int | None] = events.send,
+        dismiss: Callable[[str], bool] = events.dismiss,
+        sleep: Callable[[float], None] = time.sleep,
+        urgency: Literal["critical", "normal"] = "critical",
+    ) -> None:
         self.token: str = token
         self.click: list[str] = list(click)
         self.grace: float = settings.seconds("notice_grace") if grace is None else grace
@@ -223,15 +252,17 @@ class WaitingNotice:
         self.sleep: Callable[[float], None] = sleep
         self.urgency: Literal["critical", "normal"] = urgency
         self.shown: tuple[str, str] | None = None
-        self.attempted: bool = False    # a send was tried: a toast may be up
-        self.failed: bool = False       # a send failed (logged once)
+        self.attempted: bool = False  # a send was tried: a toast may be up
+        self.failed: bool = False  # a send failed (logged once)
         self._pending: list[threading.Thread] = []
 
     def _mark(self) -> None:
         me = procs.stat(os.getpid())
         with contextlib.suppress(OSError):
             _markers().mkdir(mode=0o700, parents=True, exist_ok=True)
-            (_markers() / self.token).write_text(f"{os.getpid()} {me.start if me else 0}")
+            (_markers() / self.token).write_text(
+                f"{os.getpid()} {me.start if me else 0}"
+            )
 
     def _take_down(self, attempts: int = 3) -> bool:
         for attempt in range(attempts):
@@ -249,7 +280,9 @@ class WaitingNotice:
             t.join(timeout)
         self._pending = [t for t in self._pending if t.is_alive()]
 
-    def update(self, waited: float, summary: str, body: str, *, body_max: int = 400) -> None:
+    def update(
+        self, waited: float, summary: str, body: str, *, body_max: int = 400
+    ) -> None:
         """Called on every poll while waiting; posts once the grace is over, then only on change."""
         if waited < self.grace or (summary, body) == self.shown:
             return
@@ -260,9 +293,17 @@ class WaitingNotice:
         self._mark()
         self.attempted = True
         limits = {} if body_max == 400 else {"body_max": body_max}
-        if self.send(summary, body, urgency=self.urgency, click=self.click, **limits) is None:
+        if (
+            self.send(summary, body, urgency=self.urgency, click=self.click, **limits)
+            is None
+        ):
             if not self.failed:
-                events.record("notify-failed", summary, "", "the waiting notification could not be sent")
+                events.record(
+                    "notify-failed",
+                    summary,
+                    "",
+                    "the waiting notification could not be sent",
+                )
             self.failed = True
 
     def close(self, *, wait: bool = True) -> None:
@@ -287,8 +328,21 @@ class ConnectionNotice(WaitingNotice):
     """
 
     @override
-    def __init__(self, token: str, *, grace: float | None = None,
-                 send: Callable[..., int | None] = events.send,
-                 dismiss: Callable[[str], bool] = events.dismiss,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
-        super().__init__(token, [], grace=grace, send=send, dismiss=dismiss, sleep=sleep, urgency="normal")
+    def __init__(
+        self,
+        token: str,
+        *,
+        grace: float | None = None,
+        send: Callable[..., int | None] = events.send,
+        dismiss: Callable[[str], bool] = events.dismiss,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        super().__init__(
+            token,
+            [],
+            grace=grace,
+            send=send,
+            dismiss=dismiss,
+            sleep=sleep,
+            urgency="normal",
+        )

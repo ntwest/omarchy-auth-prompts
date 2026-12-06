@@ -3058,7 +3058,13 @@ Task 7 needs the user at the laptop with each key in turn. **If the proof fails,
 
 - [ ] **Step 1: Failing tests.** In `tests/test_names.py` add a row to the parametrized table:
 ```python
-    ("auth-prompts-fi", "security-key reader", "security-key reader (auth-prompts-fi, pid 4120)"),
+(
+    (
+        "auth-prompts-fi",
+        "security-key reader",
+        "security-key reader (auth-prompts-fi, pid 4120)",
+    ),
+)
 ```
 and a test:
 ```python
@@ -3067,7 +3073,9 @@ def test_helper_is_a_libfido2_program() -> None:
 ```
 In `tests/test_settings.py`:
 ```python
-def test_fido2_helper_tool_is_stubbable(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_fido2_helper_tool_is_stubbable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     stub = tmp_path / "helper"
     stub.write_text("#!/bin/sh\n")
     stub.chmod(0o755)

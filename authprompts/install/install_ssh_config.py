@@ -68,10 +68,10 @@ def with_include(original: bytes, lay: Layout) -> bytes:
     block = b"".join(row.encode() + eol for row in lines)
     if not ends:
         return block + original
-    head = b"".join(rows[:ends[-1] + 1])
+    head = b"".join(rows[: ends[-1] + 1])
     if not head.endswith(b"\n"):
         head += eol
-    return head + block + b"".join(rows[ends[-1] + 1:])
+    return head + block + b"".join(rows[ends[-1] + 1 :])
 
 
 def unterminated_block(original: bytes, path: Path) -> str | None:
@@ -81,9 +81,11 @@ def unterminated_block(original: bytes, path: Path) -> str | None:
     ends = _marker_rows(rows, REMOTE_APPROVAL_END)
     if not begins or (ends and ends[-1] > begins[-1]):
         return None
-    return (f"{path} has a remote-approval block that starts ({REMOTE_APPROVAL_BEGIN.decode()!r}) "
-            f"but never ends ({REMOTE_APPROVAL_END.decode()!r}); fix the block first, then add the Include "
-            "after it")
+    return (
+        f"{path} has a remote-approval block that starts ({REMOTE_APPROVAL_BEGIN.decode()!r}) "
+        f"but never ends ({REMOTE_APPROVAL_END.decode()!r}); fix the block first, then add the Include "
+        "after it"
+    )
 
 
 def order_problem(original: bytes, lay: Layout, path: Path) -> str | None:
@@ -93,9 +95,11 @@ def order_problem(original: bytes, lay: Layout, path: Path) -> str | None:
     at = next((i for i, row in enumerate(rows) if row == line), None)
     if at is None or not any(i > at for i in _marker_rows(rows, REMOTE_APPROVAL_BEGIN)):
         return None
-    return (f"the Include line in {path} sits above the remote-approval block; it must come after it "
-            f"(below the line starting {REMOTE_APPROVAL_END.decode()!r}), or a seat login takes two "
-            "turns and waits on itself")
+    return (
+        f"the Include line in {path} sits above the remote-approval block; it must come after it "
+        f"(below the line starting {REMOTE_APPROVAL_END.decode()!r}), or a seat login takes two "
+        "turns and waits on itself"
+    )
 
 
 def config_problem(original: bytes, lay: Layout, path: Path) -> str | None:
@@ -117,8 +121,14 @@ def config_hosts(text: str, limit: int = 5) -> list[str]:
 
 
 def _ssh(args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["/usr/bin/ssh", *args], capture_output=True, text=True, timeout=20,
-                          check=False, stdin=subprocess.DEVNULL)
+    return subprocess.run(
+        ["/usr/bin/ssh", *args],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+        stdin=subprocess.DEVNULL,
+    )
 
 
 def gate_dry_run(lay: Layout, out: Callable[[str], None]) -> bool:
@@ -133,7 +143,9 @@ def gate_dry_run(lay: Layout, out: Callable[[str], None]) -> bool:
     original = user_cfg.read_bytes() if user_cfg.exists() else b""
     with tempfile.TemporaryDirectory() as d:
         trial = Path(d) / "config"
-        trial.write_bytes(original if has_include(original, lay) else with_include(original, lay))
+        trial.write_bytes(
+            original if has_include(original, lay) else with_include(original, lay)
+        )
         plain = str(user_cfg) if user_cfg.exists() else "/dev/null"
         hosts = config_hosts(original.decode(errors="replace"))
         ok = True
@@ -147,7 +159,9 @@ def gate_dry_run(lay: Layout, out: Callable[[str], None]) -> bool:
                 ok = False
                 continue
             if with_gate.returncode != 0:
-                out(f"  dry run: {host}: ssh -G failed with the Include: {with_gate.stderr.strip()}")
+                out(
+                    f"  dry run: {host}: ssh -G failed with the Include: {with_gate.stderr.strip()}"
+                )
                 ok = False
             elif with_gate.stdout != without.stdout:
                 out(f"  dry run: {host}: the Include changes the resolved settings")
@@ -158,12 +172,16 @@ def gate_dry_run(lay: Layout, out: Callable[[str], None]) -> bool:
                     key, _, value = row.partition(" ")
                     conf.setdefault(key, value)
                 master = "a master is running" if check.returncode == 0 else "no master"
-                out(f"  dry run: {host}: label {conf.get('user')}@{conf.get('hostname')}, settings "
-                    f"unchanged, ssh -O check: {master}")
+                out(
+                    f"  dry run: {host}: label {conf.get('user')}@{conf.get('hostname')}, settings "
+                    f"unchanged, ssh -O check: {master}"
+                )
     return ok
 
 
-def add_include(lay: Layout, m: Manifest, backup_dir: Path, out: Callable[[str], None]) -> None:
+def add_include(
+    lay: Layout, m: Manifest, backup_dir: Path, out: Callable[[str], None]
+) -> None:
     link = lay.home / ".ssh/config"
     target = link.resolve() if exists(link) else link
     line = include_line(lay)
@@ -185,11 +203,23 @@ def add_include(lay: Layout, m: Manifest, backup_dir: Path, out: Callable[[str],
         backup = str(saved)
     data = with_include(original, lay)
     write_atomic(target, data, mode)
-    m["ssh_config"] = {"path": str(target), "line": line, "hash": hashlib.sha256(data).hexdigest(),
-                       "backup": backup, "mode": mode}
+    m["ssh_config"] = {
+        "path": str(target),
+        "line": line,
+        "hash": hashlib.sha256(data).hexdigest(),
+        "backup": backup,
+        "mode": mode,
+    }
     save_manifest(lay, m)
-    where = "after the remote-approval block in" if placed_after_block(original) else "the top of"
-    out(f"  added the Include line at {where} {target}" + (f" (backup {backup})" if backup else ""))
+    where = (
+        "after the remote-approval block in"
+        if placed_after_block(original)
+        else "the top of"
+    )
+    out(
+        f"  added the Include line at {where} {target}"
+        + (f" (backup {backup})" if backup else "")
+    )
 
 
 def _without_ours(data: bytes, line: bytes) -> list[bytes]:

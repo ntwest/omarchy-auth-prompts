@@ -12,7 +12,9 @@ if TYPE_CHECKING:
 
 def test_stat_parses_a_name_with_spaces_and_parens(fake: FakeSystem) -> None:
     fake.process(10, "a (b) c", start_ticks=250, ppid=3, state="R", tty_nr=-123)
-    assert procs.stat(10) == procs.Proc(pid=10, ppid=3, state="R", start=250, comm="a (b) c", tty_nr=-123)
+    assert procs.stat(10) == procs.Proc(
+        pid=10, ppid=3, state="R", start=250, comm="a (b) c", tty_nr=-123
+    )
     assert procs.stat(11) is None
 
 
@@ -20,15 +22,21 @@ def test_alive_checks_start_and_zombie(fake: FakeSystem) -> None:
     fake.process(20, "ssh", start_ticks=5)
     fake.process(21, "ssh", start_ticks=5, state="Z")
     assert procs.alive(20, 5)
-    assert not procs.alive(20, 6)        # pid reused
-    assert not procs.alive(21, 5)        # zombie
-    assert not procs.alive(22, 5)        # gone
+    assert not procs.alive(20, 6)  # pid reused
+    assert not procs.alive(21, 5)  # zombie
+    assert not procs.alive(22, 5)  # gone
 
 
 def test_cmdline_uid_cgroup_wchan_environ(fake: FakeSystem) -> None:
-    fake.process(30, "ssh", argv=["ssh", "-G", "host"], uid=1000,
-                 cgroup="0::/x/polkit-agent-helper@7-1-2_3-1000.service",
-                 wchan="poll_schedule_timeout.constprop.0", env={"A": "1", "B": "x=y"})
+    fake.process(
+        30,
+        "ssh",
+        argv=["ssh", "-G", "host"],
+        uid=1000,
+        cgroup="0::/x/polkit-agent-helper@7-1-2_3-1000.service",
+        wchan="poll_schedule_timeout.constprop.0",
+        env={"A": "1", "B": "x=y"},
+    )
     assert procs.cmdline(30) == ["ssh", "-G", "host"]
     assert procs.uid(30) == 1000
     assert procs.cgroup(30).endswith("-1000.service")

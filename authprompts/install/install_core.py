@@ -23,10 +23,10 @@ class InstallError(Exception):
 
 
 class SshConfigRecord(TypedDict):
-    path: str     # the file written (a symlinked ~/.ssh/config is followed)
+    path: str  # the file written (a symlinked ~/.ssh/config is followed)
     line: str
-    hash: str     # the file right after the Include was added
-    backup: str   # "" when there was no file
+    hash: str  # the file right after the Include was added
+    backup: str  # "" when there was no file
     mode: int
 
 
@@ -79,21 +79,33 @@ def write_atomic(path: Path, data: bytes, mode: int = 0o644) -> None:
 
 def exists(path: Path) -> bool:
     return path.exists() or path.is_symlink()
+
+
 def load_manifest(lay: Layout) -> Manifest | None:
     try:
         data = json.loads(lay.manifest.read_text())
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return None
     return cast("Manifest", data) if isinstance(data, dict) else None
 
 
 def save_manifest(lay: Layout, m: Manifest) -> None:
-    write_atomic(lay.manifest, (json.dumps(m, indent=1, sort_keys=True) + "\n").encode(), 0o600)
+    write_atomic(
+        lay.manifest, (json.dumps(m, indent=1, sort_keys=True) + "\n").encode(), 0o600
+    )
 
 
 def new_manifest() -> Manifest:
-    return {"v": 1, "current": "", "releases": [], "files": {}, "dirs": [], "backups": {},
-            "created_dirs": [], "session_env": False}
+    return {
+        "v": 1,
+        "current": "",
+        "releases": [],
+        "files": {},
+        "dirs": [],
+        "backups": {},
+        "created_dirs": [],
+        "session_env": False,
+    }
 
 
 def active_release(lay: Layout) -> Path | None:
@@ -109,13 +121,22 @@ def guard_home(home: Path) -> None:
     if os.environ.get("OMARCHY_AUTH_PROMPTS_TEST") == "1":
         real = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
         if home.resolve() == real:
-            raise InstallError(f"test mode: refusing to install into the real home {real}")
+            raise InstallError(
+                f"test mode: refusing to install into the real home {real}"
+            )
 
 
 def check_safe_paths(lay: Layout) -> None:
     """The rendered ssh `Match ... exec` line quotes these paths: refuse any that would break it."""
     for path in (lay.bin, lay.home / ".ssh/omarchy-auth-prompts.conf"):
         for ch in str(path):
-            if ch in "%'\"\\*?[" or ch.isspace() or ord(ch) < 32 or 127 <= ord(ch) <= 159:
-                raise InstallError(f"unsafe character {ch!r} in {path}: it would break the ssh Match "
-                                   "line (and so every ssh)")
+            if (
+                ch in "%'\"\\*?["
+                or ch.isspace()
+                or ord(ch) < 32
+                or 127 <= ord(ch) <= 159
+            ):
+                raise InstallError(
+                    f"unsafe character {ch!r} in {path}: it would break the ssh Match "
+                    "line (and so every ssh)"
+                )

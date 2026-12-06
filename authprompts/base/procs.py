@@ -35,10 +35,18 @@ def stat(pid: int) -> Proc | None:
         return None
     try:
         comm = raw[raw.index("(") + 1 : raw.rindex(")")]
-        fields = raw[raw.rindex(")") + 2 :].split()  # the name may contain spaces and ")"
-        return Proc(pid=pid, ppid=int(fields[1]), state=fields[0], start=int(fields[19]), comm=comm,
-                    tty_nr=int(fields[4]))
-    except (ValueError, IndexError):
+        fields = raw[
+            raw.rindex(")") + 2 :
+        ].split()  # the name may contain spaces and ")"
+        return Proc(
+            pid=pid,
+            ppid=int(fields[1]),
+            state=fields[0],
+            start=int(fields[19]),
+            comm=comm,
+            tty_nr=int(fields[4]),
+        )
+    except ValueError, IndexError:
         return None
 
 
@@ -63,7 +71,7 @@ def uid(pid: int) -> int | None:
         if line.startswith("Uid:"):
             try:
                 return int(line.split()[1])
-            except (IndexError, ValueError):
+            except IndexError, ValueError:
                 return None
     return None
 
@@ -94,7 +102,9 @@ def connecting(pid: int) -> bool:
         return False
     for name in ("tcp", "tcp6"):
         try:
-            lines = (Path(PROC) / "net" / name).read_text(errors="replace").splitlines()[1:]
+            lines = (
+                (Path(PROC) / "net" / name).read_text(errors="replace").splitlines()[1:]
+            )
         except OSError:
             continue
         for line in lines:

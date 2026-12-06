@@ -23,15 +23,27 @@ def runtime_env(tmp_path: Path) -> dict[str, str]:
 
 def test_polkit_helpers_of_this_user_only(fake: FakeSystem, tmp_path: Path) -> None:
     env = runtime_env(tmp_path)
-    fake.process(70, "polkit-agent-helper-1", uid=0, cgroup=HELPER_CG.format(uid=1000), env=env)
-    fake.process(71, "polkit-agent-helper-1", uid=0, cgroup=HELPER_CG.format(uid=1001), env=env)
-    fake.process(72, "polkit-agent-helper-1", uid=0, cgroup="0::/odd", env=env)   # unknown: counted
-    fake.process(73, "polkit-agent-helper-1", uid=0, cgroup="0::/odd", env=env, state="Z")
-    fake.process(74, "polkit-agent-helper-1", uid=0, cgroup=HELPER_CG.format(uid=1000))  # not this test's
+    fake.process(
+        70, "polkit-agent-helper-1", uid=0, cgroup=HELPER_CG.format(uid=1000), env=env
+    )
+    fake.process(
+        71, "polkit-agent-helper-1", uid=0, cgroup=HELPER_CG.format(uid=1001), env=env
+    )
+    fake.process(
+        72, "polkit-agent-helper-1", uid=0, cgroup="0::/odd", env=env
+    )  # unknown: counted
+    fake.process(
+        73, "polkit-agent-helper-1", uid=0, cgroup="0::/odd", env=env, state="Z"
+    )
+    fake.process(
+        74, "polkit-agent-helper-1", uid=0, cgroup=HELPER_CG.format(uid=1000)
+    )  # not this test's
     assert sorted(p.pid for p in busy.polkit_helpers(procs.scan(), 1000)) == [70, 72]
 
 
-def test_sk_helpers_exclude_own_tree_and_other_users(fake: FakeSystem, tmp_path: Path) -> None:
+def test_sk_helpers_exclude_own_tree_and_other_users(
+    fake: FakeSystem, tmp_path: Path
+) -> None:
     env = runtime_env(tmp_path)
     fake.process(79, "ssh", uid=1000, env=env)
     fake.process(80, "ssh-sk-helper", uid=1000, env=env)
@@ -42,7 +54,9 @@ def test_sk_helpers_exclude_own_tree_and_other_users(fake: FakeSystem, tmp_path:
     assert [p.pid for p in busy.sk_helpers(procs.scan(), 1000, {81})] == []
 
 
-def test_outside_test_mode_every_helper_counts(fake: FakeSystem, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_outside_test_mode_every_helper_counts(
+    fake: FakeSystem, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("OMARCHY_AUTH_PROMPTS_TEST")
     fake.process(90, "ssh-sk-helper", uid=1000)
     assert [p.pid for p in busy.sk_helpers(procs.scan(), 1000, set())] == [90]
@@ -57,10 +71,18 @@ def make_notifier(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return out
 
 
-def test_event_logs_without_notifying(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_event_logs_without_notifying(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     out = make_notifier(tmp_path, monkeypatch)
-    events.event("ssh-turn-timeout", "SSH login stopped", "SSH root@h <b>", "claude (pid 1)",
-                 detail="waited 120 s", wait=True)
+    events.event(
+        "ssh-turn-timeout",
+        "SSH login stopped",
+        "SSH root@h <b>",
+        "claude (pid 1)",
+        detail="waited 120 s",
+        wait=True,
+    )
     line = json.loads((tmp_path / "state/events.log").read_text().splitlines()[-1])
     assert line["kind"] == "ssh-turn-timeout"
     assert line["action"] == "SSH root@h <b>"

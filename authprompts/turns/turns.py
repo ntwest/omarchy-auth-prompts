@@ -69,15 +69,19 @@ class Entry(TypedDict):
     pid: int
     pid_start: int
     pin_retries: NotRequired[int]
-    pin_plug: NotRequired[str]              # keys.Reading.plug at the gate's reading
-    bio: NotRequired[bool]                  # keys.Reading.bio: the key has fingers enrolled
-    uv_retries: NotRequired[int]            # keys.Reading.uv_retries: its fingerprint tries
-    owners: NotRequired[list[list[int]]]    # [pid, start] of our own processes on this entry
-    checking: NotRequired[bool]             # the wrong-PIN check runs inside the turn
-    token: NotRequired[str]                 # the waiting notification's fixed summary token
-    requesting_machine: NotRequired[str]   # local machine, independent of onward context
-    agent_context: NotRequired[AgentContext]  # optional requester-supplied display context
-    cancel_requested: NotRequired[bool]     # `auth-turn cancel` (a notification click)
+    pin_plug: NotRequired[str]  # keys.Reading.plug at the gate's reading
+    bio: NotRequired[bool]  # keys.Reading.bio: the key has fingers enrolled
+    uv_retries: NotRequired[int]  # keys.Reading.uv_retries: its fingerprint tries
+    owners: NotRequired[
+        list[list[int]]
+    ]  # [pid, start] of our own processes on this entry
+    checking: NotRequired[bool]  # the wrong-PIN check runs inside the turn
+    token: NotRequired[str]  # the waiting notification's fixed summary token
+    requesting_machine: NotRequired[str]  # local machine, independent of onward context
+    agent_context: NotRequired[
+        AgentContext
+    ]  # optional requester-supplied display context
+    cancel_requested: NotRequired[bool]  # `auth-turn cancel` (a notification click)
 
 
 class PolkitEntry(TypedDict):
@@ -89,16 +93,16 @@ class PolkitEntry(TypedDict):
     state: PolkitState
     label: str
     requester: str
-    pid: int                    # the companion
+    pid: int  # the companion
     pid_start: int
-    agent: list[int]            # [pid, start] of our Quickshell
-    links: int | None           # the pkexec entry this request continues
-    helpers: list[list[int]]    # [pid, start, connection counter] of each claimed helper
-    since: float                # wall clock: waiting started
-    deadline: float             # wall clock: since + limit
+    agent: list[int]  # [pid, start] of our Quickshell
+    links: int | None  # the pkexec entry this request continues
+    helpers: list[list[int]]  # [pid, start, connection counter] of each claimed helper
+    since: float  # wall clock: waiting started
+    deadline: float  # wall clock: since + limit
     cancelled: bool
     token: str
-    ended: NotRequired[float]   # wall clock: became a tombstone
+    ended: NotRequired[float]  # wall clock: became a tombstone
     cancel_requested: NotRequired[bool]
 
 
@@ -109,28 +113,35 @@ type AnyEntry = Entry | PolkitEntry
 class KeyBusy:
     """Something outside the list that keeps the key from being free (display names only)."""
 
-    name: str               # "Brave"
-    long_name: str          # "Brave (brave, pid 4120)"
+    name: str  # "Brave"
+    long_name: str  # "Brave (brave, pid 4120)"
     browser: bool = False
 
 
 @dataclass(frozen=True)
 class Verdict:
     ready: bool
-    place: int                       # 1 + queued requests ahead (externals are named, not counted)
-    ahead: AnyEntry | None = None    # the entry this one waits for
-    busy: KeyBusy | None = None      # or what outside the list has the key
+    place: int  # 1 + queued requests ahead (externals are named, not counted)
+    ahead: AnyEntry | None = None  # the entry this one waits for
+    busy: KeyBusy | None = None  # or what outside the list has the key
 
 
 def _ints(value: object, length: int) -> bool:
-    return (isinstance(value, list) and len(cast("list[object]", value)) == length
-            and all(type(x) is int for x in cast("list[object]", value)))
+    return (
+        isinstance(value, list)
+        and len(cast("list[object]", value)) == length
+        and all(type(x) is int for x in cast("list[object]", value))
+    )
 
 
 def _valid_v1(d: dict[str, object]) -> Entry | None:
     if any(type(d.get(k)) is not int for k in ("v", "seq", "pid", "pid_start")):
         return None
-    if d.get("kind") not in ("ssh", "pkexec") or d.get("state") not in ("waiting", "active", "locked"):
+    if d.get("kind") not in ("ssh", "pkexec") or d.get("state") not in (
+        "waiting",
+        "active",
+        "locked",
+    ):
         return None
     if not isinstance(d.get("label"), str) or not isinstance(d.get("requester"), str):
         return None
@@ -152,7 +163,9 @@ def _valid_v1(d: dict[str, object]) -> Entry | None:
             d["agent_context"] = normalized_context
     if "owners" in d:
         owners = d["owners"]
-        if not isinstance(owners, list) or not all(_ints(o, 2) for o in cast("list[object]", owners)):
+        if not isinstance(owners, list) or not all(
+            _ints(o, 2) for o in cast("list[object]", owners)
+        ):
             return None
     if d["v"] != VERSION:
         return None
@@ -164,16 +177,23 @@ def _valid_polkit(d: dict[str, object]) -> PolkitEntry | None:
         return None
     if any(type(d.get(k)) is not int for k in ("seq", "pid", "pid_start")):
         return None
-    if d.get("state") not in ("waiting", "turn", "done") or type(d.get("cancelled")) is not bool:
+    if (
+        d.get("state") not in ("waiting", "turn", "done")
+        or type(d.get("cancelled")) is not bool
+    ):
         return None
     if not all(isinstance(d.get(k), str) for k in ("label", "requester", "token")):
         return None
     if not all(type(d.get(k)) in (int, float) for k in ("since", "deadline")):
         return None
-    if not _ints(d.get("agent"), 2) or not (d.get("links") is None or type(d.get("links")) is int):
+    if not _ints(d.get("agent"), 2) or not (
+        d.get("links") is None or type(d.get("links")) is int
+    ):
         return None
     helpers = d.get("helpers")
-    if not isinstance(helpers, list) or not all(_ints(h, 3) for h in cast("list[object]", helpers)):
+    if not isinstance(helpers, list) or not all(
+        _ints(h, 3) for h in cast("list[object]", helpers)
+    ):
         return None
     if "ended" in d and type(d["ended"]) not in (int, float):
         return None
@@ -230,7 +250,10 @@ def flock_held(path: Path) -> bool:
         lines = (Path(procs.PROC) / "locks").read_text().splitlines()
     except OSError:
         return False
-    return any(not waiting for _pid, _path, waiting in fido_locks.parse_locks({key: str(path)}, lines))
+    return any(
+        not waiting
+        for _pid, _path, waiting in fido_locks.parse_locks({key: str(path)}, lines)
+    )
 
 
 def is_tombstone(entry: PolkitEntry) -> bool:
@@ -240,7 +263,9 @@ def is_tombstone(entry: PolkitEntry) -> bool:
 def refuses_turn(entry: PolkitEntry) -> bool:
     """`turn` may not be written over this entry: it is cancelled, ended, or a cancel is requested
     (a notification click, or the companion's own cancel)."""
-    return is_tombstone(entry) or "ended" in entry or entry.get("cancel_requested", False)
+    return (
+        is_tombstone(entry) or "ended" in entry or entry.get("cancel_requested", False)
+    )
 
 
 def has_turn(entry: AnyEntry) -> bool:
@@ -290,18 +315,30 @@ def places(live: Sequence[AnyEntry]) -> dict[int, tuple[int, int]]:
     could match, e.g. `--user`, a translation or a custom message)."""
     found = {e["seq"]: place_key(e) for e in live}
     locked = [e for e in live if e["kind"] == "pkexec" and e["state"] == "locked"]
-    linked = {e["links"] for e in live if e["kind"] == "polkit" and e["links"] is not None}
+    linked = {
+        e["links"] for e in live if e["kind"] == "polkit" and e["links"] is not None
+    }
     if len(locked) == 1 and locked[0]["seq"] not in linked:
         p = locked[0]
-        heir = next((e for e in sorted(live, key=lambda e: e["seq"])
-                     if e["kind"] == "polkit" and e["links"] is None and e["seq"] > p["seq"]), None)
+        heir = next(
+            (
+                e
+                for e in sorted(live, key=lambda e: e["seq"])
+                if e["kind"] == "polkit" and e["links"] is None and e["seq"] > p["seq"]
+            ),
+            None,
+        )
         if heir is not None:
             found[heir["seq"]] = (p["seq"], heir["seq"])
     return found
 
 
-def ready(me: AnyEntry, live: Sequence[AnyEntry], busy: Sequence[KeyBusy] = (),
-          helpers: Sequence[KeyBusy] = ()) -> Verdict:
+def ready(
+    me: AnyEntry,
+    live: Sequence[AnyEntry],
+    busy: Sequence[KeyBusy] = (),
+    helpers: Sequence[KeyBusy] = (),
+) -> Verdict:
     """Whether `me` may take its turn now, and if not, what it waits for.
 
     `live`: the live entries (`me` may be among them). `busy`: key users outside the list that
@@ -318,19 +355,31 @@ def ready(me: AnyEntry, live: Sequence[AnyEntry], busy: Sequence[KeyBusy] = (),
     everyone = [*(e for e in live if e["seq"] != me["seq"]), me]
     key = places(everyone)
     polkit_live = any(e["kind"] == "polkit" for e in everyone)
-    waiting_pkexec = [key[e["seq"]] for e in everyone if e["kind"] == "pkexec" and not has_turn(e)]
+    waiting_pkexec = [
+        key[e["seq"]] for e in everyone if e["kind"] == "pkexec" and not has_turn(e)
+    ]
     held_back_after = min(waiting_pkexec) if polkit_live and waiting_pkexec else None
 
     def eligible(e: AnyEntry) -> bool:
         if has_turn(e) or (e["kind"] == "pkexec" and polkit_live):
             return False
-        return not (e["kind"] != "polkit" and held_back_after is not None and key[e["seq"]] > held_back_after)
+        return not (
+            e["kind"] != "polkit"
+            and held_back_after is not None
+            and key[e["seq"]] > held_back_after
+        )
 
     holders = [e for e in everyone if e["seq"] != me["seq"] and holds(e, polkit_live)]
     queue = sorted((e for e in everyone if eligible(e)), key=lambda e: key[e["seq"]])
     mine = key[me["seq"]]
-    ahead_count = sum(1 for e in everyone if e["seq"] != me["seq"] and not has_turn(e)
-                      and key[e["seq"]] < mine and not (me["kind"] == "polkit" and e["kind"] == "pkexec"))
+    ahead_count = sum(
+        1
+        for e in everyone
+        if e["seq"] != me["seq"]
+        and not has_turn(e)
+        and key[e["seq"]] < mine
+        and not (me["kind"] == "polkit" and e["kind"] == "pkexec")
+    )
     place = 1 + len(holders) + ahead_count
     if holders:
         return Verdict(ready=False, place=place, ahead=holders[0])
@@ -355,11 +404,15 @@ def _helper_key(h: Sequence[int]) -> tuple[int, int]:
 
 
 class TurnList:
-    def __init__(self, root: Path | None = None, lock_wait: float | None = None) -> None:
+    def __init__(
+        self, root: Path | None = None, lock_wait: float | None = None
+    ) -> None:
         self.root: Path = root or settings.runtime_dir()
         self.dir: Path = self.root / "turns"
         self.pkexec_lock: Path = self.root / "pkexec.lock"
-        self.lock_wait: float = settings.seconds("lock_wait") if lock_wait is None else lock_wait
+        self.lock_wait: float = (
+            settings.seconds("lock_wait") if lock_wait is None else lock_wait
+        )
 
     def ensure(self) -> None:
         for d in (self.root, self.dir):
@@ -407,25 +460,43 @@ class TurnList:
         try:
             data = _read_small(self.dir / ".seq", 20)
             current = int(data.decode().strip()) if data else 0
-        except (ValueError, UnicodeDecodeError, OSError):
+        except ValueError, UnicodeDecodeError, OSError:
             current = 0
         current = max([current, *(e["seq"] for e in self._all())])
         self._write(self.dir / ".seq", str(current + 1))
         return current + 1
 
-    def register(self, kind: Kind, pid: int, label: str, requester: str, *,
-                 requesting_machine: str = "",
-                 expected_start: int | None = None,
-                 cleanup_owner: tuple[int, int] | None = None) -> Entry:
+    def register(
+        self,
+        kind: Kind,
+        pid: int,
+        label: str,
+        requester: str,
+        *,
+        requesting_machine: str = "",
+        expected_start: int | None = None,
+        cleanup_owner: tuple[int, int] | None = None,
+    ) -> Entry:
         proc = procs.stat(pid)
-        if proc is None or (expected_start is not None and proc.start != expected_start):
+        if proc is None or (
+            expected_start is not None and proc.start != expected_start
+        ):
             raise ProcessLookupError(pid)
         with self.locked():
             seq = self._next_seq()
-            entry: Entry = {"v": VERSION, "seq": seq, "kind": kind, "state": "waiting",
-                            "label": clean(label), "requester": clean(requester),
-                            "pid": pid, "pid_start": proc.start}
-            current, raw_context = procs.environ_value_current(proc, ENVIRONMENT_VARIABLE)
+            entry: Entry = {
+                "v": VERSION,
+                "seq": seq,
+                "kind": kind,
+                "state": "waiting",
+                "label": clean(label),
+                "requester": clean(requester),
+                "pid": pid,
+                "pid_start": proc.start,
+            }
+            current, raw_context = procs.environ_value_current(
+                proc, ENVIRONMENT_VARIABLE
+            )
             if current and (agent_context := parse(raw_context)) is not None:
                 entry["agent_context"] = agent_context
             if cleanup_owner is not None:
@@ -436,7 +507,10 @@ class TurnList:
             if requesting_machine:
                 entry["requesting_machine"] = clean(requesting_machine)
             encoded = json.dumps(entry)
-            if len(encoded.encode()) > MAX_ENTRY_BYTES - 256 and "agent_context" in entry:
+            if (
+                len(encoded.encode()) > MAX_ENTRY_BYTES - 256
+                and "agent_context" in entry
+            ):
                 entry.pop("agent_context")
                 encoded = json.dumps(entry)
             if len(encoded.encode()) > MAX_ENTRY_BYTES - 256:
@@ -446,15 +520,33 @@ class TurnList:
 
     def _claim_link(self, program: str) -> Entry | None:
         """The oldest live, locked pkexec entry for `program` that no polkit request links yet."""
-        taken = {e["links"] for e in self._all() if e["kind"] == "polkit" and e["links"] is not None}
+        taken = {
+            e["links"]
+            for e in self._all()
+            if e["kind"] == "polkit" and e["links"] is not None
+        }
         for e in self._all():
-            if (e["kind"] == "pkexec" and e["state"] == "locked" and e["seq"] not in taken
-                    and program_of(e["label"]) == program and self.is_alive(e)):
+            if (
+                e["kind"] == "pkexec"
+                and e["state"] == "locked"
+                and e["seq"] not in taken
+                and program_of(e["label"]) == program
+                and self.is_alive(e)
+            ):
                 return e
         return None
 
-    def register_polkit(self, pid: int, label: str, requester: str, *, agent: tuple[int, int],
-                        token: str, limit: float, now: float | None = None) -> PolkitEntry:
+    def register_polkit(
+        self,
+        pid: int,
+        label: str,
+        requester: str,
+        *,
+        agent: tuple[int, int],
+        token: str,
+        limit: float,
+        now: float | None = None,
+    ) -> PolkitEntry:
         """A polkit request's entry; it links the pkexec-queued entry it continues (at most one
         request per pkexec entry, and only one that runs the same program)."""
         proc = procs.stat(pid)
@@ -466,18 +558,38 @@ class TurnList:
             seq = self._next_seq()
             link = self._claim_link(program) if program else None
             entry: PolkitEntry = {
-                "v": POLKIT_VERSION, "seq": seq, "kind": "polkit", "state": "waiting",
-                "label": clean(label), "requester": link["requester"] if link else clean(requester),
-                "pid": pid, "pid_start": proc.start, "agent": [agent[0], agent[1]],
-                "links": link["seq"] if link else None, "helpers": [], "since": since,
-                "deadline": since + limit, "cancelled": False, "token": clean(token, 40)}
+                "v": POLKIT_VERSION,
+                "seq": seq,
+                "kind": "polkit",
+                "state": "waiting",
+                "label": clean(label),
+                "requester": link["requester"] if link else clean(requester),
+                "pid": pid,
+                "pid_start": proc.start,
+                "agent": [agent[0], agent[1]],
+                "links": link["seq"] if link else None,
+                "helpers": [],
+                "since": since,
+                "deadline": since + limit,
+                "cancelled": False,
+                "token": clean(token, 40),
+            }
             self._write(self._path(seq), json.dumps(entry))
         return entry
 
-    def update(self, seq: int, *, state: State | None = None, pin_retries: int | None = None,
-               pin_plug: str | None = None, bio: bool | None = None, uv_retries: int | None = None,
-               checking: bool | None = None, token: str | None = None,
-               add_owner: tuple[int, int] | None = None) -> bool:
+    def update(
+        self,
+        seq: int,
+        *,
+        state: State | None = None,
+        pin_retries: int | None = None,
+        pin_plug: str | None = None,
+        bio: bool | None = None,
+        uv_retries: int | None = None,
+        checking: bool | None = None,
+        token: str | None = None,
+        add_owner: tuple[int, int] | None = None,
+    ) -> bool:
         """Change an ssh or pkexec entry; False if it is gone (or is not one)."""
         with self.locked():
             entry = read_entry(self._path(seq))
@@ -502,9 +614,15 @@ class TurnList:
             self._write(self._path(seq), json.dumps(entry))
             return True
 
-    def update_polkit(self, seq: int, *, state: PolkitState | None = None,
-                      cancelled: bool | None = None, ended: float | None = None,
-                      cancel_requested: bool | None = None) -> PolkitEntry | None:
+    def update_polkit(
+        self,
+        seq: int,
+        *,
+        state: PolkitState | None = None,
+        cancelled: bool | None = None,
+        ended: float | None = None,
+        cancel_requested: bool | None = None,
+    ) -> PolkitEntry | None:
         """Change a polkit entry; None if it is gone. `turn` is never written over a cancelled,
         ended or cancel-requested entry (`refuses_turn`: a cancel that landed first wins; the other
         fields are still written). A cancel after the turn keeps `state: "turn"` beside
@@ -529,7 +647,11 @@ class TurnList:
         """Request cancellation with PID/start checks. The entry must still be waiting."""
         with self.locked():
             entry = read_entry(self._path(seq))
-            if entry is None or entry["pid_start"] != start or entry["state"] != "waiting":
+            if (
+                entry is None
+                or entry["pid_start"] != start
+                or entry["state"] != "waiting"
+            ):
                 return False
             if entry["kind"] == "polkit" and is_tombstone(entry):
                 return False
@@ -549,8 +671,13 @@ class TurnList:
             return 0, 0
         return start, nr
 
-    def claim_helpers(self, seq: int, candidates: Sequence[tuple[int, int, int]], *,
-                      state: PolkitState | None = None) -> PolkitEntry | None:
+    def claim_helpers(
+        self,
+        seq: int,
+        candidates: Sequence[tuple[int, int, int]],
+        *,
+        state: PolkitState | None = None,
+    ) -> PolkitEntry | None:
         """Add to request `seq` the candidate helpers (pid, start, counter) that are its own; set
         `state` in the same write (so its waiter never sees the helper listed with a stale state).
 
@@ -568,19 +695,42 @@ class TurnList:
             if entry is None or entry["kind"] != "polkit" or is_tombstone(entry):
                 return None
             everything = self._all()
-            listed = {(h[0], h[1]) for e in everything if e["kind"] == "polkit" for h in e["helpers"]}
-            floor = max((_helper_key(h) for e in everything if e["kind"] == "polkit" and is_tombstone(e)
-                         and e["agent"][0] == entry["agent"][0] for h in e["helpers"]), default=(0, 0))
+            listed = {
+                (h[0], h[1])
+                for e in everything
+                if e["kind"] == "polkit"
+                for h in e["helpers"]
+            }
+            floor = max(
+                (
+                    _helper_key(h)
+                    for e in everything
+                    if e["kind"] == "polkit"
+                    and is_tombstone(e)
+                    and e["agent"][0] == entry["agent"][0]
+                    for h in e["helpers"]
+                ),
+                default=(0, 0),
+            )
             mark = max(self._mark(), floor)
-            new = sorted((c for c in candidates if (c[0], c[1]) not in listed and _helper_key(c) > mark),
-                         key=_helper_key)
+            new = sorted(
+                (
+                    c
+                    for c in candidates
+                    if (c[0], c[1]) not in listed and _helper_key(c) > mark
+                ),
+                key=_helper_key,
+            )
             if entry["helpers"]:
                 newest = max(_helper_key(h) for h in entry["helpers"])
                 new = [c for c in new if _helper_key(c) > newest]
             else:
                 new = new[-1:]
             if new:
-                entry["helpers"] = [*entry["helpers"], *([pid, start, nr] for pid, start, nr in new)]
+                entry["helpers"] = [
+                    *entry["helpers"],
+                    *([pid, start, nr] for pid, start, nr in new),
+                ]
                 self._write(self.dir / ".helpers", f"{new[-1][1]} {new[-1][2]}")
             if new or state is not None:
                 if state is not None and not (state == "turn" and refuses_turn(entry)):
@@ -597,12 +747,16 @@ class TurnList:
 
     def is_alive(self, entry: AnyEntry) -> bool:
         if entry["kind"] == "polkit":
-            return not is_tombstone(entry) and procs.alive(entry["pid"], entry["pid_start"])
+            return not is_tombstone(entry) and procs.alive(
+                entry["pid"], entry["pid_start"]
+            )
         if procs.alive(entry["pid"], entry["pid_start"]):
             if entry["kind"] == "pkexec" and entry["state"] == "locked":
                 return flock_held(self.pkexec_lock)
             return True
-        return entry.get("checking", False) and any(procs.alive(p, s) for p, s in entry.get("owners", []))
+        return entry.get("checking", False) and any(
+            procs.alive(p, s) for p, s in entry.get("owners", [])
+        )
 
     def _stale(self, entry: AnyEntry, now: float) -> bool:
         """Not live, and not a tombstone worth keeping (some helper alive, within tombstone_max)."""
@@ -646,15 +800,24 @@ class TurnList:
         return [e for e in self.entries() if self.is_alive(e)]
 
     def find_pid(self, pid: int, start: int) -> AnyEntry | None:
-        return next((e for e in self.snapshot() if e["pid"] == pid and e["pid_start"] == start), None)
+        return next(
+            (e for e in self.snapshot() if e["pid"] == pid and e["pid_start"] == start),
+            None,
+        )
 
 
-def wait_turn(tl: TurnList, seq: int, *, timeout: float,
-              verdict: Callable[[AnyEntry, list[AnyEntry]], Verdict] = ready,
-              poll: float | None = None, clock: Callable[[], float] = time.monotonic,
-              sleep: Callable[[float], None] = time.sleep,
-              on_wait: Callable[[Verdict, float], None] | None = None,
-              cancelled: Callable[[], bool] | None = None) -> Outcome:
+def wait_turn(
+    tl: TurnList,
+    seq: int,
+    *,
+    timeout: float,
+    verdict: Callable[[AnyEntry, list[AnyEntry]], Verdict] = ready,
+    poll: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    on_wait: Callable[[Verdict, float], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> Outcome:
     """Wait until `verdict` says `seq` may go; then mark it active.
 
     "gone": the entry disappeared (its process died, or someone removed it). "cancelled": a cancel

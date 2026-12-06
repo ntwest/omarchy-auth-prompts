@@ -170,25 +170,43 @@ class Session:
     to 1 s, then shows; it may still hide), "waiting" (hidden), "turn" (shown for good),
     "cancelled" (asked the card to cancel); `done` is only said at EOF."""
 
-    def __init__(self, tl: TurnList, entry: PolkitEntry, *, may_hide: tuple[bool, str],
-                 notice: notices.WaitingNotice, emit: Callable[[dict[str, object]], None],
-                 now: Callable[[], float] = time.time, claim_wait: float | None = None,
-                 cancel_ack: float | None = None, quiet: Callable[[], bool] | None = None,
-                 mono: Callable[[], float] = time.monotonic, bio: Callable[[], bool] | None = None,
-                 pin: bool = False, read_key: Callable[[], keys.Reading | None] | None = None,
-                 reread: Callable[..., keys.Reading | None] = wrong_pin.reread,
-                 inbox: Callable[[], tuple[list[str], bool]] | None = None, locked: bool = False) -> None:
+    def __init__(
+        self,
+        tl: TurnList,
+        entry: PolkitEntry,
+        *,
+        may_hide: tuple[bool, str],
+        notice: notices.WaitingNotice,
+        emit: Callable[[dict[str, object]], None],
+        now: Callable[[], float] = time.time,
+        claim_wait: float | None = None,
+        cancel_ack: float | None = None,
+        quiet: Callable[[], bool] | None = None,
+        mono: Callable[[], float] = time.monotonic,
+        bio: Callable[[], bool] | None = None,
+        pin: bool = False,
+        read_key: Callable[[], keys.Reading | None] | None = None,
+        reread: Callable[..., keys.Reading | None] = wrong_pin.reread,
+        inbox: Callable[[], tuple[list[str], bool]] | None = None,
+        locked: bool = False,
+    ) -> None:
         self.tl: TurnList = tl
         # stdin as it is now: the complete lines that arrived, and whether it has ended (Inbox.take).
-        self.inbox: Callable[[], tuple[list[str], bool]] = inbox or (lambda: ([], False))
+        self.inbox: Callable[[], tuple[list[str], bool]] = inbox or (
+            lambda: ([], False)
+        )
         self.backlog: deque[str] = deque()
         self.eof_seen: bool = False
-        self.depth: int = 0                       # > 0 while a word from stdin is being handled
+        self.depth: int = 0  # > 0 while a word from stdin is being handled
         self.bio: Callable[[], bool] = bio or keys.plugged_bio
-        self.pin: bool = pin                      # the pam_u2f line has pinverification=1
-        self.read_key: Callable[[], keys.Reading | None] = read_key or keys.single_device_reading
+        self.pin: bool = pin  # the pam_u2f line has pinverification=1
+        self.read_key: Callable[[], keys.Reading | None] = (
+            read_key or keys.single_device_reading
+        )
         self.reread: Callable[..., keys.Reading | None] = reread
-        self.reading: keys.Reading | None = None  # the turn's reading: the tries line and the wrong-PIN baseline
+        self.reading: keys.Reading | None = (
+            None  # the turn's reading: the tries line and the wrong-PIN baseline
+        )
         self.bio_seen: bool = False
         self.bio_at: float | None = None
         # stdin has nothing unread: checked after the scan, right before a claim. Quickshell ends a
@@ -199,20 +217,30 @@ class Session:
         self.may_hide: tuple[bool, str] = may_hide
         self.notice: notices.WaitingNotice = notice
         self.emit: Callable[[dict[str, object]], None] = emit
-        self.now: Callable[[], float] = now           # wall time: the entry's since/deadline, reports
+        self.now: Callable[[], float] = (
+            now  # wall time: the entry's since/deadline, reports
+        )
         # claim_wait and cancel_ack are timed on a monotonic clock from construction, so a wall-clock
         # step cannot keep claims open or hold a cancel back.
         self.mono: Callable[[], float] = mono
         self.born: float = mono()
-        self.claim_wait: float = settings.seconds("claim_wait") if claim_wait is None else claim_wait
-        self.cancel_ack: float = settings.seconds("cancel_ack") if cancel_ack is None else cancel_ack
+        self.claim_wait: float = (
+            settings.seconds("claim_wait") if claim_wait is None else claim_wait
+        )
+        self.cancel_ack: float = (
+            settings.seconds("cancel_ack") if cancel_ack is None else cancel_ack
+        )
         self.state: str = "starting"
-        self.shown: tuple[str, int, str, str, bool, int, RequestingProcess | None] | None = None
+        self.shown: (
+            tuple[str, int, str, str, bool, int, RequestingProcess | None] | None
+        ) = None
         self.cancel_at: float | None = None
         self.restart_at: float | None = None
         self.marked: bool = False
-        self.locked: bool = locked                # the card holds the request on a locked screen: no turn
-        self.muted: bool = False                  # the card is up: no waiting toast any more
+        self.locked: bool = (
+            locked  # the card holds the request on a locked screen: no turn
+        )
+        self.muted: bool = False  # the card is up: no waiting toast any more
         self.finished: bool = False
         self.key_fallback: tuple[str, str] | None = None
         self.key_cue: bool = False
@@ -228,7 +256,9 @@ class Session:
         """How long the main loop sleeps between scans: `confirm_scan` while the request is still
         `starting` (the card holds its window back only until its hold-back ends, so the waiter must
         be seen within milliseconds of starting, even on a loaded machine), `key_scan` after."""
-        return settings.seconds("confirm_scan" if self.state == "starting" else "key_scan")
+        return settings.seconds(
+            "confirm_scan" if self.state == "starting" else "key_scan"
+        )
 
     def _waited(self) -> float:
         return max(0.0, self.now() - self.entry["since"])
@@ -236,7 +266,11 @@ class Session:
     def _bio(self, state: str) -> bool:
         """The plug record's `bio`, read on a state change or at most once a second (not per tick)."""
         at = self.mono()
-        if self.bio_at is None or (self.shown is not None and self.shown[0] != state) or at - self.bio_at >= 1.0:
+        if (
+            self.bio_at is None
+            or (self.shown is not None and self.shown[0] != state)
+            or at - self.bio_at >= 1.0
+        ):
             self.bio_seen = self.bio()
             self.bio_at = at
         return self.bio_seen
@@ -251,23 +285,48 @@ class Session:
         proc = procs.stat(entry["pid"])
         if proc is None or proc.start != entry["pid_start"] or proc.state == "Z":
             return None
-        result: RequestingProcess = {"pid": proc.pid, "start": proc.start, "program": proc.comm,
-                                     "requester": entry["requester"], "source": "local process"}
+        result: RequestingProcess = {
+            "pid": proc.pid,
+            "start": proc.start,
+            "program": proc.comm,
+            "requester": entry["requester"],
+            "source": "local process",
+        }
         if "agent_context" in entry:
             result["agentContext"] = entry["agent_context"]
         return result
 
-    def _say(self, state: str, *, place: int = 0, blocked_by: str = "", reason: str = "") -> None:
+    def _say(
+        self, state: str, *, place: int = 0, blocked_by: str = "", reason: str = ""
+    ) -> None:
         bio = self._bio(state)
         tries = self.reading.retries if self.reading is not None else -1
         requesting_process = self._requesting_process()
-        if self.shown == (state, place, blocked_by, reason, bio, tries, requesting_process):
+        if self.shown == (
+            state,
+            place,
+            blocked_by,
+            reason,
+            bio,
+            tries,
+            requesting_process,
+        ):
             return
         self.shown = (state, place, blocked_by, reason, bio, tries, requesting_process)
-        self.emit({"state": state, "place": place, "blockedBy": blocked_by,
-                   "waitedMs": round(self._waited() * 1000), "reason": reason, "bio": bio, "pinRetries": tries,
-                   "token": self.notice.token, "requestingProcess": requesting_process,
-                   "host": HOST})
+        self.emit(
+            {
+                "state": state,
+                "place": place,
+                "blockedBy": blocked_by,
+                "waitedMs": round(self._waited() * 1000),
+                "reason": reason,
+                "bio": bio,
+                "pinRetries": tries,
+                "token": self.notice.token,
+                "requestingProcess": requesting_process,
+                "host": HOST,
+            }
+        )
 
     def _own_helpers(self) -> frozenset[tuple[int, int]]:
         return frozenset((pid, start) for pid, start, _ in self.entry["helpers"])
@@ -284,8 +343,13 @@ class Session:
         waiter runs under it: only then can a hidden card be sure the key does not prompt."""
         if not self.entry["helpers"]:
             return False
-        pid, start, nr = max(self.entry["helpers"], key=lambda h: current_key((h[0], h[1], h[2])))
-        return any(h.pid == pid and h.start == start and h.unit.nr == nr and h.waiter for h in world.helpers)
+        pid, start, nr = max(
+            self.entry["helpers"], key=lambda h: current_key((h[0], h[1], h[2]))
+        )
+        return any(
+            h.pid == pid and h.start == start and h.unit.nr == nr and h.waiter
+            for h in world.helpers
+        )
 
     def _may_claim(self) -> bool:
         """Only while this request can still have new helpers of its own: before the turn; in the
@@ -298,7 +362,10 @@ class Session:
             return False
         if not self.entry["helpers"] and self._age() < self.claim_wait:
             return True
-        return self.restart_at is not None and self._age() - self.restart_at < self.claim_wait
+        return (
+            self.restart_at is not None
+            and self._age() - self.restart_at < self.claim_wait
+        )
 
     def settle(self) -> bool:
         """Handle whatever stdin holds now: every unread line through `line`, in order, then an EOF
@@ -323,7 +390,11 @@ class Session:
                     self.depth -= 1
         if self.eof_seen:
             self.end()
-        return not self.finished and not self.locked and self.state in ("starting", "waiting")
+        return (
+            not self.finished
+            and not self.locked
+            and self.state in ("starting", "waiting")
+        )
 
     def go(self, reason: str) -> None:
         """The turn for good: the card shows (the waiter sees state "turn" and runs pam_u2f).
@@ -334,8 +405,12 @@ class Session:
         written = self.tl.update_polkit(self.seq, state="turn")
         if written is not None and written["state"] != "turn":
             # The turn list refused: a cancel (a click) or a mark landed first. Never a silent stall.
-            events.record("polkit-turn-refused", self.entry["label"], self.entry["requester"],
-                          f"turn refused ({reason}): the entry is cancelled, ended or a cancel is requested")
+            events.record(
+                "polkit-turn-refused",
+                self.entry["label"],
+                self.entry["requester"],
+                f"turn refused ({reason}): the entry is cancelled, ended or a cancel is requested",
+            )
             self.cancel("user")
             return
         self.state = "turn"
@@ -355,17 +430,35 @@ class Session:
             return
         self.state = "cancelled"
         self.cancel_at = self._age()
-        try:   # at once, before the card hears it: a waiter that reads `turn` now waits for the mark
+        try:  # at once, before the card hears it: a waiter that reads `turn` now waits for the mark
             self.tl.update_polkit(self.seq, cancel_requested=True)
         except Exception as e:
-            events.record("polkit-cancel-request-failed", self.entry["label"], self.entry["requester"],
-                          f"{type(e).__name__}: {e}")
+            events.record(
+                "polkit-cancel-request-failed",
+                self.entry["label"],
+                self.entry["requester"],
+                f"{type(e).__name__}: {e}",
+            )
         label, requester = self.entry["label"], self.entry["requester"]
-        self._say("cancelled", blocked_by=notices.blocker(v) if v is not None else taker, reason=reason)
+        self._say(
+            "cancelled",
+            blocked_by=notices.blocker(v) if v is not None else taker,
+            reason=reason,
+        )
         if reason == "limit" and v is not None:
-            events.event("polkit-limit", notices.limit_summary(self.entry, v, self._waited()), label, requester)
+            events.event(
+                "polkit-limit",
+                notices.limit_summary(self.entry, v, self._waited()),
+                label,
+                requester,
+            )
         elif reason == "taken":
-            events.event("polkit-taken", notices.taken_summary(self.entry, taker), label, requester)
+            events.event(
+                "polkit-taken",
+                notices.taken_summary(self.entry, taker),
+                label,
+                requester,
+            )
         self.notice.close(wait=False)
 
     def _mark_cancelled(self) -> None:
@@ -374,24 +467,42 @@ class Session:
             self.tl.update_polkit(self.seq, cancelled=True, ended=self.now())
 
     def _claim(self, world: World, state: PolkitState | None = None) -> None:
-        if not self._may_claim() or (state == "turn" and not self.settle()) or not self.quiet():
+        if (
+            not self._may_claim()
+            or (state == "turn" and not self.settle())
+            or not self.quiet()
+        ):
             return
         agent = self.entry["agent"][0]
-        found = self.tl.claim_helpers(self.seq, [(h.pid, h.start, h.unit.nr) for h in world.helpers
-                                                 if h.unit.peer == agent], state=state)
+        found = self.tl.claim_helpers(
+            self.seq,
+            [
+                (h.pid, h.start, h.unit.nr)
+                for h in world.helpers
+                if h.unit.peer == agent
+            ],
+            state=state,
+        )
         if found is not None:
             self.entry = found
 
     def _cancel_requested(self) -> bool:
         """A click on the waiting notice (auth-turn cancel) marked this entry."""
         current = self.tl.get(self.seq)
-        return current is not None and current["kind"] == "polkit" and current.get("cancel_requested", False)
+        return (
+            current is not None
+            and current["kind"] == "polkit"
+            and current.get("cancel_requested", False)
+        )
 
     def tick(self, world: World) -> None:
         if self.finished:
             return
         if self.state == "cancelled":
-            if self.cancel_at is not None and self._age() - self.cancel_at >= self.cancel_ack:
+            if (
+                self.cancel_at is not None
+                and self._age() - self.cancel_at >= self.cancel_ack
+            ):
                 self._mark_cancelled()
             return
         if self._cancel_requested():
@@ -413,7 +524,7 @@ class Session:
             self._hold(world, v)
             return
         if v.ready:
-            if not self.settle():         # a cancel or EOF already sent wins over the free key
+            if not self.settle():  # a cancel or EOF already sent wins over the free key
                 return
             if self.pin and (self.may_hide[0] or self._current_waiter_runs(world)):
                 # The installed waiter holds pam_u2f back until this entry says `turn` (and waits for
@@ -431,7 +542,11 @@ class Session:
             if self.state != "waiting" and self._age() < self.claim_wait:
                 self.show("no helper with a running waiter claimed yet")
             else:
-                self.go("no helper claimed" if not self.entry["helpers"] else "the PAM waiter is not running")
+                self.go(
+                    "no helper claimed"
+                    if not self.entry["helpers"]
+                    else "the PAM waiter is not running"
+                )
         elif self.now() >= self.entry["deadline"]:
             self.cancel("limit", v)
         else:
@@ -463,19 +578,32 @@ class Session:
                 keys.check_replug(self.reading)
         except Exception as e:
             self.reading = None
-            events.record("polkit-pin-read-failed", self.entry["label"], self.entry["requester"],
-                          f"{type(e).__name__}: {e}")
+            events.record(
+                "polkit-pin-read-failed",
+                self.entry["label"],
+                self.entry["requester"],
+                f"{type(e).__name__}: {e}",
+            )
 
     def _pin_failed(self) -> None:
         """PAM moved on after a PIN answer: re-read the tries inside the turn (the watchdog's rule)."""
         if self.state != "turn" or self.reading is None:
             return
         try:
-            new = self.reread(self.reading.retries, self.reading.plug, "polkit-wrong-pin",
-                              self.entry["label"], self.entry["requester"])
+            new = self.reread(
+                self.reading.retries,
+                self.reading.plug,
+                "polkit-wrong-pin",
+                self.entry["label"],
+                self.entry["requester"],
+            )
         except Exception as e:
-            events.record("polkit-wrong-pin-error", self.entry["label"], self.entry["requester"],
-                          f"wrong-PIN check failed: {type(e).__name__}: {e}")
+            events.record(
+                "polkit-wrong-pin-error",
+                self.entry["label"],
+                self.entry["requester"],
+                f"wrong-PIN check failed: {type(e).__name__}: {e}",
+            )
             return
         if new is not None:
             self.reading = new
@@ -493,7 +621,10 @@ class Session:
         elif word == "cancel":
             self.cancel("user")
         elif word == "locked":
-            if self.state in ("starting", "waiting"):   # in the turn nothing changes: the card cancels
+            if self.state in (
+                "starting",
+                "waiting",
+            ):  # in the turn nothing changes: the card cancels
                 self.locked = True
                 self.notice.close(wait=False)
         elif word == "unlocked":
@@ -519,16 +650,24 @@ class Session:
                 self._mark_cancelled()
             else:
                 self.tl.update_polkit(self.seq, state="done", ended=self.now())
-        except Exception as e:  # never silent: the entry stays as it is, the waiter falls back
-            events.record("polkit-end-failed", self.entry["label"], self.entry["requester"],
-                          f"{type(e).__name__}: {e}")
+        except (
+            Exception
+        ) as e:  # never silent: the entry stays as it is, the waiter falls back
+            events.record(
+                "polkit-end-failed",
+                self.entry["label"],
+                self.entry["requester"],
+                f"{type(e).__name__}: {e}",
+            )
             return
         self._say("done")
         if self.key_fallback is not None:
             try:
                 key_recovery.fallback(self.key_fallback, cue=self.key_cue)
             except Exception as error:
-                events.record("key-fallback-notice-failed", self.entry["label"], "", str(error))
+                events.record(
+                    "key-fallback-notice-failed", self.entry["label"], "", str(error)
+                )
 
     def fail(self, reason: str) -> None:
         """An internal error, or SIGTERM, while the flow may still be live: show the card and stop,
@@ -548,7 +687,11 @@ def prune_stale(tl: TurnList) -> None:
     """Toasts of companions that died without cleaning up (a plugin reload SIGKILLs them), and any
     other waiter's leftover toast (notices.sweep)."""
     for e in tl.entries():
-        if e["kind"] == "polkit" and not is_tombstone(e) and not procs.alive(e["pid"], e["pid_start"]):
+        if (
+            e["kind"] == "polkit"
+            and not is_tombstone(e)
+            and not procs.alive(e["pid"], e["pid_start"])
+        ):
             events.dismiss(e["token"])
     notices.sweep()
     tl.live()
@@ -592,13 +735,15 @@ class Inbox:
 
     def __init__(self, fd: int, pending: bytes) -> None:
         self.fd: int = fd
-        self.pending: bytes = pending     # what followed the start line, and any unfinished line
+        self.pending: bytes = (
+            pending  # what followed the start line, and any unfinished line
+        )
         self.eof: bool = False
 
     def take(self) -> tuple[list[str], bool]:
         """The complete lines readable now, and whether stdin has ended."""
         lines, self.pending = split_lines(self.pending)
-        for _ in range(64):               # the card writes a few words; never spin on a flood
+        for _ in range(64):  # the card writes a few words; never spin on a flood
             if self.eof or not select.select([self.fd], [], [], 0)[0]:
                 break
             chunk = os.read(self.fd, 4096)
@@ -613,7 +758,13 @@ class Inbox:
 def _emitter(out: int) -> Callable[[dict[str, object]], None]:
     def emit(message: dict[str, object]) -> None:
         with contextlib.suppress(OSError):
-            os.write(out, (json.dumps({**message, "bio": message.get("bio") is True}) + "\n").encode())
+            os.write(
+                out,
+                (
+                    json.dumps({**message, "bio": message.get("bio") is True}) + "\n"
+                ).encode(),
+            )
+
     return emit
 
 
@@ -629,7 +780,15 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
     emit = _emitter(stdout)
     first, pending = read_first_line(stdin, FIRST_LINE_WAIT)
     if first is None:
-        emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": "no start line"})
+        emit(
+            {
+                "state": "turn",
+                "place": 0,
+                "blockedBy": "",
+                "waitedMs": 0,
+                "reason": "no start line",
+            }
+        )
         return 2
     signal.signal(signal.SIGTERM, _term)
     session: Session | None = None
@@ -639,27 +798,66 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
         tl = TurnList()
         agent = procs.stat(os.getppid())
         if agent is None:
-            emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": "no process"})
+            emit(
+                {
+                    "state": "turn",
+                    "place": 0,
+                    "blockedBy": "",
+                    "waitedMs": 0,
+                    "reason": "no process",
+                }
+            )
             return 1
         prune_stale(tl)
         token = notices.new_token()
         try:
-            entry = tl.register_polkit(os.getpid(), first["label"], "", agent=(agent.pid, agent.start),
-                                       token=token, limit=settings.seconds("polkit_limit"))
+            entry = tl.register_polkit(
+                os.getpid(),
+                first["label"],
+                "",
+                agent=(agent.pid, agent.start),
+                token=token,
+                limit=settings.seconds("polkit_limit"),
+            )
         except Exception as e:  # a companion that cannot register shows the card
-            emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": f"no entry: {e}"})
+            emit(
+                {
+                    "state": "turn",
+                    "place": 0,
+                    "blockedBy": "",
+                    "waitedMs": 0,
+                    "reason": f"no entry: {e}",
+                }
+            )
             return 1
-        click = [str(ENTRY), "cancel", "--seq", str(entry["seq"]), "--start", str(entry["pid_start"])]
+        click = [
+            str(ENTRY),
+            "cancel",
+            "--seq",
+            str(entry["seq"]),
+            "--start",
+            str(entry["pid_start"]),
+        ]
 
         def quiet() -> bool:
             # Only the pipe is checked: a partial line in `pending` is ignored (the card writes whole lines).
             return not select.select([stdin], [], [], 0)[0]
 
-        session = Session(tl, entry, may_hide=system_checks.may_hide(agent=agent.pid),
-                          notice=notices.WaitingNotice(token, click), emit=emit, quiet=quiet,
-                          bio=keys.plugged_bio,
-                          pin=pam_edit.pin_of(system_checks.pam_text(), system_checks.system_auth_text()) == "required",
-                          inbox=inbox.take, locked=first.get("locked", "").lower() == "true")
+        session = Session(
+            tl,
+            entry,
+            may_hide=system_checks.may_hide(agent=agent.pid),
+            notice=notices.WaitingNotice(token, click),
+            emit=emit,
+            quiet=quiet,
+            bio=keys.plugged_bio,
+            pin=pam_edit.pin_of(
+                system_checks.pam_text(), system_checks.system_auth_text()
+            )
+            == "required",
+            inbox=inbox.take,
+            locked=first.get("locked", "").lower() == "true",
+        )
         uid = os.getuid()
         debounce = keyuse.Debounce()
         watch = KeyWatch()
@@ -688,11 +886,21 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
     return 0
 
 
-def _failed(session: Session | None, emit: Callable[[dict[str, object]], None], reason: str) -> None:
+def _failed(
+    session: Session | None, emit: Callable[[dict[str, object]], None], reason: str
+) -> None:
     if session is not None:
         session.fail(reason)
     elif reason:
-        emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": reason})
+        emit(
+            {
+                "state": "turn",
+                "place": 0,
+                "blockedBy": "",
+                "waitedMs": 0,
+                "reason": reason,
+            }
+        )
 
 
 def main() -> int:

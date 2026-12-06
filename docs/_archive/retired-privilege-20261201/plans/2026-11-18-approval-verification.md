@@ -70,11 +70,14 @@ Extend the flag matrix so each approval purpose `approval`, `approval-v2`, and `
 def test_touch_mode_accepts_presence_without_verification():
     assert verify(mode="touch", options=()) == 0
 
+
 def test_touch_mode_accepts_presence_and_verification():
     assert verify(mode="touch", options=("verify-required",)) == 0
 
+
 def test_touch_mode_rejects_no_presence():
     assert verify(mode="touch", options=("no-touch-required",)) != 0
+
 
 def test_pin_mode_rejects_presence_without_verification():
     assert verify(mode="pin", options=()) != 0

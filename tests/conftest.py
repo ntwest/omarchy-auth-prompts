@@ -34,16 +34,35 @@ KEYBOARD_DESCRIPTOR = bytes([0x05, 0x01, 0x09, 0x06])
 # Every variable settings.py reads in test mode; cleared before each test so a stub or a timing
 # from the developer's shell never leaks in.
 TEST_VARS = (
-    "OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN", "OMARCHY_AUTH_PROMPTS_NOTIFY", "OMARCHY_AUTH_PROMPTS_SHELL",
-    "OMARCHY_AUTH_PROMPTS_RESTART_SHELL", "OMARCHY_AUTH_TURN_LOG", "OMARCHY_AUTH_TURN_GRACE",
-    "OMARCHY_AUTH_TURN_IDLE", "OMARCHY_AUTH_TURN_CAP", "OMARCHY_AUTH_TURN_KILL_CAP",
-    "OMARCHY_AUTH_TURN_TIMEOUT", "OMARCHY_AUTH_TURN_LOCK_WAIT", "OMARCHY_AUTH_TURN_POLL",
-    "OMARCHY_AUTH_TURN_WAITER_POLL", "OMARCHY_AUTH_ASKPASS_REPLY",
-    "OMARCHY_AUTH_ASKPASS_TOUCH_DELAY", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "NOTIFY_SOCKET",
-    "OMARCHY_AUTH_PROMPTS_SYSTEMCTL", "OMARCHY_AUTH_PROMPTS_PKEXEC_QUEUED", "OMARCHY_AUTH_TURN_KEY_SCAN",
-    "OMARCHY_AUTH_TURN_NOTICE_GRACE", "OMARCHY_AUTH_TURN_POLKIT_LIMIT", "OMARCHY_AUTH_TURN_CLAIM_WAIT",
-    "OMARCHY_AUTH_TURN_TOMBSTONE_MAX", "OMARCHY_AUTH_TURN_CANCEL_ACK", "OMARCHY_AUTH_PROMPTS_PAM_FILE",
-    "OMARCHY_AUTH_PROMPTS_PACMAN_LOCAL", "OMARCHY_AUTH_PROMPTS_POLKIT_HELPER",
+    "OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN",
+    "OMARCHY_AUTH_PROMPTS_NOTIFY",
+    "OMARCHY_AUTH_PROMPTS_SHELL",
+    "OMARCHY_AUTH_PROMPTS_RESTART_SHELL",
+    "OMARCHY_AUTH_TURN_LOG",
+    "OMARCHY_AUTH_TURN_GRACE",
+    "OMARCHY_AUTH_TURN_IDLE",
+    "OMARCHY_AUTH_TURN_CAP",
+    "OMARCHY_AUTH_TURN_KILL_CAP",
+    "OMARCHY_AUTH_TURN_TIMEOUT",
+    "OMARCHY_AUTH_TURN_LOCK_WAIT",
+    "OMARCHY_AUTH_TURN_POLL",
+    "OMARCHY_AUTH_TURN_WAITER_POLL",
+    "OMARCHY_AUTH_ASKPASS_REPLY",
+    "OMARCHY_AUTH_ASKPASS_TOUCH_DELAY",
+    "SSH_ASKPASS",
+    "SSH_ASKPASS_REQUIRE",
+    "NOTIFY_SOCKET",
+    "OMARCHY_AUTH_PROMPTS_SYSTEMCTL",
+    "OMARCHY_AUTH_PROMPTS_PKEXEC_QUEUED",
+    "OMARCHY_AUTH_TURN_KEY_SCAN",
+    "OMARCHY_AUTH_TURN_NOTICE_GRACE",
+    "OMARCHY_AUTH_TURN_POLKIT_LIMIT",
+    "OMARCHY_AUTH_TURN_CLAIM_WAIT",
+    "OMARCHY_AUTH_TURN_TOMBSTONE_MAX",
+    "OMARCHY_AUTH_TURN_CANCEL_ACK",
+    "OMARCHY_AUTH_PROMPTS_PAM_FILE",
+    "OMARCHY_AUTH_PROMPTS_PACMAN_LOCAL",
+    "OMARCHY_AUTH_PROMPTS_POLKIT_HELPER",
     "OMARCHY_AUTH_PROMPTS_SYSTEM_ROOT",
 )
 
@@ -74,12 +93,17 @@ def isolated_test_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-FIXTURE_AUTH_CARD = b"import QtQuick\nItem { property string fixture: \"installer-mechanics\" }\n"
+FIXTURE_AUTH_CARD = (
+    b'import QtQuick\nItem { property string fixture: "installer-mechanics" }\n'
+)
 
 
 @pytest.fixture(autouse=True)
-def fallback_auth_card(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory,
-                       monkeypatch: pytest.MonkeyPatch) -> None:
+def fallback_auth_card(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Installer tests need card bytes, but the card lives in auth-cards. Where nothing was selected
     (no --auth-card, no active release to carry from) hand the installer a small stand-in card.
     Mark a test no_default_card to see the real "no card" refusal."""
@@ -111,13 +135,23 @@ FLAT_LAYOUT_COMMIT = "03a7039"
 @pytest.fixture(scope="session")
 def flat_checkout(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A checkout of FLAT_LAYOUT_COMMIT (shared objects, no network), to build a flat-lib release."""
-    known = subprocess.run(["git", "-C", str(REPO), "cat-file", "-e", f"{FLAT_LAYOUT_COMMIT}^{{commit}}"],
-                           capture_output=True, check=False)
+    known = subprocess.run(
+        ["git", "-C", str(REPO), "cat-file", "-e", f"{FLAT_LAYOUT_COMMIT}^{{commit}}"],
+        capture_output=True,
+        check=False,
+    )
     if known.returncode != 0:
-        pytest.skip(f"commit {FLAT_LAYOUT_COMMIT} (the flat lib/ layout) is not in this clone")
+        pytest.skip(
+            f"commit {FLAT_LAYOUT_COMMIT} (the flat lib/ layout) is not in this clone"
+        )
     where = tmp_path_factory.mktemp("flat") / "checkout"
-    subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(REPO), str(where)], check=True)
-    subprocess.run(["git", "-C", str(where), "checkout", "-q", FLAT_LAYOUT_COMMIT], check=True)
+    subprocess.run(
+        ["git", "clone", "-q", "--shared", "--no-checkout", str(REPO), str(where)],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(where), "checkout", "-q", FLAT_LAYOUT_COMMIT], check=True
+    )
     return where
 
 
@@ -126,9 +160,22 @@ def install_flat_release(checkout: Path, home: Path, tmp_path: Path) -> str:
     card = tmp_path / "flat-card/AuthCard.qml"
     card.parent.mkdir()
     card.write_bytes(FIXTURE_AUTH_CARD)
-    done = subprocess.run(["/usr/bin/python3", "-I", str(checkout / "install.py"), "install", "--no-restart",
-                           "--auth-card", str(card)], capture_output=True, text=True, timeout=120, check=False,
-                          stdin=subprocess.DEVNULL)
+    done = subprocess.run(
+        [
+            "/usr/bin/python3",
+            "-I",
+            str(checkout / "install.py"),
+            "install",
+            "--no-restart",
+            "--auth-card",
+            str(card),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        stdin=subprocess.DEVNULL,
+    )
     assert done.returncode == 0, done.stdout + done.stderr
     assert (checkout / "lib/turns.py").is_file()
     return (home / ".local/share/omarchy-auth-prompts/current").read_text().strip()
@@ -137,7 +184,9 @@ def install_flat_release(checkout: Path, home: Path, tmp_path: Path) -> str:
 def load_script(name: str) -> ModuleType:
     """Import a hyphenated script from polkit-dialog/ as a module."""
     path = DIALOG / name
-    spec = importlib.util.spec_from_file_location(name.removesuffix(".py").replace("-", "_"), path)
+    spec = importlib.util.spec_from_file_location(
+        name.removesuffix(".py").replace("-", "_"), path
+    )
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -161,7 +210,9 @@ class FakeSystem:
     def proc(self) -> Path:
         return self.root / "proc"
 
-    def hidraw(self, name: str, descriptor: bytes, usb: tuple[int, int] | None = None) -> Path:
+    def hidraw(
+        self, name: str, descriptor: bytes, usb: tuple[int, int] | None = None
+    ) -> Path:
         """A /dev/hidrawN stand-in (a regular file) and its sysfs report descriptor.
 
         `usb` = (busnum, devnum) of the USB device above it; devnum changes on a replug."""
@@ -181,21 +232,43 @@ class FakeSystem:
         st = node.stat()
         return f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
 
-    def process(self, pid: int, comm: str, fds: dict[str, Path | str] | None = None,
-                start_ticks: int = 100, ppid: int = 1, state: str = "S", uid: int = 1000,
-                cgroup: str = "0::/user.slice", wchan: str = "0", tty_nr: int = 0,
-                argv: list[str] | None = None, env: dict[str, str] | None = None) -> None:
+    def process(
+        self,
+        pid: int,
+        comm: str,
+        fds: dict[str, Path | str] | None = None,
+        start_ticks: int = 100,
+        ppid: int = 1,
+        state: str = "S",
+        uid: int = 1000,
+        cgroup: str = "0::/user.slice",
+        wchan: str = "0",
+        tty_nr: int = 0,
+        argv: list[str] | None = None,
+        env: dict[str, str] | None = None,
+    ) -> None:
         d = self.proc / str(pid)
         (d / "fd").mkdir(parents=True, exist_ok=True)
         (d / "comm").write_text(comm[:15] + "\n")
         # Field 22 (starttime) is index 19 after the ")" that ends the command name.
-        rest = [state, str(ppid), "0", "0", str(tty_nr)] + ["0"] * 14 + [str(start_ticks)] + ["0"] * 10
+        rest = (
+            [state, str(ppid), "0", "0", str(tty_nr)]
+            + ["0"] * 14
+            + [str(start_ticks)]
+            + ["0"] * 10
+        )
         (d / "stat").write_text(f"{pid} ({comm[:15]}) " + " ".join(rest) + "\n")
-        (d / "status").write_text(f"Name:\t{comm[:15]}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        (d / "status").write_text(
+            f"Name:\t{comm[:15]}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
+        )
         (d / "cgroup").write_text(cgroup + "\n")
         (d / "wchan").write_text(wchan)
-        (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in (argv or [comm])) + b"\0")
-        (d / "environ").write_bytes(b"".join(f"{k}={v}".encode() + b"\0" for k, v in (env or {}).items()))
+        (d / "cmdline").write_bytes(
+            b"\0".join(a.encode() for a in (argv or [comm])) + b"\0"
+        )
+        (d / "environ").write_bytes(
+            b"".join(f"{k}={v}".encode() + b"\0" for k, v in (env or {}).items())
+        )
         for fd, target in (fds or {}).items():
             (d / "fd" / fd).symlink_to(target)
 
@@ -251,8 +324,13 @@ DeviceAllow=char-hidraw rw
 """
 
 
-def systemctl_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, active: bool = True,
-                   protect_home: str = "read-only") -> Path:
+def systemctl_stub(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    active: bool = True,
+    protect_home: str = "read-only",
+) -> Path:
     """A systemctl for tests: is-active for the helper socket, show for the helper's sandbox,
     cat for its unit and drop-ins. Never the real one."""
     cat = tmp_path / "systemctl-cat.txt"
@@ -261,10 +339,11 @@ def systemctl_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, active: b
     script.write_text(
         "#!/bin/sh\n"
         'case "$1" in\n'
-        f'  is-active) echo {"active" if active else "inactive"} ;;\n'
+        f"  is-active) echo {'active' if active else 'inactive'} ;;\n"
         f'  show) printf "ProtectControlGroups=yes\\nProtectHome={protect_home}\\nProtectProc=default\\n" ;;\n'
-        f'  cat) cat {cat} ;;\n'
-        "esac\n")
+        f"  cat) cat {cat} ;;\n"
+        "esac\n"
+    )
     script.chmod(0o755)
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SYSTEMCTL", str(script))
     return script
@@ -295,27 +374,52 @@ WAITER_CHILD = (
 )
 
 
-def waiter_child_argv(cfg: object, *, paths: list[Path] | None = None, launcher: Path | None = None,
-                      extra: str = "") -> list[str]:
+def waiter_child_argv(
+    cfg: object,
+    *,
+    paths: list[Path] | None = None,
+    launcher: Path | None = None,
+    extra: str = "",
+) -> list[str]:
     """The argv of a waiter child: `cfg` is a pam_waiter.Config (asdict-able), `paths` go in front
     of sys.path (the repo root, lib/ and polkit-dialog/ by default, or an installed copy's lib), and
     `launcher` (a bin/auth-turn-pam) is run with its main() bound to `cfg`."""
     assert is_dataclass(cfg)
     assert not isinstance(cfg, type)
     fields = asdict(cfg)
-    assert not str(fields["pam_dir"]).startswith("/etc"), "a test waiter never reads the real /etc/pam.d"
+    assert not str(fields["pam_dir"]).startswith("/etc"), (
+        "a test waiter never reads the real /etc/pam.d"
+    )
     dirs = [str(p) for p in (paths if paths is not None else [REPO, LIB, DIALOG])]
-    return ["/usr/bin/python3", "-I", "-c", WAITER_CHILD.replace("{extra}", extra), json.dumps(dirs),
-            json.dumps(fields), str(launcher or "")]
+    return [
+        "/usr/bin/python3",
+        "-I",
+        "-c",
+        WAITER_CHILD.replace("{extra}", extra),
+        json.dumps(dirs),
+        json.dumps(fields),
+        str(launcher or ""),
+    ]
 
 
-def run_waiter_child(cfg: object, *, paths: list[Path] | None = None, launcher: Path | None = None,
-                     extra: str = "", env: dict[str, str] | None = None, timeout: float = 10) -> int:
+def run_waiter_child(
+    cfg: object,
+    *,
+    paths: list[Path] | None = None,
+    launcher: Path | None = None,
+    extra: str = "",
+    env: dict[str, str] | None = None,
+    timeout: float = 10,
+) -> int:
     """The waiter's exit status as pam_exec sees it: the exit code, or -signal. `env` is added to
     the child's environment (pam_exec sets PAM_USER, PAM_SERVICE, ...)."""
-    done = subprocess.run(waiter_child_argv(cfg, paths=paths, launcher=launcher, extra=extra),
-                          capture_output=True, timeout=timeout, check=False,
-                          env=None if env is None else {**os.environ, **env})
+    done = subprocess.run(
+        waiter_child_argv(cfg, paths=paths, launcher=launcher, extra=extra),
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+        env=None if env is None else {**os.environ, **env},
+    )
     return done.returncode
 
 
@@ -332,8 +436,10 @@ U2F_WITH_OPTIONS = (
     "auth sufficient pam_u2f.so authfile=/etc/fido2/fido2 pinverification=1 cue",
     "auth\tsufficient\t/usr/lib/security/pam_u2f.so  debug cue  pinverification=1  authfile=/etc/fido2/fido2",
 )
-OMARCHY_REST = ("auth      required pam_unix.so\n\naccount   required pam_unix.so\npassword  required pam_unix.so\n"
-                "session   required pam_unix.so\n")
+OMARCHY_REST = (
+    "auth      required pam_unix.so\n\naccount   required pam_unix.so\npassword  required pam_unix.so\n"
+    "session   required pam_unix.so\n"
+)
 
 
 def omarchy_setup_fido2(text: str | None) -> str:
@@ -351,14 +457,18 @@ def omarchy_setup_fingerprint(text: str | None) -> str:
     if "pam_fprintd.so" not in text:
         text = f"{OMARCHY_FPRINTD}\n{text}"
     if "omarchy-hw-laptop-closed" not in text:
-        text = "".join(f"{OMARCHY_GATE}\n{line}" if "pam_fprintd.so" in line else line
-                       for line in text.splitlines(keepends=True))
+        text = "".join(
+            f"{OMARCHY_GATE}\n{line}" if "pam_fprintd.so" in line else line
+            for line in text.splitlines(keepends=True)
+        )
     return text
 
 
 FIDO2_ONLY = omarchy_setup_fido2(None)
 FINGERPRINT_ONLY = omarchy_setup_fingerprint(None)
-FINGERPRINT_AND_FIDO2 = omarchy_setup_fingerprint(FIDO2_ONLY)          # FIDO2 first, then the reader
+FINGERPRINT_AND_FIDO2 = omarchy_setup_fingerprint(
+    FIDO2_ONLY
+)  # FIDO2 first, then the reader
 # The other order puts pam_u2f above the gate: a known shape of its own ("fido2+fingerprint").
 FIDO2_AFTER_FINGERPRINT = omarchy_setup_fido2(FINGERPRINT_ONLY)
 # A fingerprint setup from before the migration added the gate: pam_fprintd alone on top.
@@ -412,8 +522,11 @@ def pam_lands_on(text: str, line: str, status: int) -> str:
 
     import pam_waiter
 
-    entries = [x for x in pam_waiter.stack_lines(text)
-               if (f := pam_waiter.pam_fields(x)) is not None and f[0] in ("auth", "-auth")]
+    entries = [
+        x
+        for x in pam_waiter.stack_lines(text)
+        if (f := pam_waiter.pam_fields(x)) is not None and f[0] in ("auth", "-auth")
+    ]
     fields = pam_waiter.pam_fields(line)
     assert fields is not None
     jump = re.fullmatch(r"\[success=(\d+) default=ignore\]", fields[1])

@@ -27,34 +27,84 @@ GATE_LOG_VAR = "OMARCHY_AUTH_TURN_LOG"
 # name: (production path, test-mode stub variable)
 TOOLS: dict[str, tuple[str, str]] = {
     "fido2-token": ("/usr/bin/fido2-token", "OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN"),
-    "notify": ("/usr/share/omarchy/bin/omarchy-notification-send", "OMARCHY_AUTH_PROMPTS_NOTIFY"),
-    "omarchy-shell": ("/usr/share/omarchy/bin/omarchy-shell", "OMARCHY_AUTH_PROMPTS_SHELL"),
-    "restart-shell": ("/usr/share/omarchy/bin/omarchy-restart-shell", "OMARCHY_AUTH_PROMPTS_RESTART_SHELL"),
+    "notify": (
+        "/usr/share/omarchy/bin/omarchy-notification-send",
+        "OMARCHY_AUTH_PROMPTS_NOTIFY",
+    ),
+    "omarchy-shell": (
+        "/usr/share/omarchy/bin/omarchy-shell",
+        "OMARCHY_AUTH_PROMPTS_SHELL",
+    ),
+    "restart-shell": (
+        "/usr/share/omarchy/bin/omarchy-restart-shell",
+        "OMARCHY_AUTH_PROMPTS_RESTART_SHELL",
+    ),
     "systemctl": ("/usr/bin/systemctl", "OMARCHY_AUTH_PROMPTS_SYSTEMCTL"),
-    "pkexec-queued": (str(Path(__file__).resolve().parents[2] / "bin/pkexec-queued"),
-                      "OMARCHY_AUTH_PROMPTS_PKEXEC_QUEUED"),
+    "pkexec-queued": (
+        str(Path(__file__).resolve().parents[2] / "bin/pkexec-queued"),
+        "OMARCHY_AUTH_PROMPTS_PKEXEC_QUEUED",
+    ),
 }
 
 # name: (production seconds, test-mode override variable)
 TIMINGS: dict[str, tuple[float, str]] = {
-    "grace": (10.0, "OMARCHY_AUTH_TURN_GRACE"),          # no key use, no prompt: release after
-    "idle": (2.0, "OMARCHY_AUTH_TURN_IDLE"),             # key used, now quiet: release after
-    "cap": (600.0, "OMARCHY_AUTH_TURN_CAP"),             # absolute: release whatever the state
-    "kill_cap": (180.0, "OMARCHY_AUTH_TURN_KILL_CAP"),   # key use since the first helper: kill
-    "turn_timeout": (120.0, "OMARCHY_AUTH_TURN_TIMEOUT"),  # ssh waiting for a turn: stop it
-    "lock_wait": (2.0, "OMARCHY_AUTH_TURN_LOCK_WAIT"),   # turns/.lock busy: fail open
-    "askpass_reply": (120.0, "OMARCHY_AUTH_ASKPASS_REPLY"),  # askpass waiting for the dialog's answer
-    "touch_delay": (1.0, "OMARCHY_AUTH_ASKPASS_TOUCH_DELAY"),  # touch card held back: no flash for a doomed try
-    "poll": (0.1, "OMARCHY_AUTH_TURN_POLL"),             # watchdog
-    "waiter_poll": (0.25, "OMARCHY_AUTH_TURN_WAITER_POLL"),  # gate and pkexec-queued waiting
-    "key_scan": (0.25, "OMARCHY_AUTH_TURN_KEY_SCAN"),    # periodic key scan (an inotify open scans at once)
-    "confirm_scan": (0.025, "OMARCHY_AUTH_TURN_CONFIRM_SCAN"),  # companion, still starting: scan this often
-    "notice_grace": (1.5, "OMARCHY_AUTH_TURN_NOTICE_GRACE"),  # waiting this long: notification
-    "polkit_limit": (60.0, "OMARCHY_AUTH_TURN_POLKIT_LIMIT"),  # polkit total waiting time: cancel
-    "claim_wait": (2.0, "OMARCHY_AUTH_TURN_CLAIM_WAIT"),  # companion: no helper claimed: show the card
-    "tombstone_max": (30.0, "OMARCHY_AUTH_TURN_TOMBSTONE_MAX"),  # a tombstone outlives its helpers at most this
-    "locked_hold": (30.0, "OMARCHY_AUTH_TURN_LOCKED_HOLD"),  # card: locked screen, hold a request this long for a seat
-    "cancel_ack": (1.0, "OMARCHY_AUTH_TURN_CANCEL_ACK"),  # companion: wait for the flow to end after a cancel
+    "grace": (10.0, "OMARCHY_AUTH_TURN_GRACE"),  # no key use, no prompt: release after
+    "idle": (2.0, "OMARCHY_AUTH_TURN_IDLE"),  # key used, now quiet: release after
+    "cap": (600.0, "OMARCHY_AUTH_TURN_CAP"),  # absolute: release whatever the state
+    "kill_cap": (
+        180.0,
+        "OMARCHY_AUTH_TURN_KILL_CAP",
+    ),  # key use since the first helper: kill
+    "turn_timeout": (
+        120.0,
+        "OMARCHY_AUTH_TURN_TIMEOUT",
+    ),  # ssh waiting for a turn: stop it
+    "lock_wait": (2.0, "OMARCHY_AUTH_TURN_LOCK_WAIT"),  # turns/.lock busy: fail open
+    "askpass_reply": (
+        120.0,
+        "OMARCHY_AUTH_ASKPASS_REPLY",
+    ),  # askpass waiting for the dialog's answer
+    "touch_delay": (
+        1.0,
+        "OMARCHY_AUTH_ASKPASS_TOUCH_DELAY",
+    ),  # touch card held back: no flash for a doomed try
+    "poll": (0.1, "OMARCHY_AUTH_TURN_POLL"),  # watchdog
+    "waiter_poll": (
+        0.25,
+        "OMARCHY_AUTH_TURN_WAITER_POLL",
+    ),  # gate and pkexec-queued waiting
+    "key_scan": (
+        0.25,
+        "OMARCHY_AUTH_TURN_KEY_SCAN",
+    ),  # periodic key scan (an inotify open scans at once)
+    "confirm_scan": (
+        0.025,
+        "OMARCHY_AUTH_TURN_CONFIRM_SCAN",
+    ),  # companion, still starting: scan this often
+    "notice_grace": (
+        1.5,
+        "OMARCHY_AUTH_TURN_NOTICE_GRACE",
+    ),  # waiting this long: notification
+    "polkit_limit": (
+        60.0,
+        "OMARCHY_AUTH_TURN_POLKIT_LIMIT",
+    ),  # polkit total waiting time: cancel
+    "claim_wait": (
+        2.0,
+        "OMARCHY_AUTH_TURN_CLAIM_WAIT",
+    ),  # companion: no helper claimed: show the card
+    "tombstone_max": (
+        30.0,
+        "OMARCHY_AUTH_TURN_TOMBSTONE_MAX",
+    ),  # a tombstone outlives its helpers at most this
+    "locked_hold": (
+        30.0,
+        "OMARCHY_AUTH_TURN_LOCKED_HOLD",
+    ),  # card: locked screen, hold a request this long for a seat
+    "cancel_ack": (
+        1.0,
+        "OMARCHY_AUTH_TURN_CANCEL_ACK",
+    ),  # companion: wait for the flow to end after a cancel
 }
 
 # name: (production path, test-mode override variable). In test mode without an override the path
@@ -62,7 +112,10 @@ TIMINGS: dict[str, tuple[float, str]] = {
 FILES: dict[str, tuple[str, str]] = {
     "pam-polkit": ("/etc/pam.d/polkit-1", "OMARCHY_AUTH_PROMPTS_PAM_FILE"),
     "pacman-local": ("/var/lib/pacman/local", "OMARCHY_AUTH_PROMPTS_PACMAN_LOCAL"),
-    "polkit-helper": ("/usr/lib/polkit-1/polkit-agent-helper-1", "OMARCHY_AUTH_PROMPTS_POLKIT_HELPER"),
+    "polkit-helper": (
+        "/usr/lib/polkit-1/polkit-agent-helper-1",
+        "OMARCHY_AUTH_PROMPTS_POLKIT_HELPER",
+    ),
     "system-root": ("/", "OMARCHY_AUTH_PROMPTS_SYSTEM_ROOT"),
 }
 
@@ -107,7 +160,7 @@ def seconds(name: str) -> float:
         return default
     try:
         value = float(os.environ[var])
-    except (KeyError, ValueError):
+    except KeyError, ValueError:
         return default
     return value if value > 0 else default
 
@@ -140,6 +193,8 @@ def gate_log() -> Path | None:
 def release_version() -> str:
     """The installed release's version (its VERSION file), or "dev" when run from a checkout."""
     try:
-        return (Path(__file__).resolve().parents[2] / "VERSION").read_text().strip() or "dev"
+        return (
+            Path(__file__).resolve().parents[2] / "VERSION"
+        ).read_text().strip() or "dev"
     except OSError:
         return "dev"

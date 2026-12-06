@@ -26,7 +26,10 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in (".", "lib", "polkit-dialog")]
+sys.path[:0] = [
+    str(Path(__file__).resolve().parent.parent / d)
+    for d in (".", "lib", "polkit-dialog")
+]
 
 import fido_locks  # noqa: E402
 
@@ -39,20 +42,28 @@ class Look:
     """One read-only look: FIDO nodes, lock holders and waiters, this user's openers, polkit helpers."""
 
     nodes: tuple[str, ...]
-    locks: tuple[tuple[int, str, str, bool], ...]      # pid, comm, node, waiting
-    openers: tuple[tuple[int, str, str, bool], ...]    # pid, comm, node, locked
-    helpers: tuple[tuple[int, int, str], ...]           # pid, start ticks, unit name
+    locks: tuple[tuple[int, str, str, bool], ...]  # pid, comm, node, waiting
+    openers: tuple[tuple[int, str, str, bool], ...]  # pid, comm, node, locked
+    helpers: tuple[tuple[int, int, str], ...]  # pid, start ticks, unit name
     unreadable: int
 
     def users(self) -> set[tuple[str, int]]:
         return {(comm, pid) for pid, comm, _, _ in (*self.locks, *self.openers)}
 
     def as_json(self) -> dict[str, object]:
-        return {"nodes": list(self.nodes),
-                "locks": [{"pid": p, "comm": c, "node": n, "waiting": w} for p, c, n, w in self.locks],
-                "openers": [{"pid": p, "comm": c, "node": n, "locked": k} for p, c, n, k in self.openers],
-                "helpers": [{"pid": p, "start": s, "unit": u} for p, s, u in self.helpers],
-                "unreadable": self.unreadable}
+        return {
+            "nodes": list(self.nodes),
+            "locks": [
+                {"pid": p, "comm": c, "node": n, "waiting": w}
+                for p, c, n, w in self.locks
+            ],
+            "openers": [
+                {"pid": p, "comm": c, "node": n, "locked": k}
+                for p, c, n, k in self.openers
+            ],
+            "helpers": [{"pid": p, "start": s, "unit": u} for p, s, u in self.helpers],
+            "unreadable": self.unreadable,
+        }
 
 
 def look() -> Look:
@@ -61,20 +72,29 @@ def look() -> Look:
     locking = {(pid, path) for pid, path, _ in locks}
     openers, unreadable = fido_locks.openers(nodes, frozenset(), locking)
     table = procs.scan()
-    return Look(nodes=tuple(sorted(nodes.values())),
-                locks=tuple((pid, fido_locks.process_name(pid), path, waiting) for pid, path, waiting in locks),
-                openers=tuple((o["pid"], o["comm"], o["hidraw"], o["locked"]) for o in openers),
-                helpers=tuple((p.pid, p.start, procs.cgroup(p.pid).rsplit("/", 1)[-1])
-                              for p in sorted(table.procs.values(), key=lambda q: q.pid)
-                              if p.comm == "polkit-agent-he" and p.state != "Z"),
-                unreadable=unreadable)
+    return Look(
+        nodes=tuple(sorted(nodes.values())),
+        locks=tuple(
+            (pid, fido_locks.process_name(pid), path, waiting)
+            for pid, path, waiting in locks
+        ),
+        openers=tuple((o["pid"], o["comm"], o["hidraw"], o["locked"]) for o in openers),
+        helpers=tuple(
+            (p.pid, p.start, procs.cgroup(p.pid).rsplit("/", 1)[-1])
+            for p in sorted(table.procs.values(), key=lambda q: q.pid)
+            if p.comm == "polkit-agent-he" and p.state != "Z"
+        ),
+        unreadable=unreadable,
+    )
 
 
 @dataclass
 class Tally:
     """Per program: how often it was seen using the key, and the longest stretch."""
 
-    first: dict[tuple[str, int], float] = field(default_factory=dict[tuple[str, int], float])
+    first: dict[tuple[str, int], float] = field(
+        default_factory=dict[tuple[str, int], float]
+    )
     longest: dict[str, float] = field(default_factory=dict[str, float])
     sightings: dict[str, int] = field(default_factory=dict[str, int])
 
@@ -90,8 +110,13 @@ class Tally:
     def summary(self, now: float) -> dict[str, dict[str, float]]:
         for key, began in self.first.items():
             self.longest[key[0]] = max(self.longest.get(key[0], 0.0), now - began)
-        return {comm: {"seen": float(self.sightings[comm]), "longest_s": round(self.longest.get(comm, 0.0), 2)}
-                for comm in sorted(self.sightings)}
+        return {
+            comm: {
+                "seen": float(self.sightings[comm]),
+                "longest_s": round(self.longest.get(comm, 0.0), 2),
+            }
+            for comm in sorted(self.sightings)
+        }
 
 
 def survey(minutes: float) -> int:
@@ -110,25 +135,46 @@ def survey(minutes: float) -> int:
             if woke and not seen.users() and not seen.helpers:
                 unattributed += 1
             before = (watch.paths, watch.nodes)
-            watch.ensure(seen.nodes)                      # a no-op unless the set or an inode changed
+            watch.ensure(seen.nodes)  # a no-op unless the set or an inode changed
             if (watch.paths, watch.nodes) != before:
-                print(json.dumps({"watching": list(watch.paths), "watched": watch.watched}), flush=True)
+                print(
+                    json.dumps(
+                        {"watching": list(watch.paths), "watched": watch.watched}
+                    ),
+                    flush=True,
+                )
             tally.update(seen, time.monotonic())
             if seen != last:
-                print(json.dumps({"t": round(time.time(), 3), "woke": woke, **seen.as_json()}), flush=True)
+                print(
+                    json.dumps(
+                        {"t": round(time.time(), 3), "woke": woke, **seen.as_json()}
+                    ),
+                    flush=True,
+                )
                 last = seen
             woke = watch.wait(1.0)
     except KeyboardInterrupt:
         pass
     finally:
         watch.close()
-    print(json.dumps({"summary": tally.summary(time.monotonic()), "unattributed_opens": unattributed}), flush=True)
+    print(
+        json.dumps(
+            {
+                "summary": tally.summary(time.monotonic()),
+                "unattributed_opens": unattributed,
+            }
+        ),
+        flush=True,
+    )
     return 0
 
 
 def _stats(times: list[float]) -> dict[str, float]:
-    return {"min_ms": round(min(times), 1), "median_ms": round(statistics.median(times), 1),
-            "max_ms": round(max(times), 1)}
+    return {
+        "min_ms": round(min(times), 1),
+        "median_ms": round(statistics.median(times), 1),
+        "max_ms": round(max(times), 1),
+    }
 
 
 def probe(runs: int) -> int:
@@ -146,12 +192,21 @@ def probe_companion(runs: int) -> int:
     entry = Path(__file__).resolve().parent.parent / "bin/auth-turn"
     times: list[float] = []
     with tempfile.TemporaryDirectory(prefix="c2-companion-probe-") as d:
-        env = {**os.environ, "OMARCHY_AUTH_PROMPTS_TEST": "1", "OMARCHY_AUTH_PROMPTS_RUNTIME": f"{d}/rt",
-               "OMARCHY_AUTH_PROMPTS_STATE": f"{d}/state"}
+        env = {
+            **os.environ,
+            "OMARCHY_AUTH_PROMPTS_TEST": "1",
+            "OMARCHY_AUTH_PROMPTS_RUNTIME": f"{d}/rt",
+            "OMARCHY_AUTH_PROMPTS_STATE": f"{d}/state",
+        }
         for _ in range(runs):
             began = time.perf_counter()
-            child = subprocess.Popen([str(entry), "polkit-session"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, env=env)
+            child = subprocess.Popen(
+                [str(entry), "polkit-session"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=env,
+            )
             assert child.stdin is not None
             assert child.stdout is not None
             child.stdin.write(b'{"cookie": "probe", "label": "probe"}\n')

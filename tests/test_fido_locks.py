@@ -33,21 +33,29 @@ def test_only_flock_counts() -> None:
 
 
 def test_ofd_pid_minus_one_is_dropped_even_as_flock() -> None:
-    assert fido_locks.parse_locks(NODES, ["4: FLOCK ADVISORY WRITE -1 00:07:1556 0 EOF\n"]) == []
+    assert (
+        fido_locks.parse_locks(NODES, ["4: FLOCK ADVISORY WRITE -1 00:07:1556 0 EOF\n"])
+        == []
+    )
 
 
 def test_inode_must_match_exactly_on_the_same_device() -> None:
     lines = [
         "5: FLOCK ADVISORY WRITE 6000 00:07:15560 0 EOF\n",  # suffix match must not count
-        "6: FLOCK ADVISORY WRITE 6001 00:19:1556 0 EOF\n",   # same inode, other device
+        "6: FLOCK ADVISORY WRITE 6001 00:19:1556 0 EOF\n",  # same inode, other device
         "7: FLOCK ADVISORY WRITE 6002 00:07:900 0 EOF\n",
     ]
     assert fido_locks.parse_locks(NODES, lines) == [(6002, "/dev/hidraw5", False)]
 
 
 def test_malformed_lines_are_skipped() -> None:
-    lines = ["", "garbage\n", "8: FLOCK ADVISORY WRITE notapid 00:07:1556 0 EOF\n",
-             "9: FLOCK ADVISORY WRITE 7000 nocolons 0 EOF\n", "10: FLOCK\n"]
+    lines = [
+        "",
+        "garbage\n",
+        "8: FLOCK ADVISORY WRITE notapid 00:07:1556 0 EOF\n",
+        "9: FLOCK ADVISORY WRITE 7000 nocolons 0 EOF\n",
+        "10: FLOCK\n",
+    ]
     assert fido_locks.parse_locks(NODES, lines) == []
 
 

@@ -22,20 +22,30 @@ FRIENDLY: dict[str, str] = {
     "ykman": "ykman",
     "polkit-agent-he": "polkit",
 }
-BROWSERS = frozenset({"brave", "chrome", "chromium", "firefox", "msedge", "vivaldi-bin"})
+BROWSERS = frozenset(
+    {"brave", "chrome", "chromium", "firefox", "msedge", "vivaldi-bin"}
+)
 SK_HELPER = "ssh-sk-helper"
 POLKIT_HELPER = "polkit-agent-he"
 # libfido2 programs: with the device open and no lock they are queueing on the lock ("waiting").
-LIBFIDO2 = frozenset({SK_HELPER, "ssh-keygen", "systemd-crypten", POLKIT_HELPER, "sudo", "login"})
+LIBFIDO2 = frozenset(
+    {SK_HELPER, "ssh-keygen", "systemd-crypten", POLKIT_HELPER, "sudo", "login"}
+)
 
 
 def is_libfido2(comm: str) -> bool:
     return comm in LIBFIDO2 or comm.startswith("fido2-")
 
 
-def short(comm: str, pid: int, *, helper_uid: int | None = None, own_uid: int | None = None,
-          serves: str = "") -> str:
-    """"Brave"; a polkit helper of another uid "polkit (uid 1001)"; an ssh-sk-helper the login it
+def short(
+    comm: str,
+    pid: int,
+    *,
+    helper_uid: int | None = None,
+    own_uid: int | None = None,
+    serves: str = "",
+) -> str:
+    """ "Brave"; a polkit helper of another uid "polkit (uid 1001)"; an ssh-sk-helper the login it
     serves; fido2-* tools by their own name; anything else "name (pid N)"."""
     if comm == SK_HELPER:
         return serves or f"an SSH login (pid {pid})"
@@ -48,9 +58,15 @@ def short(comm: str, pid: int, *, helper_uid: int | None = None, own_uid: int | 
     return f"{clean(comm, 15)} (pid {pid})"
 
 
-def long(comm: str, pid: int, *, helper_uid: int | None = None, own_uid: int | None = None,
-         serves: str = "") -> str:
-    """"Brave (brave, pid 4120)": the friendly name and the real one; unknown programs stay
+def long(
+    comm: str,
+    pid: int,
+    *,
+    helper_uid: int | None = None,
+    own_uid: int | None = None,
+    serves: str = "",
+) -> str:
+    """ "Brave (brave, pid 4120)": the friendly name and the real one; unknown programs stay
     "name (pid N)"."""
     name = short(comm, pid, helper_uid=helper_uid, own_uid=own_uid, serves=serves)
     if name.endswith(f"(pid {pid})"):

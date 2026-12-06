@@ -18,8 +18,14 @@ BIN = Path(__file__).resolve().parent.parent / "bin" / "auth-turn"
 
 
 def run(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([str(BIN), *args], capture_output=True, text=True, check=False,
-                          timeout=30, stdin=subprocess.DEVNULL)
+    return subprocess.run(
+        [str(BIN), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+        stdin=subprocess.DEVNULL,
+    )
 
 
 def register(label: str) -> subprocess.CompletedProcess[str]:
@@ -50,7 +56,9 @@ def test_wait_behind_another_turn_fails_and_drops_the_entry() -> None:
     second = register("seat: approval").stdout.strip()
     done = run("wait", second, "--timeout", "1")
     assert done.returncode != 0
-    assert int(second) not in entries()  # the proxy relies on a timed-out wait dropping its entry
+    assert (
+        int(second) not in entries()
+    )  # the proxy relies on a timed-out wait dropping its entry
     run("release", first)
 
 
@@ -58,5 +66,8 @@ def test_release_of_a_gone_turn_is_harmless() -> None:
     seq = register("seat: approval").stdout.strip()
     run("release", seq)
     done = run("release", seq)
-    assert done.returncode in (0, 1)  # the proxy ignores the status; it must not hang or crash
+    assert done.returncode in (
+        0,
+        1,
+    )  # the proxy ignores the status; it must not hang or crash
     assert "Traceback" not in done.stderr

@@ -42,7 +42,9 @@ if TYPE_CHECKING:
 type Use = Literal["lock", "open", "waiting"]
 CANCELLED_REQUEST = "a cancelled authorization"
 EARLIER_REQUEST = "an earlier authorization"
-WAITER_COMM = "auth-turn-pam"    # the root PAM waiter, a child of its helper while it waits
+WAITER_COMM = (
+    "auth-turn-pam"  # the root PAM waiter, a child of its helper while it waits
+)
 
 
 @dataclass(frozen=True)
@@ -51,7 +53,7 @@ class KeyUser:
     start: int
     comm: str
     use: Use
-    helper: HelperUnit | None = None   # a polkit helper's unit: agent pid, uid, counter
+    helper: HelperUnit | None = None  # a polkit helper's unit: agent pid, uid, counter
 
 
 @dataclass(frozen=True)
@@ -68,11 +70,19 @@ class External:
         return KeyBusy(name=self.name, long_name=self.long_name, browser=self.browser)
 
     def as_json(self) -> dict[str, object]:
-        return {"kind": "external", "use": self.use, "pid": self.pid, "comm": self.comm, "name": self.name,
-                "long": self.long_name}
+        return {
+            "kind": "external",
+            "use": self.use,
+            "pid": self.pid,
+            "comm": self.comm,
+            "name": self.name,
+            "long": self.long_name,
+        }
 
 
-def key_users(table: procs.Table, exclude: frozenset[int] = frozenset()) -> list[KeyUser]:
+def key_users(
+    table: procs.Table, exclude: frozenset[int] = frozenset()
+) -> list[KeyUser]:
     """Every readable process using a FIDO node, classified (this process is never one)."""
     nodes, _ = fido_locks.fido_nodes()
     if not nodes:
@@ -88,13 +98,19 @@ def key_users(table: procs.Table, exclude: frozenset[int] = frozenset()) -> list
             found.setdefault(pid, "waiting")
     openers, _ = fido_locks.openers(nodes, exclude | {os.getpid()}, locking)
     for o in openers:
-        found.setdefault(o["pid"], "waiting" if names.is_libfido2(o["comm"]) else "open")
+        found.setdefault(
+            o["pid"], "waiting" if names.is_libfido2(o["comm"]) else "open"
+        )
     users: list[KeyUser] = []
     for pid, use in sorted(found.items()):
         p = table.live(pid)
         if p is None or pid in exclude or pid == os.getpid() or not busy.counts(pid):
             continue
-        unit = parse_helper_unit(procs.cgroup(pid)) if p.comm == names.POLKIT_HELPER else None
+        unit = (
+            parse_helper_unit(procs.cgroup(pid))
+            if p.comm == names.POLKIT_HELPER
+            else None
+        )
         users.append(KeyUser(pid=pid, start=p.start, comm=p.comm, use=use, helper=unit))
     return users
 
@@ -106,18 +122,30 @@ def _alive(table: procs.Table, pid: int, start: int) -> bool:
 
 def _polkit_counts(table: procs.Table, e: AnyEntry) -> bool:
     """A polkit entry whose helpers are represented: its companion lives, or it is a tombstone."""
-    return e["kind"] == "polkit" and (is_tombstone(e) or _alive(table, e["pid"], e["pid_start"]))
+    return e["kind"] == "polkit" and (
+        is_tombstone(e) or _alive(table, e["pid"], e["pid_start"])
+    )
 
 
-def listed_helpers(table: procs.Table, entries: Sequence[AnyEntry]) -> set[tuple[int, int]]:
+def listed_helpers(
+    table: procs.Table, entries: Sequence[AnyEntry]
+) -> set[tuple[int, int]]:
     """(pid, start) of the helpers live polkit requests and tombstones list."""
-    return {(pid, start) for e in entries if e["kind"] == "polkit" and _polkit_counts(table, e)
-            for pid, start, _ in e["helpers"]}
+    return {
+        (pid, start)
+        for e in entries
+        if e["kind"] == "polkit" and _polkit_counts(table, e)
+        for pid, start, _ in e["helpers"]
+    }
 
 
 def tombstone_helpers(entries: Sequence[AnyEntry]) -> set[tuple[int, int]]:
-    return {(pid, start) for e in entries if e["kind"] == "polkit" and is_tombstone(e)
-            for pid, start, _ in e["helpers"]}
+    return {
+        (pid, start)
+        for e in entries
+        if e["kind"] == "polkit" and is_tombstone(e)
+        for pid, start, _ in e["helpers"]
+    }
 
 
 def ours(table: procs.Table, entries: Sequence[AnyEntry]) -> frozenset[int]:
@@ -126,11 +154,15 @@ def ours(table: procs.Table, entries: Sequence[AnyEntry]) -> frozenset[int]:
     for e in entries:
         if e["kind"] == "polkit":
             if _polkit_counts(table, e):
-                roots |= {pid for pid, start, _ in e["helpers"] if _alive(table, pid, start)}
+                roots |= {
+                    pid for pid, start, _ in e["helpers"] if _alive(table, pid, start)
+                }
             continue
         if e["kind"] == "ssh" and _alive(table, e["pid"], e["pid_start"]):
             roots.add(e["pid"])
-        roots |= {pid for pid, start in e.get("owners", []) if _alive(table, pid, start)}
+        roots |= {
+            pid for pid, start in e.get("owners", []) if _alive(table, pid, start)
+        }
     found = set(roots)
     for pid in roots:
         found |= table.descendants(pid)
@@ -147,8 +179,9 @@ def _serves(table: procs.Table, pid: int) -> str:
     return f"SSH login to {dest}" if dest else ""
 
 
-def externals(table: procs.Table, users: Sequence[KeyUser], entries: Sequence[AnyEntry],
-              uid: int) -> list[External]:
+def externals(
+    table: procs.Table, users: Sequence[KeyUser], entries: Sequence[AnyEntry], uid: int
+) -> list[External]:
     mine = ours(table, entries)
     tombs = tombstone_helpers(entries)
     found: list[External] = []
@@ -161,26 +194,50 @@ def externals(table: procs.Table, users: Sequence[KeyUser], entries: Sequence[An
         if helper_uid is not None and helper_uid != uid:
             use = "waiting"
         if cancelled:
-            short, long = CANCELLED_REQUEST, f"{CANCELLED_REQUEST} ({u.comm}, pid {u.pid})"
+            short, long = (
+                CANCELLED_REQUEST,
+                f"{CANCELLED_REQUEST} ({u.comm}, pid {u.pid})",
+            )
         elif u.helper is not None and helper_uid == uid and u.use == "lock":
             # Our agent's helper on the key that no live request lists: a request without a companion,
             # or one cancelled while pam_u2f ran (it keeps the key until the touch times out).
             short, long = EARLIER_REQUEST, f"{EARLIER_REQUEST} ({u.comm}, pid {u.pid})"
         else:
             serves = _serves(table, u.pid) if u.comm == names.SK_HELPER else ""
-            short = names.short(u.comm, u.pid, helper_uid=helper_uid, own_uid=uid, serves=serves)
-            long = names.long(u.comm, u.pid, helper_uid=helper_uid, own_uid=uid, serves=serves)
-        found.append(External(pid=u.pid, start=u.start, comm=u.comm, use=use, name=short, long_name=long,
-                              browser=u.comm in names.BROWSERS))
+            short = names.short(
+                u.comm, u.pid, helper_uid=helper_uid, own_uid=uid, serves=serves
+            )
+            long = names.long(
+                u.comm, u.pid, helper_uid=helper_uid, own_uid=uid, serves=serves
+            )
+        found.append(
+            External(
+                pid=u.pid,
+                start=u.start,
+                comm=u.comm,
+                use=use,
+                name=short,
+                long_name=long,
+                browser=u.comm in names.BROWSERS,
+            )
+        )
     return found
 
 
-def unlisted_helpers(table: procs.Table, entries: Sequence[AnyEntry], uid: int) -> list[KeyBusy]:
+def unlisted_helpers(
+    table: procs.Table, entries: Sequence[AnyEntry], uid: int
+) -> list[KeyBusy]:
     """This user's polkit helpers that no live request or tombstone lists: a request whose companion
     is not running (old plugin, shell down) or not yet started. They hold back ssh and pkexec."""
     listed = listed_helpers(table, entries)
-    return [KeyBusy(name="a polkit request", long_name=f"a polkit request (polkit-agent-he, pid {p.pid})")
-            for p in busy.polkit_helpers(table, uid) if (p.pid, p.start) not in listed]
+    return [
+        KeyBusy(
+            name="a polkit request",
+            long_name=f"a polkit request (polkit-agent-he, pid {p.pid})",
+        )
+        for p in busy.polkit_helpers(table, uid)
+        if (p.pid, p.start) not in listed
+    ]
 
 
 @dataclass(frozen=True)
@@ -188,7 +245,7 @@ class HelperProc:
     pid: int
     start: int
     unit: HelperUnit
-    waiter: bool = False     # its root PAM waiter (auth-turn-pam) runs under it right now
+    waiter: bool = False  # its root PAM waiter (auth-turn-pam) runs under it right now
 
 
 def helper_procs(table: procs.Table, uid: int) -> list[HelperProc]:
@@ -198,8 +255,10 @@ def helper_procs(table: procs.Table, uid: int) -> list[HelperProc]:
     for p in busy.polkit_helpers(table, uid):
         unit = parse_helper_unit(procs.cgroup(p.pid))
         if unit is not None and unit.uid == uid:
-            waiter = any((c := table.live(child)) is not None and c.comm == WAITER_COMM
-                         for child in table.children.get(p.pid, []))
+            waiter = any(
+                (c := table.live(child)) is not None and c.comm == WAITER_COMM
+                for child in table.children.get(p.pid, [])
+            )
             found.append(HelperProc(pid=p.pid, start=p.start, unit=unit, waiter=waiter))
     return found
 
@@ -210,11 +269,17 @@ class Debounce:
     the next scan (device enumeration opens every node for milliseconds); a lock counts at once.
     Waiting never uses it: an open seen now holds a request back for one more poll at most."""
 
-    previous: set[tuple[int, int, Use]] = field(default_factory=set[tuple[int, int, Use]])
+    previous: set[tuple[int, int, Use]] = field(
+        default_factory=set[tuple[int, int, Use]]
+    )
 
     def __call__(self, found: Sequence[External]) -> list[External]:
         now: set[tuple[int, int, Use]] = {(e.pid, e.start, e.use) for e in found}
-        keep = [e for e in found if e.use == "lock" or (e.pid, e.start, e.use) in self.previous]
+        keep = [
+            e
+            for e in found
+            if e.use == "lock" or (e.pid, e.start, e.use) in self.previous
+        ]
         self.previous = now
         return keep
 
@@ -225,8 +290,8 @@ class Look:
 
     table: procs.Table
     users: tuple[KeyUser, ...]
-    externals: tuple[External, ...]        # everything seen in this scan
-    steady: tuple[External, ...]           # those that passed the debounce (all, without one)
+    externals: tuple[External, ...]  # everything seen in this scan
+    steady: tuple[External, ...]  # those that passed the debounce (all, without one)
     unlisted: tuple[KeyBusy, ...]
 
     def busy(self) -> list[KeyBusy]:
@@ -237,14 +302,27 @@ class Look:
         """`lock` and `open` users that are really there (debounced): only these cancel a request.
         `mine` are the asking request's own helpers (pid, start): a helper claimed after this scan
         was taken is still named here as another request, and must never cancel its own request."""
-        return [e.key_busy() for e in self.steady if e.use in ("lock", "open") and (e.pid, e.start) not in mine]
+        return [
+            e.key_busy()
+            for e in self.steady
+            if e.use in ("lock", "open") and (e.pid, e.start) not in mine
+        ]
 
 
-def look(entries: Sequence[AnyEntry], uid: int, *, debounce: Debounce | None = None,
-         exclude: frozenset[int] = frozenset()) -> Look:
+def look(
+    entries: Sequence[AnyEntry],
+    uid: int,
+    *,
+    debounce: Debounce | None = None,
+    exclude: frozenset[int] = frozenset(),
+) -> Look:
     table = procs.scan()
     users = key_users(table, exclude)
     found = externals(table, users, entries, uid)
-    return Look(table=table, users=tuple(users), externals=tuple(found),
-                steady=tuple(debounce(found) if debounce else found),
-                unlisted=tuple(unlisted_helpers(table, entries, uid)))
+    return Look(
+        table=table,
+        users=tuple(users),
+        externals=tuple(found),
+        steady=tuple(debounce(found) if debounce else found),
+        unlisted=tuple(unlisted_helpers(table, entries, uid)),
+    )

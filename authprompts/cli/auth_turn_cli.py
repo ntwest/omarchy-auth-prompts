@@ -1,18 +1,18 @@
 """auth-turn: the turn list's command line.
 
-  register --kind {ssh,pkexec} --pid N --label L   print the new entry's seq
-  wait SEQ [--timeout S]     0 when it is SEQ's turn, 75 on timeout, 130 if cancelled, 1 if gone
-  mark SEQ --state S         waiting | active | locked
-  release SEQ
-  list [--json]              entries by place, and the programs outside the list using the key
-  cancel --seq N --start S   a waiting notification's click: cancel N if it still waits
-  polkit-session             the polkit card's companion for one request (stdin/stdout protocol)
-  pam-settings               JSON: /etc/pam.d/polkit-1's order and PIN, whether each helper would
-                             change them (its own checks, its polkit action installed), and whether
-                             the plugged-in key has a PIN (its latest reading) (spec v2.4-v2.6)
-  ssh-gate LABEL HOST PORT   the Match exec gate (always exits 1)
-  watchdog SEQ PID START     started by the gate, detached
-  self-test                  exercise the list in a temporary directory (the installer runs it)
+register --kind {ssh,pkexec} --pid N --label L   print the new entry's seq
+wait SEQ [--timeout S]     0 when it is SEQ's turn, 75 on timeout, 130 if cancelled, 1 if gone
+mark SEQ --state S         waiting | active | locked
+release SEQ
+list [--json]              entries by place, and the programs outside the list using the key
+cancel --seq N --start S   a waiting notification's click: cancel N if it still waits
+polkit-session             the polkit card's companion for one request (stdin/stdout protocol)
+pam-settings               JSON: /etc/pam.d/polkit-1's order and PIN, whether each helper would
+                           change them (its own checks, its polkit action installed), and whether
+                           the plugged-in key has a PIN (its latest reading) (spec v2.4-v2.6)
+ssh-gate LABEL HOST PORT   the Match exec gate (always exits 1)
+watchdog SEQ PID START     started by the gate, detached
+self-test                  exercise the list in a temporary directory (the installer runs it)
 """
 
 from __future__ import annotations
@@ -35,7 +35,11 @@ from authprompts.ssh.gate import ssh_gate
 from authprompts.turns import keys, keyuse, notices, waiting
 from authprompts.turns.turns import TurnList, places, ready, wait_turn
 
-USE_TEXT = {"lock": "holds the key", "open": "has the key open, not queued", "waiting": "waiting for the key"}
+USE_TEXT = {
+    "lock": "holds the key",
+    "open": "has the key open, not queued",
+    "waiting": "waiting for the key",
+}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -96,8 +100,14 @@ def _wait(tl: TurnList, seq: int, timeout: float) -> int:
     """pkexec-queued's turn, by the shared wait (never while a polkit request is live, nor while an
     outside program has the key). A cancelled turn returns 130 without launching pkexec."""
     entry = tl.get(seq)
-    outcome, _last = waiting.wait_for_turn(tl, seq, timeout=timeout,
-                                           line=notices.pkexec_line, ready=ready, wait_turn=wait_turn)
+    outcome, _last = waiting.wait_for_turn(
+        tl,
+        seq,
+        timeout=timeout,
+        line=notices.pkexec_line,
+        ready=ready,
+        wait_turn=wait_turn,
+    )
     if outcome == "turn":
         return 0
     if outcome == "gone":
@@ -109,8 +119,13 @@ def _wait(tl: TurnList, seq: int, timeout: float) -> int:
     entry = next((e for e in tl.snapshot() if e["seq"] == seq), None)
     tl.remove(seq)
     if entry is not None:
-        events.event("pkexec-turn-timeout", "Privileged request not started", entry["label"],
-                     entry["requester"], detail=f"Another authentication prompt stayed open for {int(timeout)} s.")
+        events.event(
+            "pkexec-turn-timeout",
+            "Privileged request not started",
+            entry["label"],
+            entry["requester"],
+            detail=f"Another authentication prompt stayed open for {int(timeout)} s.",
+        )
     return 75
 
 
@@ -121,8 +136,15 @@ def list_turns(tl: TurnList, *, as_json: bool) -> int:
     entries = sorted(live, key=lambda e: key[e["seq"]])
     look = keyuse.look(tl.entries(), os.getuid())
     if as_json:
-        print(json.dumps({"entries": entries, "externals": [e.as_json() for e in look.externals],
-                          "polkit_busy": bool(look.unlisted)}))
+        print(
+            json.dumps(
+                {
+                    "entries": entries,
+                    "externals": [e.as_json() for e in look.externals],
+                    "polkit_busy": bool(look.unlisted),
+                }
+            )
+        )
         return 0
     for e in look.externals:
         print(f"  key    {e.long_name} — {USE_TEXT[e.use]}")
@@ -147,14 +169,24 @@ def pam_settings() -> dict[str, object]:
     apply_ready = system_apply.action_ready(root, system_apply.APPLY_ACTION)
     pin = pam_edit.pin_of(text, system_auth)
     reading = keys.plugged_reading()
-    return {"order": pam_edit.order_of(text, system_auth),
-            "orderReady": (apply_ready and pam_edit.order_of(text, system_auth) is not None
-                           and not pam_edit.order_problems(text, system_auth)),
-            "pin": pin,
-            "pinOnReady": apply_ready and pin == "off" and not pam_edit.pin_problems(text, system_auth),
-            "pinOffReady": system_apply.action_ready(root, system_apply.PIN_OFF_ACTION) and pin == "required",
-            "keyPin": {True: "set", False: "unset", None: "unknown"}[reading[1] if reading else None],
-            "keyPlug": reading[0] if reading else ""}
+    return {
+        "order": pam_edit.order_of(text, system_auth),
+        "orderReady": (
+            apply_ready
+            and pam_edit.order_of(text, system_auth) is not None
+            and not pam_edit.order_problems(text, system_auth)
+        ),
+        "pin": pin,
+        "pinOnReady": apply_ready
+        and pin == "off"
+        and not pam_edit.pin_problems(text, system_auth),
+        "pinOffReady": system_apply.action_ready(root, system_apply.PIN_OFF_ACTION)
+        and pin == "required",
+        "keyPin": {True: "set", False: "unset", None: "unknown"}[
+            reading[1] if reading else None
+        ],
+        "keyPlug": reading[0] if reading else "",
+    }
 
 
 def main(argv: list[str]) -> int:
@@ -200,9 +232,14 @@ def main(argv: list[str]) -> int:
         if tl.request_cancel(args.seq, args.start):
             print("auth-turn: cancel requested")
             return 0
-        print("auth-turn: nothing to cancel (it has its turn, or has ended)", file=sys.stderr)
+        print(
+            "auth-turn: nothing to cancel (it has its turn, or has ended)",
+            file=sys.stderr,
+        )
         return 1
     if cmd == "list":
         return list_turns(tl, as_json=args.json)
-    action = watchdog.run(tl, args.seq, args.pid, args.start, watchdog.Timings.current())
+    action = watchdog.run(
+        tl, args.seq, args.pid, args.start, watchdog.Timings.current()
+    )
     return 0 if action == "release" else 1

@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from authprompts.base import procs, settings
 
-POLKIT_COMMS = frozenset({"polkit-agent-he", "polkit-agent-helper-1"})  # comm is cut to 15 chars
+POLKIT_COMMS = frozenset(
+    {"polkit-agent-he", "polkit-agent-helper-1"}
+)  # comm is cut to 15 chars
 SK_HELPER_COMM = "ssh-sk-helper"
 
 
@@ -36,7 +38,12 @@ def polkit_helpers(table: procs.Table, uid: int) -> list[procs.Proc]:
 
 
 def sk_helpers(table: procs.Table, uid: int, exclude: set[int]) -> list[procs.Proc]:
-    return [p for p in table.procs.values()
-            if p.comm == SK_HELPER_COMM and p.state != "Z" and p.pid not in exclude
-            and procs.uid(p.pid) == uid and counts(p.pid)]
-
+    return [
+        p
+        for p in table.procs.values()
+        if p.comm == SK_HELPER_COMM
+        and p.state != "Z"
+        and p.pid not in exclude
+        and procs.uid(p.pid) == uid
+        and counts(p.pid)
+    ]

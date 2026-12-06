@@ -136,6 +136,7 @@ def test_v4_challenge_round_trips() -> None:
     challenge = _challenge_v4()
     assert decode_challenge_v2(encode_challenge_v2(challenge)) == challenge
 
+
 def test_v4_approval_record_names_the_used_key() -> None:
     record = approval_record_for_onward_challenge(_challenge_v4(), _KEY_0406)
     assert record.protocol_version == 4 and record.selected_key == _KEY_0406
@@ -144,38 +145,59 @@ def test_v4_approval_record_names_the_used_key() -> None:
     with pytest.raises(ProtocolV2Error):
         approval_record_for_onward_challenge(_challenge_v4(), b"SHA256:other")
 
-@pytest.mark.parametrize("keys", [
-    (),                                            # empty
-    (_KEY_0407, _KEY_0406),                        # unsorted
-    (_KEY_0406, _KEY_0406),                        # duplicate
-    tuple(b"SHA256:k%d" % i for i in range(9)),    # nine keys
-    (b"",),                                        # empty key
-    (b"x" * 513,),                                 # oversized key
-    (b"SHA256:fix\x00ture",),                      # NUL inside a key
-])
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        (),  # empty
+        (_KEY_0407, _KEY_0406),  # unsorted
+        (_KEY_0406, _KEY_0406),  # duplicate
+        tuple(b"SHA256:k%d" % i for i in range(9)),  # nine keys
+        (b"",),  # empty key
+        (b"x" * 513,),  # oversized key
+        (b"SHA256:fix\x00ture",),  # NUL inside a key
+    ],
+)
 def test_v4_refuses_invalid_allowed_keys(keys) -> None:
     with pytest.raises(ProtocolV2Error):
-        encode_challenge_v2(_challenge_v4(allowed_keys=keys, hint_key=keys[0] if keys else b""))
+        encode_challenge_v2(
+            _challenge_v4(allowed_keys=keys, hint_key=keys[0] if keys else b"")
+        )
+
 
 def test_v4_refuses_hint_not_listed() -> None:
     with pytest.raises(ProtocolV2Error):
         encode_challenge_v2(_challenge_v4(hint_key=b"SHA256:other"))
 
+
 def test_cross_version_refuses_v4_under_v2_and_v2_under_v4() -> None:
-    v4_record = encode_approval_record_v2(approval_record_for_onward_challenge(_challenge_v4(), _KEY_0406))
-    v2_record = encode_approval_record_v2(approval_record_v2_for_challenge(_challenge()))
+    v4_record = encode_approval_record_v2(
+        approval_record_for_onward_challenge(_challenge_v4(), _KEY_0406)
+    )
+    v2_record = encode_approval_record_v2(
+        approval_record_v2_for_challenge(_challenge())
+    )
     with pytest.raises(ProtocolV2Error):
-        decode_approval_record_v2(b"PAP\x02" + v4_record[4:])     # version field still says 4
+        decode_approval_record_v2(
+            b"PAP\x02" + v4_record[4:]
+        )  # version field still says 4
     with pytest.raises(ProtocolV2Error):
-        decode_approval_record_v2(b"PAP\x04" + v2_record[4:])     # version field still says 2
+        decode_approval_record_v2(
+            b"PAP\x04" + v2_record[4:]
+        )  # version field still says 2
     with pytest.raises(ProtocolV2Error):
         approval_record_v2_for_challenge(_challenge_v4())
     v4_frame = encode_challenge_v2(_challenge_v4())
     v2_frame = encode_challenge_v2(_challenge())
     with pytest.raises(ProtocolV2Error):
-        decode_challenge_v2(v4_frame[:8] + b"\x06" + v4_frame[9:])           # purpose 6 under version 4
+        decode_challenge_v2(
+            v4_frame[:8] + b"\x06" + v4_frame[9:]
+        )  # purpose 6 under version 4
     with pytest.raises(ProtocolV2Error):
-        decode_challenge_v2(v2_frame[:4] + (4).to_bytes(4, "big") + v2_frame[8:])  # v2 body under version 4
+        decode_challenge_v2(
+            v2_frame[:4] + (4).to_bytes(4, "big") + v2_frame[8:]
+        )  # v2 body under version 4
+
 
 def test_key_set_fingerprint_shape_and_order() -> None:
     value = key_set_fingerprint((_KEY_0406, _KEY_0407))
@@ -183,11 +205,24 @@ def test_key_set_fingerprint_shape_and_order() -> None:
     with pytest.raises(ProtocolV2Error):
         key_set_fingerprint((_KEY_0407, _KEY_0406))
 
+
 @pytest.mark.parametrize("label", [b"0406", b"A_b-9", b"abcdefghijklmnop"])
 def test_valid_key_label_accepts(label) -> None:
     assert valid_key_label(label)
 
-@pytest.mark.parametrize("label", [b"", b"abcdefghijklmnopq", b"04 06", b"04.06", b"04/06", b"0406\x00", "é".encode()])
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        b"",
+        b"abcdefghijklmnopq",
+        b"04 06",
+        b"04.06",
+        b"04/06",
+        b"0406\x00",
+        "é".encode(),
+    ],
+)
 def test_valid_key_label_refuses(label) -> None:
     assert not valid_key_label(label)
 ```
@@ -214,24 +249,39 @@ The frame offsets follow the layout in `protocol-v2.json`: a u32 payload length,
 
 ```python
 def test_v4_challenge_matches_the_cross_language_vector() -> None:
-    assert encode_challenge_v2(_challenge_v4()).hex() == _schema_v4()["golden_vector_hex"]
+    assert (
+        encode_challenge_v2(_challenge_v4()).hex() == _schema_v4()["golden_vector_hex"]
+    )
+
 
 def test_v4_approval_record_matches_the_cross_language_vector() -> None:
     record = approval_record_for_onward_challenge(_challenge_v4(), _KEY_0406)
-    assert encode_approval_record_v2(record).hex() == _schema_v4()["approval_record"]["golden_vector_hex"]
+    assert (
+        encode_approval_record_v2(record).hex()
+        == _schema_v4()["approval_record"]["golden_vector_hex"]
+    )
+
 
 def test_key_set_fingerprint_matches_vector() -> None:
-    assert key_set_fingerprint((_KEY_0406, _KEY_0407)).decode() == _schema_v4()["key_set_fingerprint"]["vector"]
+    assert (
+        key_set_fingerprint((_KEY_0406, _KEY_0407)).decode()
+        == _schema_v4()["key_set_fingerprint"]["vector"]
+    )
+
 
 def test_key_label_vectors() -> None:
     labels = _schema_v4()["key_labels"]
     assert all(valid_key_label(bytes.fromhex(v)) for v in labels["valid_hex"])
     assert not any(valid_key_label(bytes.fromhex(v)) for v in labels["invalid_hex"])
 
-@pytest.mark.parametrize("vector", _schema_v4()["negative_vectors"], ids=lambda v: v["name"])
+
+@pytest.mark.parametrize(
+    "vector", _schema_v4()["negative_vectors"], ids=lambda v: v["name"]
+)
 def test_v4_decoder_refuses_each_negative_vector(vector) -> None:
     with pytest.raises(ProtocolV2Error):
         decode_challenge_v2(_apply(vector))
+
 
 def test_v4_decoder_survives_random_mutation() -> None:
     rng = random.Random(4)
@@ -242,7 +292,7 @@ def test_v4_decoder_survives_random_mutation() -> None:
             decoded = decode_challenge_v2(mutated)
         except ProtocolV2Error:
             continue
-        assert encode_challenge_v2(decoded) == mutated   # anything accepted is canonical
+        assert encode_challenge_v2(decoded) == mutated  # anything accepted is canonical
 ```
 
 - [ ] **Step 6: Run** `uv run --python /usr/bin/python3 pytest -q tests/test_privilege_protocol_v2.py`. Expected: PASS.
