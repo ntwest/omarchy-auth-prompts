@@ -1,9 +1,10 @@
+---
 repos:
   - repo: local
     hooks:
       - id: agent-practice-sprawl
         name: agent-practice-sprawl
-        entry: just agent-practice-sprawl
+        entry: just agent-practice-sprawl-verify
         language: system
         pass_filenames: false
         always_run: true
