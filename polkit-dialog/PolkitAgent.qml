@@ -312,7 +312,7 @@ Item {
     if (SecurityKey.pinAnswerFailed({pinSubmitted: pinSubmitted, responseRequired: responseRequired,
                                      prompt: currentPrompt, failed: failed, message: currentSupplementary})) {
       pinSubmitted = false
-      var pc = currentCompanion()
+      let pc = currentCompanion()
       if (pc) pc.send("pin-failed")
     }
 
@@ -329,7 +329,7 @@ Item {
     // that is plugged in.
     if (securityKeyConfigured && ((currentSupplementary && !SecurityKey.promptLooksFingerprint(currentSupplementary)) || SecurityKey.promptLooksSecurityKeyPin(currentPrompt))) {
       if (!securityKeyCueSeen) {
-        var keyCompanion = currentCompanion()
+        let keyCompanion = currentCompanion()
         if (keyCompanion) keyCompanion.send("key-cue")
       }
       securityKeyCueSeen = true
@@ -680,7 +680,7 @@ Item {
       holdMs: PolkitModel.lockedHoldMs(), provisionalMs: PolkitModel.provisionalHoldMs(),
       flowCompleted: !!(flow && flow.isCompleted)})
     lockHold = r.hold
-    for (var i = 0; i < r.words.length; i++) if (c) c.send(r.words[i])
+    for (let i = 0; i < r.words.length; i++) if (c) c.send(r.words[i])
     if (r.cancel) blockWhileLocked()
   }
 
@@ -1010,7 +1010,10 @@ Item {
     }
   }
 
+  // Quickshell creates this platform window at runtime; its base metadata is uncreatable.
+  // qmllint disable uncreatable-type
   PanelWindow {
+    // qmllint enable uncreatable-type
     id: panel
     visible: root.dialogVisible
     anchors { top: true; bottom: true; left: true; right: true }

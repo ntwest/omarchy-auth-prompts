@@ -140,7 +140,7 @@ Item {
     var s = String(value || "").trim()
     var match = s.match(/^U\+([0-9A-Fa-f]{4,6})$/)
     if (match) {
-      var cp = parseInt(match[1], 16)
+      let cp = parseInt(match[1], 16)
       if (cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)) return String.fromCodePoint(cp)
     } else if (s && Array.from(s).length === 1) {
       return s
@@ -173,14 +173,14 @@ Item {
                    Qt.rgba(0.39, 0.23, 0.52, 1)]
     var best = choices[0]
     var bestScore = -1
-    for (var index = 0; index < choices.length; index++) {
-      var candidate = choices[index]
-      var readability = contrast(candidate, background)
-      var separation = 2
-      for (var other = 0; other < exclusions.length; other++)
+    for (let index = 0; index < choices.length; index++) {
+      let candidate = choices[index]
+      let readability = contrast(candidate, background)
+      let separation = 2
+      for (let other = 0; other < exclusions.length; other++)
         separation = Math.min(separation, colorDistance(candidate, exclusions[other]))
       if (candidate.a >= 0.9 && readability >= 3 && separation >= 0.28) return candidate
-      var score = Math.min(candidate.a / 0.9, readability / 3, separation / 0.28)
+      let score = Math.min(candidate.a / 0.9, readability / 3, separation / 0.28)
       if (score > bestScore) { best = candidate; bestScore = score }
     }
     return best
@@ -342,7 +342,10 @@ Item {
     text: AskpassModel.question(root.prompt, root.serverPrompt)
   }
 
+  // Quickshell creates this platform window at runtime; its base metadata is uncreatable.
+  // qmllint disable uncreatable-type
   PanelWindow {
+    // qmllint enable uncreatable-type
     id: panel
     visible: root.opened
     anchors { top: true; bottom: true; left: true; right: true }

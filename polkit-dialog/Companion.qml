@@ -42,7 +42,7 @@ Item {
     if (startWritten || !lockKnown || !proc.running) return
     startWritten = true
     proc.write(startLine)
-    for (var i = 0; i < pending.length; i++) proc.write(pending[i] + "\n")
+    for (let i = 0; i < pending.length; i++) proc.write(pending[i] + "\n")
     pending = []
     if (ended) proc.stdinEnabled = false
   }
