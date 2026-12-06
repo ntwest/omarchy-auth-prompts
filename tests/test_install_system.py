@@ -1105,6 +1105,8 @@ def test_the_plan_says_which_polkit_actions_it_installs(
 
 ROOT_EDITED_SINCE_FLAT = frozenset(
     {
+        "bin/auth-turn-pam",  # Ruff formatting changes the installed bytes
+        "lib/fido_locks.py",  # Ruff formatting changes the installed bytes
         "lib/auth_apply.py",  # privileged settings recheck the included fallback
         "lib/pam_edit.py",  # checked system-auth fallback shape
         "lib/pam_waiter.py",  # runtime checks the included fallback before it can skip pam_u2f

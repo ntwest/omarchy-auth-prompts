@@ -1284,7 +1284,7 @@ def test_the_limit_still_cancels_after_shown(tmp_path: Path) -> None:
 
 def test_a_failed_registration_line_has_no_token_because_no_notice_can_exist() -> None:
     src = Path(ps.__file__).read_text()
-    assert '"reason": f"no entry: {e}"}' in src
+    assert '"reason": f"no entry: {e}"' in src
 
 
 # ---- live fix 3: a cancel (or EOF) already on stdin wins over the key coming free -----------

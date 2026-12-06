@@ -1588,15 +1588,16 @@ def test_upgrading_from_a_flat_lib_release_to_the_package_release(
     lay = install.Layout(home)
     assert (lay.releases / flat / "lib/turns.py").is_file()
     assert not (lay.releases / flat / "authprompts").exists()
-    flat_fido = (lay.releases / flat / "polkit-dialog/fido_locks.py").read_bytes()
+    flat_fido = (lay.releases / flat / "polkit-dialog/fido_locks.py").read_text()
+    assert ast.dump(ast.parse(flat_fido)) == ast.dump(
+        ast.parse((install.REPO / "polkit-dialog/fido_locks.py").read_text())
+    )
 
     install.install("pkg", home=home, out=Out())
     assert_release_works(home, "pkg")
-    assert (
-        (lay.plugins / "ntw.polkit/fido_locks.py").read_bytes()
-        == flat_fido
-        == (install.REPO / "polkit-dialog/fido_locks.py").read_bytes()
-    )
+    assert (lay.plugins / "ntw.polkit/fido_locks.py").read_bytes() == (
+        install.REPO / "polkit-dialog/fido_locks.py"
+    ).read_bytes()
     assert (lay.releases / flat).is_dir()  # the flat release stays for the way back
 
 
