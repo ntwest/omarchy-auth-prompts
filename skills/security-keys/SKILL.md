@@ -117,7 +117,7 @@ Every `pkexec` is a dialog and a touch. The user has said the goal is fewer prom
 ## How it is wired
 
 | Piece | What |
-|---|---|
+| --- | --- |
 | PAM | `auth sufficient pam_u2f.so debug cue authfile=/etc/fido2/fido2` first in `/etc/pam.d/polkit-1`; `/etc/pam.d/sudo` carries the same line without `debug` (since 2026-09-16), then `include system-auth` (faillock `deny=10 unlock_time=120`, then `pam_unix`) |
 | Authfile | `/etc/fido2/fido2`, **mode 0600 since 2026-09-20**, three credentials for `ntw`, all `es256` and `+presence` (touch only, no PIN; enrollment checked 2026-11-14) |
 | Keys | `0407` serial REDACTED-NFC-A on main and `0408` serial REDACTED-NANO-A on Asus each report USB `1050:0407` (sysfs checked 2026-11-14). `0406` is serial REDACTED-NANO-C; its current USB ID was not rechecked in this session. The labels remain names. 0408 is a USB-A YubiKey 5 Nano, firmware 5.8.0, AAGUID `0a3571579b184c8a920ed156e972b2f8`. |
@@ -165,7 +165,7 @@ Causes, in rough order of likelihood:
 Seen 2026-09-20, twice in one day. The key is present, opens fine, and answers **immediately** —
 with "I don't have that credential":
 
-```
+```text
 Authenticator path: /dev/hidraw0
 Key not found in authenticator 0
 Device for this keyhandle is not present
@@ -183,7 +183,7 @@ ykman fido info   # does the applet actually answer?
 ```
 
 | `ykman info` | `ykman fido info` | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | FIDO2 **Enabled** | `CTAP2: Not supported`, "CTAP channel busy" | **Wedged.** Replug the key |
 | FIDO2 **Disabled** | — | Turned off: `ykman config usb --enable FIDO2` |
 | FIDO2 Enabled | answers normally (AAGUID, PIN count) | Applet is fine — a different key, or the credential really is not registered |
@@ -300,7 +300,7 @@ open lasts microseconds), so it counts inotify events and only names processes b
 ## Where things are
 
 | | |
-|---|---|
+| --- | --- |
 | Plans, milestones, decisions | `yubikey/plans/README.md` |
 | Dialog design and settings | `docs/architecture/authentication-ui.md` |
 | Silent-failure diagnosis, the 2026-09-20 incident | `yubikey/plans/key-only-failures.md` |

@@ -69,4 +69,3 @@ path is exit 1, which lets `pam_u2f` run.
 ## Installing a release
 
 [![Install](sequence-install.svg)](sequence-install.svg)
-

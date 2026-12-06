@@ -50,7 +50,7 @@ While a request is held hidden on a locked screen for a remote seat, `cardVisibl
 
 The SSH card takes the opposite hue of the polkit accent, so a remote login never looks like a local root prompt. Grey themes, with saturation under 0.2, use `#3fa7d6`. `[ssh-askpass] accent` and `border` in `shell.toml` override it.
 
-The title reads "Authorize SSH: <user@host>" from the verified turn entry, or "Authorize SSH: unverified host" without one. A git HTTPS question reads "Authorize git: <site>", or "Authorize git: unknown site". The touch line reads "Touch your security key to log in", or "Touch the blinking key to log in" with two or more keys plugged in. The key icon pulses according to `[polkit] security-key-icon-blink`: `always`, `multiple` (the default) or `never`.
+The title reads "Authorize SSH: <user@host>" from the verified turn entry, or "Authorize SSH: unverified host" without one. A git HTTPS question reads "Authorize git: &lt;site&gt;", or "Authorize git: unknown site". The touch line reads "Touch your security key to log in", or "Touch the blinking key to log in" with two or more keys plugged in. The key icon pulses according to `[polkit] security-key-icon-blink`: `always`, `multiple` (the default) or `never`.
 
 The plugin writes a reply only to the askpass's own FIFO, `/run/user/<uid>/omarchy-auth-prompts/ssh-askpass/r.<12 hex>`, and refuses any other path. The write runs in a child, `timeout 5`, that checks the path is a FIFO owned by the user and writes with `dd conv=nocreat`. So a vanished askpass never leaves a regular file holding a PIN. The askpass hides the card and removes its FIFO on SIGTERM or when the reply times out.
 

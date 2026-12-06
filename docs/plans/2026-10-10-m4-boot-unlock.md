@@ -23,7 +23,7 @@ last_verified: 2026-12-05
 Each phase ends with its gates green, its review done (see Quality), a merge into `master`, and a stop for the user. A later phase's detailed tasks are written when the phase before it has landed, because each depends on what the previous one proves.
 
 | Phase | Builds | Gate to start | Status |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | **0** | Coordination and housekeeping | — | mostly done (below) |
 | **1A** | `boot/` workspace + gate; input rules and systemd's assertion plan; sysfs discovery | 0 | tasks below |
 | **1B** | `Info`/errors, the libfido2 wrapper (`unsafe`), the fake key, the `auth-prompts-fido2` binary | 1A merged | tasks below |
@@ -69,7 +69,7 @@ Each phase ends with its gates green, its review done (see Quality), a merge int
 Every chunk is built to the user's plugins, not just to green tests:
 
 | Layer | Rust (`boot/`) | Python (`lib/`, `tests/`) | Shell (`tools/`) |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Conventions | writing-rust skill (`…/writing-rust/skills/writing-rust/SKILL.md`) | writing-python skill (`…/writing-python/skills/writing-python/SKILL.md`) | `set -euo pipefail`, quoting |
 | Static | `cargo fmt --check`, clippy **pedantic** + `undocumented_unsafe_blocks`, `-D warnings`; writing-rust `resolve_gate.sh --run` per crate | ruff (strict set in `pyproject.toml`) + basedpyright **strict** (`make gate`) | `bash -n`, `shellcheck` |
 | Unit tests | `#[cfg(test)]` in every module with logic (`rules`, `sysfs`, `lib`, `backend`, `ffi`'s pure parts, the binary's `cli`) | pytest per touched module | the tool's test-mode refusal |
@@ -85,11 +85,13 @@ Races here are between **processes** (libfido2's per-device `flock`, SIGTERM dur
 ## Phase 0: coordination and housekeeping
 
 Done on 2026-10-10:
+
 - [x] `m4-boot-unlock` (spec, plans) merged into the default branch; `make gate` and all 974 tests green on the result; pushed.
 - [x] The C2 session's three commits (`82af7e3` key recovery, `dc67919` card hold-back 1 s, `6188234` `confirm_scan` row) are on it.
 - [x] Default branch renamed **`main` → `master`** on GitHub (`gh api …/branches/main/rename`) and locally (`git branch -m`, upstream `origin/master`, `origin/HEAD` → `master`). `c2-live-fixes` is unaffected (it is a separate branch).
 
 Still to do:
+
 - [ ] The other checkouts follow the rename (each needs an SSH connection with a YubiKey touch): on the laptop (`~/Work/omarchy-auth-prompts`) and, if it has one, the basement:
   `git branch -m main master && git fetch origin --prune && git branch -u origin/master master && git remote set-head origin -a`.
 - [x] `m4-boot-unlock` fast-forwarded to `master` (it now contains everything, the C2 session's commits included).
@@ -108,7 +110,7 @@ Live facts carried from the C2 handoff: the key wedged on 2026-10-09 ("CTAP chan
 
 ### Phase 1 file structure
 
-```
+```text
 boot/
   mise.toml, rust-toolchain.toml   pin rust 1.99.0
   Cargo.toml                       workspace, shared deps, workspace lints
@@ -139,21 +141,25 @@ Pure code only: nothing opens a device or needs root. Ends with the adversarial 
 #### Task 1: Workspace scaffold and the gate
 
 **Files:**
+
 - Create: `boot/mise.toml`, `boot/rust-toolchain.toml`, `boot/Cargo.toml`, `boot/crates/keys/Cargo.toml`, `boot/crates/keys/src/lib.rs` (stub), `boot/bins/auth-prompts-fido2/Cargo.toml`, `boot/bins/auth-prompts-fido2/src/main.rs` (stub)
 - Modify: `Makefile`, `.gitignore`
 
 **Interfaces:**
+
 - Produces: `make gate` = ruff + basedpyright + `cargo fmt --check` + `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`; `make test` adds `test-rust` (`cargo test --workspace --locked` in test mode); `make build-rust` builds release and installs `bin/auth-prompts-fido2`.
 
 - [ ] **Step 1: Toolchain pins**
 
 `boot/mise.toml`:
+
 ```toml
 [tools]
 rust = "1.99.0"
 ```
 
 `boot/rust-toolchain.toml`:
+
 ```toml
 [toolchain]
 channel = "1.99.0"
@@ -165,6 +171,7 @@ Run: `mise trust boot/mise.toml && cd boot && cargo --version` → `cargo 1.99.0
 - [ ] **Step 2: Manifests**
 
 `boot/Cargo.toml`:
+
 ```toml
 [workspace]
 resolver = "3"
@@ -197,6 +204,7 @@ lto = true
 ```
 
 `boot/crates/keys/Cargo.toml`:
+
 ```toml
 [package]
 name = "keys"
@@ -221,6 +229,7 @@ workspace = true
 ```
 
 `boot/bins/auth-prompts-fido2/Cargo.toml`:
+
 ```toml
 [package]
 name = "auth-prompts-fido2"
@@ -245,11 +254,13 @@ workspace = true
 ```
 
 Stub `boot/crates/keys/src/lib.rs`:
+
 ```rust
 //! Everything M4 knows about FIDO2 security keys.
 ```
 
 Stub `boot/bins/auth-prompts-fido2/src/main.rs`:
+
 ```rust
 //! auth-prompts-fido2: one key, one operation, JSON in and out.
 
@@ -263,35 +274,38 @@ fn main() {
 - [ ] **Step 4: Makefile and .gitignore**
 
 Append to `.gitignore`:
-```
+
+```text
 boot/target/
 bin/auth-prompts-fido2
 ```
 
 In `Makefile`: extend `.PHONY` with `test-rust build-rust`; replace `gate` and `test`, add the two targets:
+
 ```make
 gate: ## Lint + typecheck (strict): Python and Rust
-	uv sync --quiet
-	uvx ruff check
-	uvx basedpyright
-	cd boot && cargo fmt --check
-	cd boot && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+ uv sync --quiet
+ uvx ruff check
+ uvx basedpyright
+ cd boot && cargo fmt --check
+ cd boot && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 test: export OMARCHY_AUTH_PROMPTS_TEST := 1
 test: test-py test-js test-shell test-rust ## All tests in test mode
 
 test-rust: export OMARCHY_AUTH_PROMPTS_TEST := 1
 test-rust: ## cargo test for the boot/ workspace (fake backend only)
-	cd boot && cargo test --workspace --locked
+ cd boot && cargo test --workspace --locked
 
 build-rust: ## Release build; installs auth-prompts-fido2 into bin/
-	cd boot && cargo build --workspace --locked --release
-	install -m 0755 boot/target/release/auth-prompts-fido2 bin/auth-prompts-fido2
+ cd boot && cargo build --workspace --locked --release
+ install -m 0755 boot/target/release/auth-prompts-fido2 bin/auth-prompts-fido2
 ```
 
 - [ ] **Step 5: Gate** — `make gate && make test` → PASS.
 
 - [ ] **Step 6: Commit**
+
 ```bash
 git add boot/mise.toml boot/rust-toolchain.toml boot/Cargo.toml boot/Cargo.lock boot/crates boot/bins Makefile .gitignore
 git commit -m "M4: boot/ Rust workspace (keys, auth-prompts-fido2) and the gate"
@@ -302,13 +316,16 @@ git commit -m "M4: boot/ Rust workspace (keys, auth-prompts-fido2) and the gate"
 #### Task 2: `rules.rs`: validated input, the assertion plan, exit codes (pure)
 
 **Files:**
+
 - Create: `boot/crates/keys/src/rules.rs`
 - Modify: `boot/crates/keys/src/lib.rs` (add `pub mod rules;`)
 
 **Interfaces:**
+
 - Produces: `RP`; `RefuseReason(pub &'static str)`; `SlotParams { credential: Vec<u8>, salt: [u8; 32], client_pin_required: bool, up_required: bool, uv_required: Option<bool> }`; `parse_slot(&str) -> Result<SlotParams, RefuseReason>`; `parse_probe(&str) -> Result<Vec<u8>, RefuseReason>`; `Opt { Omit, False, True }`; `DeviceOptions { up, uv, client_pin }` with `Default` (true, false, false) and `from_pairs(&[(String, bool)])`; `Plan { up: Opt, uv: Opt, send_pin: bool, hmac: bool }`; `secret_plan(DeviceOptions, &SlotParams) -> Plan`; `probe_plan(DeviceOptions) -> Plan`; `exit_code_for_fido(i32) -> u8`.
 
 - [ ] **Step 1: Write the failing tests** — the test module at the bottom of `rules.rs`: 15 unit tests plus 3 property tests (`proptest`: parsing arbitrary input never panics and never accepts an out-of-range credential; every valid credential round-trips; no plan ever sends `uv` to a key without it):
+
 ```rust
 #[cfg(test)]
 mod tests {
@@ -576,6 +593,7 @@ mod tests {
 - [ ] **Step 2: Run** — `cd boot && cargo test -p keys rules` → compile errors (items undefined).
 
 - [ ] **Step 3: Implement** — above the tests:
+
 ```rust
 //! Pure rules: what input is acceptable and exactly which assertion to send. No I/O.
 //!
@@ -788,6 +806,7 @@ pub fn exit_code_for_fido(err: i32) -> u8 {
 - [ ] **Step 4: Check against systemd, then run** — read `src/shared/libfido2-util.c` at systemd tag `v261` (github.com/systemd/systemd; a copy may be at `/tmp/claude-1000/-home-ntw-machine-configuration-omarchy-main/cd7a34f2-2d6b-4bae-88e4-f1e144d7acaa/scratchpad/systemd-src/`): `verify_features` (defaults, lines ~172–215), `fido2_is_cred_in_specific_token` (~320–400), `fido2_use_hmac_hash_specific_token` (~420–620). Confirm each rule. Then `cargo test -p keys rules` → PASS.
 
 - [ ] **Step 5: Gate and commit** — `make gate`;
+
 ```bash
 git add boot/crates/keys/src/rules.rs boot/crates/keys/src/lib.rs
 git commit -m "M4 keys: input rules, systemd's assertion plan, exit codes"
@@ -798,13 +817,16 @@ git commit -m "M4 keys: input rules, systemd's assertion plan, exit codes"
 #### Task 3: `sysfs.rs`: which hidraw nodes are FIDO keys (no device opened)
 
 **Files:**
+
 - Create: `boot/crates/keys/src/sysfs.rs`
 - Modify: `boot/crates/keys/src/lib.rs` (add `pub mod sysfs;`)
 
 **Interfaces:**
+
 - Produces: `SYSFS_HIDRAW`, `DEV_DIR`, `is_fido_node(&Path, &Path) -> bool`, `fido_nodes(&Path, &Path) -> Vec<PathBuf>` (sorted).
 
 - [ ] **Step 1: Failing test** (bottom of `sysfs.rs`):
+
 ```rust
 #[cfg(test)]
 mod tests {
@@ -859,6 +881,7 @@ mod tests {
 - [ ] **Step 2: Run** — `cargo test -p keys sysfs` → compile failure.
 
 - [ ] **Step 3: Implement**:
+
 ```rust
 //! FIDO hidraw nodes from sysfs. Reads the kernel-cached HID report descriptor, which is
 //! world-readable; never opens /dev/hidrawN (that is what wedges keys: plans/device-contention.md).
@@ -902,13 +925,13 @@ pub fn fido_nodes(sysfs_hidraw: &Path, dev_dir: &Path) -> Vec<PathBuf> {
 - [ ] **Step 4: Run** → PASS; `make gate`.
 
 - [ ] **Step 5: Commit**
+
 ```bash
 git add boot/crates/keys/src/sysfs.rs boot/crates/keys/src/lib.rs
 git commit -m "M4 keys: FIDO hidraw discovery from sysfs only"
 ```
 
 ---
-
 
 ### Phase 1B: the libfido2 wrapper and the helper binary (Tasks 4–5)
 
@@ -917,14 +940,17 @@ The one `unsafe` module (`ffi.rs`) is here: review it hardest. Tests use the fak
 #### Task 4: `Info`/`KeyError`, the libfido2 wrapper, and the fake backend
 
 **Files:**
+
 - Modify: `boot/crates/keys/src/lib.rs` (full content below)
 - Create: `boot/crates/keys/src/ffi.rs`, `boot/crates/keys/src/backend.rs`
 
 **Interfaces:**
+
 - Consumes: `rules::{Opt, Plan, SlotParams, DeviceOptions, RP, secret_plan, probe_plan, exit_code_for_fido}` (Task 2).
 - Produces: `keys::classify(i32, bool) -> Result<(), KeyError>`; `keys::Info { path, aaguid, fw, pin_retries: Option<i32>, uv_retries: Option<i32>, client_pin: Option<bool>, bio: bool }` (`Serialize`) with `Info::from_parts`; `keys::KeyError { Fido(i32), Deadline, Cancelled, NotFound, Refused(&'static str) }` with `exit_code()` and `text()`; `trait Backend { info, probe, secret }`; `RealBackend { timeout_ms, cancel }`; `FakeBackend::open(&Path, i32, &'static AtomicBool)` and `calls()`; `backend_from_env(i32, &'static AtomicBool) -> Result<Box<dyn Backend>, KeyError>` and its testable core `backend_for(test_mode: bool, fake: Option<&Path>, i32, &'static AtomicBool)`; `backend::{TEST_VAR, FAKE_VAR}`.
 
 The fake's file (tests write it and read it back; the timing tests allow generous margins because omarchy-main often runs at load 6–11):
+
 ```json
 {
   "devices": {
@@ -943,6 +969,7 @@ The fake's file (tests write it and read it back; the timing tests allow generou
 `hang`: waits until SIGTERM (pending) or the deadline; `hang_forever`: ignores its timeout and waits only for a cancel (the hard deadline's first stage); the device's **lock is a real exclusive `flock`** on a file next to the fake, retried until the deadline like libfido2's, and `hold_ms` keeps it held while the operation "runs", so two callers genuinely contend; device state is read only **after** the lock is taken, and every write (PIN counter, recorded calls) is a load-change-store under one file-wide lock, so no caller acts on or writes back stale state; every write replaces the file atomically (sibling file, then rename), so a reader that takes no lock still never sees a half-written file; `stuck_open`: models `fido_dev_open` stuck in its flock retries (ignores cancel and timeout; only the binary's hard deadline ends it); wrong PIN decrements and writes back, right PIN resets to 8, `pin_retries <= 0` → `PIN_BLOCKED`; every `probe`/`secret` appends `{op, path, plan}` (the plan, client data hash included, from `rules`, so recorded inputs are what the real backend sends); never records PIN or secret bytes.
 
 - [ ] **Step 1: Failing tests.** `lib.rs` tests:
+
 ```rust
 #[cfg(test)]
 mod tests {
@@ -1035,6 +1062,7 @@ mod tests {
 ```
 
 `backend.rs` tests:
+
 ```rust
 #[cfg(test)]
 mod tests {
@@ -1304,6 +1332,7 @@ mod tests {
 - [ ] **Step 2: Run** — `cargo test -p keys` → compile failure.
 
 - [ ] **Step 3: `lib.rs`**:
+
 ```rust
 //! Everything M4 knows about FIDO2 security keys: which hidraw nodes are keys (sysfs only), the
 //! exact assertion systemd uses for LUKS2 FIDO2 slots, and a backend that runs it.
@@ -1419,6 +1448,7 @@ pub fn classify(r: i32, cancelled: bool) -> Result<(), KeyError> {
 ```
 
 - [ ] **Step 4: `ffi.rs`** — the only `unsafe` in the crate; every block has a `// SAFETY:` comment (clippy's `undocumented_unsafe_blocks` needs the exact `SAFETY:` prefix). Names are the bindgen ones (verified: `fido_opt_t_FIDO_OPT_*`, `fido_sigset_t = sigset_t`, `FIDO_DISABLE_U2F_FALLBACK = 2`, `FIDO_EXT_HMAC_SECRET = 1`). The PIN goes to libfido2 as a NUL-terminated `Zeroizing<Vec<u8>>` (a `CString` can't be zeroized). Timeout and sigmask are set before `fido_dev_open`. Every call ends through `finish()` (cancel or transport failure → `CTAPHID_CANCEL`, exit 6). `info()` asks both retry counts as `fido2-token -I` does. Its pure parts have unit tests at the bottom (option mapping; a NUL path refused before libfido2 is called; a pending cancel stops `open` before anything happens); its device paths are exercised only by the laptop proof (Task 7). No test opens a device.
+
 ```rust
 //! Safe wrapper over libfido2-sys: one open device, getInfo, retry counts, one assertion, cancel.
 //! The only `unsafe` code in the workspace.
@@ -1781,6 +1811,7 @@ mod tests {
 ```
 
 - [ ] **Step 5: `backend.rs`**:
+
 ```rust
 //! The `Backend` the binaries call: the real one (libfido2) or, in test mode, a fake driven by a
 //! JSON file that tests write and read back.
@@ -2159,6 +2190,7 @@ pub fn backend_for(
 - [ ] **Step 6: Run** — `cargo test -p keys` → PASS; `make gate`; writing-rust `resolve_gate.sh --run boot/crates/keys` → exit 0. Dispatch the writing-rust `rust-reviewer` agent on `ffi.rs` and fix what it reports.
 
 - [ ] **Step 7: Commit**
+
 ```bash
 git add boot/crates/keys/src
 git commit -m "M4 keys: Info, libfido2 safe wrapper, test-mode fake backend"
@@ -2169,11 +2201,13 @@ git commit -m "M4 keys: Info, libfido2 safe wrapper, test-mode fake backend"
 #### Task 5: The `auth-prompts-fido2` binary
 
 **Files:**
+
 - Create: `boot/bins/auth-prompts-fido2/src/cli.rs` (the pure parts, with unit tests)
 - Modify: `boot/bins/auth-prompts-fido2/src/main.rs` (process plumbing only; full content below)
 - Create: `boot/bins/auth-prompts-fido2/tests/cli.rs` (the CLI contract)
 
 **Interfaces:**
+
 - Consumes: `keys::{KeyError, backend_from_env, backend::{TEST_VAR, FAKE_VAR}, rules::{parse_probe, parse_slot}, sysfs::{fido_nodes, SYSFS_HIDRAW, DEV_DIR}}`.
 - Produces — the CLI contract parts 2–4 call:
   - `--version` → `{"version":"0.1.0"}`
@@ -2184,6 +2218,7 @@ git commit -m "M4 keys: Info, libfido2 safe wrapper, test-mode fake backend"
   - exit codes and stderr JSON as in Global Constraints
 
 - [ ] **Step 1: Unit tests for the pure parts** — bottom of `src/cli.rs` (argument rules incl. repeated flags and timeout range, PIN trimming, deadline rounding, `list` entries never dropping a key, the passphrase line):
+
 ```rust
 #[cfg(test)]
 mod tests {
@@ -2290,6 +2325,7 @@ mod tests {
 - [ ] **Step 2: Run** — `cargo test -p auth-prompts-fido2 --bin auth-prompts-fido2` → compile failure.
 
 - [ ] **Step 3: Implement `src/cli.rs`** (above its tests):
+
 ```rust
 //! The binary's pure parts: argument parsing, PIN trimming, deadlines, output shapes. No I/O
 //! beyond the writer a caller passes, so every rule here has a unit test.
@@ -2396,6 +2432,7 @@ pub fn write_passphrase(w: &mut impl Write, p: &str) -> std::io::Result<()> {
 - [ ] **Step 4: Run** → the 6 unit tests PASS.
 
 - [ ] **Step 5: Failing integration tests** — `tests/cli.rs` (17 tests; covers the hard deadline during a wait going through the cancel path, and Review Focus 1, 3 and 5, with **two real processes on one shared fake lock** for contention (the second times out with 6, a later call succeeds), a key that fails during `list` (still listed), SIGTERM during `list` (exit 6, nothing printed), SIGTERM while stdin is held open (exit 6), a stuck open ended by the hard deadline, and a closed `--pin-fd`, refused with exit 2, not an abort):
+
 ```rust
 //! The CLI contract, against the test-mode fake. No test opens a real device.
 
@@ -2767,6 +2804,7 @@ fn test_secret_never_on_stderr() {
 - [ ] **Step 6: Run** — `cd boot && OMARCHY_AUTH_PROMPTS_TEST=1 cargo test -p auth-prompts-fido2 --test cli` → fail (stub main).
 
 - [ ] **Step 7: Implement `main.rs`**:
+
 ```rust
 //! auth-prompts-fido2: one key, one operation, JSON in and out.
 //!
@@ -3033,13 +3071,13 @@ fn main() -> ExitCode {
 - [ ] **Step 8: Run and review** — `OMARCHY_AUTH_PROMPTS_TEST=1 cargo test --workspace` → PASS (67 tests: 44 in `keys`, 6 `cli` unit, 17 integration); also `cargo test -p auth-prompts-fido2 -- --test-threads=1` → PASS (the fd-3 edge case in `with_pin` shows up deterministically there); `make gate`; `resolve_gate.sh --run boot/bins/auth-prompts-fido2` → 0; `rust-reviewer` on `main.rs`.
 
 - [ ] **Step 9: Commit**
+
 ```bash
 git add boot/bins/auth-prompts-fido2 boot/Cargo.lock
 git commit -m "M4: auth-prompts-fido2 (list, info, retries, probe, secret), exact exit codes, SIGTERM cancel"
 ```
 
 ---
-
 
 ### Phase 1C: Python side and the laptop proof (Tasks 6–7)
 
@@ -3048,15 +3086,18 @@ Task 7 needs the user at the laptop with each key in turn. **If the proof fails,
 #### Task 6: The Python side knows the helper
 
 **Files:**
+
 - Modify: `lib/names.py`, `lib/settings.py:28-37`, `tests/conftest.py:33-45`
 - Test: `tests/test_names.py`, `tests/test_settings.py`
 
 **Interfaces:**
+
 - Produces: `names.FRIENDLY["auth-prompts-fi"] == "security-key reader"`, `"auth-prompts-fi" in names.LIBFIDO2`; `settings.TOOLS["auth-prompts-fido2"] == (str(<repo>/bin/auth-prompts-fido2), "OMARCHY_AUTH_PROMPTS_FIDO2")`.
 
 - [ ] **Step 0: Check the branch is current, and load the Python rules.** `m4-boot-unlock` must contain `master` (Phase 0 merged the C2 session's `82af7e3` key recovery, `dc67919`, `6188234` `confirm_scan` row in `lib/settings.py`): `git merge-base --is-ancestor master HEAD`, else `git merge master`. Then read the writing-python skill (`/mnt/workspace/workspaces/agent-plugins/marketplace/plugins/writing-python/skills/writing-python/SKILL.md`): this repo's `pyproject.toml` already adopts its strict config (ruff + basedpyright `strict`), so `make gate` is the gate.
 
 - [ ] **Step 1: Failing tests.** In `tests/test_names.py` add a row to the parametrized table:
+
 ```python
 (
     (
@@ -3066,12 +3107,16 @@ Task 7 needs the user at the laptop with each key in turn. **If the proof fails,
     ),
 )
 ```
+
 and a test:
+
 ```python
 def test_helper_is_a_libfido2_program() -> None:
     assert names.is_libfido2("auth-prompts-fi")
 ```
+
 In `tests/test_settings.py`:
+
 ```python
 def test_fido2_helper_tool_is_stubbable(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -3083,15 +3128,18 @@ def test_fido2_helper_tool_is_stubbable(
     assert settings.tool("auth-prompts-fido2") == str(stub)
     assert settings.TOOLS["auth-prompts-fido2"][0].endswith("/bin/auth-prompts-fido2")
 ```
+
 (Check the existing `test_settings.py` for how other tools are tested and copy its exact fixtures/imports.)
 
 - [ ] **Step 2: Run → fail.** `OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_names.py tests/test_settings.py`
 
-- [ ] **Step 3: Implement.** `lib/names.py`: add `"auth-prompts-fi": "security-key reader",` to `FRIENDLY` and `"auth-prompts-fi"` to `LIBFIDO2`, with a comment: `# auth-prompts-fido2 (M4), truncated to 15 by the kernel; takes the libfido2 device lock`. `lib/settings.py` `TOOLS`: 
+- [ ] **Step 3: Implement.** `lib/names.py`: add `"auth-prompts-fi": "security-key reader",` to `FRIENDLY` and `"auth-prompts-fi"` to `LIBFIDO2`, with a comment: `# auth-prompts-fido2 (M4), truncated to 15 by the kernel; takes the libfido2 device lock`. `lib/settings.py` `TOOLS`:
+
 ```python
     "auth-prompts-fido2": (str(Path(__file__).resolve().parent.parent / "bin/auth-prompts-fido2"),
                            "OMARCHY_AUTH_PROMPTS_FIDO2"),
 ```
+
 `tests/conftest.py`: add `"OMARCHY_AUTH_PROMPTS_FIDO2",` and `"OMARCHY_AUTH_PROMPTS_FIDO2_FAKE",` to `TEST_VARS`.
 
 - [ ] **Step 4: `make gate && make test` → PASS** (the existing test that iterates `settings.TOOLS` must still pass with the new entry). `lib/key_recovery.py` (from the C2 session) needs no change: its `idle()` refuses while **any** process holds or has open a FIDO node (`fido_locks`), whatever its name, so a running `auth-prompts-fido2` blocks a port reset, which is correct; `tests/test_key_recovery.py` already covers "an opener present → not idle".
@@ -3109,12 +3157,14 @@ git commit -m "M4: names.py and settings.py know auth-prompts-fido2"
 #### Task 7: The laptop proof (stop-gate for everything after)
 
 **Files:**
+
 - Create: `tools/fido2-luks-proof` (mode 0755)
 - Modify: `machines/omarchy-legion-laptop.md`
 
 **Proves:** a LUKS2 slot made by `systemd-cryptenroll --fido2-with-client-pin=yes` opens with `auth-prompts-fido2 secret`'s passphrase; `probe` finds the credential on the enrolled key and not on the other, both without a touch.
 
 - [ ] **Step 1: The tool** (`shellcheck`-clean):
+
 ```bash
 #!/usr/bin/env bash
 # fido2-luks-proof: does auth-prompts-fido2's secret open a LUKS2 slot that systemd-cryptenroll made?
@@ -3255,17 +3305,18 @@ printf '\nALL PASS. Now unplug this key, plug in the other one, and run: %s --ot
 - [ ] **Step 5: Decide** — both PASS → part 2 may be written. Any FAIL → stop; compare the fake's recorded plan with systemd's source before changing anything. If `luksFormat` or `systemd-cryptenroll` refuses to run on a file without root, stop and decide with the user (never `sudo` from the tool).
 
 - [ ] **Step 6: Commit**
+
 ```bash
 git add tools/fido2-luks-proof machines/omarchy-legion-laptop.md
 git commit -m "M4: laptop proof tool and its result"
 ```
-
 
 ---
 
 ## Phase 2: the boot side (outline; tasks written when 1C's proof passes)
 
 From the spec's build order, steps 1, 3, 4, 5:
+
 1. **Plymouth test first** (decides the design): in a window with the x11 renderer, prove Enter-for-password at the PIN prompt, `watch-keystroke` during the touch wait, and the mechanism that clears an abandoned `ask-for-password` (drop the entry; else restart `plymouthd` + `show-splash`; else console).
 2. `unlock-core` crate: the state machine (every transition and race as an event ordering), PIN accounting, the wire protocol (frames, timeouts: 120 s to begin, 30 s to finish), with unit and property tests.
 3. `luks` crate (`libcryptsetup-rs` 0.16.1; key path one slot, password paths any slot, `ALLOW_DISCARDS`, log callback) and `plymouth` crate (client calls behind a trait), each with a fake.
