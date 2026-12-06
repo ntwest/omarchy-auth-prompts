@@ -57,13 +57,12 @@ Runtime code uses the system `/usr/bin/python3` and the standard library only (A
 that absolute path, not through `PATH`, where mise's Python comes first.
 
 ```bash
-make gate   # ruff + basedpyright, both strict (the writing-python baseline)
-make test   # pytest, polkit-dialog/test-model.js, tests/test-pkexec-queued.sh
+just ci     # formatting, lint, types, strict docs, advisory sprawl and all test suites
+just test   # pytest and all three JS suites and shell tests; forwards options to pytest
 ```
 
-Add `BUILD_SCRATCH_ROOT=/mnt/build-scratch` to the Git-ignored `.env.just` to put
-temporary files on the local SSD when running `just test` or `just build`.
-Without an override these recipes use `TMPDIR`, falling back to `/tmp`.
+Temporary files default to `/mnt/scratch` when running `just test` or `just build`.
+Set `BUILD_SCRATCH_ROOT` in the Git-ignored `.env.just` to choose another scratch directory.
 `just clean` uses the same root and removes completed runs marked by this project.
 
 In the gate: `authprompts/`, `lib/`, `install.py`, the `bin/*` entry points (`auth-turn`, `omarchy-ssh-askpass`,
