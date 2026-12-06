@@ -8,7 +8,7 @@ tool=$here/bin/pkexec-queued
 at=$here/bin/auth-turn
 # The queue inspects /proc/locks for the runtime lock's device and inode.
 if [[ -n ${AUTH_PROMPTS_TEST_SCRATCH:-} ]]; then
-  tmp=$(mktemp -d /tmp/x.XXXXXX) || exit
+  tmp=$(mktemp -d /mnt/scratch/x.XXXXXX) || exit
 else
   tmp=$(mktemp -d) || exit
 fi

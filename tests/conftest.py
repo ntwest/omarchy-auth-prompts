@@ -69,11 +69,11 @@ TEST_VARS = (
 
 @pytest.fixture
 def host_tmp_path(tmp_path: Path) -> Iterator[Path]:
-    """Use /tmp for tests that need short socket paths or host filesystem behavior."""
+    """Use a short scratch path for socket and host-filesystem tests."""
     if not os.environ.get("AUTH_PROMPTS_TEST_SCRATCH"):
         yield tmp_path
         return
-    with tempfile.TemporaryDirectory(prefix="x.", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="x.", dir="/mnt/scratch") as directory:
         path = Path(directory)
         (path / ".nobackup").touch()
         yield path
