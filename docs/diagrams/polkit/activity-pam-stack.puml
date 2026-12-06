@@ -1,0 +1,52 @@
+@startuml activity-pam-stack
+title One polkit request through /etc/pam.d/polkit-1 on a target (2026-12-05)
+start
+:polkitd starts the helper's PAM stack;
+partition "remote-approval (first two lines)" {
+  :approve-pam
+  [success=done default=ignore];
+  if (A seat signed the challenge?) then (yes)
+    #palegreen:Authenticated: done;
+    stop
+  endif
+  note right
+    Steps aside on an unlocked host with a local
+    desktop, or when no seat qualifies.
+    On a locked host the card holds the request
+    hidden for up to 30 s meanwhile.
+  end note
+  :approve-pam --was-refused
+  [success=die default=ignore];
+  if (The owner pressed Escape at a seat?) then (yes)
+    #pink:Refused: stack ends;
+    stop
+  endif
+}
+partition "this repository" {
+  :auth-turn-pam
+  [success=N default=ignore];
+  note right
+    Waits until the companion says it is this
+    request's turn. Writes nothing, opens no device.
+  end note
+  if (Request cancelled or orphaned,
+  seen twice, one entry lists it?) then (exit 0)
+    :skip the N prompting lines;
+  else (any other exit, crash or kill)
+    :pam_u2f cue
+    sufficient;
+    if (Key touched?) then (yes)
+      #palegreen:Authenticated;
+      stop
+    endif
+  endif
+}
+:pam_unix, or the checked
+`include system-auth` on Asus;
+if (Password correct?) then (yes)
+  #palegreen:Authenticated;
+else (no)
+  #pink:Refused;
+endif
+stop
+@enduml

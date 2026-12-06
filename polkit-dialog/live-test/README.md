@@ -1,6 +1,6 @@
 # Live test tooling for the security key polkit dialog
 
-Scripts for the procedure in [`../../plans/dialog-live-test.md`](../../plans/dialog-live-test.md).
+Scripts for the procedure in [`../../docs/_archive/plans/dialog-live-test.md`](../../docs/_archive/plans/dialog-live-test.md).
 None needs root. State (baseline copies, `watch.log`, `cases.log`) goes to
 `~/.local/state/fido-dialog-test/<time>/`, with `latest` pointing at the current run;
 `FIDO_TEST_STATE` overrides the folder.
@@ -36,4 +36,4 @@ The record of the 2026-09-16 run (journal export, watch log, cases, screenshots)
   writes nothing. `rollback.sh --dry-run` and `--dry-run --shell-down` print the right steps.
 - `watch.sh` runs, and TERM stops all 11 processes within 100 ms with no core dump. An earlier
   version's trap re-signalled itself and crashed bash; see the comment in the script.
-- Not yet run for real: `swap-in.sh`, `rollback.sh`, `case.sh`.
+- Run for real on 2026-09-16: `swap-in.sh`, `rollback.sh`, `case.sh`. Raw logs: `plans/live-test-2026-09-16/`.

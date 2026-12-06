@@ -1,0 +1,30 @@
+@startuml container-boot-unlock
+!include <C4/C4_Container>
+!include ../names.puml
+title Planned boot unlock (M4): no code exists yet (2026-12-05)
+LAYOUT_TOP_DOWN()
+
+Person(owner, $ownerLabel, "At the keyboard, or on another machine")
+System_Ext(yubikey, $yubikeyLabel, "FIDO2 hmac-secret")
+System_Ext(luks, $luksLabel, "Root filesystem")
+System_Ext(machine_config, $machineConfigLabel, "Builds and deploys the boot image")
+
+System_Boundary(boot_unlock, $bootUnlockLabel) {
+  Container(plymouth_theme, $plymouthThemeLabel, "Plymouth theme", "UI. Same card look as the polkit card")
+  Container(unlock_coordinator, $unlockCoordinatorLabel, "Rust, initrd", "One process: PIN accounting, password fallback, unlock")
+  Container(fido2_helper, $fido2HelperLabel, "Rust, libfido2", "One device per call, JSON in and out; sysfs discovery only. Runs in the initrd and on the client")
+  Container(remote_unlock, $remoteUnlockLabel, "Python stdlib", "Client on a laptop or basement")
+}
+System_Ext(dropbear, $dropbearLabel, "SSH server in the initrd")
+
+Rel(owner, plymouth_theme, "Types PIN or password, touches key")
+Rel(plymouth_theme, unlock_coordinator, "Prompts and answers", "Plymouth protocol")
+Rel(unlock_coordinator, fido2_helper, "Asks for the key secret", "exec, JSON")
+Rel(fido2_helper, yubikey, "hmac-secret assertion", "USB HID")
+Rel(unlock_coordinator, luks, "Opens", "libcryptsetup")
+Rel(owner, remote_unlock, "Runs")
+Rel(remote_unlock, dropbear, "Reaches the locked machine", "SSH")
+Rel(dropbear, unlock_coordinator, "Forced command: auth-prompts-unlock --remote relays frames", "Unix socket /run/auth-prompts-unlock.sock")
+Rel(remote_unlock, fido2_helper, "Every key step, with the key at the client", "exec, JSON")
+Rel(machine_config, boot_unlock, "Packs into the initramfs and UKI")
+@enduml

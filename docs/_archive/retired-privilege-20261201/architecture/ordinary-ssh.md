@@ -34,15 +34,15 @@ The normal shell remains outside that scope. Only the individual hinted `pkexec-
 
 Start at the launcher and follow the OpenSSH master to the login shell. Then follow the command path from `pkexec` through the entry point to the broker and approval seat.
 
-[![Ordinary SSH components and the separate root approval path](../../../diagrams/ordinary-ssh/container-ordinary-ssh.svg)](../diagrams/ordinary-ssh/container-ordinary-ssh.svg)
+[![Ordinary SSH components and the separate root approval path](../diagrams/ordinary-ssh/container-ordinary-ssh.svg)](../diagrams/ordinary-ssh/container-ordinary-ssh.svg)
 
-[![PNG of the ordinary SSH container](../../../diagrams/ordinary-ssh/container-ordinary-ssh.png)](../diagrams/ordinary-ssh/container-ordinary-ssh.png)
+[![PNG of the ordinary SSH container](../diagrams/ordinary-ssh/container-ordinary-ssh.png)](../diagrams/ordinary-ssh/container-ordinary-ssh.png)
 
 The first part shows how the login starts or reuses a master. Below it, the root command enters the inbox and the seat approves that command. The reverse socket carries acquisition and completion records. Output uses its own attachment.
 
-[![Ordinary SSH login followed by one root request](../../../diagrams/ordinary-ssh/sequence-ordinary-ssh.svg)](../diagrams/ordinary-ssh/sequence-ordinary-ssh.svg)
+[![Ordinary SSH login followed by one root request](../diagrams/ordinary-ssh/sequence-ordinary-ssh.svg)](../diagrams/ordinary-ssh/sequence-ordinary-ssh.svg)
 
-[![PNG of that root request](../../../diagrams/ordinary-ssh/sequence-ordinary-ssh.png)](../diagrams/ordinary-ssh/sequence-ordinary-ssh.png)
+[![PNG of that root request](../diagrams/ordinary-ssh/sequence-ordinary-ssh.png)](../diagrams/ordinary-ssh/sequence-ordinary-ssh.png)
 
 The source opens the root route through a borrowed connection instead of its own private master. The borrowed provider never starts SSH authentication. It checks the ordinary master with `ssh -O check` through a fixed client that disables every authentication method, agent and proxy, with a five-second limit. It then records the master's process, the user, and the control socket's device and inode. A missing, replaced or foreign master refuses the request; nothing reconnects.
 
@@ -92,7 +92,7 @@ The desktop SSH helper picks the installed launcher when it is present and falls
 
 ## Physical acceptance covers main as the approving seat
 
-With main as the approving seat and key 0407, root commands from ordinary SSH sessions passed to basement and to Legion over the borrowed connection. In both cases the master's PID was unchanged afterwards. Post-PIN cancellation followed by a fresh approval passed main-to-Legion. The [rollout record](../../../proof/2026-11-13-unified-ssh-touch-rollout.md) and [cancellation record](../../../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) hold the exact versions, markers and limits.
+With main as the approving seat and key 0407, root commands from ordinary SSH sessions passed to basement and to Legion over the borrowed connection. In both cases the master's PID was unchanged afterwards. Post-PIN cancellation followed by a fresh approval passed main-to-Legion. The [rollout record](../research/2026-11-13-unified-ssh-touch-rollout.md) and [cancellation record](../research/2026-11-07-ordinary-ssh-cancellation-acceptance.md) hold the exact versions, markers and limits.
 
 These cases remain open:
 

@@ -65,8 +65,8 @@ archives and proof logs:
 - [Archived November 15 handoff](../_archive/handoff/2026-11-15-231052-seat-key-choice-five-second-window-gx-yolo.md)
 - [Archived deployment architecture](../_archive/retired-privilege-20261201/architecture/remote-privilege-deployment.md)
 - [Archived November 21 touch-only rollout fix plan](../_archive/retired-privilege-20261201/plans/2026-11-21-touch-only-rollout-fixes.md)
-- [November 13–14 rollout proof](../proof/2026-11-13-unified-ssh-touch-rollout.md)
-- [November 7 cancellation acceptance proof](../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md)
+- [November 13–14 rollout proof](../_archive/retired-privilege-20261201/research/2026-11-13-unified-ssh-touch-rollout.md)
+- [November 7 cancellation acceptance proof](../_archive/retired-privilege-20261201/research/2026-11-07-ordinary-ssh-cancellation-acceptance.md)
 
 ## Known limits and operating constraints
 

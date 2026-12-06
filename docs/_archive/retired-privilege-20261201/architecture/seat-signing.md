@@ -18,9 +18,9 @@ The session and one job are drawn in [the handoff pictures](../../../diagrams/RE
 
 Find the shared session, then follow one job to its own signer. The job carries its own destinations, key snapshot, and signing budget.
 
-[![Reusable seat session and a constrained signer for each job](../../../diagrams/seat-signing/container-seat-signing.svg)](../diagrams/seat-signing/container-seat-signing.svg)
+[![Reusable seat session and a constrained signer for each job](../diagrams/seat-signing/container-seat-signing.svg)](../diagrams/seat-signing/container-seat-signing.svg)
 
-[![PNG of the seat-signing container](../../../diagrams/seat-signing/container-seat-signing.png)](../diagrams/seat-signing/container-seat-signing.png)
+[![PNG of the seat-signing container](../diagrams/seat-signing/container-seat-signing.png)](../diagrams/seat-signing/container-seat-signing.png)
 
 A local supervisor owns a separate destination-constrained signing agent, pinned requester and destinations, immutable key snapshot, finite expiry, signature budget, prompt context, and authentication turn. The remote helper runs its own onward SSH through the job's explicitly forwarded socket. General forwarding remains disabled.
 
@@ -40,9 +40,9 @@ The requester label names a machine, not a process. Any process running as the s
 
 Read from job creation to the helper’s SSH call through the forwarded socket. The job owns that socket while the session stays available for later jobs.
 
-[![One signing job over a reusable seat session](../../../diagrams/seat-signing/sequence-seat-signing.svg)](../diagrams/seat-signing/sequence-seat-signing.svg)
+[![One signing job over a reusable seat session](../diagrams/seat-signing/sequence-seat-signing.svg)](../diagrams/seat-signing/sequence-seat-signing.svg)
 
-[![PNG of that signing job](../../../diagrams/seat-signing/sequence-seat-signing.png)](../diagrams/seat-signing/sequence-seat-signing.png)
+[![PNG of that signing job](../diagrams/seat-signing/sequence-seat-signing.png)](../diagrams/seat-signing/sequence-seat-signing.png)
 
 Stock SSH multiplexing cannot give each command channel a different agent. The session therefore captures the master's requester binding once. The master's `ForwardAgent` points at a private capture socket that offers no identities and never signs. A temporary keyless agent validates that binding before the session is published.
 

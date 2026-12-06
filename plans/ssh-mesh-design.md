@@ -1,3 +1,11 @@
+---
+kind: plan
+status: partial
+owner: ntw
+created: 2026-10-08
+last_verified: 2026-12-05
+---
+
 # SSH between all three machines: design
 
 Status: **design approved 2026-10-08, revised after review the same day, not started.** Decides
@@ -7,7 +15,7 @@ whoever controls the Tailscale account or its policy could grant a shell on ever
 
 ## Goal
 
-Approved extension: [approve remote SSH logins at the owner's seat](ssh-seat-signing-design.md).
+Approved extension: [approve remote SSH logins at the owner's seat](../docs/_archive/retired-privilege-20261201/plans/ssh-seat-signing-design.md).
 Its private feasibility proof is complete; production implementation and installation remain pending.
 Agent forwarding remains disabled by default.
 

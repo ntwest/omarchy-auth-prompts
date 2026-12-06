@@ -1,6 +1,6 @@
 #!/bin/bash
 # Swap the security key polkit dialog into the running Omarchy shell as the plugin clone ntw.polkit,
-# with temporary state logging, for the M1 live test (../../plans/dialog-live-test.md). Rootless,
+# with temporary state logging, for the M1 live test (../../docs/_archive/plans/dialog-live-test.md). Rootless,
 # except for the optional pam_u2f diagnosis step at the end, which is a separate pkexec.
 #
 #   swap-in.sh --dry-run                 check preconditions and print the steps, change nothing

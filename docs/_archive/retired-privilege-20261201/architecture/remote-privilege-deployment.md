@@ -38,7 +38,7 @@ The [UI architecture](../../../architecture/authentication-ui.md) owns presentat
 
 The [roadmap](../../../../plans/README.md) owns remaining delivery work.
 
-The [November 13 rollout record](../../../proof/2026-11-13-unified-ssh-touch-rollout.md) owns the historical attempts.
+The [November 13 rollout record](../research/2026-11-13-unified-ssh-touch-rollout.md) owns the historical attempts.
 
 ## Installed topology
 
@@ -102,7 +102,7 @@ The `cf2c66b` root candidate manifest has SHA-256 `f4974395508c9cdbb324ddfd6d515
 | Seat service, `fb7fe4a`, on main | `90d36b6309fc3cf67a3b8709f5296d40159f573d4722a28dcb130508af791dcc` |
 | Root broker, all four | `545677527caf849e316de984b1984f57aaf695da97827841de5a9cf57d6e7743` |
 
-Main's `fb7fe4a` seat-service install used payload archive `6c38852f61833b18d21a0ef2ca182608d899bc424c7ef976acbb4e4180278d26` and rollback script `cc6301e5d1d67348828d5b128f3ace366da3561a9b793d29f2702bf3e50b78ae`. The installer checked the loaded service hash. The `fb7fe4a` seat service adds bounded diagnostics only; the [rollout record](../../../proof/2026-11-13-unified-ssh-touch-rollout.md) lists them.
+Main's `fb7fe4a` seat-service install used payload archive `6c38852f61833b18d21a0ef2ca182608d899bc424c7ef976acbb4e4180278d26` and rollback script `cc6301e5d1d67348828d5b128f3ace366da3561a9b793d29f2702bf3e50b78ae`. The installer checked the loaded service hash. The `fb7fe4a` seat service adds bounded diagnostics only; the [rollout record](../research/2026-11-13-unified-ssh-touch-rollout.md) lists them.
 
 Earlier root backups from `e943195` and `fc1e6cc` remain on each machine. User releases `fc1e6cc`, `e943195` and `42fc1cd` remain retained. Enrollment, hardware keys, PAM files and command history were preserved through every manual installation.
 
@@ -130,9 +130,9 @@ These releases are superseded. Exact detail lives in the linked records.
 | 2026-11-06 | `20261106-request-diagnostics-02785aa` | Stage and request-ID diagnostics; replaced six user modules. Manifest `a52c51ff3299ea773866a40ec64f451f6fec02f679d189770f16907987946ace`. | This document, [Request failure diagnostics](#request-failure-diagnostics) |
 | 2026-11-07 | `20261106-ordinary-ssh-679c7a2`, rolled back | First ordinary-SSH candidate. SSH login failed before any root request. Manifest `893ca6ad0237ab4b0b9eba1c7fd987e66fd1d1dbdf3f987fc2d22c8a95ac2f01`. | [Ordinary SSH candidate](#ordinary-ssh-candidate) |
 | 2026-11-07 | `20261107-ordinary-ssh-a754a36` on all four | Carrier identity fix. Manifest `ea292d34c580fbd0642ae426b73238038f94188cf8d49828c5309e8641b979a1`. | [Ordinary SSH candidate](#ordinary-ssh-candidate) |
-| 2026-11-07 | `29daf43` on main, `7d3bdba` on Legion | Post-PIN cancellation and generation-binding repairs; main recovered to generation 3. Manifests `e31622b9…` and `8344b6ab…`. | [Cancellation acceptance](../../../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) |
+| 2026-11-07 | `29daf43` on main, `7d3bdba` on Legion | Post-PIN cancellation and generation-binding repairs; main recovered to generation 3. Manifests `e31622b9…` and `8344b6ab…`. | [Cancellation acceptance](../research/2026-11-07-ordinary-ssh-cancellation-acceptance.md) |
 | 2026-11-13 | `fc1e6cc` on all four | Shared authentication rollout with new root binaries; main ran at generation 4. | Machine notes |
-| 2026-11-13 | `e943195`, `42fc1cd`, then `cf2c66b` | Ordinary-SSH connection reuse and its live fixes. Legion moved to generation 3 during the `e943195` installation. `cf2c66b` became the root set on all four. | [Rollout record](../../../proof/2026-11-13-unified-ssh-touch-rollout.md) |
+| 2026-11-13 | `e943195`, `42fc1cd`, then `cf2c66b` | Ordinary-SSH connection reuse and its live fixes. Legion moved to generation 3 during the `e943195` installation. `cf2c66b` became the root set on all four. | [Rollout record](../research/2026-11-13-unified-ssh-touch-rollout.md) |
 
 The full hashes of the November 7 repair are `e31622b9f4a7680baec4bbc92cf45ec72ae9abd8cb96d20b080f416bd2977c92` for main and `8344b6abc471298a786154d5f5077da986cc9847bf00162ec81e9cdaaf8627ed` for Legion. That repair loaded seat service `1233757988b4af4ba88ac55509dd830dbd2cbf483946c169dbf07a052f37c984`, inbox helper `efe59b3d5635fd32d84832e952ec9dfeaad457ceecbfba3e5fbeff85232111fb` and lifecycle helper `00932544ff24039d89f5a7dcd4f47686ba7032935ac0d2109f1d1ef6347ab72d` on main. Legion kept seat service `b6c4ec6a2d99f8e1c3401dc830aa7cd3c0d17c3b763dfbff519b69cf11b84a83`.
 
@@ -191,7 +191,7 @@ The lock file itself must be mode 0600. Local `pkexec-queued` once created it un
 | 2026-11-06 main seat, basement target | Installed `privilege-seat` CLI, physical approval on main, output `0`, exit zero, route closed and queue empty. | Explicit route opening, not ordinary SSH. |
 | 2026-11-06 installed directory regression on all four | The release creates an absent test directory with the required owner and modes. Each release manifest verified. | Used a disposable directory; no reboot. |
 | 2026-11-06 shared UI and delegated SSH | Main's local key, password and fresh SSH `true` calls returned zero. Main-to-Legion and delegated Legion-to-main SSH `true` calls returned zero. | The first local call's authentication method was not separately confirmed. |
-| 2026-11-07 main to Legion over ordinary SSH | Post-PIN cancellation and a following fresh approval passed in one surviving shell. | See the [cancellation record](../../../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) for earlier ambiguous results. |
+| 2026-11-07 main to Legion over ordinary SSH | Post-PIN cancellation and a following fresh approval passed in one surviving shell. | See the [cancellation record](../research/2026-11-07-ordinary-ssh-cancellation-acceptance.md) for earlier ambiguous results. |
 | 2026-11-14 main to basement and Legion over ordinary SSH | Each root `id -u` borrowed the existing SSH connection, opened a card on main, printed `0` and exited 0. Each SSH master PID was unchanged afterward. | Key 0407, main seat only. Fresh hardware-key SSH login, both keys, crash and reboot remain untested. |
 
 The `cf2c66b` candidate passed the Python gate with zero lint or type errors, 4,711 Python tests with 191 skips, JavaScript, shell and 20 Qt checks. The native gate passed formatting, strict compilation, 199 clang-tidy inputs and 92 tests. The full native gate also passed at `fb7fe4a`. The older five-guest proof and upgrade matrices belong to their own frozen sources, not to these installed bytes.
@@ -200,6 +200,6 @@ The `cf2c66b` candidate passed the Python gate with zero lint or type errors, 4,
 
 - Code: [directory and lock acquisition](../../lib/privilege_scoped_relay.py), [requester runtime](../../lib/privilege_queued_runtime.py), [safe diagnostics](../../lib/privilege_safe_diagnostic.py), [seat configuration](../../privilege/native/seat_service_configuration.cpp), [seat startup](../../privilege/native/seat_service_main.cpp), [enrollment renderer](../../lib/privilege_enrollment_builder.py), [lifecycle helper](../../privilege/packaging/lifecycle.py), and [`pkexec-queued`](../../../../bin/pkexec-queued).
 - Tests: [relay regression](../../tests/test_privilege_scoped_relay.py), especially `test_turn_lock_creates_a_missing_final_runtime_directory`; [native seat configuration](../../tests/native/privilege/seat_service_configuration_test.cpp); [initial enrollment](../../tests/test_privilege_initial_enrollment.py); and [lifecycle executor](../../tests/test_privilege_lifecycle_executor.py).
-- Installation records: the [November 13 rollout record](../../../proof/2026-11-13-unified-ssh-touch-rollout.md), [main](../../../../machines/omarchy-main.md), [Legion](../../../../machines/omarchy-legion-laptop.md), [basement](../../../../machines/office-tower-omarchy.md) and [Asus](../../../../machines/omarchy-asus-l203m.md) machine notes. Local build evidence under `.privilege-build/` is ignored and not portable.
+- Installation records: the [November 13 rollout record](../research/2026-11-13-unified-ssh-touch-rollout.md), [main](../../../../machines/omarchy-main.md), [Legion](../../../../machines/omarchy-legion-laptop.md), [basement](../../../../machines/office-tower-omarchy.md) and [Asus](../../../../machines/omarchy-asus-l203m.md) machine notes. Local build evidence under `.privilege-build/` is ignored and not portable.
 - Historical evidence: [pre-consolidation state](../../context/2026-11-06-remote-privilege-state.md) and the [bounded direct proof](../research/2026-11-01-direct-queued-software-seat-proof.md).
 - Verified 2026-11-14 by source inspection and the rollout and machine records. This update ran no authentication, installation or reboot.

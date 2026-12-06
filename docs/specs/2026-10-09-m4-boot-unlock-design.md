@@ -1,6 +1,14 @@
+---
+kind: spec
+status: draft
+owner: ntw
+created: 2026-10-09
+last_verified: 2026-12-05
+---
+
 # M4: unlock the disk at boot with a key, the password, or from another machine
 
-Design v1, 2026-10-09, branch `m4-boot-unlock`. Implements the machine plan
+Design v1, 2026-10-09, branch `m4-boot-unlock`. Status (2026-12-05): draft, not built; the planned shape is drawn in [boot unlock](../architecture/boot-unlock.md). Implements the machine plan
 machine-configuration-omarchy-main `docs/plans/2026-10-09-systemd-boot-unlock.md` (the **plan**
 below), which went through two internal reviews, a red team and five outside passes. The plan
 holds the behaviour, the boot-image files and the test matrix; this spec holds how it is built

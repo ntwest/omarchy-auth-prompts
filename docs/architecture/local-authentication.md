@@ -1,16 +1,16 @@
 ---
 kind: architecture
-status: active
+status: built
 owner: ntw
 created: 2026-11-07
-last_verified: 2026-12-01
+last_verified: 2026-12-05
 ---
 
 # Participating local authentication requests share one turn
 
 The queue, SSH gate, Polkit companion and root PAM waiter coordinate participating authentication requests. They reduce overlapping prompts and key use. Arbitrary FIDO clients still need separate coordination.
 
-The turn pictures are in [the handoff pictures](../diagrams/README.md).
+Every picture on this page is listed in the [diagram index](../diagrams/README.md).
 
 ## Overlapping key access is the failure this prevents
 
@@ -104,9 +104,9 @@ The gate waits until the ready rule lets its entry go and no outside program use
 
 Inside its turn, with exactly one FIDO device present, the gate reads the PIN tries with one locking `fido2-token -I`. If the count fell by 3 or more for the same plug-in, it posts "Unplug and replug the security key". The per-plug record lives in `~/.local/state/omarchy-auth-prompts/pin-retries.json`.
 
-`pkexec-queued` joins the same list. It waits up to 600 seconds and then exits 75 without running anything; 75 means a real timeout only. A click on its waiting notification exits 130, and `pkexec` never runs. If `auth-turn` is missing or fails in another way, a plain `pkexec.lock` serializes callers. `pkexec` closes inherited descriptors just before it runs the command, so the next caller starts when the previous command begins.
+`pkexec-queued` joins the same list. It waits up to 600 seconds and then exits 75 without running anything; 75 means a real timeout only. A click on its waiting notification exits 130, and `pkexec` never runs. If `auth-turn` is missing or fails in another way, a plain `pkexec.lock` serializes callers. The lock is created mode `0600` under umask 077, and the caller's own umask is restored before the command runs. A caller-owned lock left with another mode by an older release is repaired in place, through the open descriptor, so a holder's `flock` on that inode stays valid. `pkexec` closes inherited descriptors just before it runs the command, so the next caller starts when the previous command begins.
 
-Evidence: [gate](../../authprompts/ssh/gate.py), [waiting](../../authprompts/turns/waiting.py), [notices](../../authprompts/turns/notices.py), [keys](../../authprompts/turns/keys.py) and [pkexec-queued](../../bin/pkexec-queued). Tests: `test_request_cancel_only_while_waiting_and_by_start_time` in [test_gate.py](../../tests/test_gate.py) and [test-pkexec-queued.sh](../../tests/test-pkexec-queued.sh). Verified 2026-11-14 by source inspection.
+Evidence: [gate](../../authprompts/ssh/gate.py), [waiting](../../authprompts/turns/waiting.py), [notices](../../authprompts/turns/notices.py), [keys](../../authprompts/turns/keys.py) and [pkexec-queued](../../bin/pkexec-queued). Tests: `test_request_cancel_only_while_waiting_and_by_start_time` in [test_gate.py](../../tests/test_gate.py) and [test-pkexec-queued.sh](../../tests/test-pkexec-queued.sh), whose check 11b creates the lock under umask 022 and expects `0600`. Verified 2026-12-05 by source inspection.
 
 ## The watchdog holds an SSH turn while the key is in use
 
@@ -160,6 +160,8 @@ Follow the companion’s registration and the waiter’s reply. Exit zero skips 
 
 [![PNG of that polkit order](../diagrams/polkit/sequence-polkit-turn.png)](../diagrams/polkit/sequence-polkit-turn.png)
 
+The polkit adapter is split by job. `PolkitAgent.qml` owns the request and the card. `Companion.qml` runs one companion process per cookie and passes what it says back to the card. `AuthSettings.qml` applies the `[polkit]` settings, never while a request is active. `PolkitModel.js` holds the pure decisions and `SecurityKey.js` the key wording.
+
 The card starts one companion, `auth-turn polkit-session`, per request cookie. It passes the cookie and label on stdin, not in the arguments. The companion claims its request's root helpers by systemd unit instance name. The name must list this Quickshell as the peer and this user's uid, and be newer than a high-water mark and than the agent's last tombstone.
 
 The companion may keep the card hidden only when every safety condition holds:
@@ -177,11 +179,15 @@ A waiting request gets a critical notification after 1.5 seconds; a click cancel
 
 The card checks the lock screen while the agent is active, not only while visible: on open and every 500 milliseconds. A request arriving at a locked screen is cancelled before a touch can approve it. After unlock, one "Privileged request blocked" notification lists the blocked requests.
 
-**Locked hold (on branch `locked-seat-hold`, not installed).** When the first active line of `/etc/pam.d/polkit-1` is remote-approval's `approve-pam`, a request on a locked screen is held hidden instead of cancelled, so a seat can approve it. The card takes its first lock reading before it writes the companion's start line, and the line carries `"locked": true|false`. A companion that starts locked, or hears `locked`, never writes `turn` (not through `go`, the claim or the ready path, and whatever `may_hide` says), so the root waiter keeps `pam_u2f` back. The hold needs `cue` on the `pam_u2f` line and is provisional until the companion says `waiting` (helper claimed): the card cancels it 1 second after the request began if that has not happened. The card cancels as today, with the after-unlock notice, when the hold passes 30 seconds (`locked_hold`), when a confirmed hold sees any companion state but `waiting` (`turn`, death), or when a PAM conversation event arrives. An `unknown` reading during a hold counts as locked. A request that completed meanwhile is not cancelled and leaves no notice. On unlock it sends `unlocked` and carries on. `PolkitModel.lockedAction` makes the decision. The plan is [Let a seat approve a request on a locked host](../plans/2026-12-02-locked-host-seat-approval.md).
+**A locked screen holds a request for a seat.** This is on `master` since 2 December (`10f1a23`) and installed with release `323aa3d`; its two live checks are still open. When the first active line of `/etc/pam.d/polkit-1` is remote-approval's `approve-pam`, a request on a locked screen is held hidden instead of cancelled, so a seat can approve it. The line must match `pam_edit.is_approve_pam_line` exactly: `pam_exec.so` with `quiet`, and no `stdout`, `expose_authtok`, `seteuid`, `log=` or `type=`. Without `quiet`, every step-aside would print a PAM message and end the hold.
+
+The card takes its first lock reading before it writes the companion's start line, and the line carries `"locked": true|false`. A companion that gets no reading within 800 ms (`LOCK_PROBE_MS`) starts as unlocked. A companion that starts locked, or hears `locked`, never writes `turn` (not through `go`, the claim or the ready path, and whatever `may_hide` says), so the root waiter keeps `pam_u2f` back. The start line is needed because `approve-pam` talks to PAM above the waiter, so `may_hide` is false on every target and an unheld companion would write `turn` on its first tick.
+
+The hold needs `cue` on the `pam_u2f` line. It is provisional until the companion says `waiting` (helper claimed). If that has not happened 1 second after the request began (`PROVISIONAL_HOLD_MS`), the card cancels the hold. The card also cancels as before, with the after-unlock notice, in three cases: the hold passes 30 seconds (`LOCKED_HOLD_MS`, equal to `locked_hold` in settings); a confirmed hold sees any companion state but `waiting` (`turn`, death); or a PAM conversation event arrives. A failed or stepped-aside `approve-pam` prints such an event, so it ends the hold, as intended. An `unknown` reading during a hold counts as locked. A request that completed meanwhile is not cancelled and leaves no notice. On unlock the card sends `unlocked` and carries on. `PolkitModel.lockedAction` makes the decision. The remaining live checks are step 5 of [Let a seat approve a request on a locked host](../plans/2026-12-02-locked-host-seat-approval.md).
 
 The card begins a flow once per flow object, from either `flowChanged` or `authenticationRequestStarted`, whichever comes first. So the header always names the request a touch approves, whatever order Quickshell signals in. A wrong-password restart keeps the same flow object and does not begin again.
 
-Evidence: [companion](../../authprompts/polkit/polkit_session.py), [hide checks](../../authprompts/polkit/system_checks.py), [card](../../polkit-dialog/PolkitAgent.qml) and [card model](../../polkit-dialog/PolkitModel.js) `shouldBegin` and `holdBackMs`. Tests: [test_polkit_session.py](../../tests/test_polkit_session.py), [test_polkit_card_wiring.py](../../tests/test_polkit_card_wiring.py) and the `shouldBegin` checks in [polkit test-model.js](../../polkit-dialog/test-model.js). Verified 2026-11-14 by source inspection.
+Evidence: [companion](../../authprompts/polkit/polkit_session.py), [hide checks](../../authprompts/polkit/system_checks.py), [card](../../polkit-dialog/PolkitAgent.qml), [companion process](../../polkit-dialog/Companion.qml), [settings applier](../../polkit-dialog/AuthSettings.qml), [card model](../../polkit-dialog/PolkitModel.js) `shouldBegin`, `holdBackMs` and `lockedAction`, [locked hold setting](../../authprompts/base/settings.py) `locked_hold` and [approve-pam shape](../../lib/pam_edit.py) `is_approve_pam_line`. Tests: [test_polkit_session.py](../../tests/test_polkit_session.py), [test_polkit_card_wiring.py](../../tests/test_polkit_card_wiring.py) and the `shouldBegin` and locked-hold checks in [polkit test-model.js](../../polkit-dialog/test-model.js). Verified 2026-12-05 by source inspection.
 
 ## The PAM waiter coordinates access without authenticating
 
@@ -191,13 +197,17 @@ The waiter line is `auth [success=N default=ignore] pam_exec.so quiet quiet_log 
 
 The waiter takes the user's uid from its helper's cgroup unit name, never from `PAM_USER`. It reads the runtime directory through directory descriptors, requires owner and mode `0700`, and accepts at most 256 regular single-link entry files of at most 4 KiB. It writes nothing, signals nothing and opens no device. It is installed root-owned under `/usr/local/lib/omarchy-auth-prompts/`.
 
-The waiter, installer and hide checks share PAM-shape analysis. Four recognized key/fingerprint shapes precede `pam_unix`. Unknown shapes refuse hiding or editing.
+The waiter, installer and hide checks share PAM-shape analysis. Five recognized shapes sit below the waiter line. Unknown shapes refuse hiding or editing.
 
-The four shapes are the clamshell gate, `pam_fprintd` and `pam_u2f`; `pam_u2f` first, then the gate and `pam_fprintd`; the gate and `pam_fprintd` alone; and `pam_u2f` alone. A fingerprint request therefore also waits its turn.
+Four end in `pam_unix`: the clamshell gate, `pam_fprintd` and `pam_u2f`; `pam_u2f` first, then the gate and `pam_fprintd`; the gate and `pam_fprintd` alone; and `pam_u2f` alone. A fingerprint request therefore also waits its turn. The fifth, `fido2+system-auth`, is `pam_u2f` followed by `auth include system-auth`, as on the Asus laptop. It counts only while `/etc/pam.d/system-auth`'s auth lines equal the checked sequence, so a changed `system-auth` stops hiding and editing until it is checked again. Any other include is never a shape.
 
-`install.py install --system` refuses an unpatched Quickshell, a setuid helper or a `pam_u2f` line without `cue`. `uninstall --system` removes only its own line, so Omarchy's later edits survive. `sudo`'s PAM file is never touched and stays the way back.
+The picture shows the order on a target with remote approval, and what each exit means.
 
-Evidence: [PAM waiter](../../lib/pam_waiter.py), [PAM analysis](../../lib/pam_edit.py), [system installer](../../lib/system_apply.py) and [checks](../../authprompts/polkit/system_checks.py). Tests: `test_waiter_shape`, `test_our_line_and_its_n` and `test_a_cancelled_request_skips_only_a_known_shape` in [test_pam_waiter.py](../../tests/test_pam_waiter.py), and [test_install_system.py](../../tests/test_install_system.py). Verified 2026-11-14 by source inspection.
+[![PAM stack order on a target and what each exit does](../diagrams/polkit/activity-pam-stack.svg)](../diagrams/polkit/activity-pam-stack.svg)
+
+`install.py install --system` refuses an unpatched Quickshell, a setuid helper, a `pam_u2f` line without `cue` or an unchecked `system-auth`. `uninstall --system` removes only its own line, so Omarchy's later edits survive. `sudo`'s PAM file is never touched and stays the way back.
+
+Evidence: [PAM waiter](../../lib/pam_waiter.py), [PAM analysis](../../lib/pam_edit.py), [system installer](../../lib/system_apply.py) and [checks](../../authprompts/polkit/system_checks.py). Tests: `test_waiter_shape`, `test_our_line_and_its_n` and `test_a_cancelled_request_skips_only_a_known_shape` in [test_pam_waiter.py](../../tests/test_pam_waiter.py), the `system-auth` cases in [test_pam_edit.py](../../tests/test_pam_edit.py), and [test_install_system.py](../../tests/test_install_system.py). Verified 2026-12-05 by source inspection.
 
 ## Root helpers apply the key order and PIN settings
 
@@ -248,7 +258,7 @@ Evidence: [keyuse](../../authprompts/turns/keyuse.py), [names](../../authprompts
 
 Quickshell 0.3.1's polkit agent activates a second request while the first is live, then deletes the second when the first finishes. That request's `pkexec` waits forever. The local build fixes activation and acts only on the flow that finished.
 
-The installer and hide checks accept only the patched builds `0.3.1-1.1`, `0.3.1-1.4` and `0.3.2-1.1`. Those checks also confirm the running agent started after that build was installed. An official update replaces the patched build; cards then stop hiding, and `install --system --check` reports it. `pkexec-queued` stays the defence for this project's own callers. D-Bus clients such as udisks and systemctl can still overlap on an unpatched shell.
+The installer and hide checks accept only the patched builds listed in `PATCHED_QUICKSHELL`: `0.3.1-1.1`, `0.3.1-1.4`, `0.3.2-1.1`, `0.3.2.r7.g2b4501a-3.1` and `0.3.2.r7.g2b4501a-8.1`. Those checks also confirm the running agent started after that build was installed. An official update replaces the patched build; cards then stop hiding, and `install --system --check` reports it. `pkexec-queued` stays the defence for this project's own callers. D-Bus clients such as udisks and systemctl can still overlap on an unpatched shell.
 
 Evidence: [system checks](../../authprompts/polkit/system_checks.py) `PATCHED_QUICKSHELL`, the unsent [upstream notes](../../handoffs/quickshell-polkit-queue-upstream-report.md) and the [repro script](../../handoffs/quickshell-polkit-repro/two-overlapping-pkexec.sh). Verified 2026-11-14 by source inspection.
 
@@ -256,7 +266,42 @@ Evidence: [system checks](../../authprompts/polkit/system_checks.py) `PATCHED_QU
 
 Cancelling a polkit request closes the helper's connection, but `pam_u2f` stays blocked until a touch or the key's timeout of about 29 seconds. The helper keeps the libfido2 lock meanwhile, so the key keeps blinking. Touching that orphaned wait approves nothing: polkit refuses the late result with "No session for cookie". A cancel from another process is ignored by the key; only the request's own channel can cancel it.
 
-Evidence: live tests T4t and T8c in the [live test record](../../plans/dialog-live-test.md), and the card's orphan handling, `securityKeyOrphaned`, in [PolkitModel.js](../../polkit-dialog/PolkitModel.js). The proposed upstream fix is in [pam-u2f proposals](../../plans/pam-u2f.md). Verified 2026-11-14 by source inspection.
+Evidence: live tests T4t and T8c in the [raw live-test logs](../../plans/live-test-2026-09-16/README.md) (the test plan is archived at `docs/_archive/plans/dialog-live-test.md`), and the card's orphan handling, `securityKeyOrphaned`, in [PolkitModel.js](../../polkit-dialog/PolkitModel.js). The proposed upstream fix is in [pam-u2f proposals](../../plans/pam-u2f.md). Verified 2026-11-14 by source inspection.
+
+## The card names a program that contends for the key
+
+`security-key-status.py` reports the key's `holders`, `waiters` and `openers`, and each opener carries `locked`. A missing `locked` field counts as locked. The card words a lock holder as in use and taking turns ("Key in use by Brave — waiting"). It words a lockless opener as a risk, naming the consequence rather than judging the program: "ykman is using your key — this can leave it unresponsive for about 30 s". The risky line outranks the holder line, and keeps "touch it to clear" when an orphaned wait also exists.
+
+A failed device count is not "no key": the card accepts a count only on exit 0 with numeric output. The status script parses locks only through `fido_locks.py`, matching device and inode and `FLOCK` type, including `->` waiter lines. The card never opens a key to count it.
+
+Evidence: [SecurityKey.js](../../polkit-dialog/SecurityKey.js) `securityKeyRiskyOpener`, `securityKeyRiskyText` and `securityKeyStatusText`, [security-key-status.py](../../polkit-dialog/security-key-status.py) and [fido_locks.py](../../polkit-dialog/fido_locks.py). Tests: [polkit test-model.js](../../polkit-dialog/test-model.js), [test_security_key_status.py](../../tests/test_security_key_status.py) and [test_fido_locks.py](../../tests/test_fido_locks.py). Verified 2026-12-05 by source inspection.
+
+## pam_u2f logging can be turned on and filtered
+
+`polkit-dialog/install-pam-u2f-logging.sh` adds `debug` to the polkit `pam_u2f` line and a `LogFilterPatterns` allow-list drop-in on `polkit-agent-helper@.service`. `debug` also sets `FIDO_DEBUG`, so libfido2 would log every HID frame, including the credential ID. The filter keeps about six lines per authentication. `debug_file=` cannot be used, because the helper runs with `ProtectSystem=strict`, so the journal is the sink. The installer backs up only when `debug` is off, and uninstall strips the option rather than restoring a copy. Which machines have it on is recorded in `machines/<host>.md`.
+
+`pam-u2f-trace.py` reads that journal, groups lines by helper PID and prints one verdict per authentication: `KEY_OK`, `KEY_SEEN`, `NO_DEVICE`, `NO_MATCH`, `NO_CREDS` or `INCOMPLETE`. `NO_MATCH` repeated with a counted device and no lock holder points to a wedged applet.
+
+Evidence: [install-pam-u2f-logging.sh](../../polkit-dialog/install-pam-u2f-logging.sh) and [pam-u2f-trace.py](../../polkit-dialog/pam-u2f-trace.py). Tests: [test_pam_u2f_trace.py](../../tests/test_pam_u2f_trace.py). Verified 2026-12-05 by source inspection. The September `fido-wait-free` and `fido-contention-watch` programs beside them are diagnostics now; `auth-turn-pam` replaced the waiter, and no machine runs either since 5 December.
+
+## The code follows module charters
+
+User code is the `authprompts` package. Its subpackages are charters in `agent-practice-sprawl.toml`, and each may import only the ones below it:
+
+| Charter | Paths | May import |
+| --- | --- | --- |
+| `lib-base` | `authprompts/base/` | nothing internal |
+| `lib-turns` | `authprompts/turns/`, `lib/pam_waiter.py` | `lib-base`, the dialog helpers |
+| `lib-ssh` | `authprompts/ssh/` | `lib-turns`, `lib-base` |
+| `lib-polkit` | `authprompts/polkit/`, `lib/pam_edit.py`, `lib/system_apply.py`, `lib/auth_apply.py` | `lib-turns`, `lib-base`, the dialog helpers |
+| `lib-cli` | `authprompts/cli/` | `lib-ssh`, `lib-polkit`, `lib-turns`, `lib-base` |
+| `install` | `install.py`, `authprompts/install/`, `bin/` | the four library charters |
+
+The root half stays flat on purpose. `lib/pam_waiter.py`, `lib/pam_edit.py`, `lib/system_apply.py`, `lib/auth_apply.py` and `polkit-dialog/fido_locks.py` import only each other and the standard library. The emergency path, `python3 -I /usr/local/lib/omarchy-auth-prompts/lib/system_apply.py uninstall`, depends on that layout. It also means a user release needs no root reinstall and leaves `--system --check` clean.
+
+[![Python charters and import direction](../diagrams/system/component-lib.svg)](../diagrams/system/component-lib.svg)
+
+Evidence: [agent-practice-sprawl.toml](../../agent-practice-sprawl.toml) and `system_apply.FILES` in [system_apply.py](../../lib/system_apply.py). Tests: [test_layering.py](../../tests/test_layering.py), the byte-identity checks in [test_install_system.py](../../tests/test_install_system.py) and the import trace in [test_install.py](../../tests/test_install.py). Verified 2026-12-05 by source inspection.
 
 ## Discovery avoids opening the security key
 
@@ -273,6 +318,6 @@ Evidence: [settings](../../authprompts/base/settings.py). Tests: [test_settings.
 ## Evidence
 
 - Code: [queue](../../authprompts/turns/turns.py), [SSH gate](../../authprompts/ssh/gate.py), [watchdog](../../authprompts/ssh/watchdog.py), [companion](../../authprompts/polkit/polkit_session.py), [PAM waiter](../../lib/pam_waiter.py), [PAM analysis](../../lib/pam_edit.py), [system installer](../../lib/system_apply.py), and [fallback recovery](../../authprompts/polkit/key_recovery.py).
-- Tests: [turn lifecycle](../../tests/test_turns_v2.py), [gate](../../tests/test_gate.py), [watchdog](../../tests/test_watchdog.py), [companion](../../tests/test_polkit_session.py), [waiter](../../tests/test_pam_waiter.py), [PAM shapes](../../tests/test_pam_edit.py), [card wiring](../../tests/test_polkit_card_wiring.py), [ordering](../../tests/test_polkit_auth_order_wiring.py), and [recovery](../../tests/test_key_recovery.py).
+- Tests: [layering](../../tests/test_layering.py), [turn lifecycle](../../tests/test_turns_v2.py), [gate](../../tests/test_gate.py), [watchdog](../../tests/test_watchdog.py), [companion](../../tests/test_polkit_session.py), [waiter](../../tests/test_pam_waiter.py), [PAM shapes](../../tests/test_pam_edit.py), [card wiring](../../tests/test_polkit_card_wiring.py), [ordering](../../tests/test_polkit_auth_order_wiring.py), and [recovery](../../tests/test_key_recovery.py).
 - Historical designs: the C1 and C2 designs, their reviews, plans and the fingerprint addendum were retired on 2026-11-14 and are in Git at `ce94c33`; their [decision log entry](../context/decisions.md) lists them. The PIN tries wording for one try left now reads "Last PIN attempt — another mistake blocks the key", not the specs' wording. The ControlMaster check connects to the resolved socket, not `ssh -O check` as the first C1 review proposed.
-- Verified: 2026-11-07 through source and test inspection, then 2026-11-14 by source inspection for the sections added that day. The 2026-11-07 precommit review ran the project gate and automated tests; its results are recorded in the [review report](../_archive/context/2026-11-07-documentation-review.md). No hardware probes or PAM changes ran during either pass.
+- Verified: 2026-11-07 through source and test inspection, 2026-11-14 by source inspection for the sections added that day, and 2026-12-05 by source inspection for the locked hold, the fifth PAM shape, the polkit file split, the `pkexec.lock` mode, the contention wording, pam_u2f logging and the module charters. The 2026-11-07 precommit review ran the project gate and automated tests; its results are recorded in the [review report](../_archive/context/2026-11-07-documentation-review.md). No hardware probes or PAM changes ran during either pass.

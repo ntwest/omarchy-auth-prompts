@@ -1,7 +1,7 @@
 ---
 kind: process
 status: active
-last_verified: 2026-12-01
+last_verified: 2026-12-05
 ---
 
 # omarchy-auth-prompts
@@ -34,9 +34,9 @@ Proposed work: [screen unlock and USB/YubiKey boot unlock](docs/plans/2026-10-25
 
 | Path | What |
 |---|---|
-| `polkit-dialog/` | `ntw.polkit`, a clone of Omarchy's `omarchy.polkit` shell plugin: YubiKey touch/PIN states, orphan and contention detection, optional reversed label. Plus the helpers it ships with (`security-key-status.py`, `fido_locks.py`, `pam-u2f-trace.py`) and the root-side guards (`fido-wait-free`, `fido-contention-watch`) |
+| `polkit-dialog/` | `ntw.polkit`, a clone of Omarchy's `omarchy.polkit` shell plugin: YubiKey touch/PIN states, orphan and contention detection, optional reversed label. Plus the helpers it ships with (`security-key-status.py`, `fido_locks.py`, `pam-u2f-trace.py`) and the September diagnostics `fido-wait-free` and `fido-contention-watch`, which no machine runs since 2026-12-05 |
 | `ssh-askpass/` | `ntw.ssh-askpass` shell plugin and `omarchy-ssh-askpass`: password, passphrase and security-key prompts for ssh in a polkit-style dialog. |
-| `plans/` | Design notes and investigations (device contention, the dialog, remote SSH auth, LUKS, ...) |
+| `plans/` | The [roadmap](plans/README.md) and open design notes and investigations (device contention, key-only failures, LUKS, upstream reports, ...). Built behavior is in [docs/architecture/](docs/architecture.md) |
 | `skills/security-keys/` | The agent skill: rules for working near a pending authentication |
 | [`install-yubikey-auth.sh`](install-yubikey-auth.sh) | pam_u2f setup for polkit and sudo |
 | [`install.py`](install.py) | Release install for this user: `make install ARGS="--auth-card /mnt/work/projects/auth-cards/plugin/AuthCard.qml"` / `make uninstall`. The card comes only from the auth-cards repository (no copy here); later installs carry it forward from the active release. A host with no auth-cards checkout (basement, the laptops) first needs `plugin/AuthCard.qml` copied over from main's checkout; pass that copy with `--auth-card`. Nothing installed points into the repo; `uninstall` restores what it replaced |
@@ -69,33 +69,21 @@ Without an override these recipes use `TMPDIR`, falling back to `/tmp`.
 In the gate: `authprompts/`, `lib/`, `install.py`, the `bin/*` entry points (`auth-turn`, `omarchy-ssh-askpass`,
 `auth-turn-pam`, `auth-prompts-apply`, `auth-prompts-pin-off`), `tools/`, `polkit-dialog/fido_locks.py`, `security-key-status.py`,
 `pam-u2f-trace.py`, `tests/`.
-Left out on purpose: `fido-wait-free.py` (replaced by the PAM turn waiter in project C; the old
-tower's installed copy keeps working), `fido-contention-watch.py` (root service, not ported),
+Left out on purpose: `fido-wait-free.py` (replaced by the PAM turn waiter `auth-turn-pam`; basement's
+copy was removed on 2026-12-05), `fido-contention-watch.py` (root service, not ported),
 `research/` and `live-test/` (one-off tools). The pytest suite runs the helpers against a fake
 `/sys`, `/dev` and `/proc` tree (`tests/conftest.py`); nothing opens a security key.
 
-## Touch-only non-root SSH on main and Legion
+## SSH between the machines
 
-Since 2026-11-12, `ntw` uses separate `ssh:ntw-touch` credentials for main ↔ Legion
-and both clients → basement. On 2026-11-14, Asus joined the touch-only setup and all three
-clients received 0408 alongside 0406 and 0407. Main
-refuses root SSH. The separate Legion and basement root paths keep their existing
-PIN-required credentials. Asus also retains PIN verification for root SSH.
+`ntw` logs in between the four machines with touch-only `ssh:ntw-touch` credentials on all three
+keys. The main machine-configuration repository owns the public SSH snapshots and restore workflow;
+see its [SSH runbook](https://github.com/ntwest/machine-configuration-omarchy-main/blob/master/ssh/README.md).
+The numbered key handles were retired on 2026-12-01; keys are now named, such as `ntw-nfc-a`.
 
-The main machine-configuration repository owns the public SSH snapshots and restore workflow.
-See its [SSH runbook](https://github.com/ntwest/machine-configuration-omarchy-main/blob/master/ssh/README.md).
-Each client keeps three private key handles at
-`~/.ssh/id_ed25519_sk_ntw_touch_0406`, `_0407` and `_0408`, mode `600`. Handles are not in Git.
-
-The [0408 enrollment record](docs/proof/2026-11-14-yubikey-0408-enrollment.md) records the four-machine
-installation, physical results and remaining checks.
-
-`desktop-ssh laptop`, `desktop-ssh main` and `desktop-ssh basement` use ordinary
-SSH aliases with the desktop prompt environment. That wrapper and its installer
-are maintained in the main configuration repo's `ssh/` directory. The files
-survive reboot; desktop prompts need a logged-in graphical session. Fresh logins
-passed in all four requested directions and main ↔ Legion passed after swapping
-keys. A post-reboot login test has not been run.
+`desktop-ssh laptop`, `desktop-ssh main` and `desktop-ssh basement` use ordinary SSH aliases with
+the desktop prompt environment. That wrapper and its installer are maintained in the main
+configuration repo's `ssh/` directory.
 
 ### Which key ssh offers
 

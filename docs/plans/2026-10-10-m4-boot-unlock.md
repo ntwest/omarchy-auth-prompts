@@ -1,3 +1,11 @@
+---
+kind: plan
+status: partial
+owner: ntw
+created: 2026-10-10
+last_verified: 2026-12-05
+---
+
 # M4: boot unlock with a key, the password, or from another machine — the phased plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. Rust tasks follow the writing-rust skill, Python tasks the writing-python skill (paths under "Quality" below).

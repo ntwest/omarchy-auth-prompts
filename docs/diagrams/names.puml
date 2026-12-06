@@ -32,62 +32,8 @@
 ' pam_u2f. pam_u2f. System_Ext. Upstream PAM module.
 !$pamU2fLabel = "pam_u2f"
 
-' privilege_ssh_client. SSH launcher. Python. Container.
-!$privilegeSshClientLabel = "SSH launcher"
-
-' openssh_master. Ordinary master. System_Ext. OpenSSH ControlMaster.
-!$opensshMasterLabel = "Ordinary master"
-
-' approval_card. Approval card. Quickshell. Container. UI.
-!$approvalCardLabel = "Approval card"
-
-' seat_root. Seat root service. C++. Container.
-!$seatRootLabel = "Seat root service"
-
-' sshd. sshd. System_Ext.
-!$sshdLabel = "sshd"
-
-' login_shell. Login shell. System_Ext.
-!$loginShellLabel = "Login shell"
-
 ' pkexec_queued. pkexec-queued. Python. Container.
 !$pkexecQueuedLabel = "pkexec-queued"
-
-' privilege_ssh_entry. Target entry. Python. Container.
-!$privilegeSshEntryLabel = "Target entry"
-
-' broker. Broker. C++. Container.
-!$brokerLabel = "Broker"
-
-' seat_session. Session supervisor. Python. Container.
-!$seatSessionLabel = "Session supervisor"
-
-' seat_master. Session master. System_Ext. Private OpenSSH master for delegated signing.
-!$seatMasterLabel = "Session master"
-
-' capture_socket. Capture socket. Unix socket. Container.
-!$captureSocketLabel = "Capture socket"
-
-' seat_agent_wire. Job relay. Python. Container.
-!$seatAgentWireLabel = "Job relay"
-
-' constrained_agent. Constrained agent. Patched OpenSSH. Container.
-!$constrainedAgentLabel = "Constrained agent"
-
-' ssh_seat_remote. Remote helper. Python. Container.
-!$sshSeatRemoteLabel = "Remote helper"
-
-' privilege_queued_runtime. Original requester. Python. Container.
-!$privilegeQueuedRuntimeLabel = "Original requester"
-
-' privilege_direct_queued_controller. Frontend. Python. Container.
-!$privilegeDirectQueuedControllerLabel = "Frontend"
-
-' launcher. Launcher. C++. Component.
-!$launcherLabel = "Launcher"
-
-' outcomes. Outcome store. C++. Component.
-!$outcomesLabel = "Outcome store"
 
 ' --- Added 2026-12-01 for the system pictures in system/. ---
 
@@ -126,3 +72,32 @@
 
 ' herdr. Herdr. System_Ext. Terminal multiplexer; pane identity for seat choice.
 !$herdrLabel = "Herdr"
+
+' --- Added 2026-12-05 for the PAM stack and boot unlock pictures. ---
+
+' pam_unix. pam_unix. System_Ext. Password check.
+!$pamUnixLabel = "pam_unix"
+
+' system_auth. system-auth. System_Ext. Arch's shared auth stack, checked line by line.
+!$systemAuthLabel = "system-auth"
+
+' boot_unlock. Boot unlock (planned). System. No code yet.
+!$bootUnlockLabel = "Boot unlock (planned)"
+
+' unlock_coordinator. auth-prompts-unlock. Rust. Container. Planned initrd coordinator.
+!$unlockCoordinatorLabel = "auth-prompts-unlock"
+
+' fido2_helper. auth-prompts-fido2. Rust. Container. Planned key helper, one device per call.
+!$fido2HelperLabel = "auth-prompts-fido2"
+
+' plymouth_theme. Plymouth card. Plymouth theme. Container. UI.
+!$plymouthThemeLabel = "Plymouth card"
+
+' dropbear. dropbear. System_Ext. SSH server inside the initrd.
+!$dropbearLabel = "dropbear"
+
+' remote_unlock. remote-unlock. Python. Container. Planned client on another machine.
+!$remoteUnlockLabel = "remote-unlock"
+
+' luks. LUKS2 volume. System_Ext. The encrypted root.
+!$luksLabel = "LUKS2 volume"

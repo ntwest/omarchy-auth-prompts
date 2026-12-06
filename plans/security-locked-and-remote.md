@@ -1,3 +1,11 @@
+---
+kind: plan
+status: partial
+owner: ntw
+created: 2026-09-16
+last_verified: 2026-12-05
+---
+
 # Security: requests at a locked screen, and requests from SSH
 
 Status: **finding confirmed and mitigated in the dialog** (2026-09-16); upstream proposal and

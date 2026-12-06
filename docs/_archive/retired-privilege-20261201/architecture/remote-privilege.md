@@ -173,15 +173,15 @@ Direct-command cleanup closes request-owned resources. It preserves the borrowed
 
 Read from the frontend to the broker. The frontend binds the output before approval. The broker retains the command and the launcher runs it after approval.
 
-[![Components that admit, approve, run, and report one broker command](../../../diagrams/remote-privilege/component-broker.svg)](../diagrams/remote-privilege/component-broker.svg)
+[![Components that admit, approve, run, and report one broker command](../diagrams/remote-privilege/component-broker.svg)](../diagrams/remote-privilege/component-broker.svg)
 
-[![PNG of the broker components](../../../diagrams/remote-privilege/component-broker.png)](../diagrams/remote-privilege/component-broker.png)
+[![PNG of the broker components](../diagrams/remote-privilege/component-broker.png)](../diagrams/remote-privilege/component-broker.png)
 
 Follow the output attachment before the approval exchange, then the launch and result. If the result is unknown, the requester leaves the command unreplayed.
 
-[![Broker command sequence from preparation to terminal outcome](../../../diagrams/remote-privilege/sequence-broker-command.svg)](../diagrams/remote-privilege/sequence-broker-command.svg)
+[![Broker command sequence from preparation to terminal outcome](../diagrams/remote-privilege/sequence-broker-command.svg)](../diagrams/remote-privilege/sequence-broker-command.svg)
 
-[![PNG of that broker command](../../../diagrams/remote-privilege/sequence-broker-command.png)](../diagrams/remote-privilege/sequence-broker-command.png)
+[![PNG of that broker command](../diagrams/remote-privilege/sequence-broker-command.png)](../diagrams/remote-privilege/sequence-broker-command.png)
 
 The Python preparation observer runs after independent target-challenge verification and before seat opening. It records the expected request, route, nonce, invocation digest, canonical challenge, and native correlation. It binds output and starts bounded concurrent draining before approval can proceed.
 
@@ -279,7 +279,7 @@ The source root service retains its authenticated reply endpoint in a move-only 
 
 After consuming the PIN once, the endpoint accepts only cancellation for the same request and reply key. It retains peer UID and process-start checks. Two pending peer slots, a 250 ms per-peer lifetime and four accepts per check bound its work. The guard checks every retained peer so a silent connection cannot hide a queued cancellation. Undrained queued work or uncertain I/O refuses approval. Verified wrong-bound or malformed frames are discarded.
 
-The [acceptance record](../../../proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md) separates these source tests from the remaining physical cancellation and missing-popup cases. The code adds no command authority, policy grant or automatic replay.
+The [acceptance record](../research/2026-11-07-ordinary-ssh-cancellation-acceptance.md) separates these source tests from the remaining physical cancellation and missing-popup cases. The code adds no command authority, policy grant or automatic replay.
 
 ## Shared authentication presentation
 

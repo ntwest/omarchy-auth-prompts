@@ -98,7 +98,7 @@ state, the evidence, and the next step. Items marked **owner** need a decision o
 10. **`lib/` is now the `authprompts` package.** **Owner.** Merged 2 December (`1fc1b5f`). The
     sprawl charters split it by job into `lib-base`, `lib-turns`, `lib-ssh`, `lib-polkit` and
     `lib-cli`, and each now has a `may_import` list that sprawl checks. The
-    [lib package plan](plans/2026-12-01-lib-package.md) is steps 1 to 5 plus the installer matrix
+    [lib package plan](_archive/plans/2026-12-01-lib-package.md) is steps 1 to 5 plus the installer matrix
     test of step 6; rollout rides with item 1. Sprawl now sees 48 cross-module imports for the
     first time and reports each as a new `edges` failure. All 48 go the allowed way. **Owner:**
     accept them into the baseline; the tool asks for a reason per edge, and hand edits to the
@@ -133,9 +133,10 @@ state, the evidence, and the next step. Items marked **owner** need a decision o
     each seat host `no-auth-turn`, so this repository's SSH gate skips it and the seat key service
     takes the turn. The installer writes the `Include` after the block, and `install.py status`
     reports an `Include` above the block as `ssh_config_problem`.
-14. **The seat key service calls `~/.local/bin/auth-turn` by path.** Tested here 1 December:
-    `tests/test_seat_proxy_contract.py` runs `register`, `wait` and `release` exactly as
-    `seat-agent-proxy` does. `remote-approval` still has no test against the real tool.
+14. **The seat key service calls `~/.local/bin/auth-turn` by path.** Tested on both sides:
+    `tests/test_seat_proxy_contract.py` here runs `register`, `wait` and `release` exactly as
+    `seat-agent-proxy` does, and remote-approval `739ef03` added
+    `sibling_auth_turn_registers_waits_and_releases` against the real tool. Done.
 15. **The card's packaged path.** This installer puts the `auth-cards` card at
     `AuthUi/AuthCard.qml` in both plugins, and both plugins import it by that name. `auth-cards`
     does not know about the path. Next: `auth-cards` documents the two consumers and the path.
@@ -156,8 +157,8 @@ state, the evidence, and the next step. Items marked **owner** need a decision o
 
 ## Stale documents
 
-16. **[Three repositories](architecture/three-repositories.md).** Refreshed 1 December: current
-    commits and releases, the retired broker and wrapper, and the SSH turn tag as contract 6.
+16. **[Neighbours and contracts](architecture/three-repositories.md).** Rewritten 5 December as a
+    contracts-only page that links to remote-approval's and auth-cards' own architecture pages.
 17. **The [architecture overview](architecture.md).** Fixed 1 December: the card section names
     `auth-cards` as the one source, and the overview links the system pictures and this page.
 18. **Machine notes.** Fixed 1 December. The basement note is `machines/omarchy-basement.md`, and

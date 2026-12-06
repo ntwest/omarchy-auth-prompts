@@ -1,6 +1,14 @@
+---
+kind: plan
+status: draft
+owner: ntw
+created: 2026-09-16
+last_verified: 2026-12-05
+---
+
 # M4: unlock the disk (LUKS) with the same keys
 
-Status: **being built (2026-10-10).** The design and the build are elsewhere; **this file's
+Status: **planned, not started (checked 2026-12-05): only M4 phase 0 is done, and no boot code exists.** The design and the build are elsewhere; **this file's
 "How FIDO2 unlock works", "Blockers" and "Plan sketch" sections below are history (2026-09), kept
 for the reasoning, and are superseded where they differ:**
 

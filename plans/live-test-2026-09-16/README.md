@@ -1,7 +1,7 @@
 # Live test record, 2026-09-16
 
 Everything the M1 live test of the security key polkit dialog produced on the tower, kept so the
-results in [../dialog-live-test.md](../dialog-live-test.md) can be checked against the raw data.
+results in [the archived test plan](../../docs/_archive/plans/dialog-live-test.md) can be checked against the raw data.
 Omarchy 4.0.4, Quickshell 0.3.1, pam-u2f 1.4.0, libfido2 1.17.0, both YubiKeys registered.
 
 ## How the test logging worked

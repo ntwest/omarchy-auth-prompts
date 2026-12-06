@@ -1,14 +1,14 @@
 ---
 kind: architecture
-status: active
+status: built
 owner: ntw
 created: 2026-11-06
-last_verified: 2026-12-01
+last_verified: 2026-12-05
 ---
 
 # Shared authentication card
 
-Local Polkit and SSH askpass use one compact card. The remote-approval seat reuses it for remote root requests; the delegated-SSH and remote-root adapters that lived here were removed on 2026-12-01. The card is `plugin/AuthCard.qml` in the sibling auth-cards repository (`/mnt/work/projects/auth-cards`), the only source of the card; this repository holds no copy. The installer needs `--auth-card PATH` (or an active release to carry the card from) and packages identical regular-file copies into the polkit and ssh-askpass plugins. A host without an auth-cards checkout (basement, whose release has no marker, and the laptops, which install from a git bundle) first copies `plugin/AuthCard.qml` from main's checkout, then passes that copy with `--auth-card`. The release version ends in `-card-<digest>`. Existing adapters retain request validation, credential submission, cancellation, expiry and authentication state.
+Local Polkit and SSH askpass use one compact card. The remote-approval seat reuses it for remote root requests. The card's own states and pictures are documented in auth-cards (`/mnt/work/projects/auth-cards/docs/architecture/README.md`); this page covers how this repository's two adapters drive it. The card is `plugin/AuthCard.qml` in the sibling auth-cards repository (`/mnt/work/projects/auth-cards`), the only source of the card; this repository holds no copy. The installer needs `--auth-card PATH` (or an active release to carry the card from) and packages identical regular-file copies into the polkit and ssh-askpass plugins. A host without an auth-cards checkout first copies `plugin/AuthCard.qml` from main's checkout, then passes that copy with `--auth-card`; later installs carry the card forward from the active release. The decision is [ADR 0001](../adr/0001-local-polkit-shares-auth-card.md). The release version ends in `-card-<digest>`. Existing adapters retain request validation, credential submission, cancellation, expiry and authentication state.
 
 ## Short summary and keyboard controls
 
@@ -34,13 +34,27 @@ On the SSH card, a key with a fingerprint sensor shows "N fingerprint tries left
 
 Evidence: `pinNote` and `fingerNote` in [AskpassModel.js](../../ssh-askpass/plugin/AskpassModel.js) and its twin `pinTriesNote` in [PolkitModel.js](../../polkit-dialog/PolkitModel.js). Tests: [SSH card model](../../ssh-askpass/plugin/test-model.js) and [polkit card model](../../polkit-dialog/test-model.js). Verified 2026-11-14 by source inspection.
 
-## v4 cards show no single key label
+## The local card counts down a 30 second touch
 
-A root approval card for protocol v4 names no single key, because the seat chooses the key at signing time. The PIN field reads "Security key PIN" in place of "PIN for key 0407". The touch status reads "Touch your security key" in place of "Touch key 0407", and the touch action line reads "Touch your security key to approve this root command". Details gains one row, "Allowed keys: 0406, 0407", listing the route's keys. The card JSON carries `keyLabel` as an empty string and `keyLabels` as one to eight labels, each made of letters, digits, underscore or hyphen. A v2 card keeps its single key label and has no "Allowed keys" row (root card model, test).
+When the polkit card asks for a touch, it shows the seconds left after the summary, as " · 30 s", counting down from `KEY_TOUCH_S`. At zero the card cancels the request. Typing a password or PIN never expires. When PAM asks for another touch, as after a failed first attempt, the countdown starts again from 30. The card owns this limit, so time spent waiting in the turn queue does not use up the touch time.
 
-**Open item: the card cannot say "touch again".** If the first key handle fails, the seat tries the next one and the owner sees a second touch prompt with the same text. The card cannot change its text during a request, so "Touch again to try key N" is deferred to phase 2. A missed touch looks the same as a wrong first guess, because OpenSSH reports both with one error.
+The card also shows the host, the user the command runs as and the command itself. They come from polkit's own message ("Authentication is needed to run `X' as the super user"), which polkitd writes, never from the requester's text. Each is escaped and shortened before display.
 
-Nothing built for v4 is installed, so no live card shows these texts yet. The text checks are model tests in the card test suite. Verified 2026-11-14 by source inspection.
+Evidence: `KEY_TOUCH_S`, `secondsLeft`, `expiresNow`, `countdownText`, `runCommand` and `requestFacts` in [PolkitModel.js](../../polkit-dialog/PolkitModel.js), and the card wiring in [PolkitAgent.qml](../../polkit-dialog/PolkitAgent.qml). Tests: the countdown and request-fact checks in [polkit test-model.js](../../polkit-dialog/test-model.js) and [test_polkit_card_wiring.py](../../tests/test_polkit_card_wiring.py). Verified 2026-12-05 by source inspection.
+
+## A request held for a seat shows no card
+
+While a request is held hidden on a locked screen for a remote seat, `cardVisible` returns false, so nothing appears on the locked host. The hold rules are in [local authentication](local-authentication.md#the-polkit-companion-claims-helpers-and-decides-visibility).
+
+## The SSH card looks and reads differently from a root prompt
+
+The SSH card takes the opposite hue of the polkit accent, so a remote login never looks like a local root prompt. Grey themes, with saturation under 0.2, use `#3fa7d6`. `[ssh-askpass] accent` and `border` in `shell.toml` override it.
+
+The title reads "Authorize SSH: <user@host>" from the verified turn entry, or "Authorize SSH: unverified host" without one. A git HTTPS question reads "Authorize git: <site>", or "Authorize git: unknown site". The touch line reads "Touch your security key to log in", or "Touch the blinking key to log in" with two or more keys plugged in. The key icon pulses according to `[polkit] security-key-icon-blink`: `always`, `multiple` (the default) or `never`.
+
+The plugin writes a reply only to the askpass's own FIFO, `/run/user/<uid>/omarchy-auth-prompts/ssh-askpass/r.<12 hex>`, and refuses any other path. The write runs in a child, `timeout 5`, that checks the path is a FIFO owned by the user and writes with `dd conv=nocreat`. So a vanished askpass never leaves a regular file holding a PIN. The askpass hides the card and removes its FIFO on SIGTERM or when the reply times out.
+
+Evidence: [shell.qml](../../ssh-askpass/plugin/shell.qml) `preferredAccent` and `replyProc`, and [AskpassModel.js](../../ssh-askpass/plugin/AskpassModel.js). Tests: [SSH card model](../../ssh-askpass/plugin/test-model.js) and [test_askpass.py](../../tests/test_askpass.py), including `test_payload_names_git_only_for_gits_own_prompt`, `test_sigterm_in_pin_mode_hides_and_removes_the_fifo` and `test_reply_timeout_hides_and_removes_the_fifo`. Verified 2026-12-05 by source inspection.
 
 ## Details separates sources of information
 
@@ -52,28 +66,24 @@ The "Remote job process" and "Reported by" rows are gone. Delegated SSH was thei
 
 Applications may supply `OMARCHY_AUTH_AGENT_CONTEXT` JSON with bounded `agent`, `session`, `cwd` and `reason` text. Details labels these fields as provided by the requesting application. Missing, malformed or oversized metadata is discarded without blocking authentication. It is never an authorization input or a verified process fact.
 
-The turn captures local optional context before exec. The local wrapper removes the variable before running `pkexec`. Local Polkit and SSH askpass support it. The remote root protocol has not been extended to carry all agent fields.
+The turn captures local optional context before exec. The local wrapper removes the variable before running `pkexec`. Local Polkit and SSH askpass support it.
 
 ## Prompts retain distinct meanings
 
 | Prompt family | Shared presentation | Controller boundary |
 | --- | --- | --- |
 | Local Polkit | Actual action, password/PIN/touch or other available method, requester Details. | Local Polkit chooses and verifies authentication. |
-| Ordinary SSH and shared askpass | SSH destination or supplied question, available credentials, warnings and Details. | SSH/askpass retains its own request and reply binding. |
+| SSH askpass | SSH destination or supplied question, available credentials, warnings and Details. | SSH/askpass retains its own request and reply binding. |
 
 Ordinary SSH has its own accent, distinct from local Polkit. Existing contrast and color-separation fallback remains in force. Sharing the card does not turn a successful SSH login into root authorization.
 
-## Verification
+## A new card needs a shell restart
 
-The shared UI ran on main and Legion after shell restarts. A plugin rescan alone can retain old QML in the engine cache and does not prove a new card is loaded. Later helpers can update without a UI reload when the card bytes are unchanged.
-
-The current card passed twenty Qt behavior checks plus model and shell tests. The preview suite covered ordinary and delegated SSH, shared HTTPS questions, local methods and waits, remote phases, expiry, uncertain results, and narrow/short screens. Historical preview runs and sampled visual reviews are retained in the [delivery history](../_archive/context/2026-11-06-remote-privilege-state.md). Automated coverage is not a claim that every physical combination has been tested.
-
-Main and Legion completed real SSH and local approval demonstrations. The later four-machine rollout installed the same UI bytes and enabled the three root approval panels. A full cached Polkit/SSH shell reload and visual acceptance on basement and Asus remains to be confirmed. The [deployment architecture](../_archive/retired-privilege-20261201/architecture/remote-privilege-deployment.md) records exact coverage.
+A new card needs a shell restart, because a plugin rescan alone can keep old QML in the engine cache and so does not prove a new card is loaded. The installer restarts the shell when no authentication prompt is live. Later helper updates need no reload when the card bytes are unchanged. Release `323aa3d` with card digest `6057deb3dc02` was installed and the shell restarted on all four machines on 5 December 2026; see the [current state](../context/current-state.md).
 
 ## Evidence
 
 - Code: the auth-cards card (`plugin/AuthCard.qml` in the auth-cards repository), [Polkit adapter](../../polkit-dialog/PolkitAgent.qml), [SSH adapter](../../ssh-askpass/plugin/shell.qml), and [agent context](../../authprompts/turns/agent_context.py).
 - Tests: the card's Qt behavior tests live in auth-cards (`just check` there); here, [presentation models](../../tests/test-auth-presentation.js), and [agent context](../../tests/test_agent_context.py).
-- Lifecycle: the completed UI plan was removed on 2026-11-14; current truth lives here.
-- Verified: November 6, 2026, from existing source, gate results and recorded live demonstrations. The input guard and tries-line sections were verified 2026-11-14 by source inspection. Broader acceptance remains in the [roadmap](../../plans/README.md).
+- Lifecycle: the completed UI plan was removed on 2026-11-14. The v4 seat-card texts this page used to describe belonged to the root broker removed on 2026-12-01; auth-cards no longer carries them.
+- Verified: November 6, 2026, from existing source, gate results and recorded live demonstrations. The input guard and tries-line sections were verified 2026-11-14, and the countdown, held request and SSH card sections 2026-12-05, by source inspection.

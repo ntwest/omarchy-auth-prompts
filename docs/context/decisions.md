@@ -3,7 +3,7 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-11-16
+last_verified: 2026-12-05
 ---
 
 # Documentation migration decisions
@@ -28,8 +28,8 @@ The seven plans below are removed from live paths after promotion. Their origina
 | `docs/plans/2026-11-01-direct-queued-codecs.md` | Implemented. All tasks checked; native-vector and malformed/binding tests cover `lib/privilege_direct_queued_wire.py`. | [Remote privilege architecture](../_archive/retired-privilege-20261201/architecture/remote-privilege.md) | Inbox and production dispatch remain in Task F. |
 | `docs/plans/2026-11-01-direct-queued-execution-bridge.md` | Implemented. Sealed role/capability, retained exact-job ownership, native publication, liveness watch, and direct cleanup are exercised by native tests and the accepted five-guest proof. | [Remote privilege architecture](../_archive/retired-privilege-20261201/architecture/remote-privilege.md) | Broader product and crash/reboot acceptance remain open. |
 | `docs/superpowers/plans/2026-10-28-reusable-privilege-connection.md` | Implemented. Completed checklist, checked connection manager/tests, and two distinct live approvals sharing a master in the October 29 record. | [Remote privilege architecture](../_archive/retired-privilege-20261201/architecture/remote-privilege.md) | No work remains in this bounded transport plan; complete product acceptance is separate. |
-| `plans/ssh-seat-signing-implementation.md` | Implemented feasibility phase. All tasks checked; exact source pins, measurements, and limits remain in the [feasibility report](../../plans/ssh-seat-signing-feasibility.md). | [Seat-signing architecture](../_archive/retired-privilege-20261201/architecture/seat-signing.md) | Production implementation followed; physical matrix remains separate. |
-| `plans/ssh-seat-signing-production-implementation.md` | Implemented source preparation. The plan explicitly records implementation and branch/document reviews complete. Job, policy, helper, installer, and simulated tests exist; completed reuse staging supersedes the earlier staging checkpoint. | [Seat-signing architecture](../_archive/retired-privilege-20261201/architecture/seat-signing.md) | Physical negatives, observed cards, rollout, and rollback remain in the [live runbook](../../plans/ssh-seat-signing-live-validation.md). |
+| `plans/ssh-seat-signing-implementation.md` | Implemented feasibility phase. All tasks checked; exact source pins, measurements, and limits remain in the [feasibility report](../_archive/retired-privilege-20261201/plans/ssh-seat-signing-feasibility.md). | [Seat-signing architecture](../_archive/retired-privilege-20261201/architecture/seat-signing.md) | Production implementation followed; physical matrix remains separate. |
+| `plans/ssh-seat-signing-production-implementation.md` | Implemented source preparation. The plan explicitly records implementation and branch/document reviews complete. Job, policy, helper, installer, and simulated tests exist; completed reuse staging supersedes the earlier staging checkpoint. | [Seat-signing architecture](../_archive/retired-privilege-20261201/architecture/seat-signing.md) | Physical negatives, observed cards, rollout, and rollback remain in the [live runbook](../_archive/retired-privilege-20261201/plans/ssh-seat-signing-live-validation.md). |
 | `plans/ssh-seat-signing-reuse-implementation.md` | Implemented. Every task checked, including source review, gates, authenticated production bundle, and inactive release. Session/PIN code and tests substantiate the component. | [Seat-signing architecture](../_archive/retired-privilege-20261201/architecture/seat-signing.md) | Full physical acceptance remains in the runbook; herdr opener is deferred separately. |
 
 Removal commit: not committed. This worktree contains the reviewable migration changes.
@@ -38,7 +38,7 @@ Removal commit: not committed. This worktree contains the reviewable migration c
 
 - Decision: retain the feasibility report, accepted proof report, immutable evidence archives, and historical handoffs. Keep the broad privilege spec, eight partial integration/component plans, and physical runbook live.
 - Rationale: exact source hashes, experiment limits, failed attempts, and unresolved contracts must remain recoverable. Retiring completed implementation checklists must not erase physical or product requirements.
-- Evidence: the [current-state digest](current-state.md), partial delivery plan (`docs/plans/2026-10-29-remote-privilege-parallel-delivery.md`, removed 2026-11-14; in Git at `ce94c33`), and [physical runbook](../../plans/ssh-seat-signing-live-validation.md).
+- Evidence: the [current-state digest](current-state.md), partial delivery plan (`docs/plans/2026-10-29-remote-privilege-parallel-delivery.md`, removed 2026-11-14; in Git at `ce94c33`), and [physical runbook](../_archive/retired-privilege-20261201/plans/ssh-seat-signing-live-validation.md).
 - Remaining work: the [intent map](intent-map.md). Older authentication-policy decisions remain unresolved; this migration does not decide them.
 
 ## Migration check scope
@@ -255,3 +255,38 @@ Also archived, not deleted: the [November 7 documentation review](../_archive/co
 - Removal commit: the `docs/cleanup-20261205` merge.
 - Rationale kept: archived under `docs/_archive/handoff/`.
 - Remaining work: none. Still open from the 3 December handoff and tracked in `docs/open-items.md`: the locked-host live checks and the missing "timed out" notice.
+
+### 2026-12-05 Retired: broker-era specs, plans, proofs and pictures
+
+- Old paths: `plans/ssh-seat-signing-design.md`, `plans/ssh-seat-signing-reuse-design.md`, `plans/ssh-seat-signing-feasibility.md`, `plans/ssh-seat-signing-live-validation.md`, `docs/plans/2026-11-14-key-choice-phase-1.md`, `docs/specs/2026-11-13-unified-ssh-touch-design.md`, `docs/specs/2026-11-14-vendor-neutral-key-identification-design.md`, `docs/proof/2026-11-13-unified-ssh-touch-rollout.md`, `docs/proof/2026-11-07-ordinary-ssh-cancellation-acceptance.md`, and `docs/diagrams/ordinary-ssh/`, `docs/diagrams/remote-privilege/`, `docs/diagrams/seat-signing/`.
+- Outcome: superseded. Their code was removed in `9955e36`; seat signing and remote approval live in remote-approval.
+- Superseded by: `/mnt/work/projects/remote-approval/docs/architecture/README.md` and, here, [neighbours](../architecture/three-repositories.md).
+- Removal commit: the `docs/architecture-20261205` merge.
+- Rationale kept: archived under `docs/_archive/retired-privilege-20261201/` (`plans/`, `specs/`, `research/`, `diagrams/`) with a retirement banner. Residual key-identification intent is in the [intent map](intent-map.md).
+- Remaining work: none.
+
+### 2026-12-05 Deleted: stale task reports and copied pictures
+
+- Old paths: `.superpowers/sdd/` (six subagent task reports for the broker and seat signer) and `docs/diagrams/remote-approval/`, `docs/diagrams/auth-cards/` (rendered copies with no source here).
+- Outcome: deleted. The reports had no inbound links and described removed code. The copies had diverged from the live pictures, which remote-approval and auth-cards keep in their own `docs/diagrams/`.
+- Superseded by: N/A. History keeps the files.
+- Removal commit: the `docs/architecture-20261205` merge.
+- Rationale kept: none needed.
+- Remaining work: none.
+
+### 2026-12-05 Retired: implemented or finished plans
+
+- Old paths: `docs/plans/2026-12-01-lib-package.md` (implemented), `plans/dialog-live-test.md` (finished test record), `plans/2026-11-18-leftover-tracks.md` (superseded), and `docs/diagrams/system/activity-release-rollout.puml` (a procedure, not architecture).
+- Outcome: implemented or superseded.
+- Superseded by: [local authentication](../architecture/local-authentication.md) for the package layout and the live-test results; [the roadmap](../../plans/README.md) for the leftover tracks.
+- Removal commit: the `docs/architecture-20261205` merge.
+- Rationale kept: archived under `docs/_archive/plans/` and `docs/_archive/diagrams/system/`.
+- Remaining work: the companion packaging spec is abandoned; whether to delete its worktree is in the intent map.
+
+### 2026-12-05 Promoted: built behavior into the architecture pages
+
+- `local-authentication.md` gained the fifth PAM shape (`fido2+system-auth`), the merged locked hold, the polkit file split, the `pkexec.lock` mode, the contention wording, pam_u2f logging, the module charters and a PAM stack picture.
+- `authentication-ui.md` gained the 30 s touch countdown, the held request and the SSH card's wording and reply path, and lost the v4 seat-card texts of the removed broker.
+- `three-repositories.md` became the neighbours page: contracts only, with links to remote-approval's and auth-cards' own architecture pages.
+- New `boot-unlock.md` draws the planned M4 shape; no code exists.
+- Evidence: the code and test paths named in each section, read 2026-12-05.
