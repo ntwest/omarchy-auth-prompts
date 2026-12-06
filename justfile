@@ -71,10 +71,16 @@ format-check-config:
     just --unstable --fmt --check
     git ls-files -z -- '*.toml' | xargs -0 mise exec taplo@0.10.0 -- taplo fmt --check
 
-lint-config:
-    git ls-files -z -- '*.toml' | xargs -0 mise exec taplo@0.10.0 -- taplo lint
-    uvx --from yamllint==1.37.1 yamllint --strict .pre-commit-config.yaml .markdownlint-cli2.yaml .yamllint.yaml
-    npx --yes markdownlint-cli2@0.20.0 '**/*.md'
+lint-config: lint-toml-config lint-yaml-config lint-md-config
+
+lint-toml-config:
+    git ls-files -z -- '*.toml' | xargs -0 -r mise exec taplo@0.10.0 -- taplo lint
+
+lint-yaml-config:
+    git ls-files -z -- '*.yaml' '*.yml' | xargs -0 -r uvx --from yamllint==1.37.1 yamllint --strict
+
+lint-md-config:
+    git ls-files -z -- '*.md' | xargs -0 -r npx --yes markdownlint-cli2@0.20.0
 
 format-check: format-check-py format-check-sh format-check-config
 lint: lint-py lint-sh lint-qml lint-js lint-config
