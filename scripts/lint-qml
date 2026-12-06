@@ -1,7 +1,10 @@
 #!/bin/sh
 set -eu
 q=${QMLLINT:-/usr/lib/qt6/bin/qmllint}
-command -v "$q" >/dev/null || { echo 'install Qt 6.8 or later qmllint, or set QMLLINT' >&2; exit 1; }
+command -v "$q" >/dev/null || {
+	echo 'install Qt 6.8 or later qmllint, or set QMLLINT' >&2
+	exit 1
+}
 stage=$(mktemp -d "${TMPDIR:?}/qml.XXXXXX")
 trap 'rm -rf "$stage"' EXIT HUP INT TERM
 cp .qmllint.ini "$stage/"
