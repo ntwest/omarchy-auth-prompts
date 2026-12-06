@@ -10,11 +10,11 @@ dependencies = []
 
 [dependency-groups]
 dev = [
-    "basedpyright==1.40.2",
-    "pytest>=8",
-    "pytest-timeout>=2",
-    "pytest-xdist>=3",
-    "ruff==0.17.6",
+  "basedpyright==1.40.2",
+  "pytest>=8",
+  "pytest-timeout>=2",
+  "pytest-xdist>=3",
+  "ruff==0.17.6",
 ]
 
 [tool.uv]
@@ -24,52 +24,74 @@ package = false
 testpaths = ["tests"]
 # A hung test (a FIFO or child that never answers) fails after a minute instead of wedging the run.
 timeout = 60
-markers = ["no_default_card: run without the conftest fallback authentication card"]
+markers = [
+  "no_default_card: run without the conftest fallback authentication card",
+]
 
 # ---- strict gate: adopts the writing-python plugin's strict-config.toml ----
 [tool.ruff]
 target-version = "py314"
 # The Python entry points in bin/ have no .py suffix; they are thin, the logic is in authprompts/ and lib/.
-extend-include = ["bin/auth-turn", "bin/omarchy-ssh-askpass", "bin/auth-turn-pam",
-                  "bin/auth-prompts-apply", "bin/auth-prompts-pin-off"]
+extend-include = [
+  "bin/auth-turn",
+  "bin/omarchy-ssh-askpass",
+  "bin/auth-turn-pam",
+  "bin/auth-prompts-apply",
+  "bin/auth-prompts-pin-off",
+]
 extend-exclude = [
-    # Not in the gate, each for a reason (see README "Python and the gate"):
-    "polkit-dialog/fido-wait-free.py",        # replaced by the PAM turn waiter in project C
-    "polkit-dialog/fido-contention-watch.py", # root service, not ported; undecided
-    "polkit-dialog/research",                 # one-off investigation tools
-    "polkit-dialog/live-test",                # one-off live-test harness (2026-09-16)
+  # Not in the gate, each for a reason (see README "Python and the gate"):
+  "polkit-dialog/fido-wait-free.py",        # replaced by the PAM turn waiter in project C
+  "polkit-dialog/fido-contention-watch.py", # root service, not ported; undecided
+  "polkit-dialog/research",                 # one-off investigation tools
+  "polkit-dialog/live-test",                # one-off live-test harness (2026-09-16)
 ]
 
 [tool.ruff.lint]
 # Base + only the "almost-always-right" families. T20/TRY/ERA/ISC/PLR/PLW/S are opt-in
 # per project because they fire on legitimate code and would force `# noqa`.
 select = [
-    "E", "W", "F", "I", "B", "UP", "SIM", "C4", "PERF", "RET", "PT", "RUF",
-    "FA", "PTH", "TC", "PIE", "PLE",
+  "E",
+  "W",
+  "F",
+  "I",
+  "B",
+  "UP",
+  "SIM",
+  "C4",
+  "PERF",
+  "RET",
+  "PT",
+  "RUF",
+  "FA",
+  "PTH",
+  "TC",
+  "PIE",
+  "PLE",
 ]
 ignore = [
-    "E501",    # line length off (house convention)
-    "COM812",  # trailing comma — conflicts with the formatter
+  "E501",   # line length off (house convention)
+  "COM812", # trailing comma — conflicts with the formatter
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**/*.py" = ["PT011"]   # raises-without-match is fine in tests
+"tests/**/*.py" = ["PT011"] # raises-without-match is fine in tests
 
 [tool.basedpyright]
-typeCheckingMode = "strict"                 # the real hard bar
-reportUnnecessaryTypeIgnoreComment = true   # enforces the no-suppression discipline
-reportImplicitOverride = true               # require @override
+typeCheckingMode = "strict" # the real hard bar
+reportUnnecessaryTypeIgnoreComment = true # enforces the no-suppression discipline
+reportImplicitOverride = true # require @override
 reportUnannotatedClassAttribute = true
 failOnWarnings = true
 pythonVersion = "3.14"
 include = [
-    "authprompts",
-    "lib",
-    "polkit-dialog/fido_locks.py",
-    "install.py",
-    "polkit-dialog/security-key-status.py",
-    "polkit-dialog/pam-u2f-trace.py",
-    "tests",
-    "tools",
+  "authprompts",
+  "lib",
+  "polkit-dialog/fido_locks.py",
+  "install.py",
+  "polkit-dialog/security-key-status.py",
+  "polkit-dialog/pam-u2f-trace.py",
+  "tests",
+  "tools",
 ]
 extraPaths = ["lib", "polkit-dialog", "tools", "."]
