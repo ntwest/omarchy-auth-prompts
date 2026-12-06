@@ -31,7 +31,8 @@ class Out:
 
 
 @pytest.fixture
-def home(tmp_path: Path) -> Path:
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
     h = tmp_path / "home"
     assert h != Path(pwd.getpwuid(os.getuid()).pw_dir)
     assert os.environ["HOME"] == str(h)
