@@ -10,7 +10,7 @@ last_verified: 2026-12-05
 
 ## December 2–5: post-retirement merges and `omarchy-main` state
 
-`master` is at `9156d53` (3 commits ahead of `origin/master` `cd78670`). Since the 1 December
+`master` and `origin/master` were at `323aa3d` on 5 December. Since the 1 December
 legacy retirement, six feature and fix tracks merged to `master`:
 
 - **`authprompts/` package (`1fc1b5f`, 2 Dec):** split user-side `lib/` into `authprompts`
@@ -32,16 +32,11 @@ legacy retirement, six feature and fix tracks merged to `master`:
 
 ## Installed versions (as of 2026-12-05)
 
-- **`omarchy-main`:** user release `cd78670-card-6057deb3dc02` (card from fixed `auth-cards`
-  `72ecf73` export `~/.local/share/auth-cards/72ecf73/plugin`), root half from `10f1a23`,
-  `remote-approval` target `3a039c8` with `quiet`.
-- **Legion:** user release `10f1a23-card-6057deb3dc02`, root half from `10f1a23`, `remote-approval`
-  target `3a039c8` with `quiet`.
-- **Asus:** card rolled back to `5b8b864`, no root half yet (now unblocked by `08392f3`–`ab7e197`),
-  `remote-approval` target `3a039c8`.
-- **Basement:** headless target only; user release `10f1a23` with no card, September
-  `fido-wait-free` / `fido-contention-watch` waiter still active, `remote-approval` target not yet
-  updated to `3a039c8`.
+- **All four machines** (checked 5 December): user release `323aa3d-card-6057deb3dc02` (card
+  from fixed `auth-cards` `72ecf73` export `~/.local/share/auth-cards/72ecf73/plugin`) with empty
+  drift, root half from `323aa3d` with no `--check` failures, and `remote-approval` target
+  `3a039c8` with `quiet`. Asus's `polkit-1` uses the checked `system-auth` shape; basement's
+  September waiter is removed.
 - **Enrolled keys:** all three named keys (`ntw-nfc-a` / 0406, `ntw-nano-a` / 0407, `ntw-nano-c` /
   0408) remain active. Main, Legion and Asus are approval seats; basement is a target only. See the
   [0408 enrollment record](../proof/2026-11-14-yubikey-0408-enrollment.md) for historical enrollment
@@ -87,8 +82,8 @@ archives and proof logs:
 
 ## Next work
 
-- Roll out `9156d53` (user + `--system`) across main, Legion, Asus (with checked `system-auth`
-  fallback) and basement (with card, September waiter replacement, and `remote-approval` `3a039c8`).
+- Check a labelled local `pkexec` card on Legion's and Asus's own screens after the `323aa3d`
+  rollout.
 - Run the locked-host live checks in step 5 of
   [2026-12-02-locked-host-seat-approval.md](../plans/2026-12-02-locked-host-seat-approval.md).
 - Complete step 6 of the retirement plan (monitoring, lifting `hold:update` on main, final release

@@ -28,34 +28,22 @@ state, the evidence, and the next step. Items marked **owner** need a decision o
 
 ## Rollout and release
 
-1. **Four-host rollout of `master` `9156d53` is open.** **Owner.** Since 1 December, `master`
-   merged `authprompts/` (`1fc1b5f`), `cards-hide-again` (`a742591`), `locked-seat-hold`
-   (`10f1a23`), `card-fixes` (`96dc7c7`), `fix/local-card-visibility` (`cd78670`), and
-   `fix/asus-waiter` (`08392f3`–`9156d53`). Installed state as of 5 December:
-   - `omarchy-main`: user release `cd78670-card-6057deb3dc02` (card from fixed export
-     `~/.local/share/auth-cards/72ecf73/plugin`), root half from `10f1a23`, `remote-approval`
-     target `3a039c8` with `quiet`.
-   - Legion: user release `10f1a23-card-6057deb3dc02`, root half from `10f1a23`, `remote-approval`
-     target `3a039c8` with `quiet`.
-   - Asus: card rolled back to `5b8b864` (prior to the self-cancel fix in `b610bf4`), no root half
-     installed yet (unblocked by `08392f3`–`ab7e197`, which adds checked `system-auth` PAM fallback),
-     `remote-approval` target `3a039c8`.
-   - Basement: user release `10f1a23` with no card, September waiter still active (item 12a),
-     `remote-approval` target not yet updated to `3a039c8` with `quiet`.
-   Next: when the owner is at a machine, roll out `9156d53` (user + `--system` where root-half
-   files changed, including Asus's checked `system-auth` stack and basement's card/waiter
-   replacement).
-2. **Basement's release has no card.** Basement's `10f1a23` install predates the card requirement
-   there, so its next install stops with the "no authentication card" message unless `--auth-card`
-   is passed. That is expected. Copy `plugin/AuthCard.qml` from main's `72ecf73` export.
+1. **Four-host rollout of `323aa3d` is done.** Checked 5 December. All four machines run user
+   release `323aa3d-card-6057deb3dc02` with empty drift, and `install.py install --system --check`
+   reports no FAIL on any of them. Legion and basement got their four changed root files
+   (`pam_waiter.py`, `pam_edit.py`, `system_apply.py`, `auth_apply.py`) through one `--system`
+   run each, approved from main's seat over SSH. Asus's root half, with the checked `system-auth`
+   shape, was already current. Basement's September waiter is gone: no `fido-wait-free`, and
+   `fido-contention-watch` is inactive. `approve-pam` on all four is the `3a039c8` build with
+   `quiet`. Not yet checked: a labelled local `pkexec` card on Legion's and Asus's own screens.
+2. **Basement now has a card.** Installed 5 December with `--auth-card` from main's `72ecf73`
+   export, so later installs there need no flag.
 3. **The update-rollout check is ready for that release.** machine-configuration `fff0ec4`
    checks `ntw.ssh-askpass` as enabled instead of through the removed `ssh-askpass-seat` IPC
    target. Done on 1 December.
-4. **Git push status.** `origin/master` is at `cd78670`. `master` (`9156d53`) is 3 commits ahead
-   (`08392f3`, `ab7e197`, `9156d53` from `fix/asus-waiter`). **Owner** decides when to push.
+4. **Git push status.** `origin/master` and `master` were both at `323aa3d` on 5 December.
 5. **`approval-seat` / `remote-approval` alignment.** `remote-approval` `3a039c8` (`pam-quiet`) is
-   installed on main, Legion and Asus. Basement still needs the `3a039c8` `--role target` install
-   to add `quiet` to its `approve-pam` line. Verify main and Asus Herdr pane choices if any seat
+   installed on all four machines, each with `quiet` (checked 5 December by the binary hash). Verify main and Asus Herdr pane choices if any seat
    binary still predates `d24665b`.
 6. **`desktop-ssh` installer not run.** machine-configuration `20d6e50` makes `desktop-ssh` use
    `/usr/bin/ssh` and removes the `~/.bashrc` PATH helper. All four machines still have the old
@@ -70,8 +58,7 @@ state, the evidence, and the next step. Items marked **owner** need a decision o
 6b. **Polkit cards hiding (`cards-hide-again`) is merged (`a742591`).** Merged 2 December.
     `PATCHED_QUICKSHELL` now includes the `0.3.2.r7` builds, `pam_edit.is_approve_pam_line` exempts
     the strict `quiet` `approve-pam` lines, and `remote-approval` `3a039c8` adds `quiet` on main,
-    Legion and Asus. Remaining: finish the root `--system` rollout on Asus and basement (with
-    `3a039c8` on basement) so `install.py install --system --check` passes cleanly on all four.
+    Legion and Asus. The root `--system` rollout finished on 5 December; `--check` passes on all four.
 6c. **Reinstalling a seat closes every SSH connection without warning.** On 1 December
     `remote-approval-install install --role seat` ran `ssh -O exit` for each host. `remote-approval`
     `b1db8f8` (and later `3a039c8`) tells the owner when a login gives up after its card was shown.
