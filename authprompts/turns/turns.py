@@ -239,20 +239,57 @@ def read_entry(path: Path) -> AnyEntry | None:
         return None
 
 
+_MOUNTINFO_ESC = re.compile(r"\\([0-7]{3})")
+
+
+def _unescape_mountinfo(field: str) -> str:
+    return _MOUNTINFO_ESC.sub(lambda m: chr(int(m.group(1), 8)), field)
+
+
+def _mount_device(path: Path) -> tuple[int, int] | None:
+    """Superblock major:minor for `path` from mountinfo (matches /proc/locks on Btrfs)."""
+    try:
+        resolved = str(path.resolve())
+        lines = (Path(procs.PROC) / "self" / "mountinfo").read_text().splitlines()
+    except OSError:
+        return None
+    best_len = -1
+    best_dev: tuple[int, int] | None = None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        mount_point = _unescape_mountinfo(parts[4])
+        if (
+            mount_point == "/"
+            or resolved == mount_point
+            or resolved.startswith(mount_point + "/")
+        ) and len(mount_point) > best_len:
+            maj_s, sep, min_s = parts[2].partition(":")
+            if sep and maj_s.isdigit() and min_s.isdigit():
+                best_len = len(mount_point)
+                best_dev = (int(maj_s), int(min_s))
+    return best_dev
+
+
 def flock_held(path: Path) -> bool:
     """True if some process holds (not merely waits for) an FLOCK on this file."""
     try:
         st = path.stat()
     except OSError:
         return False
-    key = (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+    keys: dict[tuple[int, int, int], str] = {
+        (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino): str(path)
+    }
+    mount_dev = _mount_device(path)
+    if mount_dev is not None:
+        keys[(mount_dev[0], mount_dev[1], st.st_ino)] = str(path)
     try:
         lines = (Path(procs.PROC) / "locks").read_text().splitlines()
     except OSError:
         return False
     return any(
-        not waiting
-        for _pid, _path, waiting in fido_locks.parse_locks({key: str(path)}, lines)
+        not waiting for _pid, _path, waiting in fido_locks.parse_locks(keys, lines)
     )
 
 

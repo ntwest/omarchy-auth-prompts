@@ -40,7 +40,10 @@ class Lab:
     env: dict[str, str]
 
     def ssh(
-        self, *args: str, env: dict[str, str] | None = None
+        self,
+        *args: str,
+        env: dict[str, str] | None = None,
+        start_new_session: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["/usr/bin/ssh", "-F", str(self.config), *args],
@@ -50,6 +53,7 @@ class Lab:
             timeout=30,
             check=False,
             stdin=subprocess.DEVNULL,
+            start_new_session=start_new_session,
         )
 
     def popen(
@@ -246,7 +250,12 @@ def test_one_turn_per_connection_released_when_ssh_exits(lab: Lab) -> None:
 def test_batch_mode_without_tty_queues_with_askpass(lab: Lab) -> None:
     askpass = stub(lab.dir / "askpass", "#!/bin/sh\nexit 1\n")
     done = lab.ssh(
-        "-o", "BatchMode=yes", "lab", "true", env={**lab.env, "SSH_ASKPASS": askpass}
+        "-o",
+        "BatchMode=yes",
+        "lab",
+        "true",
+        env={**lab.env, "SSH_ASKPASS": askpass, "DISPLAY": ":0"},
+        start_new_session=True,
     )
     assert done.returncode == 0, done.stderr
     assert len(lab.registrations()) == 1

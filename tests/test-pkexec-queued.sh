@@ -142,14 +142,21 @@ check "waiting line names the polkit request" "$?" 0
 
 # 6c. A click on the waiting notification (auth-turn cancel) ends the wait: 130, no pkexec.
 : >"$tmp/log"
-sleep 3 &
+sleep 30 &
 holder=$!
 "$at" register --kind ssh --pid $holder --label "root@h" >/dev/null
 "$tool" clicked 2>/dev/null &
 p=$!
-sleep 0.7
-seq=$("$at" list --json | /usr/bin/python3 -c 'import json,sys; print([e for e in json.load(sys.stdin)["entries"] if e["kind"] == "pkexec"][0]["seq"])')
-start=$("$at" list --json | /usr/bin/python3 -c 'import json,sys; print([e for e in json.load(sys.stdin)["entries"] if e["kind"] == "pkexec"][0]["pid_start"])')
+seq=""
+start=""
+for _ in $(seq 1 50); do
+  pair=$("$at" list --json | /usr/bin/python3 -c 'import json,sys; es=[e for e in json.load(sys.stdin)["entries"] if e["kind"] == "pkexec"]; es and print(es[0]["seq"], es[0]["pid_start"])')
+  if [ -n "$pair" ]; then
+    read -r seq start <<<"$pair"
+    break
+  fi
+  sleep 0.1
+done
 "$at" cancel --seq "$seq" --start "$start" >/dev/null
 wait $p
 rc=$?

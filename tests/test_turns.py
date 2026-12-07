@@ -92,6 +92,23 @@ def test_flock_held_counts_holders_not_waiters(
     assert turns.flock_held(lock)
 
 
+def test_flock_held_matches_btrfs_mountinfo_superblock(
+    fake: FakeSystem, tmp_path: Path
+) -> None:
+    lock = tmp_path / "pkexec.lock"
+    lock.touch()
+    ino = lock.stat().st_ino
+    mount_point = str(tmp_path.resolve()).replace(" ", r"\040")
+    (fake.proc / "self").mkdir(exist_ok=True)
+    (fake.proc / "self" / "mountinfo").write_text(
+        f"189 35 0:59 /@scratch {mount_point} rw - btrfs /dev/sdb1 rw\n"
+    )
+    (fake.proc / "locks").write_text(
+        f"1: FLOCK  ADVISORY  WRITE 4342 00:3b:{ino} 0 EOF\n"
+    )
+    assert turns.flock_held(lock)
+
+
 def test_waiting_pkexec_entry_lives_by_pid(tmp_path: Path) -> None:
     tl = turns.TurnList(tmp_path / "q")
     e = tl.register("pkexec", me(), "pkexec true", "y")
