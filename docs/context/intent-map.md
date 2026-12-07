@@ -62,14 +62,9 @@ blocks delivery.
 ## Needs owner decision
 
 - **`hold:update`:** run `rollout test` on main to resume nightly updates (retirement plan step 6).
-- **Asus to basement root route:** decide whether Asus's seat should have a `root-basement` route at
-  all.
-- **`desktop-ssh` installer:** when to run `install-desktop-ssh.sh` on each host to remove the old
-  PATH helper and dangling `~/.local/bin/ssh` link.
-- **Main's seat card link:** repoint `remote-approval-install`'s `--cards-plugin` on main from the
-  live `/mnt/work/projects/auth-cards/plugin` checkout to a clean worktree or fixed export.
+- **`desktop-ssh` installer:** ran on main on 2026-12-07; decide when to run `install-desktop-ssh.sh`
+  on Legion, Asus, and basement.
 - **PIN once per boot:** whether a successful disk PIN also satisfies that boot's first screen-key PIN (the 25 October draft's middle policy).
-- **Companion packaging spec:** abandoned because it assumed the removed seat signer; decide whether to delete the `auth-plugin-spec` and `unlock-ux-plan` worktrees and branches.
 - **Older policy choices:** what to do with the private lock-screen finding; remote-session PAM
   policy; the final profile and PIN policy; restoring `system-auth`; and the second-key PIN
   placeholder.
