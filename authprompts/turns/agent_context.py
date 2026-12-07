@@ -26,7 +26,12 @@ def normalize(value: object) -> AgentContext | None:
         return None
     fields = cast("dict[str, object]", value)
     result: AgentContext = {}
-    for field, limit in (("agent", 512), ("session", 512), ("cwd", 1024), ("reason", 512)):
+    for field, limit in (
+        ("agent", 512),
+        ("session", 512),
+        ("cwd", 1024),
+        ("reason", 512),
+    ):
         field_value = fields.get(field)
         if isinstance(field_value, str) and (cleaned := clean(field_value, limit)):
             result[field] = cleaned
@@ -39,6 +44,6 @@ def parse(value: str | None) -> AgentContext | None:
         return None
     try:
         decoded: object = json.loads(value)
-    except (json.JSONDecodeError, RecursionError):
+    except json.JSONDecodeError, RecursionError:
         return None
     return normalize(decoded)

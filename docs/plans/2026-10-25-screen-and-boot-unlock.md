@@ -101,7 +101,7 @@ The intended YubiKeys are the existing 5 NFC, serial `REDACTED-NFC-A`, and 5C Na
 Their SSH, polkit and unattended-update registrations do not enroll them for screen or disk unlock.
 
 | Machine | USB filesystem UUID | Root LUKS UUID |
-|---|---|---|
+| --- | --- | --- |
 | `omarchy-main` | `369f6125-9093-4b2d-a4b6-e48d3aa6068c` | `32d7fa2e-8cf0-4cfa-a100-a9767ef43603` |
 | `omarchy-legion-laptop` | `37c66e69-9afe-484c-af62-35f87435a77f` | `cd4e6d66-1e53-4122-9bd0-2012d5fd8532` |
 | `omarchy-asus-l203m` | `77e2f409-df6a-491a-b210-f662733c7b32` | `f71f0c0a-f9b9-4191-912d-f20fbe30cee9` |
@@ -133,7 +133,7 @@ If USB unlock is unavailable or fails, offer either enrolled YubiKey and the dis
 The owner extended the earlier PIN-at-boot preference on 2026-10-25: support three configurable key policies. Method order is independent of this policy.
 
 | Policy | YubiKey disk unlock | Screen key unlock |
-|---|---|---|
+| --- | --- | --- |
 | Touch only | Touch, no PIN | Touch, no PIN |
 | PIN once per boot | PIN plus touch | PIN plus touch until the first qualifying key authentication for this boot; touch only afterward |
 | PIN every time | PIN plus touch | PIN plus touch on every key unlock |

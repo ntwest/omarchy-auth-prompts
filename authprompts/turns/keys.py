@@ -39,14 +39,20 @@ _AAGUID = re.compile(r"^aaguid: ([0-9a-f]{32})$", re.M)
 class Reading:
     device: str
     retries: int
-    usb: str   # sysfs path of the USB device: the same key in the same port
+    usb: str  # sysfs path of the USB device: the same key in the same port
     plug: str  # boot id + busnum:devnum: changes on every replug and every reboot
-    bio: bool = False                # `bioEnroll` among the options: fingers enrolled on the key
-    uv_retries: int | None = None    # fingerprint tries left ("uv retries: N"); None: undefined
-    client_pin: bool | None = None   # `clientPin` (a PIN is set) / `noclientPin` (none); None: no PIN support
-    aaguid: str | None = None        # the authenticator model (32 hex digits); None: not reported
-    serial_checked: bool = False     # the YubiKey serial was read for this reading
-    serial: int | None = None        # that serial; None: not a YubiKey or unreadable
+    bio: bool = False  # `bioEnroll` among the options: fingers enrolled on the key
+    uv_retries: int | None = (
+        None  # fingerprint tries left ("uv retries: N"); None: undefined
+    )
+    client_pin: bool | None = (
+        None  # `clientPin` (a PIN is set) / `noclientPin` (none); None: no PIN support
+    )
+    aaguid: str | None = (
+        None  # the authenticator model (32 hex digits); None: not reported
+    )
+    serial_checked: bool = False  # the YubiKey serial was read for this reading
+    serial: int | None = None  # that serial; None: not a YubiKey or unreadable
 
 
 REAL_SYSFS_HIDRAW = "/sys/class/hidraw"
@@ -74,9 +80,15 @@ def token_info(device: str) -> str | None:
     if tool is None:
         return None
     try:
-        done = subprocess.run([tool, "-I", device], capture_output=True, text=True,
-                              timeout=5, check=False, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
+        done = subprocess.run(
+            [tool, "-I", device],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except OSError, subprocess.TimeoutExpired:
         return None
     return done.stdout if done.returncode == 0 else None
 
@@ -116,7 +128,7 @@ def parse_aaguid(info: str) -> str | None:
 def _boot_id() -> str:
     try:
         return (Path(procs.PROC) / "sys/kernel/random/boot_id").read_text().strip()
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return ""
 
 
@@ -150,9 +162,16 @@ def single_device_reading() -> Reading | None:
     if info is None or retries is None:
         return None
     usb, plug = identity if identity is not None else ("", "")
-    return Reading(device=found[0], retries=retries, usb=usb, plug=plug, bio=parse_bio(info),
-                   uv_retries=parse_uv_retries(info), client_pin=parse_client_pin(info),
-                   aaguid=parse_aaguid(info))
+    return Reading(
+        device=found[0],
+        retries=retries,
+        usb=usb,
+        plug=plug,
+        bio=parse_bio(info),
+        uv_retries=parse_uv_retries(info),
+        client_pin=parse_client_pin(info),
+        aaguid=parse_aaguid(info),
+    )
 
 
 def _store() -> Path:
@@ -163,7 +182,7 @@ def _records() -> dict[str, object]:
     """pin-retries.json's per-device records ({} when it is missing or not ours)."""
     try:
         data: object = json.loads(_store().read_text())
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return {}
     if isinstance(data, dict):
         found = cast("dict[str, object]", data).get("devices")
@@ -200,15 +219,19 @@ def plugged_reading() -> tuple[str, bool | None] | None:
     if rec is None:
         return None
     plug, value = rec.get("plug"), rec.get("client_pin")
-    return (plug if isinstance(plug, str) else "", value if isinstance(value, bool) else None)
+    return (
+        plug if isinstance(plug, str) else "",
+        value if isinstance(value, bool) else None,
+    )
 
 
 @dataclass(frozen=True)
 class PluggedIdentity:
     """Which key is plugged in, as far as this plug-in's readings tell. Opens no device."""
+
     aaguid: str
-    serial_checked: bool   # a reading during this plug-in tried the YubiKey serial
-    serial: int | None     # the serial it found; None: not a YubiKey or unreadable
+    serial_checked: bool  # a reading during this plug-in tried the YubiKey serial
+    serial: int | None  # the serial it found; None: not a YubiKey or unreadable
 
 
 def plugged_identity() -> PluggedIdentity | None:
@@ -219,8 +242,11 @@ def plugged_identity() -> PluggedIdentity | None:
     aaguid, serial = rec.get("aaguid"), rec.get("serial")
     if not isinstance(aaguid, str):
         return None
-    return PluggedIdentity(aaguid=aaguid, serial_checked="serial" in rec,
-                           serial=serial if type(serial) is int else None)
+    return PluggedIdentity(
+        aaguid=aaguid,
+        serial_checked="serial" in rec,
+        serial=serial if type(serial) is int else None,
+    )
 
 
 def plugged_pin_set() -> bool | None:
@@ -244,11 +270,21 @@ def check_replug(reading: Reading) -> bool:
     if isinstance(rec, dict):
         fields = cast("dict[str, object]", rec)
         old = fields.get("baseline")
-        if fields.get("plug") == reading.plug and type(old) is int and old > reading.retries:
+        if (
+            fields.get("plug") == reading.plug
+            and type(old) is int
+            and old > reading.retries
+        ):
             baseline = old
-        if fields.get("plug") == reading.plug:   # the same plug-in: the same key and serial
+        if (
+            fields.get("plug") == reading.plug
+        ):  # the same plug-in: the same key and serial
             kept = {k: fields[k] for k in ("aaguid", "serial") if k in fields}
-    record: dict[str, object] = {"plug": reading.plug, "baseline": baseline, "bio": reading.bio}
+    record: dict[str, object] = {
+        "plug": reading.plug,
+        "baseline": baseline,
+        "bio": reading.bio,
+    }
     if reading.uv_retries is not None:
         record["uv_retries"] = reading.uv_retries
     if reading.client_pin is not None:

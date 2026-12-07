@@ -19,14 +19,23 @@ def body(name: str, text: str = QML) -> str:
     """The text of a QML/JS function or handler, up to the next one."""
     m = re.search(rf"function {name}\(|{name}:\s*\{{", text)
     assert m is not None, name
-    rest = text[m.end():]
+    rest = text[m.end() :]
     nxt = re.search(r"\n\s*(function \w+\(|on\w+:\s*[\{\w])", rest)
     return rest[: nxt.start()] if nxt else rest
 
 
-@pytest.mark.parametrize("handler", ["onIsResponseRequiredChanged", "onInputPromptChanged",
-                                     "onResponseVisibleChanged", "onSupplementaryMessageChanged",
-                                     "onSupplementaryIsErrorChanged", "onFailedChanged", "onAuthenticationFailed"])
+@pytest.mark.parametrize(
+    "handler",
+    [
+        "onIsResponseRequiredChanged",
+        "onInputPromptChanged",
+        "onResponseVisibleChanged",
+        "onSupplementaryMessageChanged",
+        "onSupplementaryIsErrorChanged",
+        "onFailedChanged",
+        "onAuthenticationFailed",
+    ],
+)
 def test_every_pam_conversation_signal_shows_the_card(handler: str) -> None:
     assert "root.pamEvent()" in body(handler)
 
@@ -42,17 +51,24 @@ def test_the_companions_bio_words_the_key_hint() -> None:
     preview starts without it."""
     said = body("companionSaid")
     assert "companionBio = msg.bio" in said
-    assert said.index("String(flow.cookie || \"\") !== cookie) return") < said.index("companionBio = msg.bio")
+    assert said.index('String(flow.cookie || "") !== cookie) return') < said.index(
+        "companionBio = msg.bio"
+    )
     assert "companionBio = false" in body("resetSnapshot")
     assert "companionBio = st.bio" in body("preview")
-    assert ('SecurityKey.securityKeyHint(Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount, '
-            'companionBio)') in QML
+    assert (
+        'SecurityKey.securityKeyHint(Commons.Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount, '
+        "companionBio)"
+    ) in QML
 
 
 def test_one_companion_per_cookie_and_flows_active_at_load() -> None:
     start = body("startCompanion")
     assert "if (companions[cookie]) return companions[cookie]" in start
-    assert "Component.onCompleted: if (polkitAgent.isActive && polkitAgent.flow) beginFlow()" in QML
+    assert (
+        "Component.onCompleted: if (polkitAgent.isActive && polkitAgent.flow) beginFlow()"
+        in QML
+    )
 
 
 def test_the_cookie_travels_on_stdin_and_the_start_line_goes_first() -> None:
@@ -65,7 +81,9 @@ def test_the_cookie_travels_on_stdin_and_the_start_line_goes_first() -> None:
 def test_hidden_means_no_window_and_the_lock_check_runs_while_active() -> None:
     assert "visible: root.dialogVisible" in QML
     assert "running: polkitAgent.isActive && !root.closing && !root.previewing" in QML
-    assert "if (previewing || closing || !polkitAgent.isActive) return" in body("blockWhileLocked")
+    assert "if (previewing || closing || !polkitAgent.isActive) return" in body(
+        "blockWhileLocked"
+    )
 
 
 def test_the_input_guard_blocks_keys_and_submit() -> None:
@@ -88,7 +106,9 @@ def test_the_companion_hears_cancel_before_the_flow_is_cancelled() -> None:
     """The flow can complete synchronously inside cancelAuthenticationRequest (its companion then
     only sees EOF), so the word goes first."""
     cancel = body("cancelRequest")
-    assert cancel.index('c.send("cancel")') < cancel.index("flow.cancelAuthenticationRequest()")
+    assert cancel.index('c.send("cancel")') < cancel.index(
+        "flow.cancelAuthenticationRequest()"
+    )
 
 
 def test_a_companion_that_never_started_is_cleaned_up_and_state_resets() -> None:
@@ -107,7 +127,9 @@ def test_a_new_request_holds_its_window_back_while_the_companion_confirms() -> N
     assert "holdingBack = true" in begin
     assert "holdBackTimer.restart()" in begin
     assert begin.index("holdingBack = true") < begin.index("startCompanion(")
-    assert "companion: companionState, holding: holdingBack, lockHeld: lockHeld})" in QML
+    assert (
+        "companion: companionState, holding: holdingBack, lockHeld: lockHeld})" in QML
+    )
     assert "interval: PolkitModel.holdBackMs()" in QML
     assert "onTriggered: root.holdingBack = false" in QML
     assert "armInputGuard()" in body("onDialogVisibleChanged")
@@ -122,7 +144,11 @@ def test_a_card_that_appeared_stays_until_the_request_ends() -> None:
     flag is set whenever the window appears, reset only when a new request begins, and never by
     what the companion says."""
     # No binding loop: dialogVisible does not read the latch that its own change signal sets.
-    binding = QML[QML.index("readonly property bool dialogVisible"):QML.index("// We show one method at a time")]
+    binding = QML[
+        QML.index("readonly property bool dialogVisible") : QML.index(
+            "// We show one method at a time"
+        )
+    ]
     assert "cardAppeared" not in binding
     shown = body("onDialogVisibleChanged")
     assert shown.index("cardAppeared = true") < shown.index("armInputGuard()")
@@ -130,7 +156,10 @@ def test_a_card_that_appeared_stays_until_the_request_ends() -> None:
     assert begin.index("cardAppeared = false") < begin.index("startCompanion(")
     assert begin.index("if (dialogVisible) {") > begin.index("pamEvent()")
     said = body("companionSaid")
-    assert "PolkitModel.companionStateAfter(companionState, msg.state, cardAppeared)" in said
+    assert (
+        "PolkitModel.companionStateAfter(companionState, msg.state, cardAppeared)"
+        in said
+    )
     assert "cardAppeared =" not in said
     assert "cardAppeared" not in body("cancelFromCompanion")
 
@@ -141,11 +170,16 @@ def test_the_card_dismisses_its_requests_waiting_notice_when_it_appears() -> Non
     assert "dismissWaitingNotice()" in body("onDialogVisibleChanged")
     begin = body("beginFlow")
     assert begin.index("if (dialogVisible) {") < begin.index("dismissWaitingNotice()")
-    assert "dismissWaitingNotice()" in body("companionSaid")        # a token learned after the show
+    assert "dismissWaitingNotice()" in body(
+        "companionSaid"
+    )  # a token learned after the show
     fn = body("dismissWaitingNotice")
     assert "PolkitModel.dismissNoticeOnShow(" in fn
     assert "previewing: previewing" in fn
-    assert 'command: ["omarchy-shell", "notifications", "dismiss", root.dismissedToken]' in QML
+    assert (
+        'command: ["omarchy-shell", "notifications", "dismiss", root.dismissedToken]'
+        in QML
+    )
     for fn_name in ("resetSnapshot", "beginFlow"):
         assert 'companionToken = ""' in body(fn_name)
         assert 'dismissedToken = ""' in body(fn_name)
@@ -181,29 +215,48 @@ def test_the_hold_back_starts_when_a_request_becomes_active_and_ends_with_it() -
 
 
 def test_the_poll_and_the_first_reading_both_go_through_lock_step() -> None:
-    poll = QML[QML.index("id: sessionLockProc"):QML.index("id: sessionLockTimer")]
+    poll = QML[QML.index("id: sessionLockProc") : QML.index("id: sessionLockTimer")]
     assert "root.lockStep(state)" in poll
     assert "blockWhileLocked()" not in poll
     assert "lockStep(lockState)" in body("companionLockRead")
-    assert "if (previewing || closing || !polkitAgent.isActive) return" in body("lockStep")
+    assert "if (previewing || closing || !polkitAgent.isActive) return" in body(
+        "lockStep"
+    )
 
 
 def test_lock_step_is_thin_wiring_for_the_pure_transition() -> None:
     """The decision lives in PolkitModel.lockTransition (tested in test-model.js); the card passes the
     inputs, stores the next hold, sends the words it returns and cancels when told."""
     step = body("lockStep")
-    assert "PolkitModel.lockTransition(lockHold, {lock: lockState, approvePam: approvePamFirst," in step
+    assert (
+        "PolkitModel.lockTransition(lockHold, {lock: lockState, approvePam: approvePamFirst,"
+        in step
+    )
     assert "cue: securityKeyCueConfigured" in step
-    assert 'companion: c ? companionState : "none"' in step           # no companion counts as `turn`
+    assert (
+        'companion: c ? companionState : "none"' in step
+    )  # no companion counts as `turn`
     assert "pamSeen: pamSeen," in step
     assert "cardAppeared: cardAppeared" in step
-    assert "holdMs: PolkitModel.lockedHoldMs(), provisionalMs: PolkitModel.provisionalHoldMs()" in step
+    assert (
+        "holdMs: PolkitModel.lockedHoldMs(), provisionalMs: PolkitModel.provisionalHoldMs()"
+        in step
+    )
     assert "flowCompleted: !!(flow && flow.isCompleted)" in step
     assert "lockHold = r.hold" in step
     assert "c.send(r.words[i])" in step
-    assert step.index("lockHold = r.hold") < step.index("c.send(r.words[i])") < step.index("if (r.cancel) blockWhileLocked()")
-    for decision in ("lockedAction(", "Date.now() - lockHold", "=== \"cancel\"", "=== \"hold\""):
-        assert decision not in step                                    # no decision logic left in QML
+    assert (
+        step.index("lockHold = r.hold")
+        < step.index("c.send(r.words[i])")
+        < step.index("if (r.cancel) blockWhileLocked()")
+    )
+    for decision in (
+        "lockedAction(",
+        "Date.now() - lockHold",
+        '=== "cancel"',
+        '=== "hold"',
+    ):
+        assert decision not in step  # no decision logic left in QML
 
 
 def test_a_completed_flow_is_never_blocked() -> None:
@@ -212,14 +265,16 @@ def test_a_completed_flow_is_never_blocked() -> None:
 
 def test_a_provisional_hold_is_rechecked_at_its_bound_between_polls() -> None:
     assert "provisionalHoldTimer.restart()" in body("beginFlow")
-    timer = QML[QML.index("id: provisionalHoldTimer"):]
-    timer = timer[:timer.index("\n  }")]
+    timer = QML[QML.index("id: provisionalHoldTimer") :]
+    timer = timer[: timer.index("\n  }")]
     assert "interval: PolkitModel.provisionalHoldMs()" in timer
     assert "root.lockStep(" in timer
-    assert 'root.lastLockState !== ""' in timer                       # no reading yet: do nothing
+    assert 'root.lastLockState !== ""' in timer  # no reading yet: do nothing
 
 
-def test_a_held_request_is_hidden_and_cancelled_by_turn_pam_or_a_dead_companion() -> None:
+def test_a_held_request_is_hidden_and_cancelled_by_turn_pam_or_a_dead_companion() -> (
+    None
+):
     assert "lockHeld: lockHeld})" in QML
     assert "readonly property bool lockHeld: lockHold.held && !closing" in QML
     assert 'lockStep("locked")' in body("companionSaid")
@@ -235,11 +290,15 @@ def test_the_hold_belongs_to_one_request() -> None:
 
 
 def test_the_pam_file_is_checked_for_a_leading_approve_pam() -> None:
-    assert "approvePamFirst = PolkitModel.approvePamFirstFromPamConfig(raw)" in body("loadPamConfig")
+    assert "approvePamFirst = PolkitModel.approvePamFirstFromPamConfig(raw)" in body(
+        "loadPamConfig"
+    )
     assert "root.approvePamFirst = false" in body("onLoadFailed")
 
 
-def test_the_companion_starts_only_after_the_first_lock_reading_and_the_line_carries_it() -> None:
+def test_the_companion_starts_only_after_the_first_lock_reading_and_the_line_carries_it() -> (
+    None
+):
     """On today's targets may_hide is False, so a companion that started before the reading would say
     `turn` on its first tick: the start line is written after the reading (or its timeout)."""
     assert "message: String(flow.message" in body("startCompanion")
@@ -248,11 +307,14 @@ def test_the_companion_starts_only_after_the_first_lock_reading_and_the_line_car
     assert start.index("lockKnown = true") < start.index("writeStart()")
     assert "!lockKnown" in body("writeStart", COMPANION)
     assert "lockProbe.running = true" in COMPANION
-    probe = COMPANION[COMPANION.index("id: lockProbe"):COMPANION.index("id: proc")]
+    probe = COMPANION[COMPANION.index("id: lockProbe") : COMPANION.index("id: proc")]
     assert 'command: ["omarchy-hyprland-session-locked"]' in probe
     assert 'companion.startWith(lockState === "locked")' in probe
     assert "companion.lockRead(companion.cookie, lockState)" in probe
-    assert "onLockRead: function(cookie, lockState) { root.companionLockRead(cookie, lockState) }" in QML
+    assert (
+        "onLockRead: function(cookie, lockState) { root.companionLockRead(cookie, lockState) }"
+        in QML
+    )
     # timeout: start held and assume the hold; only a later reading releases it (unknown counts as
     # unlocked only once a reading exists: the probe's own `unknown` starts the line with false)
     assert "companion.startWith(true)" in probe
@@ -265,7 +327,9 @@ def test_the_companion_starts_only_after_the_first_lock_reading_and_the_line_car
 def test_the_provisional_hold_is_under_the_companions_claim_wait() -> None:
     from authprompts.base import settings
 
-    model = (Path(__file__).resolve().parent.parent / "polkit-dialog/PolkitModel.js").read_text()
+    model = (
+        Path(__file__).resolve().parent.parent / "polkit-dialog/PolkitModel.js"
+    ).read_text()
     m = re.search(r"^var PROVISIONAL_HOLD_MS = (\d+)", model, re.MULTILINE)
     assert m is not None
     # PAM starts before the card's request clock does, so the real margin is smaller than this one
@@ -275,7 +339,9 @@ def test_the_provisional_hold_is_under_the_companions_claim_wait() -> None:
 def test_the_cards_hold_matches_the_settings_default() -> None:
     from authprompts.base import settings
 
-    model = (Path(__file__).resolve().parent.parent / "polkit-dialog/PolkitModel.js").read_text()
+    model = (
+        Path(__file__).resolve().parent.parent / "polkit-dialog/PolkitModel.js"
+    ).read_text()
     m = re.search(r"^var LOCKED_HOLD_MS = (\d+)", model, re.MULTILINE)
     assert m is not None
     assert int(m.group(1)) / 1000 == settings.TIMINGS["locked_hold"][0]
@@ -292,7 +358,13 @@ def test_each_request_and_each_touch_prompt_gets_its_own_touch_deadline() -> Non
 
 
 def test_only_an_unanswered_touch_prompt_on_screen_is_cancelled() -> None:
-    timer = QML[QML.index("id: countdownTimer"):]
+    timer = QML[QML.index("id: countdownTimer") :]
     timer = timer[: timer.index("\n  }\n")]
-    assert "running: root.dialogVisible && !root.closing && !root.previewing && root.keyDeadline > 0" in timer
-    assert "PolkitModel.expiresNow(root.presentationMode, root.keyDeadline, root.nowUnix)) root.cancelRequest()" in timer
+    assert (
+        "running: root.dialogVisible && !root.closing && !root.previewing && root.keyDeadline > 0"
+        in timer
+    )
+    assert (
+        "PolkitModel.expiresNow(root.presentationMode, root.keyDeadline, root.nowUnix)) root.cancelRequest()"
+        in timer
+    )

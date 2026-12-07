@@ -129,9 +129,11 @@ RELEASE_FILES: list[str] = [
 # The auth-cards card is copied into each plugin inside an immutable release.
 SSH_AUTH_CARD = "ssh-askpass/plugin/AuthUi/AuthCard.qml"
 PACKAGED_AUTH_CARDS = (LOCAL_AUTH_CARD, SSH_AUTH_CARD)
-NO_AUTH_CARD_MESSAGE = ("no authentication card: pass --auth-card /path/to/auth-cards/plugin/AuthCard.qml "
-                        "(the active release has none to carry forward). On a host without an auth-cards "
-                        "checkout, first copy plugin/AuthCard.qml from main's auth-cards checkout to the host")
+NO_AUTH_CARD_MESSAGE = (
+    "no authentication card: pass --auth-card /path/to/auth-cards/plugin/AuthCard.qml "
+    "(the active release has none to carry forward). On a host without an auth-cards "
+    "checkout, first copy plugin/AuthCard.qml from main's auth-cards checkout to the host"
+)
 # ~/.local/bin/<name> -> the release program it runs.
 LAUNCHERS: dict[str, str] = {
     "pkexec-queued": "bin/pkexec-queued",
@@ -141,16 +143,32 @@ LAUNCHERS: dict[str, str] = {
 }
 # Launchers of the retired seat signer. A release that installs one is refused, so a rollback cannot
 # bring the old signer back.
-RETIRED_SEAT_LAUNCHERS = frozenset({"ssh-seat-job", "ssh-seat-remote", "ssh-seat-session"})
+RETIRED_SEAT_LAUNCHERS = frozenset(
+    {"ssh-seat-job", "ssh-seat-remote", "ssh-seat-session"}
+)
 # ~/.config/omarchy/plugins/<id> -> (release directory, files copied from it).
 PLUGINS: dict[str, tuple[str, list[str]]] = {
-    "ntw.polkit": ("polkit-dialog", ["PolkitAgent.qml", "Companion.qml", "AuthSettings.qml", "PolkitModel.js", "SecurityKey.js", "fido_locks.py",
-                                     "security-key-status.py", "pam-u2f-trace.py", "manifest.json",
-                                     "AuthUi/AuthCard.qml"]),
-    "ntw.ssh-askpass": ("ssh-askpass/plugin", ["shell.qml", "manifest.json", "AskpassModel.js",
-                                                   "AuthUi/AuthCard.qml"]),
+    "ntw.polkit": (
+        "polkit-dialog",
+        [
+            "PolkitAgent.qml",
+            "Companion.qml",
+            "AuthSettings.qml",
+            "PolkitModel.js",
+            "SecurityKey.js",
+            "fido_locks.py",
+            "security-key-status.py",
+            "pam-u2f-trace.py",
+            "manifest.json",
+            "AuthUi/AuthCard.qml",
+        ],
+    ),
+    "ntw.ssh-askpass": (
+        "ssh-askpass/plugin",
+        ["shell.qml", "manifest.json", "AskpassModel.js", "AuthUi/AuthCard.qml"],
+    ),
 }
-_INSTALL_PATHS_JS = "// Written by install.py: the installed launchers.\nvar authTurn = \"{bin}/auth-turn\"\n"
+_INSTALL_PATHS_JS = '// Written by install.py: the installed launchers.\nvar authTurn = "{bin}/auth-turn"\n'
 # Plugin files generated at install, "{bin}" replaced by ~/.local/bin: plugin id -> name -> text.
 PLUGIN_GENERATED: dict[str, dict[str, str]] = {
     "ntw.ssh-askpass": {
@@ -174,8 +192,12 @@ _VERSION_OK = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 
 
 def source_version(source: Path) -> tuple[str, bool]:
-    done = subprocess.run(["git", "-C", str(source), "describe", "--dirty", "--always"],
-                          capture_output=True, text=True, check=False)
+    done = subprocess.run(
+        ["git", "-C", str(source), "describe", "--dirty", "--always"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     if done.returncode != 0:
         raise InstallError(f"not a git checkout: {source}")
     version = done.stdout.strip()
@@ -193,24 +215,45 @@ class ReleaseSpec:
 
     @classmethod
     def current(cls) -> ReleaseSpec:
-        return cls(dict(LAUNCHERS), dict(PLUGINS), dict(PLUGIN_GENERATED), dict(HOME_TEMPLATES))
+        return cls(
+            dict(LAUNCHERS), dict(PLUGINS), dict(PLUGIN_GENERATED), dict(HOME_TEMPLATES)
+        )
 
     def dump(self) -> str:
-        return json.dumps({"launchers": self.launchers, "plugins": self.plugins,
-                           "plugin_generated": self.plugin_generated,
-                           "home_templates": self.home_templates}, indent=1) + "\n"
+        return (
+            json.dumps(
+                {
+                    "launchers": self.launchers,
+                    "plugins": self.plugins,
+                    "plugin_generated": self.plugin_generated,
+                    "home_templates": self.home_templates,
+                },
+                indent=1,
+            )
+            + "\n"
+        )
 
     @classmethod
     def load(cls, release: Path) -> ReleaseSpec:
         try:
-            data = cast("dict[str, dict[str, object]]", json.loads((release / "INSTALL.json").read_text()))
+            data = cast(
+                "dict[str, dict[str, object]]",
+                json.loads((release / "INSTALL.json").read_text()),
+            )
         except (OSError, ValueError) as e:
             raise InstallError(f"{release}: unreadable INSTALL.json") from e
         plugins = cast("dict[str, list[object]]", data["plugins"])
-        return cls(launchers=cast("dict[str, str]", data["launchers"]),
-                   plugins={k: (cast("str", v[0]), cast("list[str]", v[1])) for k, v in plugins.items()},
-                   plugin_generated=cast("dict[str, dict[str, str]]", data["plugin_generated"]),
-                   home_templates=cast("dict[str, str]", data["home_templates"]))
+        return cls(
+            launchers=cast("dict[str, str]", data["launchers"]),
+            plugins={
+                k: (cast("str", v[0]), cast("list[str]", v[1]))
+                for k, v in plugins.items()
+            },
+            plugin_generated=cast(
+                "dict[str, dict[str, str]]", data["plugin_generated"]
+            ),
+            home_templates=cast("dict[str, str]", data["home_templates"]),
+        )
 
 
 def is_python(program: Path) -> bool:
@@ -243,7 +286,9 @@ def release_hashes(release: Path) -> dict[str, str]:
 
 def verify_release_hashes(release: Path) -> None:
     try:
-        recorded: object = json.loads((release / "RELEASE.json").read_text(), object_pairs_hook=unique_json)
+        recorded: object = json.loads(
+            (release / "RELEASE.json").read_text(), object_pairs_hook=unique_json
+        )
         if recorded != release_hashes(release):
             raise InstallError("release digest mismatch; refusing activation")
     except (OSError, ValueError) as exc:
@@ -264,11 +309,15 @@ def selected_auth_card(lay: Layout, auth_card: Path | None) -> Path:
 
 def read_auth_card(path: Path) -> bytes:
     if path.name != "AuthCard.qml" or path.is_symlink() or not path.is_file():
-        raise InstallError(f"expected an auth-cards component named AuthCard.qml: {path}")
+        raise InstallError(
+            f"expected an auth-cards component named AuthCard.qml: {path}"
+        )
     try:
         data = path.read_bytes()
     except OSError as exc:
-        raise InstallError(f"cannot read the auth-cards component {path}: {exc}") from exc
+        raise InstallError(
+            f"cannot read the auth-cards component {path}: {exc}"
+        ) from exc
     if not data.strip():
         raise InstallError(f"empty auth-cards component: {path}")
     return data
@@ -310,11 +359,17 @@ def build_release(lay: Layout, version: str, inputs: ReleaseInputs) -> Path:
         (stage / LOCAL_AUTH_CARD_MARKER).touch()
         (stage / "VERSION").write_text(version + "\n")
         (stage / "INSTALL.json").write_text(ReleaseSpec.current().dump())
-        done = subprocess.run([PYTHON, "-I", "-m", "compileall", "-q", str(stage)],
-                              capture_output=True, text=True, check=False)
+        done = subprocess.run(
+            [PYTHON, "-I", "-m", "compileall", "-q", str(stage)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         if done.returncode != 0:
             raise InstallError(f"byte-compile failed: {done.stdout}{done.stderr}")
-        (stage / "RELEASE.json").write_text(json.dumps(release_hashes(stage), sort_keys=True, indent=1) + "\n")
+        (stage / "RELEASE.json").write_text(
+            json.dumps(release_hashes(stage), sort_keys=True, indent=1) + "\n"
+        )
         verify(stage, version)
         verify_release_hashes(stage)
     except BaseException:
@@ -336,18 +391,36 @@ def verify(stage: Path, version: str) -> None:
         program = stage / rel
         if is_python(program):
             cmd = [str(program), "--version"]
-            done = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False,
-                                  stdin=subprocess.DEVNULL)
+            done = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
             if done.returncode != 0 or done.stdout.strip() != version:
-                raise InstallError(f"{name} --version failed: {done.stdout}{done.stderr}")
+                raise InstallError(
+                    f"{name} --version failed: {done.stdout}{done.stderr}"
+                )
         else:
-            done = subprocess.run(["bash", "-n", str(program)], capture_output=True, text=True,
-                                  check=False)
+            done = subprocess.run(
+                ["bash", "-n", str(program)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
             if done.returncode != 0:
                 raise InstallError(f"{name}: syntax check failed: {done.stderr}")
     for check in VERIFY:
-        done = subprocess.run([str(stage / check[0]), *check[1:]], capture_output=True, text=True,
-                              timeout=60, check=False, stdin=subprocess.DEVNULL)
+        done = subprocess.run(
+            [str(stage / check[0]), *check[1:]],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
         if done.returncode != 0:
             raise InstallError(f"{' '.join(check)} failed: {done.stdout}{done.stderr}")
 
@@ -356,16 +429,22 @@ def launcher_text(lay: Layout, program: str) -> str:
     for p in (lay.current, lay.releases):
         if "'" in str(p):
             raise InstallError(f"path contains a single quote: {p}")
-    return ("#!/bin/sh\n"
-            f"# {NAME} launcher, written by install.py: runs the current release's {program}.\n"
-            f"IFS= read -r v < '{lay.current}' || exit 127\n"
-            f"exec '{lay.releases}/'\"$v\"'/{program}' \"$@\"\n")
+    return (
+        "#!/bin/sh\n"
+        f"# {NAME} launcher, written by install.py: runs the current release's {program}.\n"
+        f"IFS= read -r v < '{lay.current}' || exit 127\n"
+        f"exec '{lay.releases}/'\"$v\"'/{program}' \"$@\"\n"
+    )
 
 
 def _is_our_launcher(path: Path) -> bool:
     try:
-        return path.is_file() and not path.is_symlink() and f"# {NAME} launcher, written by install.py" in path.read_text()[:300]
-    except (OSError, ValueError):
+        return (
+            path.is_file()
+            and not path.is_symlink()
+            and f"# {NAME} launcher, written by install.py" in path.read_text()[:300]
+        )
+    except OSError, ValueError:
         return False
 
 
@@ -398,9 +477,13 @@ class Installer:
         if not exists(target):
             return
         if key not in self.m["files"] and _is_our_launcher(target):
-            return      # written by an earlier run that stopped before its manifest was saved
+            return  # written by an earlier run that stopped before its manifest was saved
         if key in self.m["files"]:
-            if target.is_file() and not target.is_symlink() and sha256(target) == self.m["files"][key]:
+            if (
+                target.is_file()
+                and not target.is_symlink()
+                and sha256(target) == self.m["files"][key]
+            ):
                 return
             saved = self._backup_path(target, "drift")
             saved.parent.mkdir(parents=True, exist_ok=True)
@@ -411,7 +494,9 @@ class Installer:
         saved.parent.mkdir(parents=True, exist_ok=True)
         target.rename(saved)
         self.m["backups"].setdefault(key, str(saved))
-        save_manifest(self.lay, self.m)         # journal: the backup is recorded before anything else is written
+        save_manifest(
+            self.lay, self.m
+        )  # journal: the backup is recorded before anything else is written
         self.out(f"  backed up {target} -> {saved}")
 
     def write_file(self, target: Path, data: bytes, mode: int) -> None:
@@ -426,15 +511,23 @@ class Installer:
             if path.is_dir() and not path.is_symlink():
                 continue
             key = str(path)
-            if key in self.m["files"] and path.is_file() and not path.is_symlink() \
-                    and sha256(path) == self.m["files"][key]:
+            if (
+                key in self.m["files"]
+                and path.is_file()
+                and not path.is_symlink()
+                and sha256(path) == self.m["files"][key]
+            ):
                 continue
             if "__pycache__" in path.parts:
                 continue
             saved = self._backup_path(path, "drift")
             saved.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, saved, follow_symlinks=False)
-            what = "changed by hand" if key in self.m["files"] else "not part of the plugin"
+            what = (
+                "changed by hand"
+                if key in self.m["files"]
+                else "not part of the plugin"
+            )
             self.out(f"  {path} was {what}; kept a copy as {saved}")
 
     def retire(self, spec: ReleaseSpec) -> None:
@@ -456,10 +549,18 @@ class Installer:
                 del self.m["files"][f]
             self.m["dirs"].remove(d)
             self._restore(d)
-        for f in [f for f in self.m["files"] if f not in wanted and str(Path(f).parent) not in wanted_dirs]:
+        for f in [
+            f
+            for f in self.m["files"]
+            if f not in wanted and str(Path(f).parent) not in wanted_dirs
+        ]:
             path = Path(f)
             if exists(path):
-                if path.is_file() and not path.is_symlink() and sha256(path) == self.m["files"][f]:
+                if (
+                    path.is_file()
+                    and not path.is_symlink()
+                    and sha256(path) == self.m["files"][f]
+                ):
                     path.unlink()
                 else:
                     self.out(f"  kept {f}: changed since it was installed")
@@ -493,7 +594,9 @@ class Installer:
         tmp = self.lay.plugins / f".{plugin}.tmp-{os.getpid()}"
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
-        files: dict[str, bytes] = {n: (release / rel_dir / n).read_bytes() for n in names}
+        files: dict[str, bytes] = {
+            n: (release / rel_dir / n).read_bytes() for n in names
+        }
         for n, text in spec.plugin_generated.get(plugin, {}).items():
             files[n] = text.format(bin=self.lay.bin).encode()
         for n, data in files.items():
@@ -523,8 +626,10 @@ class Installer:
         spec = ReleaseSpec.load(release)
         # Older releases predate this manifest; their existing rollback interface stays supported.
         if retired := sorted(RETIRED_SEAT_LAUNCHERS & spec.launchers.keys()):
-            raise InstallError(f"release {version} installs the retired seat signer ({', '.join(retired)}); "
-                               "refusing to activate it")
+            raise InstallError(
+                f"release {version} installs the retired seat signer ({', '.join(retired)}); "
+                "refusing to activate it"
+            )
         try:
             manifest = release / "RELEASE.json"
             if manifest.exists():
@@ -535,7 +640,9 @@ class Installer:
             self.m["releases"].append(version)
         self.retire(spec)
         for name, program in spec.launchers.items():
-            self.write_file(self.lay.bin / name, launcher_text(self.lay, program).encode(), 0o755)
+            self.write_file(
+                self.lay.bin / name, launcher_text(self.lay, program).encode(), 0o755
+            )
         for plugin in spec.plugins:
             self.install_plugin(plugin, release, spec)
         for target, template in spec.home_templates.items():
@@ -576,13 +683,18 @@ def shell_busy() -> list[str]:
         asking = p.comm in IN_FLIGHT_COMMS
         if not asking:
             continue
-        if settings.test_mode() and procs.environ_value(p.pid, settings.RUNTIME_VAR) != str(settings.runtime_dir()):
+        if settings.test_mode() and procs.environ_value(
+            p.pid, settings.RUNTIME_VAR
+        ) != str(settings.runtime_dir()):
             continue
         found.append(f"{p.comm} (pid {p.pid})")
     # A FIFO nobody has open is left over from a killed askpass, not a live prompt, unless it is
     # fresh: the askpass opens it only after its summon returns (at most IPC_TIMEOUT seconds).
     grace = askpass.IPC_TIMEOUT + 5
-    if any(_fifo_live(f, grace) for f in (settings.runtime_dir() / "ssh-askpass").glob("r.*")):
+    if any(
+        _fifo_live(f, grace)
+        for f in (settings.runtime_dir() / "ssh-askpass").glob("r.*")
+    ):
         found.append("an SSH askpass card")
     return found
 
@@ -590,20 +702,32 @@ def shell_busy() -> list[str]:
 def restart_shell(out: Callable[[str], None]) -> None:
     busy = shell_busy()
     if busy:
-        out(f"Restart the shell later to load the plugins (live now: {', '.join(busy)}).")
+        out(
+            f"Restart the shell later to load the plugins (live now: {', '.join(busy)})."
+        )
         return
     tool = settings.tool("restart-shell")
     if tool is None:
         out("Shell restart skipped (test mode).")
         return
-    subprocess.Popen([tool], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+    subprocess.Popen(
+        [tool],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
     out("Restarting the shell.")
 
 
-def build(version: str, *, home: Path | None = None, source: Path = REPO,
-          auth_card: Path | None = None,
-          out: Callable[[str], None] = print) -> Path:
+def build(
+    version: str,
+    *,
+    home: Path | None = None,
+    source: Path = REPO,
+    auth_card: Path | None = None,
+    out: Callable[[str], None] = print,
+) -> Path:
     """Stage a release without current, installed launchers, configuration or shell changes."""
     lay = Layout(home or Path.home())
     guard_home(lay.home)
@@ -619,10 +743,17 @@ def build(version: str, *, home: Path | None = None, source: Path = REPO,
     return release
 
 
-def install(version: str, *, home: Path | None = None, source: Path = REPO,
-            auth_card: Path | None = None,
-            session_env: bool = False, ssh_config: bool = False, restart: bool = False,
-            out: Callable[[str], None] = print) -> None:
+def install(
+    version: str,
+    *,
+    home: Path | None = None,
+    source: Path = REPO,
+    auth_card: Path | None = None,
+    session_env: bool = False,
+    ssh_config: bool = False,
+    restart: bool = False,
+    out: Callable[[str], None] = print,
+) -> None:
     lay = Layout(home or Path.home())
     guard_home(lay.home)
     check_safe_paths(lay)
@@ -630,9 +761,15 @@ def install(version: str, *, home: Path | None = None, source: Path = REPO,
         raise InstallError(f"bad version {version!r}")
     install_system.refuse_while_auth_turn_runs()
     inst = Installer(lay, load_manifest(lay) or new_manifest(), out)
-    inst.note_new_dirs([lay.releases, lay.bin, lay.plugins,
-                        *(lay.home / t for t in HOME_TEMPLATES),
-                        *([(lay.home / ENV_FILE).parent] if session_env else [])])
+    inst.note_new_dirs(
+        [
+            lay.releases,
+            lay.bin,
+            lay.plugins,
+            *(lay.home / t for t in HOME_TEMPLATES),
+            *([(lay.home / ENV_FILE).parent] if session_env else []),
+        ]
+    )
     out(f"Building release {version} in {lay.releases}")
     build_release(lay, version, ReleaseInputs(source, auth_card=auth_card))
     inst.activate(version)
@@ -643,12 +780,19 @@ def install(version: str, *, home: Path | None = None, source: Path = REPO,
         restart_shell(out)
     if ssh_config:
         if not gate_dry_run(lay, out):
-            raise InstallError("--ssh-config refused: the dry run failed; ~/.ssh/config is unchanged")
+            raise InstallError(
+                "--ssh-config refused: the dry run failed; ~/.ssh/config is unchanged"
+            )
         add_include(lay, inst.m, inst.backup_dir, out)
 
 
-def rollback(*, home: Path | None = None, restart: bool = False, force: bool = False,
-             out: Callable[[str], None] = print) -> None:
+def rollback(
+    *,
+    home: Path | None = None,
+    restart: bool = False,
+    force: bool = False,
+    out: Callable[[str], None] = print,
+) -> None:
     """The previous release. One without the polkit companion while the root waiter is installed is
     refused unless `force` (every polkit authorization would wait claim_wait before the key)."""
     lay = Layout(home or Path.home())
@@ -662,11 +806,17 @@ def rollback(*, home: Path | None = None, restart: bool = False, force: bool = F
     previous = m["releases"][i - 1]
     if not (lay.releases / previous).is_dir():
         raise InstallError(f"release {previous} is gone")
-    if install_system.system_half_installed() and not install_system.has_companion(lay.releases / previous):
+    if install_system.system_half_installed() and not install_system.has_companion(
+        lay.releases / previous
+    ):
         if not force:
-            raise InstallError(f"rollback to {previous} refused: it has no polkit companion and "
-                               f"{install_system.system_half_text()}\n  or pass --force to roll back anyway")
-        out(f"warning: rolling back to {previous}, which has no polkit companion; {install_system.system_half_text()}")
+            raise InstallError(
+                f"rollback to {previous} refused: it has no polkit companion and "
+                f"{install_system.system_half_text()}\n  or pass --force to roll back anyway"
+            )
+        out(
+            f"warning: rolling back to {previous}, which has no polkit companion; {install_system.system_half_text()}"
+        )
     Installer(lay, m, out).activate(previous)
     out(f"Active release: {previous} (was {m['releases'][i]})")
     if restart:
@@ -676,15 +826,23 @@ def rollback(*, home: Path | None = None, restart: bool = False, force: bool = F
 def _remove_empty_dirs(top: Path) -> None:
     if not top.is_dir() or top.is_symlink():
         return
-    for d in sorted((p for p in top.rglob("*") if p.is_dir() and not p.is_symlink()), reverse=True):
+    for d in sorted(
+        (p for p in top.rglob("*") if p.is_dir() and not p.is_symlink()), reverse=True
+    ):
         with contextlib.suppress(OSError):
             d.rmdir()
     with contextlib.suppress(OSError):
         top.rmdir()
 
 
-def uninstall(*, home: Path | None = None, ssh_config_only: bool = False, restart: bool = False,
-              force: bool = False, out: Callable[[str], None] = print) -> list[str]:
+def uninstall(
+    *,
+    home: Path | None = None,
+    ssh_config_only: bool = False,
+    restart: bool = False,
+    force: bool = False,
+    out: Callable[[str], None] = print,
+) -> list[str]:
     """Remove what is still as installed, restore every backup; returns the paths kept.
 
     `ssh_config_only`: take out the Include line and nothing else. A full uninstall while the root
@@ -698,9 +856,13 @@ def uninstall(*, home: Path | None = None, ssh_config_only: bool = False, restar
         return []
     if not ssh_config_only and install_system.system_half_installed():
         if not force:
-            raise InstallError(f"uninstall refused: {install_system.system_half_text()}\n  or pass --force to remove "
-                               "the user side anyway")
-        out(f"warning: removing the user side only; {install_system.system_half_text()}")
+            raise InstallError(
+                f"uninstall refused: {install_system.system_half_text()}\n  or pass --force to remove "
+                "the user side anyway"
+            )
+        out(
+            f"warning: removing the user side only; {install_system.system_half_text()}"
+        )
     remove_include(lay, m, out)
     if ssh_config_only:
         return []
@@ -740,10 +902,16 @@ def uninstall(*, home: Path | None = None, ssh_config_only: bool = False, restar
     lay.manifest.unlink(missing_ok=True)
     _remove_empty_dirs(lay.share / "backups")
     _remove_empty_dirs(lay.share)
-    for d in sorted(m.get("created_dirs", []), key=lambda s: s.count("/"), reverse=True):
+    for d in sorted(
+        m.get("created_dirs", []), key=lambda s: s.count("/"), reverse=True
+    ):
         with contextlib.suppress(OSError):
             Path(d).rmdir()
-    out("Uninstalled." if not kept else f"Uninstalled; kept {len(kept)} changed path(s).")
+    out(
+        "Uninstalled."
+        if not kept
+        else f"Uninstalled; kept {len(kept)} changed path(s)."
+    )
     if restart:
         restart_shell(out)
     return kept
@@ -762,45 +930,97 @@ def status(*, home: Path | None = None) -> dict[str, object]:
     m = load_manifest(lay)
     if m is None:
         return {"installed": False}
-    drift = [f for f, digest in m["files"].items()
-             if not exists(Path(f)) or Path(f).is_symlink() or not Path(f).is_file()
-             or sha256(Path(f)) != digest]
+    drift = [
+        f
+        for f, digest in m["files"].items()
+        if not exists(Path(f))
+        or Path(f).is_symlink()
+        or not Path(f).is_file()
+        or sha256(Path(f)) != digest
+    ]
     rec = m.get("ssh_config")
-    return {"installed": True, "current": m["current"], "releases": m["releases"], "drift": drift,
-            "backups": m["backups"], "session_env": m["session_env"],
-            "ssh_config": rec["path"] if rec else None,
-            "ssh_config_problem": _ssh_config_problem(lay, Path(rec["path"]) if rec else lay.home / ".ssh/config")}
+    return {
+        "installed": True,
+        "current": m["current"],
+        "releases": m["releases"],
+        "drift": drift,
+        "backups": m["backups"],
+        "session_env": m["session_env"],
+        "ssh_config": rec["path"] if rec else None,
+        "ssh_config_problem": _ssh_config_problem(
+            lay, Path(rec["path"]) if rec else lay.home / ".ssh/config"
+        ),
+    }
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
-    p = argparse.ArgumentParser(prog="install.py", description=__doc__.splitlines()[0] if __doc__ else None)
+    p = argparse.ArgumentParser(
+        prog="install.py", description=__doc__.splitlines()[0] if __doc__ else None
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("install")
     i.add_argument("--allow-dirty", action="store_true")
     i.add_argument("--session-env", action="store_true")
     i.add_argument("--ssh-config", action="store_true")
     i.add_argument("--no-restart", action="store_true")
-    i.add_argument("--system", action="store_true", help="the root PAM waiter (through pkexec-queued)")
+    i.add_argument(
+        "--system",
+        action="store_true",
+        help="the root PAM waiter (through pkexec-queued)",
+    )
     mode = i.add_mutually_exclusive_group()
-    mode.add_argument("--dry-run", action="store_true", help="with --system: show the change, change nothing")
-    mode.add_argument("--check", action="store_true", help="with --system: report drift, change nothing")
-    mode.add_argument("--trial", action="store_true", help="with --system: the pamtester trial service only")
+    mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="with --system: show the change, change nothing",
+    )
+    mode.add_argument(
+        "--check",
+        action="store_true",
+        help="with --system: report drift, change nothing",
+    )
+    mode.add_argument(
+        "--trial",
+        action="store_true",
+        help="with --system: the pamtester trial service only",
+    )
     u = sub.add_parser("uninstall")
-    u.add_argument("--ssh-config", action="store_true", help="only take the Include line out")
+    u.add_argument(
+        "--ssh-config", action="store_true", help="only take the Include line out"
+    )
     u.add_argument("--no-restart", action="store_true")
-    u.add_argument("--system", action="store_true", help="remove our PAM line and the root files")
-    u.add_argument("--trial", action="store_true", help="with --system: remove the trial service only")
-    u.add_argument("--force", action="store_true", help="remove the user side even while --system is installed")
+    u.add_argument(
+        "--system", action="store_true", help="remove our PAM line and the root files"
+    )
+    u.add_argument(
+        "--trial",
+        action="store_true",
+        help="with --system: remove the trial service only",
+    )
+    u.add_argument(
+        "--force",
+        action="store_true",
+        help="remove the user side even while --system is installed",
+    )
     r = sub.add_parser("rollback")
     r.add_argument("--no-restart", action="store_true")
-    r.add_argument("--force", action="store_true",
-                   help="roll back to a release without the polkit companion while --system is installed")
+    r.add_argument(
+        "--force",
+        action="store_true",
+        help="roll back to a release without the polkit companion while --system is installed",
+    )
     sub.add_parser("status")
-    b = sub.add_parser("build", help="stage an inactive release; never install or restart")
+    b = sub.add_parser(
+        "build", help="stage an inactive release; never install or restart"
+    )
     b.add_argument("--allow-dirty", action="store_true")
     for command in (i, b):
-        command.add_argument("--auth-card", type=Path, metavar="PATH",
-                             help="auth-cards/plugin/AuthCard.qml (default: the active release's card)")
+        command.add_argument(
+            "--auth-card",
+            type=Path,
+            metavar="PATH",
+            help="auth-cards/plugin/AuthCard.qml (default: the active release's card)",
+        )
     args = p.parse_args(argv)
     for flag in ("dry_run", "check", "trial"):
         if getattr(args, flag, False) and not args.system:
@@ -815,16 +1035,23 @@ def _run_release_command(args: argparse.Namespace) -> None:
         raise InstallError("install from a checkout: this copy is an installed release")
     version, dirty = source_version(REPO)
     if dirty and not args.allow_dirty:
-        raise InstallError(f"the working tree has uncommitted changes ({version}); "
-                           "commit them or pass --allow-dirty")
+        raise InstallError(
+            f"the working tree has uncommitted changes ({version}); "
+            "commit them or pass --allow-dirty"
+        )
     auth_card = selected_auth_card(Layout(Path.home()), args.auth_card)
     digest = hashlib.sha256(read_auth_card(auth_card)).hexdigest()[:12]
     version += f"-card-{digest}"
     if args.cmd == "build":
         build(version, auth_card=auth_card)
     else:
-        install(version, session_env=args.session_env, ssh_config=args.ssh_config,
-                auth_card=auth_card, restart=not args.no_restart)
+        install(
+            version,
+            session_env=args.session_env,
+            ssh_config=args.ssh_config,
+            auth_card=auth_card,
+            restart=not args.no_restart,
+        )
 
 
 def main(argv: list[str]) -> int:
@@ -845,8 +1072,11 @@ def main(argv: list[str]) -> int:
         elif args.cmd in {"install", "build"}:
             _run_release_command(args)
         elif args.cmd == "uninstall":
-            uninstall(ssh_config_only=args.ssh_config, restart=not args.no_restart and not args.ssh_config,
-                      force=args.force)
+            uninstall(
+                ssh_config_only=args.ssh_config,
+                restart=not args.no_restart and not args.ssh_config,
+                force=args.force,
+            )
         elif args.cmd == "rollback":
             rollback(restart=not args.no_restart, force=args.force)
         else:

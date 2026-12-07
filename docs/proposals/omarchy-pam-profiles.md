@@ -18,7 +18,7 @@ the same result could be had more simply if Omarchy rendered them itself.
 Omarchy configures authentication by editing PAM files in place with `sed`:
 
 | script | file | edit |
-|---|---|---|
+| --- | --- | --- |
 | `omarchy-setup-security-fido2` | `/etc/pam.d/sudo`, `/etc/pam.d/polkit-1` | `sed -i '1i auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2'` (or a heredoc when polkit-1 is missing) |
 | `omarchy-setup-security-fingerprint` | the same two | `sed -i '1i auth sufficient pam_fprintd.so'`, then the clamshell gate inserted before `pam_fprintd` |
 | migration `1784818437.sh` | the same two | the clamshell gate, for setups from before it existed |
@@ -64,7 +64,7 @@ polkit_queue = "/usr/local/lib/omarchy-auth-prompts/bin/auth-turn-pam"
 One tool, `omarchy-auth`, the only writer of `/etc/pam.d/{sudo,polkit-1}` (and of
 `/etc/pam.d/omarchy-lock-fingerprint`):
 
-```
+```text
 omarchy-auth show                      # the profile, and whether each file matches it
 omarchy-auth set fido2 on|off
 omarchy-auth set fingerprint on|off
@@ -79,7 +79,7 @@ omarchy-auth adopt                     # migration: read today's files into a pr
 Each `set` changes the profile and runs `apply`. `apply` renders each owned file from a template
 with fixed **slots**:
 
-```
+```text
 #%PAM-1.0
 # Rendered by omarchy-auth from /etc/omarchy/auth.toml. Do not edit: run omarchy-auth.
 {{ slot "before-methods" }}            # extensions (the polkit queue waiter, N computed)

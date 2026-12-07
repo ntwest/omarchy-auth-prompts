@@ -25,7 +25,7 @@ locked tower offers that unlock. The screens look like `ntw.polkit` / `ntw.ssh-a
 ## Decisions
 
 | Question | Decision |
-|---|---|
+| --- | --- |
 | Language, boot side | **Rust** (user's choice, 2026-10-09). The boot image has no Python; these parts talk to libfido2 and libcryptsetup directly |
 | Language, client side | `remote-unlock` stays **stdlib Python** (repo rule, `/usr/bin/python3`), reusing `gate.py` (`ssh -G`), the turn waiter and `ntw.ssh-askpass`. It never does key work itself: every key operation goes through the Rust `auth-prompts-fido2` |
 | Existing Python | Stays Python (Python is on every host anyway; only the boot image lacks it). Its key reads move onto `auth-prompts-fido2` **in this project** (user, 2026-10-09), so one tool reads keys everywhere |
@@ -39,7 +39,7 @@ locked tower offers that unlock. The screens look like `ntw.polkit` / `ntw.ssh-a
 
 ## Components
 
-```
+```text
 boot/                               Cargo workspace (Rust)
   crates/unlock-core/               pure: state machine, PIN accounting, protocol types/framing. No I/O
   crates/keys/                      FIDO2 via libfido2-sys + our safe wrapper: list, info, retries, probe, secret. Behind a trait
@@ -68,7 +68,7 @@ fake Plymouth that records prompts and lets tests type, press keys, crash, or le
 One device per call; never enumerates-and-tries. JSON in, JSON out; secrets only where stated.
 
 | Subcommand | Input | Output | Touch? |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `list` | — | `[{path, aaguid, fw, pin_retries, uv_retries, client_pin, bio}]` (`pin_retries`/`uv_retries` int **or null**, as `fido2-token -I` prints `undefined` when the CTAP call fails, e.g. `uv retries` on a key without built-in UV; `aaguid` 32 lowercase hex, no dashes, as `~/.ssh/yubikey-aaguids`) (hidraw path from sysfs; AAGUID, options and retries from getInfo/getPinRetries/getUvRetries; `client_pin` true/false/null as `keys.parse_client_pin`; `bio` = `bioEnroll` true; the two keys are told apart by AAGUID, as `yk-has-cred`). One locking open per device, exactly the reads `fido2-token -I` does | no |
 | `info --device P` | — | the same object for one device (what `keys.token_info` needs) | no |
 | `retries --device P` | — | `{pin_retries}` | no |
@@ -119,7 +119,7 @@ Ordering and device drop-ins as in the plan's boot-image table. Config `/etc/aut
 
 **Core state machine** (`unlock-core`, pure, every transition unit-tested):
 
-```
+```text
 Start ─▶ (reconcile: mapping ours → Done; clear Plymouth) ─▶ Choose ─┬─ key present, retries > reserve, wrong < limit ─▶ KeyPin(dev, slot)
                  └─ otherwise ───────────────────────────────────▶ Password
 KeyPin   ── PIN typed ─▶ KeyTouch      ── empty Enter ─▶ Password
@@ -173,7 +173,7 @@ session cap stays. Tested: a valid answer after 45 s is accepted; a stalled half
 after 30 s. Every message has `"v": 1` and `"t"`:
 
 | From | `t` | Fields |
-|---|---|---|
+| --- | --- | --- |
 | client | `hello` | `mode: "key" \| "password"` |
 | tower | `slots` | `[{slot, rp, credential, salt, client_pin_required, up_required, uv_required}]` (public data only) |
 | tower | `busy` / `already` | — |

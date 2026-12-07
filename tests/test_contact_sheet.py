@@ -35,7 +35,11 @@ def test_notice_tiles_cover_every_c2_text() -> None:
     assert len({t.title for t in tiles}) == len(tiles)
     assert all(t.body and not t.summary.startswith("@") for t in tiles)
     by = {t.title: t for t in tiles}
-    brave = Verdict(ready=False, place=1, busy=KeyBusy("Brave", "Brave (brave, pid 4120)", browser=True))
+    brave = Verdict(
+        ready=False,
+        place=1,
+        busy=KeyBusy("Brave", "Brave (brave, pid 4120)", browser=True),
+    )
     pk, ssh = cs.POLKIT_ENTRY, cs.SSH_ENTRY
     assert by["polkit waiting: Brave"].summary == notices.waiting_summary(pk, 1)
     assert by["polkit waiting: Brave"].summary.endswith("· auth-7f3a")
@@ -43,23 +47,37 @@ def test_notice_tiles_cover_every_c2_text() -> None:
     assert by["ssh waiting: fido2-token"].summary == notices.waiting_summary(ssh, 1)
     assert by["polkit limit"].summary == notices.limit_summary(pk, brave, 60)
     assert by["ssh limit"].summary == notices.limit_summary(ssh, brave, 120)
-    assert by["ssh limit"].body == (events.body_text(notices.action(ssh), ssh["requester"], "") + "\n"
-                                    + notices.gave_up_line(ssh["label"], 120))
+    assert by["ssh limit"].body == (
+        events.body_text(notices.action(ssh), ssh["requester"], "")
+        + "\n"
+        + notices.gave_up_line(ssh["label"], 120)
+    )
     assert "2 min" in by["ssh limit"].summary
     assert "60 s" in by["polkit limit"].summary
     assert by["polkit interrupted"].summary == notices.taken_summary(pk, "Brave")
     assert by["ssh interrupted"].summary == notices.taken_summary(ssh, "Brave")
-    assert by["ssh interrupted"].body == (events.body_text(notices.action(ssh), ssh["requester"], "") + "\n"
-                                          + notices.taken_line("Brave"))
+    assert by["ssh interrupted"].body == (
+        events.body_text(notices.action(ssh), ssh["requester"], "")
+        + "\n"
+        + notices.taken_line("Brave")
+    )
     assert by["wrong PIN"].summary == notices.wrong_pin_summary(7)
-    assert by["wrong PIN"].body == events.body_text(notices.action(ssh), ssh["requester"], notices.replug_detail(7))
-    assert by["wrong PIN, replug"].body == events.body_text(notices.action(ssh), ssh["requester"], notices.replug_detail(3))
+    assert by["wrong PIN"].body == events.body_text(
+        notices.action(ssh), ssh["requester"], notices.replug_detail(7)
+    )
+    assert by["wrong PIN, replug"].body == events.body_text(
+        notices.action(ssh), ssh["requester"], notices.replug_detail(3)
+    )
     assert notices.replug_reminder(3) in by["wrong PIN, replug"].body
     assert notices.replug_reminder(7) not in by["wrong PIN"].body
-    assert by["terminals while waiting"].summary == notices.gate_line(ssh["label"], brave)
+    assert by["terminals while waiting"].summary == notices.gate_line(
+        ssh["label"], brave
+    )
     assert by["terminals while waiting"].body == notices.pkexec_line(brave)
 
 
 def test_polkit_queue_card_previews_the_queue_line() -> None:
     card = next(c for c in cs.CARDS if c.title == "polkit: password, someone queued")
-    assert json.loads(cs.payload(card, "#e68e0d", 2))["queue"][0]["label"] == cs.SSH_HOST
+    assert (
+        json.loads(cs.payload(card, "#e68e0d", 2))["queue"][0]["label"] == cs.SSH_HOST
+    )

@@ -19,15 +19,15 @@ use_pkcheck=0
 locked_ok=0
 for arg in "$@"; do
   case $arg in
-    --pkcheck) use_pkcheck=1 ;;
-    --locked-ok) locked_ok=1 ;;
-    *) fail "unknown option: $arg" ;;
+  --pkcheck) use_pkcheck=1 ;;
+  --locked-ok) locked_ok=1 ;;
+  *) fail "unknown option: $arg" ;;
   esac
 done
 
 pids=$(pending_pkexec)
 [[ -z $pids ]] || fail "pkexec already running (PID $pids): another request is pending"
-if (( ! locked_ok )) && omarchy-hyprland-session-locked; then fail "the session is locked"; fi
+if ((! locked_ok)) && omarchy-hyprland-session-locked; then fail "the session is locked"; fi
 
 baseline=$(readlink -f "$state_root/latest" 2>/dev/null || echo "$state_root")
 mkdir -p "$baseline"
@@ -36,7 +36,7 @@ helpers_before=$(activating_helpers)
 echo "[case] $label: request in 3 s"
 sleep 3
 start=$(now)
-if (( use_pkcheck )); then
+if ((use_pkcheck)); then
   pkcheck --action-id org.freedesktop.policykit.exec --process $$ --allow-user-interaction
 else
   pkexec /usr/bin/true "$label"

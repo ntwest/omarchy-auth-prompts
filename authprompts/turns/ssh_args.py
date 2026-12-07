@@ -53,8 +53,10 @@ def explicit_batch_mode_yes(argv: Sequence[str]) -> bool:
 
 def excludes_security_keys(argv: Sequence[str]) -> bool:
     """Whether SSH explicitly disables the local provider and all FIDO signature algorithms."""
-    return (_command_option(argv, "securitykeyprovider") == "none"
-            and _command_option(argv, "pubkeyacceptedalgorithms") == "-sk-*")
+    return (
+        _command_option(argv, "securitykeyprovider") == "none"
+        and _command_option(argv, "pubkeyacceptedalgorithms") == "-sk-*"
+    )
 
 
 def _command_option(argv: Sequence[str], wanted: str) -> str | None:

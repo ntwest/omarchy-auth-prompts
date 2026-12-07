@@ -1,9 +1,8 @@
 // The [polkit] settings (spec v2.4/v2.6), owned by PolkitAgent.qml: it sets requestActive and calls
 // check() when a request ends.
 import QtQuick
-import Quickshell
 import Quickshell.Io
-import qs.Commons
+import qs.Commons as Commons
 import "PolkitModel.js" as PolkitModel
 import "InstallPaths.js" as InstallPaths
 
@@ -14,12 +13,12 @@ Item {
   property bool requestActive: false
 
   // Spec v2.4/v2.6: the [polkit] settings in the user's own ~/.config/omarchy/shell.toml (never a
-  // theme's: Color.userShellValues), applied by a root helper. Checked shortly after the plugin
+  // theme's: Commons.Color.userShellValues), applied by a root helper. Checked shortly after the plugin
   // loads, when a setting changes and when a request ends: one probe (`auth-turn pam-settings`, as
   // the user), then the next step (PolkitModel.nextAuthStep), then a new probe, until nothing is
   // left. Never while a polkit request is active; each value once; results are logged.
-  readonly property string authOrderSetting: PolkitModel.authOrderSetting(Color.userShellValues["polkit.auth-order"])
-  readonly property string authPinSetting: PolkitModel.pinSetting(Color.userShellValues["polkit.security-key-pin"])
+  readonly property string authOrderSetting: PolkitModel.authOrderSetting(Commons.Color.userShellValues["polkit.auth-order"])
+  readonly property string authPinSetting: PolkitModel.pinSetting(Commons.Color.userShellValues["polkit.security-key-pin"])
   property var authApplied: ({})
   property bool authRefusalPending: false
   property var authAttempted: ({})
@@ -95,7 +94,7 @@ Item {
     onExited: (exitCode, exitStatus) => {
       console.log("omarchy polkit: " + root.authStep.command.join(" ") + ": exit " + exitCode)
       if (exitCode === 0) {
-        var ok = Object.assign({}, root.authApplied)
+        const ok = Object.assign({}, root.authApplied)
         ok[root.authStep.key] = root.authStep.value
         root.authApplied = ok
       }
@@ -103,7 +102,7 @@ Item {
       Qt.callLater(root.check)
     }
     // A program that cannot be started emits no exited: say so, and go on with the next step.
-    onRunningChanged: if (!running && !root.authStepStarted) {
+    onRunningChanged: if (!authStepProc.running && !root.authStepStarted) {
       root.logAuthNotice(PolkitModel.authStepNotice(root.authStep, -1))
       Qt.callLater(root.check)
     }

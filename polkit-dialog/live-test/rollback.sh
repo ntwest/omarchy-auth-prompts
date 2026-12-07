@@ -15,15 +15,17 @@ dry_run=0
 shell_down=0
 for arg in "$@"; do
   case $arg in
-    --dry-run) dry_run=1 ;;
-    --shell-down) shell_down=1 ;;
-    *) fail "unknown option: $arg" ;;
+  --dry-run) dry_run=1 ;;
+  --shell-down) shell_down=1 ;;
+  *) fail "unknown option: $arg" ;;
   esac
 done
 
 run() {
-  if (( dry_run )); then
-    printf '   would run:'; printf ' %q' "$@"; echo
+  if ((dry_run)); then
+    printf '   would run:'
+    printf ' %q' "$@"
+    echo
   else
     "$@"
   fi
@@ -33,7 +35,7 @@ baseline=$(readlink -f "$state_root/latest" 2>/dev/null || true)
 [[ -n $baseline && -d $baseline ]] || fail "no baseline in $state_root/latest; nothing to roll back to"
 say "Baseline: $baseline"
 
-if (( shell_down )); then
+if ((shell_down)); then
   say "Shell down: move the clone out and restore shell.json"
   if [[ -e $clone_dir ]]; then run mv "$clone_dir" "$baseline/ntw.polkit.moved"; fi
   run cp "$shell_json" "$baseline/shell.json.before-restore"
@@ -44,7 +46,7 @@ else
   run omarchy restart shell
   say "Enable the built-in dialog (switches the clone off)"
   run omarchy plugin enable omarchy.polkit
-  if (( dry_run )) || list_plugins | jq -e 'any(.[]; .id == "ntw.polkit")' >/dev/null; then
+  if ((dry_run)) || list_plugins | jq -e 'any(.[]; .id == "ntw.polkit")' >/dev/null; then
     say "Remove the clone (kept as a hidden .ntw.polkit.bak.* folder)"
     run omarchy plugin remove ntw.polkit --yes
   fi
@@ -68,7 +70,7 @@ else
   echo "   idle was off before the test; leaving it off"
 fi
 
-if (( dry_run )); then
+if ((dry_run)); then
   say "Dry run done; nothing changed"
   exit 0
 fi

@@ -83,14 +83,17 @@ def process_age_ms(pid: int, now_ms: int, ticks: int) -> int | None:
         stat = (Path(fido_locks.PROC) / str(pid) / "stat").read_text()
     except OSError:
         return None
-    fields = stat[stat.rindex(")") + 2:].split()  # the command name may contain spaces
+    fields = stat[stat.rindex(")") + 2 :].split()  # the command name may contain spaces
     return now_ms - int(fields[19]) * 1000 // ticks
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--count", action="store_true",
-                        help="print the number of FIDO devices present, then exit")
+    parser.add_argument(
+        "--count",
+        action="store_true",
+        help="print the number of FIDO devices present, then exit",
+    )
     parser.add_argument("--locks", default="/proc/locks")
     args = parser.parse_args(argv)
     count: bool = args.count
@@ -122,8 +125,12 @@ def main(argv: list[str] | None = None) -> int:
     locking: set[tuple[int, str]] = set()
     for pid, path, waiting in fido_locks.parse_locks(nodes, lines):
         now_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
-        entry: LockEntry = {"pid": pid, "comm": fido_locks.process_name(pid), "hidraw": path,
-                            "ageMs": process_age_ms(pid, now_ms, ticks)}
+        entry: LockEntry = {
+            "pid": pid,
+            "comm": fido_locks.process_name(pid),
+            "hidraw": path,
+            "ageMs": process_age_ms(pid, now_ms, ticks),
+        }
         (waiters if waiting else holders).append(entry)
         # Keyed by (pid, node): a process may flock one key and hold a second open without a lock,
         # and the unlocked one is still dangerous.

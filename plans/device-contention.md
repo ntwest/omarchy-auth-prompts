@@ -1,3 +1,9 @@
+---
+kind: plan
+status: partial
+last_verified: 2026-09-20
+---
+
 # Device contention: detect it, name it, avoid it
 
 Status: **P0–P4 done and reviewed, P5 drafted (2026-09-20).** Three adversarial reviews found 25
@@ -25,7 +31,7 @@ More than expected. `security-key-status.py` reports three groups, and `PolkitMo
 turns them into words:
 
 | Piece | What it does today |
-|---|---|
+| --- | --- |
 | `security-key-status.py` | `holders` (hold the `flock`), `waiters` (blocked on it), `openers` (device open, no lock — "Brave keeps it open") |
 | `securityKeyOtherHolder()` | names a lock holder that is not the polkit helper |
 | `securityKeyInUseBy()` | that, else the first opener that is not the helper or the dialog's own `fido2-token` |
@@ -61,7 +67,7 @@ single request**.
 
 Tested directly, same harness as the `ykman` reproduction but with the dialog's own call:
 
-```
+```text
 14:06:56  two concurrent loops (fido2-token -L / fido2-assert)
 14:07:16  *** WEDGED after ~5 s ***
 14:07:46  RECOVERED after 30 s
@@ -110,7 +116,7 @@ started that program deliberately, and the dialog is not in a position to pass t
 With P1, the dialog distinguishes:
 
 | Situation | Wording |
-|---|---|
+| --- | --- |
 | libfido2 holder (`ssh`, `fido2-*`, `systemd-cryptenroll`) | "Key in use by `ssh` — waiting" — it will serialise |
 | **no-lock opener** (`ykman`, `brave`) | **"`brave` is using your key — this can leave it unresponsive for about 30 s"** |
 | Orphan polkit helper | existing "Key busy: touch it to clear" |
@@ -188,7 +194,7 @@ be trying to avoid.
 So the gate has to live somewhere that runs *before* `pam_u2f`, which leaves three options:
 
 | Where | How | Cost |
-|---|---|---|
+| --- | --- | --- |
 | **PAM stack** | a module before `pam_u2f` that waits for the hidraw node to be free — `pam_exec` calling a small waiter, or `pam_u2f` gaining the option upstream | A script in the auth path of every polkit request. Must be bounded and must fail open |
 | **Upstream Quickshell** | an API to defer `setupSession()` until the agent says go | Correct place architecturally; depends on upstream accepting it. Related: the retry-gating request in [key-only-failures.md](key-only-failures.md) needs the same hook |
 | **Upstream pam-u2f** | `pam_u2f` itself waits for the lock rather than racing | Best for everyone; slowest path |
@@ -201,7 +207,7 @@ objection to building it.
 
 #### Built 2026-09-20: `fido-wait-free`, via `auth optional pam_exec.so`
 
-```
+```text
 auth      optional   pam_exec.so quiet /usr/local/bin/fido-wait-free
 auth      sufficient pam_u2f.so cue debug authfile=/etc/fido2/fido2
 auth      required   pam_unix.so
@@ -210,7 +216,7 @@ auth      required   pam_unix.so
 Three properties, all measured rather than asserted:
 
 | Property | Evidence |
-|---|---|
+| --- | --- |
 | **Fails open** | Binary deliberately removed, then authenticated: **authorised**. `optional` ignores the result, and the script exits 0 on every path including a `SIGALRM` backstop |
 | **Bounded** | Sustained opener → returns at **2.08 s** and proceeds anyway. A wedge self-clears in ~30 s, so blocking longer than the problem lasts would be worse than the problem |
 | **Cheap** | Fast path **49 ms**, which is the common case and imperceptible against a touch |
@@ -285,7 +291,7 @@ that several pieces silently did not work.
 `fido-wait-free.py` and again in `fido-contention-watch.py`, and both copies were wrong:
 
 | Defect | Effect |
-|---|---|
+| --- | --- |
 | Blocked waiters print as `-> FLOCK …`, shifting the fields; the `ValueError` was swallowed | A second libfido2 caller *blocked on the flock* — the safe, serialising case — was reported lockless and flagged `DANGEROUS` |
 | Locks matched by inode **suffix**, ignoring the device | A process holding any lock on any file with a colliding inode was exempted from the risky set — reopening the collision the check exists to prevent. Hidraw inodes here are 770–1556; live `/proc/locks` routinely has 69, 70, 111, 143 on other devices |
 | No lock-type filter | `POSIX` and `OFDLCK` entries exempted pids; OFD entries report pid `-1` |

@@ -20,11 +20,14 @@ if [[ ${1:-} == --uninstall ]]; then
   exit 0
 fi
 
-command -v inotifywait >/dev/null || { echo "needs inotify-tools" >&2; exit 1; }
+command -v inotifywait >/dev/null || {
+  echo "needs inotify-tools" >&2
+  exit 1
+}
 install -m 0755 "$here/fido-contention-watch.py" "$bin"
 install -m 0644 "$here/fido_locks.py" /usr/local/bin/fido_locks.py
 
-cat > "$unit" <<'UNIT'
+cat >"$unit" <<'UNIT'
 [Unit]
 Description=Warn when two programs hold the FIDO security key open at once
 Documentation=file:///home/ntw/machine-configuration-omarchy-tower/yubikey/plans/device-contention.md

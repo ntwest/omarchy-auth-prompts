@@ -126,36 +126,36 @@ enable_sudo_cache() {
 main() {
   local user name
   case ${1:-} in
-    '')
-      user=$(target_user)
-      install_module
-      register_key "$user"
-      for name in "${pam_files[@]}"; do
-        enable_pam "$name"
-      done
-      enable_sudo_cache
-      cat <<EOF
+  '')
+    user=$(target_user)
+    install_module
+    register_key "$user"
+    for name in "${pam_files[@]}"; do
+      enable_pam "$name"
+    done
+    enable_sudo_cache
+    cat <<EOF
 
 Done. The password still works whenever the key is unplugged. To test, in a terminal:
   sudo -k; sudo -v    touch the key
   pkexec true         touch the key
 EOF
-      ;;
-    --add-key)
-      user=$(target_user)
-      register_key "$user" add
-      ;;
-    --uninstall)
-      for name in "${pam_files[@]}"; do
-        disable_pam "$name"
-      done
-      rm -f "$sudo_cache"
-      echo "Removed $sudo_cache. Left $mappings and the pam-u2f package in place."
-      ;;
-    *)
-      usage
-      return 2
-      ;;
+    ;;
+  --add-key)
+    user=$(target_user)
+    register_key "$user" add
+    ;;
+  --uninstall)
+    for name in "${pam_files[@]}"; do
+      disable_pam "$name"
+    done
+    rm -f "$sudo_cache"
+    echo "Removed $sudo_cache. Left $mappings and the pam-u2f package in place."
+    ;;
+  *)
+    usage
+    return 2
+    ;;
   esac
 }
 

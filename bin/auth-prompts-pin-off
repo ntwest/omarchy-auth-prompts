@@ -6,7 +6,9 @@ which only keeps or strengthens authentication, needs no password. The logic is 
 import sys
 from pathlib import Path
 
-sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in ("lib", "polkit-dialog")]
+sys.path[:0] = [
+    str(Path(__file__).resolve().parent.parent / d) for d in ("lib", "polkit-dialog")
+]
 
 from auth_apply import main  # noqa: E402
 

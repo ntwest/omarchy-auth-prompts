@@ -17,7 +17,7 @@ def test_an_open_wakes_the_wait(tmp_path: Path) -> None:
     node.touch()
     with keywatch.KeyWatch([str(node)]) as watch:
         assert watch.watched == 1
-        assert not watch.wait(0.05)                   # nothing happened
+        assert not watch.wait(0.05)  # nothing happened
 
         def opener() -> None:
             time.sleep(0.1)
@@ -30,8 +30,8 @@ def test_an_open_wakes_the_wait(tmp_path: Path) -> None:
         assert watch.wait(5.0)
         assert time.monotonic() - start < 2.0
         thread.join()
-        watch.wait(0.05)                              # the close may still be queued
-        assert not watch.wait(0.05)                   # drained: no stale wake-up
+        watch.wait(0.05)  # the close may still be queued
+        assert not watch.wait(0.05)  # drained: no stale wake-up
 
 
 def test_no_nodes_is_a_plain_sleep(tmp_path: Path) -> None:
@@ -39,7 +39,9 @@ def test_no_nodes_is_a_plain_sleep(tmp_path: Path) -> None:
         start = time.monotonic()
         assert not watch.wait(0.1)
         assert time.monotonic() - start >= 0.09
-        watch.ensure([str(tmp_path / "missing")])    # a node that is gone: no watch, still a sleep
+        watch.ensure(
+            [str(tmp_path / "missing")]
+        )  # a node that is gone: no watch, still a sleep
         assert watch.watched == 0
         assert not watch.wait(0.01)
 
@@ -51,7 +53,7 @@ def test_ensure_follows_the_node_set(tmp_path: Path) -> None:
     with keywatch.KeyWatch([str(a)]) as watch:
         first = watch.fd
         watch.ensure([str(a)])
-        assert watch.fd == first                      # unchanged set: same watch
+        assert watch.fd == first  # unchanged set: same watch
         watch.ensure([str(a), str(b)])
         assert watch.watched == 2
     assert watch.fd == -1
@@ -63,7 +65,7 @@ def test_a_replug_at_the_same_name_is_watched_again(tmp_path: Path) -> None:
     node.touch()
     with keywatch.KeyWatch([str(node)]) as watch:
         node.unlink()
-        node.touch()                                             # a new inode, same name
+        node.touch()  # a new inode, same name
         watch.ensure([str(node)])
         assert watch.watched == 1
         with node.open("rb"):

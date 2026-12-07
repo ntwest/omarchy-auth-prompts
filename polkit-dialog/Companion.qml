@@ -2,7 +2,6 @@
 // The cookie and label go on stdin, never argv, in a start line written only after the companion's
 // first lock reading (it carries `locked`). It ends when its own flow completes (stdin EOF).
 import QtQuick
-import Quickshell
 import Quickshell.Io
 import "PolkitModel.js" as PolkitModel
 import "InstallPaths.js" as InstallPaths
@@ -43,7 +42,7 @@ Item {
     if (startWritten || !lockKnown || !proc.running) return
     startWritten = true
     proc.write(startLine)
-    for (var i = 0; i < pending.length; i++) proc.write(pending[i] + "\n")
+    for (let i = 0; i < pending.length; i++) proc.write(pending[i] + "\n")
     pending = []
     if (ended) proc.stdinEnabled = false
   }

@@ -1,0 +1,9 @@
+root = true
+
+[*.sh]
+indent_style = space
+indent_size = 2
+
+[{bin/pkexec-queued,scripts/clean-build-scratch,scripts/copy-build-scratch-env}]
+indent_style = space
+indent_size = 2

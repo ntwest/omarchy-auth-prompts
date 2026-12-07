@@ -29,8 +29,12 @@ USER_VERIFICATION = 0x04  # SSH_SK_USER_VERIFICATION_REQD: the key needs its PIN
 class KeyInfo:
     type: str
     encrypted: bool
-    touch: bool | None  # a security key's touch flag; None when not a security key or encrypted
-    pin: bool | None = None  # a security key's PIN flag; None when not a security key or encrypted
+    touch: (
+        bool | None
+    )  # a security key's touch flag; None when not a security key or encrypted
+    pin: bool | None = (
+        None  # a security key's PIN flag; None when not a security key or encrypted
+    )
 
 
 class _Reader:
@@ -66,7 +70,7 @@ def _blob(path: Path) -> bytes | None:
         return None
     try:
         return base64.b64decode("".join(lines[1:-1]), validate=True)
-    except (binascii.Error, ValueError):
+    except binascii.Error, ValueError:
         return None
 
 
@@ -96,7 +100,7 @@ def read(path: Path) -> KeyInfo | None:
         p.string()  # public key
         p.string()  # application
         flags = p.take(1)[0]
-    except (ValueError, UnicodeDecodeError):
+    except ValueError, UnicodeDecodeError:
         return None
     return KeyInfo(
         key_type,

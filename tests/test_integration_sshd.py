@@ -39,23 +39,47 @@ class Lab:
     config: Path
     env: dict[str, str]
 
-    def ssh(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["/usr/bin/ssh", "-F", str(self.config), *args], capture_output=True,
-                              text=True, env=env or self.env, timeout=30, check=False,
-                              stdin=subprocess.DEVNULL)
+    def ssh(
+        self,
+        *args: str,
+        env: dict[str, str] | None = None,
+        start_new_session: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["/usr/bin/ssh", "-F", str(self.config), *args],
+            capture_output=True,
+            text=True,
+            env=env or self.env,
+            timeout=30,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            start_new_session=start_new_session,
+        )
 
-    def popen(self, *args: str, env: dict[str, str] | None = None) -> subprocess.Popen[str]:
-        return subprocess.Popen(["/usr/bin/ssh", "-F", str(self.config), *args], text=True,
-                                env=env or self.env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def popen(
+        self, *args: str, env: dict[str, str] | None = None
+    ) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            ["/usr/bin/ssh", "-F", str(self.config), *args],
+            text=True,
+            env=env or self.env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
     def registrations(self) -> list[str]:
         log = self.dir / "gate.log"
         return log.read_text().splitlines() if log.exists() else []
 
     def entries(self) -> list[dict[str, object]]:
-        done = subprocess.run([str(REPO / "bin/auth-turn"), "list", "--json"], capture_output=True,
-                              text=True, env=self.env, check=True)
+        done = subprocess.run(
+            [str(REPO / "bin/auth-turn"), "list", "--json"],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
         data: dict[str, list[dict[str, object]]] = json.loads(done.stdout)
         return data["entries"]
 
@@ -95,9 +119,12 @@ def start_sshd(tmp_path: Path) -> tuple[subprocess.Popen[bytes], int] | None:
         cfg.write_text(
             f"Port {port}\nListenAddress 127.0.0.1\nHostKey {tmp_path / 'host'}\nPidFile {tmp_path / 'sshd.pid'}\n"
             f"AuthorizedKeysFile {tmp_path / 'authorized_keys'}\nUsePAM no\nStrictModes no\n"
-            "PasswordAuthentication no\nKbdInteractiveAuthentication no\n")
-        sshd = subprocess.Popen([str(SSHD), "-D", "-f", str(cfg), "-E", str(log)],
-                                env={k: v for k, v in os.environ.items() if k != "NOTIFY_SOCKET"})
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+        )
+        sshd = subprocess.Popen(
+            [str(SSHD), "-D", "-f", str(cfg), "-E", str(log)],
+            env={k: v for k, v in os.environ.items() if k != "NOTIFY_SOCKET"},
+        )
         wait_for(partial(listening, sshd, log, port), 10)
         if sshd.poll() is None and listening(sshd, log, port):
             return sshd, port
@@ -125,7 +152,17 @@ PTY_SSH = (
 def pty_ssh(lab: Lab, *args: str, env: dict[str, str]) -> tuple[int, str]:
     """Run SSH in a fresh session that owns a private controlling terminal."""
     master, slave = os.openpty()
-    command = [sys.executable, "-I", "-c", PTY_SSH, str(slave), "/usr/bin/ssh", "-F", str(lab.config), *args]
+    command = [
+        sys.executable,
+        "-I",
+        "-c",
+        PTY_SSH,
+        str(slave),
+        "/usr/bin/ssh",
+        "-F",
+        str(lab.config),
+        *args,
+    ]
     process = subprocess.Popen(command, env=env, pass_fds=(slave,), close_fds=True)
     os.close(slave)
     try:
@@ -152,27 +189,50 @@ def lab(tmp_path: Path) -> Iterator[Lab]:
     if not SSHD.exists():
         pytest.skip("no sshd")
     for name in ("host", "user"):
-        subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(tmp_path / name)],
-                       check=True)
+        subprocess.run(
+            [
+                "/usr/bin/ssh-keygen",
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-f",
+                str(tmp_path / name),
+            ],
+            check=True,
+        )
     (tmp_path / "authorized_keys").write_text((tmp_path / "user.pub").read_text())
     (tmp_path / "authorized_keys").chmod(0o600)
     started = start_sshd(tmp_path)
     if started is None:
         pytest.skip("sshd did not start as this user")
     sshd, port = started
-    conf = (REPO / "ssh/omarchy-auth-prompts.conf.in").read_text().replace("@BIN@", str(REPO / "bin"))
+    conf = (
+        (REPO / "ssh/omarchy-auth-prompts.conf.in")
+        .read_text()
+        .replace("@BIN@", str(REPO / "bin"))
+    )
     (tmp_path / "gate.conf").write_text(conf)
     config = tmp_path / "ssh_config"
     config.write_text(
         f"Include {tmp_path / 'gate.conf'}\n"
         f"Host lab jump\n  HostName 127.0.0.1\n  Port {port}\n  User {getpass.getuser()}\n"
         f"  IdentityFile {tmp_path / 'user'}\n  IdentitiesOnly yes\n  StrictHostKeyChecking no\n"
-        f"  UserKnownHostsFile {tmp_path / 'known_hosts'}\n  BatchMode no\n")
-    env = {**os.environ,
-           "OMARCHY_AUTH_PROMPTS_TEST": "1",
-           "OMARCHY_AUTH_TURN_LOG": str(tmp_path / "gate.log"), "OMARCHY_AUTH_TURN_GRACE": "3",
-           "OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN": stub(tmp_path / "fido2-token", "#!/bin/sh\necho 'pin retries: 8'\n"),
-           "OMARCHY_AUTH_PROMPTS_NOTIFY": stub(tmp_path / "notify", f"#!/bin/sh\necho \"$@\" >> {tmp_path / 'notified'}\n")}
+        f"  UserKnownHostsFile {tmp_path / 'known_hosts'}\n  BatchMode no\n"
+    )
+    env = {
+        **os.environ,
+        "OMARCHY_AUTH_PROMPTS_TEST": "1",
+        "OMARCHY_AUTH_TURN_LOG": str(tmp_path / "gate.log"),
+        "OMARCHY_AUTH_TURN_GRACE": "3",
+        "OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN": stub(
+            tmp_path / "fido2-token", "#!/bin/sh\necho 'pin retries: 8'\n"
+        ),
+        "OMARCHY_AUTH_PROMPTS_NOTIFY": stub(
+            tmp_path / "notify", f'#!/bin/sh\necho "$@" >> {tmp_path / "notified"}\n'
+        ),
+    }
     try:
         yield Lab(dir=tmp_path, config=config, env=env)
     finally:
@@ -184,12 +244,19 @@ def test_one_turn_per_connection_released_when_ssh_exits(lab: Lab) -> None:
     done = lab.ssh("lab", "true")
     assert done.returncode == 0, done.stderr
     assert len(lab.registrations()) == 1
-    assert wait_for(lambda: lab.entries() == [], 3)          # ssh exited: no grace needed
+    assert wait_for(lambda: lab.entries() == [], 3)  # ssh exited: no grace needed
 
 
 def test_batch_mode_without_tty_queues_with_askpass(lab: Lab) -> None:
     askpass = stub(lab.dir / "askpass", "#!/bin/sh\nexit 1\n")
-    done = lab.ssh("-o", "BatchMode=yes", "lab", "true", env={**lab.env, "SSH_ASKPASS": askpass})
+    done = lab.ssh(
+        "-o",
+        "BatchMode=yes",
+        "lab",
+        "true",
+        env={**lab.env, "SSH_ASKPASS": askpass, "DISPLAY": ":0"},
+        start_new_session=True,
+    )
     assert done.returncode == 0, done.stderr
     assert len(lab.registrations()) == 1
     assert wait_for(lambda: lab.entries() == [], 3)
@@ -232,9 +299,16 @@ def test_proxyjump_shares_the_turn(lab: Lab) -> None:
 
 
 def test_control_master_client_takes_no_turn(lab: Lab) -> None:
-    short = tempfile.mkdtemp(dir="/tmp")                      # Unix socket paths are short
+    short = tempfile.mkdtemp(dir="/tmp")  # Unix socket paths are short
     try:
-        cm = ["-o", "ControlMaster=auto", "-o", f"ControlPath={short}/%C", "-o", "ControlPersist=30"]
+        cm = [
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            f"ControlPath={short}/%C",
+            "-o",
+            "ControlPersist=30",
+        ]
         assert lab.ssh(*cm, "-fN", "lab").returncode == 0
         assert lab.ssh(*cm, "-o", "BatchMode=yes", "lab", "true").returncode == 0
         lab.ssh(*cm, "-O", "exit", "lab")
@@ -243,10 +317,19 @@ def test_control_master_client_takes_no_turn(lab: Lab) -> None:
         shutil.rmtree(short, ignore_errors=True)
 
 
-def test_control_master_client_with_tty_and_forced_askpass_takes_no_turn(lab: Lab) -> None:
+def test_control_master_client_with_tty_and_forced_askpass_takes_no_turn(
+    lab: Lab,
+) -> None:
     short = tempfile.mkdtemp(dir="/tmp")
     try:
-        cm = ["-o", "ControlMaster=auto", "-o", f"ControlPath={short}/%C", "-o", "ControlPersist=30"]
+        cm = [
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            f"ControlPath={short}/%C",
+            "-o",
+            "ControlPersist=30",
+        ]
         assert lab.ssh(*cm, "-fN", "lab").returncode == 0
         askpass = stub(lab.dir / "askpass", "#!/bin/sh\nexit 1\n")
         returncode, output = pty_ssh(
@@ -271,8 +354,8 @@ def test_session_without_key_use_is_released_after_grace(lab: Lab) -> None:
         assert wait_for(lambda: len(lab.entries()) == 1, 5)
         started = time.monotonic()
         assert wait_for(lambda: lab.entries() == [], 8)
-        assert time.monotonic() - started >= 2.0               # grace 3 s from the turn
-        assert session.poll() is None                          # still logged in
+        assert time.monotonic() - started >= 2.0  # grace 3 s from the turn
+        assert session.poll() is None  # still logged in
     finally:
         session.kill()
         session.wait()
@@ -280,16 +363,27 @@ def test_session_without_key_use_is_released_after_grace(lab: Lab) -> None:
 
 def test_pkexec_queued_waits_behind_a_held_ssh_turn(lab: Lab) -> None:
     out = lab.dir / "pk.log"
-    env = {**lab.env, "PKEXEC": stub(lab.dir / "pkexec", f"#!/bin/sh\ndate +%s.%N >> {out}\n")}
+    env = {
+        **lab.env,
+        "PKEXEC": stub(lab.dir / "pkexec", f"#!/bin/sh\ndate +%s.%N >> {out}\n"),
+    }
     session = lab.popen("lab", "sleep", "8")
     try:
         assert wait_for(lambda: len(lab.entries()) == 1, 5)
         asked = time.time()
-        done = subprocess.run([str(REPO / "bin/pkexec-queued"), "/usr/bin/true"], env=env,
-                              capture_output=True, text=True, timeout=30, check=False)
+        done = subprocess.run(
+            [str(REPO / "bin/pkexec-queued"), "/usr/bin/true"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
         assert done.returncode == 0, done.stderr
         assert "waiting for another authentication to finish" in done.stderr
-        assert float(out.read_text().split()[0]) - asked >= 1.5   # held until the grace ran out
+        assert (
+            float(out.read_text().split()[0]) - asked >= 1.5
+        )  # held until the grace ran out
     finally:
         session.kill()
         session.wait()
@@ -299,14 +393,29 @@ def test_a_question_in_the_askpass_keeps_the_turn(lab: Lab) -> None:
     # A host-key question through a slow askpass: ssh waits on its askpass child with no key use;
     # the grace (1.5 s) must not run out while the question is open (4 s).
     asked = lab.dir / "asked"
-    askpass = stub(lab.dir / "askpass", f"#!/bin/sh\necho \"$1\" > {asked}\nsleep 4\necho yes\n")
-    env = {**lab.env, "OMARCHY_AUTH_TURN_GRACE": "1.5", "SSH_ASKPASS": askpass,
-           "SSH_ASKPASS_REQUIRE": "force"}
-    session = lab.popen("-o", "BatchMode=no", "-o", "StrictHostKeyChecking=ask",
-                        "-o", f"UserKnownHostsFile={lab.dir / 'fresh_known_hosts'}", "lab", "true", env=env)
+    askpass = stub(
+        lab.dir / "askpass", f'#!/bin/sh\necho "$1" > {asked}\nsleep 4\necho yes\n'
+    )
+    env = {
+        **lab.env,
+        "OMARCHY_AUTH_TURN_GRACE": "1.5",
+        "SSH_ASKPASS": askpass,
+        "SSH_ASKPASS_REQUIRE": "force",
+    }
+    session = lab.popen(
+        "-o",
+        "BatchMode=no",
+        "-o",
+        "StrictHostKeyChecking=ask",
+        "-o",
+        f"UserKnownHostsFile={lab.dir / 'fresh_known_hosts'}",
+        "lab",
+        "true",
+        env=env,
+    )
     try:
         assert wait_for(asked.exists, 5)
-        time.sleep(2.5)                                        # past the grace, question still open
+        time.sleep(2.5)  # past the grace, question still open
         assert session.poll() is None
         assert len(lab.entries()) == 1
         assert session.wait(timeout=15) == 0
@@ -318,13 +427,19 @@ def test_a_question_in_the_askpass_keeps_the_turn(lab: Lab) -> None:
             session.wait()
 
 
-@pytest.mark.skipif(shutil.which("socat") is None, reason="needs socat for a ProxyCommand")
+@pytest.mark.skipif(
+    shutil.which("socat") is None, reason="needs socat for a ProxyCommand"
+)
 def test_a_proxycommand_child_is_not_a_question(lab: Lab) -> None:
     env = {**lab.env, "OMARCHY_AUTH_TURN_GRACE": "1.5"}
-    session = lab.popen("-o", "ProxyCommand=socat - TCP:127.0.0.1:%p", "lab", "sleep", "8", env=env)
+    session = lab.popen(
+        "-o", "ProxyCommand=socat - TCP:127.0.0.1:%p", "lab", "sleep", "8", env=env
+    )
     try:
         assert wait_for(lambda: len(lab.entries()) == 1, 5)
-        assert wait_for(lambda: lab.entries() == [], 5)        # released on grace, session goes on
+        assert wait_for(
+            lambda: lab.entries() == [], 5
+        )  # released on grace, session goes on
         assert session.poll() is None
     finally:
         session.kill()

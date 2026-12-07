@@ -39,7 +39,7 @@ request that no longer existed.
 ## Complexity budget
 
 | Item | Budget | Planned | Over by | Reason |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | New modules or packages | 0 | 0 | 0 | |
 | New external services or daemons | 0 | 0 | 0 | |
 | New protocols or wire formats | 0 | 0 | 0 | |

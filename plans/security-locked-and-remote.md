@@ -9,7 +9,7 @@ last_verified: 2026-12-05
 # Security: requests at a locked screen, and requests from SSH
 
 Status: **finding confirmed and mitigated in the dialog** (2026-09-16); upstream proposal and
-Omarchy report drafted for email to security@omarchy.org, **not sent**; remote-session PAM plan **not built**.
+Omarchy report drafted for email to <security@omarchy.org>, **not sent**; remote-session PAM plan **not built**.
 
 ## Finding: a touch at the lock screen approves a hidden request
 
@@ -24,7 +24,7 @@ key, which blinks. A touch approves the request without anyone seeing what it is
 Evidence (stock `omarchy.polkit` dialog, Omarchy 4.0.4, 2026-09-16):
 
 | Test | What happened |
-|---|---|
+| --- | --- |
 | stockT8b | screen locked at 21:24:03.28; request (`pkexec /usr/bin/true stockT8b`) at 05.25; the blinking key was touched at the lock screen; pkexec exit 0; journal `Executing command [USER=root] … [COMMAND=/usr/bin/true stockT8b]` at 06.63; unlocked at 12.96, 6.3 s later |
 
 ### Threat model and severity
@@ -108,7 +108,7 @@ wait forever.
 
 Researched 2026-09-16. **Nothing has been sent.**
 
-- **Channel: email security@omarchy.org**, with the subject "Security report". It is the only
+- **Channel: email <security@omarchy.org>**, with the subject "Security report". It is the only
   channel in Omarchy's policy, <https://omarchy.org/security/>. The same text is in the repo at
   <https://github.com/omacom/omarchy/security/policy> (`.github/SECURITY.md`, added in PR #9226 on
   2026-08-30). <https://omarchy.org/.well-known/security.txt> names the same address.
@@ -142,7 +142,7 @@ Researched 2026-09-16. **Nothing has been sent.**
 
 ### Email draft
 
-> **To:** security@omarchy.org
+> **To:** <security@omarchy.org>
 > **Subject:** Security report: a key or fingerprint touch at the lock screen approves a hidden polkit request
 >
 > **Affected component and version**
@@ -160,6 +160,7 @@ Researched 2026-09-16. **Nothing has been sent.**
 > anyone unlocks the session, and the request is never shown.
 >
 > **Before and after**
+>
 > - Before: a program running as the user can't run commands as root unless the user approves a
 >   dialog that shows the command.
 > - After: a program running as the user (malware, a malicious package, or a login as the user)
@@ -175,6 +176,7 @@ Researched 2026-09-16. **Nothing has been sent.**
 > and the lock screen hides the command.
 >
 > **Steps to reproduce**
+>
 > 1. Run Setup > Security > Fido2 and register a key.
 > 2. In a terminal in the session, run `sleep 5; pkexec /usr/bin/true lock-test`.
 > 3. Within those 5 seconds, lock the screen with `omarchy system lock`.
@@ -183,6 +185,7 @@ Researched 2026-09-16. **Nothing has been sent.**
 >    `Executing command [USER=root] ... [COMMAND=/usr/bin/true lock-test]` is timestamped before the unlock.
 >
 > Our run on the stock `omarchy.polkit` dialog (2026-09-16):
+>
 > - Screen locked at 21:24:03.28, and the request arrived at 21:24:05.25.
 > - The key was touched at the lock screen; pkexec exited 0.
 > - The journal shows the root command at 21:24:06.63; the session was unlocked at 21:24:12.96,
@@ -194,6 +197,7 @@ Researched 2026-09-16. **Nothing has been sent.**
 > timeout, or let the agent hold new sessions. As an interim measure in the dialog, we check the
 > lock state when a request opens and every 500 ms while it's open, cancel it if locked, and
 > notify the user after unlock.
+>
 > - Tested: the command doesn't run.
 > - Remaining gap: polkit's helper has already started pam_u2f, so the key still blinks and a touch
 >   does nothing. We can share the patch.

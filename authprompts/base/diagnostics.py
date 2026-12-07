@@ -38,7 +38,9 @@ class DiagnosticRelay:
         self.process: subprocess.Popen[bytes] = subprocess.Popen(
             ["/usr/bin/python3", "-I", "-c", _RELAY, str(os.getpid())],
             stdin=subprocess.PIPE if source is None else source,
-            stdout=2, stderr=subprocess.DEVNULL, start_new_session=True,
+            stdout=2,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
         self.closed: bool = False
         try:
@@ -51,8 +53,12 @@ class DiagnosticRelay:
     def check(self) -> None:
         if self.closed:
             return
-        state = os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-        if state is not None and (state.si_code != os.CLD_EXITED or state.si_status != 0):
+        state = os.waitid(
+            os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
+        )
+        if state is not None and (
+            state.si_code != os.CLD_EXITED or state.si_status != 0
+        ):
             raise OSError("diagnostic relay failed")
 
     def write(self, text: str) -> None:
@@ -77,7 +83,12 @@ class DiagnosticRelay:
             self.process.stdin.close()
         deadline = time.monotonic() + 0.1
         while time.monotonic() < deadline:
-            if os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+            if (
+                os.waitid(
+                    os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
+                )
+                is not None
+            ):
                 break
             time.sleep(0.005)
         # Never reap before signalling: the unreaped leader reserves its group ID.

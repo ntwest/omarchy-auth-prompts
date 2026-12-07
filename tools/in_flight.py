@@ -14,7 +14,10 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in (".", "lib", "polkit-dialog")]
+sys.path[:0] = [
+    str(Path(__file__).resolve().parent.parent / d)
+    for d in (".", "lib", "polkit-dialog")
+]
 
 import install  # noqa: E402
 from authprompts.base import procs  # noqa: E402
@@ -22,9 +25,17 @@ from authprompts.turns import busy  # noqa: E402
 
 
 def companions() -> list[procs.Proc]:
-    return sorted((p for p in procs.scan().procs.values()
-                   if p.comm == "auth-turn" and p.state != "Z" and "polkit-session" in procs.cmdline(p.pid)[1:]
-                   and busy.counts(p.pid)), key=lambda p: p.pid)
+    return sorted(
+        (
+            p
+            for p in procs.scan().procs.values()
+            if p.comm == "auth-turn"
+            and p.state != "Z"
+            and "polkit-session" in procs.cmdline(p.pid)[1:]
+            and busy.counts(p.pid)
+        ),
+        key=lambda p: p.pid,
+    )
 
 
 def main(argv: list[str]) -> int:

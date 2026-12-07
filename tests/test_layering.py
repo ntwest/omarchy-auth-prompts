@@ -12,7 +12,10 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 ROOT_HALF = ("pam_waiter", "pam_edit", "system_apply", "auth_apply", "fido_locks")
-ROOT_HALF_FILES = [*sorted((REPO / "lib").glob("*.py")), REPO / "polkit-dialog/fido_locks.py"]
+ROOT_HALF_FILES = [
+    *sorted((REPO / "lib").glob("*.py")),
+    REPO / "polkit-dialog/fido_locks.py",
+]
 # Which flat root-half modules each subpackage may import. fido_locks is allowed everywhere it
 # is read-only key facts (sprawl's polkit-dialog-helpers charter); pam_waiter only where turns and
 # the polkit companion need it; the PAM editors only in the programs that drive the root step.
@@ -47,8 +50,15 @@ def test_no_flat_root_half_file_imports_the_package() -> None:
 
 
 def test_package_files_import_only_the_root_half_modules_their_subpackage_may() -> None:
-    wrong = [f"{path.relative_to(REPO)}: {sorted(extra)}"
-             for sub, allowed in ALLOWED.items() for path in sorted((REPO / "authprompts" / sub).glob("*.py"))
-             if (extra := imported(path) & set(ROOT_HALF) - allowed)]
+    wrong = [
+        f"{path.relative_to(REPO)}: {sorted(extra)}"
+        for sub, allowed in ALLOWED.items()
+        for path in sorted((REPO / "authprompts" / sub).glob("*.py"))
+        if (extra := imported(path) & set(ROOT_HALF) - allowed)
+    ]
     assert not wrong
-    assert set(ALLOWED) == {p.name for p in (REPO / "authprompts").iterdir() if p.is_dir() and p.name != "__pycache__"}
+    assert set(ALLOWED) == {
+        p.name
+        for p in (REPO / "authprompts").iterdir()
+        if p.is_dir() and p.name != "__pycache__"
+    }

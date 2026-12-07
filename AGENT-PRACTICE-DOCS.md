@@ -7,6 +7,7 @@ Last verified: 2026-11-30
 # Agent Practice Docs workflow
 
 ## Agent Index
+
 - **Kind:** process
 - **Status:** active
 - **Last verified:** 2026-11-30

@@ -191,8 +191,12 @@ def test_wait_holds_for_an_outside_key_user_and_an_unlisted_helper(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    notify = tmp_path / "notify"  # a stub: the waiting notification never reaches the desktop
-    notify.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {tmp_path / "notify.log"}\necho 12\n')
+    notify = (
+        tmp_path / "notify"
+    )  # a stub: the waiting notification never reaches the desktop
+    notify.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$@" >> {tmp_path / "notify.log"}\necho 12\n'
+    )
     notify.chmod(0o755)
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_NOTIFY", str(notify))
     world = World(fake, tmp_path)
@@ -221,17 +225,32 @@ def test_wait_holds_for_an_outside_key_user_and_an_unlisted_helper(
 def test_no_type_checker_suppressions() -> None:
     """Global constraint: no type-checker suppression comment (type or pyright ignore) anywhere."""
     repo = BIN.parent.parent
-    sources = [*repo.glob("*.py"), *(p for d in ("lib", "tests", "tools", "polkit-dialog", "ssh-askpass")
-                                     for p in (repo / d).rglob("*.py")), *(repo / "bin").iterdir()]
+    sources = [
+        *repo.glob("*.py"),
+        *(
+            p
+            for d in ("lib", "tests", "tools", "polkit-dialog", "ssh-askpass")
+            for p in (repo / d).rglob("*.py")
+        ),
+        *(repo / "bin").iterdir(),
+    ]
     marks = ("type" + ": ignore", "pyright" + ": ignore")
-    found = [f"{p.relative_to(repo)}:{n}" for p in sources if p.is_file()
-             for n, line in enumerate(p.read_text(errors="replace").splitlines(), 1)
-             if any(m in line for m in marks)]
+    found = [
+        f"{p.relative_to(repo)}:{n}"
+        for p in sources
+        if p.is_file()
+        for n, line in enumerate(p.read_text(errors="replace").splitlines(), 1)
+        if any(m in line for m in marks)
+    ]
     assert found == []
 
 
-def test_pam_settings_says_what_the_helpers_would_do(fake: FakeSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                                     capsys: pytest.CaptureFixture[str]) -> None:
+def test_pam_settings_says_what_the_helpers_would_do(
+    fake: FakeSystem,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """Spec v2.4-v2.6 (review M3): the order and the PIN, whether each helper would change them (its
     own rules, its action installed), and the plugged-in key's PIN. The plugin never starts pkexec
     otherwise."""
@@ -270,31 +289,71 @@ def test_pam_settings_says_what_the_helpers_would_do(fake: FakeSystem, tmp_path:
         helper.write_text("")
 
     both = pam_edit.insert(FINGERPRINT_AND_FIDO2)
-    assert said(both) == {"order": "finger-first", "orderReady": False, "pin": "off", "pinOnReady": False,
-                          "pinOffReady": False, **nothing}                      # no action installed
+    assert said(both) == {
+        "order": "finger-first",
+        "orderReady": False,
+        "pin": "off",
+        "pinOnReady": False,
+        "pinOffReady": False,
+        **nothing,
+    }  # no action installed
     install_action(system_apply.APPLY_ACTION)
-    assert said(both) == {"order": "finger-first", "orderReady": True, "pin": "off", "pinOnReady": True,
-                          "pinOffReady": False, **nothing}
+    assert said(both) == {
+        "order": "finger-first",
+        "orderReady": True,
+        "pin": "off",
+        "pinOnReady": True,
+        "pinOffReady": False,
+        **nothing,
+    }
     assert said(pam_edit.insert(FIDO2_AFTER_FINGERPRINT))["order"] == "key-first"
-    fido2 = pam_edit.insert(FIDO2_ONLY)                                       # the PIN without an order
-    assert said(fido2) == {"order": None, "orderReady": False, "pin": "off", "pinOnReady": True,
-                           "pinOffReady": False, **nothing}
+    fido2 = pam_edit.insert(FIDO2_ONLY)  # the PIN without an order
+    assert said(fido2) == {
+        "order": None,
+        "orderReady": False,
+        "pin": "off",
+        "pinOnReady": True,
+        "pinOffReady": False,
+        **nothing,
+    }
     install_action(system_apply.PIN_OFF_ACTION)
     on = fido2.replace(OMARCHY_U2F, OMARCHY_U2F + " pinverification=1")
-    assert said(on) == {"order": None, "orderReady": False, "pin": "required", "pinOnReady": False,
-                        "pinOffReady": True, **nothing}
+    assert said(on) == {
+        "order": None,
+        "orderReady": False,
+        "pin": "required",
+        "pinOnReady": False,
+        "pinOffReady": True,
+        **nothing,
+    }
     asus = pam_edit.insert(ASUS_POLKIT, ASUS_SYSTEM_AUTH)
     pam.with_name("system-auth").write_text(ASUS_SYSTEM_AUTH)
-    assert said(asus) == {"order": None, "orderReady": False, "pin": "off", "pinOnReady": True,
-                          "pinOffReady": False, **nothing}
+    assert said(asus) == {
+        "order": None,
+        "orderReady": False,
+        "pin": "off",
+        "pinOnReady": True,
+        "pinOffReady": False,
+        **nothing,
+    }
     pam.with_name("system-auth").write_text(ASUS_SYSTEM_AUTH + "@include common-auth\n")
-    assert said(asus) == {"order": None, "orderReady": False, "pin": None, "pinOnReady": False,
-                          "pinOffReady": False, **nothing}
+    assert said(asus) == {
+        "order": None,
+        "orderReady": False,
+        "pin": None,
+        "pinOnReady": False,
+        "pinOffReady": False,
+        **nothing,
+    }
     pam.with_name("system-auth").unlink()
     assert said(FINGERPRINT_ONLY)["pin"] is None
     # the review's case: FIDO2 set up over a fingerprint-only install: the helper would refuse both
     late = said(omarchy_setup_fido2(pam_edit.insert(FINGERPRINT_ONLY)))
-    assert (late["order"], late["orderReady"], late["pinOnReady"]) == ("key-first", False, False)
+    assert (late["order"], late["orderReady"], late["pinOnReady"]) == (
+        "key-first",
+        False,
+        False,
+    )
     node = fake.hidraw("hidraw2", bytes([0x06, 0xD0, 0xF1]), usb=(3, 7))
     identity = keys.plug_identity(str(node))
     assert identity is not None

@@ -32,7 +32,10 @@ import sys
 import time
 from pathlib import Path
 
-sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in (".", "lib", "polkit-dialog")]
+sys.path[:0] = [
+    str(Path(__file__).resolve().parent.parent / d)
+    for d in (".", "lib", "polkit-dialog")
+]
 
 from pam_waiter import parse_helper_unit  # noqa: E402
 
@@ -41,11 +44,29 @@ from authprompts.turns.turns import PolkitEntry, TurnList, is_tombstone  # noqa:
 
 LABEL = "Authorize running 'pamtester trial'"
 # Settings of the helper unit that concern how it is started, not its sandbox.
-NOT_SANDBOX = frozenset({"ExecStart", "Type", "StandardInput", "StandardOutput", "StandardError",
-                         "SuccessExitStatus"})
+NOT_SANDBOX = frozenset(
+    {
+        "ExecStart",
+        "Type",
+        "StandardInput",
+        "StandardOutput",
+        "StandardError",
+        "SuccessExitStatus",
+    }
+)
 # List settings: every line adds, an empty one resets (systemd.exec); the rest: the last one wins.
-ACCUMULATE = frozenset({"DeviceAllow", "SystemCallFilter", "RestrictAddressFamilies", "ReadWritePaths",
-                        "ReadOnlyPaths", "InaccessiblePaths", "SystemCallArchitectures", "CapabilityBoundingSet"})
+ACCUMULATE = frozenset(
+    {
+        "DeviceAllow",
+        "SystemCallFilter",
+        "RestrictAddressFamilies",
+        "ReadWritePaths",
+        "ReadOnlyPaths",
+        "InaccessiblePaths",
+        "SystemCallArchitectures",
+        "CapabilityBoundingSet",
+    }
+)
 
 
 def unit_name(uid: int) -> str:
@@ -72,22 +93,45 @@ def sandbox_properties(cat_text: str) -> list[str]:
             multi[key] = [] if value == "" else [*multi.get(key, []), value]
         else:
             single[key] = value
-    return [f"{k}={v}" for k, v in single.items()] + [f"{k}={v}" for k, vs in multi.items() for v in vs]
+    return [f"{k}={v}" for k, v in single.items()] + [
+        f"{k}={v}" for k, vs in multi.items() for v in vs
+    ]
 
 
 def trial_command(user: str, uid: int, cat_text: str, pkexec_queued: str) -> list[str]:
-    props = [*sandbox_properties(cat_text), "DeviceAllow=char-pts rw", "RuntimeMaxSec=90"]
-    return [pkexec_queued, "/usr/bin/systemd-run", "--pty", "--wait", "--quiet", "--collect",
-            f"--unit={unit_name(uid)}", *(x for prop in props for x in ("-p", prop)),
-            "/usr/bin/pamtester", "auth-turn-trial", user, "authenticate"]
+    props = [
+        *sandbox_properties(cat_text),
+        "DeviceAllow=char-pts rw",
+        "RuntimeMaxSec=90",
+    ]
+    return [
+        pkexec_queued,
+        "/usr/bin/systemd-run",
+        "--pty",
+        "--wait",
+        "--quiet",
+        "--collect",
+        f"--unit={unit_name(uid)}",
+        *(x for prop in props for x in ("-p", prop)),
+        "/usr/bin/pamtester",
+        "auth-turn-trial",
+        user,
+        "authenticate",
+    ]
 
 
 def helper_unit_text() -> str:
     tool = settings.tool("systemctl")
     if tool is None:
         raise SystemExit("pam_trial.py: no systemctl")
-    done = subprocess.run([tool, "cat", "polkit-agent-helper@.service"], capture_output=True, text=True,
-                          timeout=10, check=False, stdin=subprocess.DEVNULL)
+    done = subprocess.run(
+        [tool, "cat", "polkit-agent-helper@.service"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+        stdin=subprocess.DEVNULL,
+    )
     if done.returncode != 0 or "[Service]" not in done.stdout:
         raise SystemExit("pam_trial.py: cannot read polkit-agent-helper@.service")
     return done.stdout
@@ -115,11 +159,19 @@ def find_trial(table: procs.Table, uid: int) -> tuple[int, int, int, int] | None
 def stage(tl: TurnList, helper: tuple[int, int, int, int], mode: str) -> PolkitEntry:
     """The entry the waiter will obey: listing the pamtester, cancelled or in its turn or waiting."""
     pid, start, nr, peer = helper
-    entry = tl.register_polkit(os.getpid(), LABEL, "pam_trial.py", agent=(peer, 0), token="auth-trial",
-                               limit=60)
+    entry = tl.register_polkit(
+        os.getpid(),
+        LABEL,
+        "pam_trial.py",
+        agent=(peer, 0),
+        token="auth-trial",
+        limit=60,
+    )
     claimed = tl.claim_helpers(entry["seq"], [(pid, start, nr)])
     if claimed is None or not claimed["helpers"]:
-        raise SystemExit("pam_trial.py: could not list the pamtester (an older helper mark?)")
+        raise SystemExit(
+            "pam_trial.py: could not list the pamtester (an older helper mark?)"
+        )
     if mode == "cancelled":
         tl.update_polkit(entry["seq"], cancelled=True)
     elif mode == "turn":
@@ -129,8 +181,18 @@ def stage(tl: TurnList, helper: tuple[int, int, int, int], mode: str) -> PolkitE
 
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="pam_trial.py")
-    p.add_argument("mode", choices=["command", "run", "cleanup", "cancelled", "turn", "wait-then-turn",
-                                    "force-turn"])
+    p.add_argument(
+        "mode",
+        choices=[
+            "command",
+            "run",
+            "cleanup",
+            "cancelled",
+            "turn",
+            "wait-then-turn",
+            "force-turn",
+        ],
+    )
     p.add_argument("-s", "--seconds", type=float, default=3.0)
     args = p.parse_args(argv)
     uid = os.getuid()
@@ -148,18 +210,28 @@ def main(argv: list[str]) -> int:
         if ctl is None or pq is None:
             raise SystemExit("pam_trial.py: no systemctl or pkexec-queued")
         try:
-            state = subprocess.run([ctl, "is-active", unit_name(uid)], capture_output=True, text=True,
-                                   check=False, timeout=10, stdin=subprocess.DEVNULL).stdout.strip()
+            state = subprocess.run(
+                [ctl, "is-active", unit_name(uid)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
+            ).stdout.strip()
         except subprocess.TimeoutExpired:
-            state = ""                    # unknown: stop it to be sure
+            state = ""  # unknown: stop it to be sure
         if state in ("inactive", "failed"):
             print(f"pam_trial.py: no {unit_name(uid)} running")
             return 0
-        return subprocess.run([pq, ctl, "stop", unit_name(uid)], check=False, timeout=720).returncode
+        return subprocess.run(
+            [pq, ctl, "stop", unit_name(uid)], check=False, timeout=720
+        ).returncode
     tl = TurnList()
     if args.mode == "force-turn":
         done = force_turn(tl)
-        print(f"pam_trial.py: {'request ' + str(done['seq']) + ' set to turn' if done else 'no live polkit request'}")
+        print(
+            f"pam_trial.py: {'request ' + str(done['seq']) + ' set to turn' if done else 'no live polkit request'}"
+        )
         return 0 if done else 1
     print("pam_trial.py: start pamtester now (60 s)", flush=True)
     end = time.monotonic() + 60
@@ -169,7 +241,10 @@ def main(argv: list[str]) -> int:
         if helper is None:
             time.sleep(0.05)
     if helper is None:
-        print("pam_trial.py: no pamtester in an auth-turn-trial unit appeared", file=sys.stderr)
+        print(
+            "pam_trial.py: no pamtester in an auth-turn-trial unit appeared",
+            file=sys.stderr,
+        )
         return 1
     began = time.monotonic()
     entry = stage(tl, helper, args.mode)
@@ -178,10 +253,15 @@ def main(argv: list[str]) -> int:
         if args.mode == "wait-then-turn":
             time.sleep(args.seconds)
             tl.update_polkit(entry["seq"], state="turn")
-            print(f"pam_trial.py: turn after {time.monotonic() - began:.1f} s", flush=True)
+            print(
+                f"pam_trial.py: turn after {time.monotonic() - began:.1f} s", flush=True
+            )
         while procs.alive(helper[0], helper[1]):
             time.sleep(0.1)
-        print(f"pam_trial.py: pamtester ended after {time.monotonic() - began:.1f} s", flush=True)
+        print(
+            f"pam_trial.py: pamtester ended after {time.monotonic() - began:.1f} s",
+            flush=True,
+        )
     finally:
         tl.remove(entry["seq"])
     return 0

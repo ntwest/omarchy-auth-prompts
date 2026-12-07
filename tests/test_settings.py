@@ -12,7 +12,9 @@ if TYPE_CHECKING:
     import pytest
 
 
-def test_test_mode_uses_the_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_test_mode_uses_the_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     assert settings.test_mode()
     assert settings.runtime_dir() == tmp_path / "rt"
     assert settings.state_dir() == tmp_path / "state"
@@ -31,25 +33,37 @@ def test_no_stub_means_no_tool(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     assert settings.tool("fido2-token") == str(tmp_path / "stub")
 
 
-def test_runtime_under_run_user_is_not_test_mode(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_RUNTIME", f"/run/user/{os.getuid()}/elsewhere")
+def test_runtime_under_run_user_is_not_test_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv(
+        "OMARCHY_AUTH_PROMPTS_RUNTIME", f"/run/user/{os.getuid()}/elsewhere"
+    )
     monkeypatch.setenv("OMARCHY_AUTH_TURN_GRACE", "1")
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN", str(tmp_path / "stub"))
     assert not settings.test_mode()
-    assert settings.runtime_dir() == Path(f"/run/user/{os.getuid()}/omarchy-auth-prompts")
+    assert settings.runtime_dir() == Path(
+        f"/run/user/{os.getuid()}/omarchy-auth-prompts"
+    )
     assert settings.seconds("grace") == 10.0
-    assert settings.tool("fido2-token") is None      # the flag alone still keeps the real tool away
+    assert (
+        settings.tool("fido2-token") is None
+    )  # the flag alone still keeps the real tool away
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_RUNTIME", "relative/dir")
     assert not settings.test_mode()
 
 
-def test_leaked_overrides_are_ignored_outside_test_mode(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_leaked_overrides_are_ignored_outside_test_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.delenv("OMARCHY_AUTH_PROMPTS_TEST")
     monkeypatch.setenv("OMARCHY_AUTH_TURN_GRACE", "1")
     monkeypatch.setenv("OMARCHY_AUTH_TURN_LOG", str(tmp_path / "log"))
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_NOTIFY", str(tmp_path / "notify"))
     assert not settings.test_mode()
-    assert settings.runtime_dir() == Path(f"/run/user/{os.getuid()}/omarchy-auth-prompts")
+    assert settings.runtime_dir() == Path(
+        f"/run/user/{os.getuid()}/omarchy-auth-prompts"
+    )
     assert settings.state_dir() == Path.home() / ".local/state/omarchy-auth-prompts"
     assert settings.seconds("grace") == 10.0
     assert settings.gate_log() is None
@@ -72,7 +86,9 @@ def test_new_tools_and_timings_have_defaults() -> None:
     assert settings.tool("pkexec-queued") is None
 
 
-def test_system_files_only_through_test_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_system_files_only_through_test_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     for name in settings.FILES:
         assert settings.file(name) == tmp_path / "rt" / f"no-such-{name}"
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_PAM_FILE", str(tmp_path / "polkit-1"))
@@ -80,4 +96,6 @@ def test_system_files_only_through_test_overrides(tmp_path: Path, monkeypatch: p
     monkeypatch.delenv("OMARCHY_AUTH_PROMPTS_TEST")
     assert settings.file("pam-polkit") == Path("/etc/pam.d/polkit-1")
     assert settings.file("system-root") == Path("/")
-    assert settings.tool("pkexec-queued") == str(Path(settings.__file__).resolve().parents[2] / "bin/pkexec-queued")
+    assert settings.tool("pkexec-queued") == str(
+        Path(settings.__file__).resolve().parents[2] / "bin/pkexec-queued"
+    )

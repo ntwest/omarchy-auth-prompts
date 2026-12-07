@@ -38,70 +38,123 @@ if TYPE_CHECKING:
 
     from pam_edit import Order, Pin
 
-USAGE = ("usage: auth-prompts-apply --order key-first|finger-first\n"
-         "       auth-prompts-apply --pin required\n"
-         "       auth-prompts-apply --order key-first|finger-first --pin required\n"
-         "       auth-prompts-pin-off   (turning the PIN off needs an administrator)")
+USAGE = (
+    "usage: auth-prompts-apply --order key-first|finger-first\n"
+    "       auth-prompts-apply --pin required\n"
+    "       auth-prompts-apply --order key-first|finger-first --pin required\n"
+    "       auth-prompts-pin-off   (turning the PIN off needs an administrator)"
+)
 ORDERS: dict[str, Order] = {"key-first": "key-first", "finger-first": "finger-first"}
 type Mode = Literal["apply", "pin-off"]
 
 
-def apply(order: Order | None, root: Path = Path("/"), owner: int = 0, out: Callable[[str], None] = print,
-          pin: Pin | None = None) -> int:
+def apply(
+    order: Order | None,
+    root: Path = Path("/"),
+    owner: int = 0,
+    out: Callable[[str], None] = print,
+    pin: Pin | None = None,
+) -> int:
     """Change root/etc/pam.d/polkit-1: the order, then the PIN; 0 when it is so afterwards, 1 when a
     step could not be done (that step and any after it changed nothing). `root` and `owner` are for
     tests; main() passes / and 0."""
     pam = root / system_apply.PAM
-    with system_apply.locked(root):            # one writer at a time: read, check, write, re-check
+    with system_apply.locked(
+        root
+    ):  # one writer at a time: read, check, write, re-check
         problem = system_apply.pam_file_problem(pam)
         if problem:
             out(f"{pam}: {problem}; nothing changed")
             return 1
-        if order is not None and _step(
-                pam, root, owner, out, lambda text: _order_problems(text, root),
+        if (
+            order is not None
+            and _step(
+                pam,
+                root,
+                owner,
+                out,
+                lambda text: _order_problems(text, root),
                 lambda text: _reorder(text, order, root),
-                lambda before, new: _after_order_problems(before, new, order, root)) != 0:
+                lambda before, new: _after_order_problems(before, new, order, root),
+            )
+            != 0
+        ):
             return 1
-        if pin is not None and _step(
-                pam, root, owner, out,
-                lambda text: pin_off_problems(text, root, owner, system_apply.system_auth(root)) if pin == "off"
-                else _pin_problems(text, root),
+        if (
+            pin is not None
+            and _step(
+                pam,
+                root,
+                owner,
+                out,
+                lambda text: (
+                    pin_off_problems(text, root, owner, system_apply.system_auth(root))
+                    if pin == "off"
+                    else _pin_problems(text, root)
+                ),
                 lambda text: _set_pin(text, pin, root),
-                lambda before, new: _after_pin_problems(before, new, pin, root)) != 0:
+                lambda before, new: _after_pin_problems(before, new, pin, root),
+            )
+            != 0
+        ):
             return 1
     return 0
 
 
 def _order_problems(text: str, root: Path) -> list[str]:
     system_auth = system_apply.system_auth(root)
-    return pam_edit.order_problems(text) if system_auth is None else pam_edit.order_problems(text, system_auth)
+    return (
+        pam_edit.order_problems(text)
+        if system_auth is None
+        else pam_edit.order_problems(text, system_auth)
+    )
 
 
 def _reorder(text: str, order: Order, root: Path) -> str:
     system_auth = system_apply.system_auth(root)
-    return pam_edit.reorder(text, order) if system_auth is None else pam_edit.reorder(text, order, system_auth)
+    return (
+        pam_edit.reorder(text, order)
+        if system_auth is None
+        else pam_edit.reorder(text, order, system_auth)
+    )
 
 
-def _after_order_problems(before: str, after: str, order: Order, root: Path) -> list[str]:
+def _after_order_problems(
+    before: str, after: str, order: Order, root: Path
+) -> list[str]:
     system_auth = system_apply.system_auth(root)
-    return (pam_edit.after_order_problems(before, after, order) if system_auth is None
-            else pam_edit.after_order_problems(before, after, order, system_auth))
+    return (
+        pam_edit.after_order_problems(before, after, order)
+        if system_auth is None
+        else pam_edit.after_order_problems(before, after, order, system_auth)
+    )
 
 
 def _pin_problems(text: str, root: Path) -> list[str]:
     system_auth = system_apply.system_auth(root)
-    return pam_edit.pin_problems(text) if system_auth is None else pam_edit.pin_problems(text, system_auth)
+    return (
+        pam_edit.pin_problems(text)
+        if system_auth is None
+        else pam_edit.pin_problems(text, system_auth)
+    )
 
 
 def _set_pin(text: str, pin: Pin, root: Path) -> str:
     system_auth = system_apply.system_auth(root)
-    return pam_edit.set_pin(text, pin) if system_auth is None else pam_edit.set_pin(text, pin, system_auth)
+    return (
+        pam_edit.set_pin(text, pin)
+        if system_auth is None
+        else pam_edit.set_pin(text, pin, system_auth)
+    )
 
 
 def _after_pin_problems(before: str, after: str, pin: Pin, root: Path) -> list[str]:
     system_auth = system_apply.system_auth(root)
-    return (pam_edit.after_pin_problems(before, after, pin) if system_auth is None
-            else pam_edit.after_pin_problems(before, after, pin, system_auth))
+    return (
+        pam_edit.after_pin_problems(before, after, pin)
+        if system_auth is None
+        else pam_edit.after_pin_problems(before, after, pin, system_auth)
+    )
 
 
 def needs_pin(data: str) -> bool:
@@ -115,7 +168,9 @@ def needs_pin(data: str) -> bool:
     return False
 
 
-def pin_off_problems(text: str, root: Path, owner: int, system_auth: str | None = None) -> list[str]:
+def pin_off_problems(
+    text: str, root: Path, owner: int, system_auth: str | None = None
+) -> list[str]:
     """pin_problems, and the authfile: a credential registered with `+pin` needs the PIN whatever the
     line says, so turning it off would only claim to. The authfile is read as root (it is 0600). Per-user
     u2f_keys files (a line without `authfile=`) are not checked."""
@@ -132,13 +187,22 @@ def pin_off_problems(text: str, root: Path, owner: int, system_auth: str | None 
     if st.st_uid != owner:
         return [f"the authfile {path} is not owned by uid {owner}"]
     if needs_pin(data):
-        return [f"a credential in {path} was registered with +pin (pamu2fcfg -N): pam_u2f asks for its PIN "
-                "whatever the line says; register it again without -N first"]
+        return [
+            f"a credential in {path} was registered with +pin (pamu2fcfg -N): pam_u2f asks for its PIN "
+            "whatever the line says; register it again without -N first"
+        ]
     return []
 
 
-def _step(pam: Path, root: Path, owner: int, out: Callable[[str], None], problems: Callable[[str], list[str]],
-          change: Callable[[str], str], after: Callable[[str, str], list[str]]) -> int:
+def _step(
+    pam: Path,
+    root: Path,
+    owner: int,
+    out: Callable[[str], None],
+    problems: Callable[[str], list[str]],
+    change: Callable[[str], str],
+    after: Callable[[str, str], list[str]],
+) -> int:
     """One change, under the caller's lock: the owner and mode are those of the file read (its fstat),
     and edit_pam checks them again on its own read and refuses a file replaced before its write."""
     try:
@@ -154,10 +218,18 @@ def _step(pam: Path, root: Path, owner: int, out: Callable[[str], None], problem
     if found:
         out(f"{pam}: refusing: {'; '.join(found)}")
         return 1
-    return 0 if system_apply.edit_pam(root, change, lambda new: after(text, new), out, owner=owner) else 1
+    return (
+        0
+        if system_apply.edit_pam(
+            root, change, lambda new: after(text, new), out, owner=owner
+        )
+        else 1
+    )
 
 
-def parse(argv: list[str], mode: Mode = "apply") -> tuple[Order | None, Pin | None] | None:
+def parse(
+    argv: list[str], mode: Mode = "apply"
+) -> tuple[Order | None, Pin | None] | None:
     """(order, pin) for this program: auth-prompts-apply takes exactly `--order X`, `--pin required`,
     or both in either order (never `--pin off`); auth-prompts-pin-off takes no argument. None for
     anything else."""
@@ -169,9 +241,13 @@ def parse(argv: list[str], mode: Mode = "apply") -> tuple[Order | None, Pin | No
     if len(pairs) != len(argv) // 2 or not set(pairs) <= {"--order", "--pin"}:
         return None
     order, pin = pairs.get("--order"), pairs.get("--pin")
-    if (order is not None and order not in ORDERS) or (pin is not None and pin != "required"):
+    if (order is not None and order not in ORDERS) or (
+        pin is not None and pin != "required"
+    ):
         return None
-    return (ORDERS[order] if order is not None else None), ("required" if pin is not None else None)
+    return (ORDERS[order] if order is not None else None), (
+        "required" if pin is not None else None
+    )
 
 
 def main(argv: list[str], mode: Mode = "apply") -> int:
@@ -182,7 +258,9 @@ def main(argv: list[str], mode: Mode = "apply") -> int:
         return 2
     name = "auth-prompts-apply" if mode == "apply" else "auth-prompts-pin-off"
     if os.geteuid() != 0:
-        print(f"{name}: run it as root (through pkexec); nothing changed", file=sys.stderr)
+        print(
+            f"{name}: run it as root (through pkexec); nothing changed", file=sys.stderr
+        )
         return 1
     try:
         return apply(parsed[0], pin=parsed[1])

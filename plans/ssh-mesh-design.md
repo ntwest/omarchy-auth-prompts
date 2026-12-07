@@ -29,7 +29,7 @@ omarchy-main and the laptop (`machines/omarchy-main.md`).
 ## Pieces
 
 | Piece | Design |
-|---|---|
+| --- | --- |
 | Credentials | One resident `verify-required` `ed25519-sk` credential per YubiKey, application `ssh:ntw`. Exactly two public keys exist. Files and comments are named by serial: `~/.ssh/id_ed25519_sk_ntw_0406` and `_0407`, comment `ntw@yk-0406` / `ntw@yk-0407` |
 | The list | `ssh/authorized_keys` in this repo: those two lines, no blank lines, nothing else. On each machine it is read from this repo's checkout at `/mnt/work/projects/omarchy-auth-prompts` (omarchy-main), the basement's and the laptop's own checkouts (path recorded in each machine repo's `ssh/README.md`). Not GitHub's `ntwest.keys`: that would put login authority in the GitHub account, the same objection as Tailscale SSH |
 | Server | Each machine repo's `ssh/install-ssh.sh`, changed to take `--keys <path>` (the list above) instead of its own repo's copy, installs the list, the existing `10-key-only.conf` (only `ntw`, sk keys only, no passwords, no root) and ufw port 22 on `tailscale0` only. The old tower already runs this setup; omarchy-main has it staged (`ssh/` in machine-configuration-omarchy-main). The installer must also work on a fresh machine: back up `authorized_keys` only if it exists, `systemctl enable --now sshd`, and refuse to finish if `ufw status` is not active |
@@ -56,7 +56,6 @@ way). Step 1 done 2026-10-09: `ssh/authorized_keys` here holds both keys. Names 
   the laptop's `~/.ssh/config` has `main` and `basement` with `0406`'s handle (`0407`'s not fetched
   yet). Tested: omarchy-main → laptop (both keys), laptop → itself (`yk-ssh localhost`). Not yet:
   laptop → omarchy-main (needs step 3), laptop → basement.
-
 
 Key operations (`ssh-keygen`, `ykman`, a YubiKey login) never run while a `pkexec` may be waiting
 ([security-keys rules](../skills/security-keys/)); each one is announced and run on its own, with

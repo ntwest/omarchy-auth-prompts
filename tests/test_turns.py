@@ -69,7 +69,7 @@ def test_locked_pkexec_entry_needs_a_holder(host_tmp_path: Path) -> None:
     tl = turns.TurnList(host_tmp_path / "q")
     e = tl.register("pkexec", me(), "pkexec true", "y")
     tl.update(e["seq"], state="locked")
-    assert tl.live() == []                       # locked, nobody holds pkexec.lock: stale
+    assert tl.live() == []  # locked, nobody holds pkexec.lock: stale
     e = tl.register("pkexec", me(), "pkexec true", "y")
     tl.update(e["seq"], state="locked")
     fd = os.open(tl.pkexec_lock, os.O_RDWR | os.O_CREAT, 0o600)
@@ -80,13 +80,32 @@ def test_locked_pkexec_entry_needs_a_holder(host_tmp_path: Path) -> None:
         os.close(fd)
 
 
-def test_flock_held_counts_holders_not_waiters(fake: FakeSystem, tmp_path: Path) -> None:
+def test_flock_held_counts_holders_not_waiters(
+    fake: FakeSystem, tmp_path: Path
+) -> None:
     lock = tmp_path / "pkexec.lock"
     lock.touch()
     key = fake.lock_key(lock)
     (fake.proc / "locks").write_text(f"1: -> FLOCK  ADVISORY  WRITE 4343 {key} 0 EOF\n")
     assert not turns.flock_held(lock)
     (fake.proc / "locks").write_text(f"1: FLOCK  ADVISORY  WRITE 4342 {key} 0 EOF\n")
+    assert turns.flock_held(lock)
+
+
+def test_flock_held_matches_btrfs_mountinfo_superblock(
+    fake: FakeSystem, tmp_path: Path
+) -> None:
+    lock = tmp_path / "pkexec.lock"
+    lock.touch()
+    ino = lock.stat().st_ino
+    mount_point = str(tmp_path.resolve()).replace(" ", r"\040")
+    (fake.proc / "self").mkdir(exist_ok=True)
+    (fake.proc / "self" / "mountinfo").write_text(
+        f"189 35 0:59 /@scratch {mount_point} rw - btrfs /dev/sdb1 rw\n"
+    )
+    (fake.proc / "locks").write_text(
+        f"1: FLOCK  ADVISORY  WRITE 4342 00:3b:{ino} 0 EOF\n"
+    )
     assert turns.flock_held(lock)
 
 
@@ -115,14 +134,27 @@ def test_an_entry_from_the_previous_release_keeps_working(tmp_path: Path) -> Non
     live = tl.register("ssh", me(), "root@h", "claude (pid 1)")
     path = tl.dir / f"{live['seq']}.json"
     raw = json.loads(path.read_text())
-    raw.update({"seat_context": "{}", "outer_context": "ctx", "outer_job": "job",
-                "destination": "ntw@host", "state": "active"})
+    raw.update(
+        {
+            "seat_context": "{}",
+            "outer_context": "ctx",
+            "outer_job": "job",
+            "destination": "ntw@host",
+            "state": "active",
+        }
+    )
     path.write_text(json.dumps(raw))
     entry = turns.read_entry(path)
     assert entry is not None
-    assert (entry["seq"], entry["kind"], entry["state"]) == (live["seq"], "ssh", "active")
+    assert (entry["seq"], entry["kind"], entry["state"]) == (
+        live["seq"],
+        "ssh",
+        "active",
+    )
     assert [e["seq"] for e in tl.live()] == [live["seq"]]
-    assert tl.request_cancel(live["seq"], entry["pid_start"]) is False  # no longer waiting
+    assert (
+        tl.request_cancel(live["seq"], entry["pid_start"]) is False
+    )  # no longer waiting
     tl.update(live["seq"], pin_retries=2)
     again = turns.read_entry(path)
     assert again is not None
@@ -168,8 +200,21 @@ def test_concurrent_registration_keeps_unique_increasing_seqs(tmp_path: Path) ->
         "tl = turns.TurnList(pathlib.Path(sys.argv[3]));"
         "print(tl.register('ssh', os.getpid(), 'x', 'y')['seq'])"
     )
-    children = [subprocess.Popen([sys.executable, "-c", script, f"{REPO}:{REPO / 'lib'}:{REPO / 'polkit-dialog'}", "", str(tmp_path / "q")],
-                                 stdout=subprocess.PIPE, text=True) for _ in range(20)]
+    children = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                script,
+                f"{REPO}:{REPO / 'lib'}:{REPO / 'polkit-dialog'}",
+                "",
+                str(tmp_path / "q"),
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(20)
+    ]
     seqs = sorted(int(p.communicate()[0]) for p in children)
     assert seqs == list(range(seqs[0], seqs[0] + 20))
 
@@ -190,7 +235,9 @@ def test_wait_turn_goes_when_first_and_not_busy(tmp_path: Path) -> None:
     def on_wait(v: turns.Verdict, waited: float) -> None:
         seen.append(v.ahead["label"] if v.ahead else "busy")
 
-    assert turns.wait_turn(tl, b["seq"], timeout=5, sleep=sleep, on_wait=on_wait) == "turn"
+    assert (
+        turns.wait_turn(tl, b["seq"], timeout=5, sleep=sleep, on_wait=on_wait) == "turn"
+    )
     assert seen == ["a"]
     assert tl.live()[0]["state"] == "active"
 
@@ -210,10 +257,24 @@ def test_wait_turn_times_out_and_names_what_is_busy(tmp_path: Path) -> None:
     def on_wait(v: turns.Verdict, waited: float) -> None:
         seen.append((v.busy.name if v.busy else "?", waited))
 
-    outcome = turns.wait_turn(tl, a["seq"], timeout=1, verdict=busy_verdict, clock=clock, sleep=sleep,
-                              poll=0.25, on_wait=on_wait)
+    outcome = turns.wait_turn(
+        tl,
+        a["seq"],
+        timeout=1,
+        verdict=busy_verdict,
+        clock=clock,
+        sleep=sleep,
+        poll=0.25,
+        on_wait=on_wait,
+    )
     assert outcome == "timeout"
-    assert seen == [("Brave", 0.0), ("Brave", 0.25), ("Brave", 0.5), ("Brave", 0.75), ("Brave", 1.0)]
+    assert seen == [
+        ("Brave", 0.0),
+        ("Brave", 0.25),
+        ("Brave", 0.5),
+        ("Brave", 0.75),
+        ("Brave", 1.0),
+    ]
     assert t[0] == 1.0
 
 
@@ -228,7 +289,9 @@ def test_wait_turn_gone_when_the_verdict_removes_the_entry(tmp_path: Path) -> No
     tl = turns.TurnList(tmp_path / "q")
     seq = tl.register("ssh", me(), "a", "y")["seq"]
 
-    def remove_then_ready(me_: turns.AnyEntry, live: list[turns.AnyEntry]) -> turns.Verdict:
+    def remove_then_ready(
+        me_: turns.AnyEntry, live: list[turns.AnyEntry]
+    ) -> turns.Verdict:
         tl.remove(seq)
         return turns.ready(me_, live)
 
@@ -242,7 +305,10 @@ def test_wait_turn_cancelled_by_request(tmp_path: Path) -> None:
     def sleep(_: float) -> None:
         assert tl.request_cancel(a["seq"], a["pid_start"])
 
-    assert turns.wait_turn(tl, a["seq"], timeout=5, verdict=busy_verdict, sleep=sleep) == "cancelled"
+    assert (
+        turns.wait_turn(tl, a["seq"], timeout=5, verdict=busy_verdict, sleep=sleep)
+        == "cancelled"
+    )
 
 
 def test_register_tolerates_fifo_at_seq(tmp_path: Path) -> None:

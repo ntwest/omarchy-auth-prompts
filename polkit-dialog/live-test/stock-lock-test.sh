@@ -16,7 +16,10 @@ dry_run=0
 [[ ${1:-} == --dry-run ]] && dry_run=1
 
 run_dir="$state_root/stock-$(date +%Y%m%dT%H%M%S)"
-cue() { notify-send --urgency=critical --app-name="Stock dialog test" "$1" "${2:-}"; echo "[cue] $(now) $1 ${2:-}"; }
+cue() {
+  notify-send --urgency=critical --app-name="Stock dialog test" "$1" "${2:-}"
+  echo "[cue] $(now) $1 ${2:-}"
+}
 log() { echo "[test] $(now) $*" | tee -a "$run_dir/test.log"; }
 plugin_enabled() { list_plugins | jq -e --arg id "$1" 'any(.[]; .id == $id and .enabled == true)' >/dev/null; }
 
@@ -38,7 +41,7 @@ keys=$(ykman list --serials 2>/dev/null | grep -c .)
 plugin_enabled ntw.polkit || fail "ntw.polkit is not the enabled dialog; nothing to switch back to"
 plugin_enabled omarchy.polkit && fail "omarchy.polkit is already enabled"
 echo "preconditions ok: one key ($(ykman list --serials)), ntw.polkit enabled, unlocked, no pending requests"
-(( dry_run )) && exit 0
+((dry_run)) && exit 0
 
 mkdir -p "$run_dir"
 cp "$shell_json" "$run_dir/shell.json.before"
@@ -46,7 +49,7 @@ keys_filter='{plugins, disabledPlugins, cloneSourceRestores}'
 
 restored=0
 restore_clone() {
-  (( restored )) && return
+  ((restored)) && return
   restored=1
   [[ -n ${pk_pid:-} ]] && kill "$pk_pid" 2>/dev/null
   [[ -n ${lock_watch:-} ]] && kill "$lock_watch" 2>/dev/null
@@ -73,8 +76,14 @@ log "switch to omarchy.polkit"
 since=$(date '+%F %T')
 omarchy plugin enable omarchy.polkit >>"$run_dir/test.log" 2>&1
 omarchy restart shell >>"$run_dir/test.log" 2>&1
-wait_registered "$since" || { log "stock agent did not register"; exit 1; }
-if ! plugin_enabled omarchy.polkit || plugin_enabled ntw.polkit; then log "plugin state wrong after switch"; exit 1; fi
+wait_registered "$since" || {
+  log "stock agent did not register"
+  exit 1
+}
+if ! plugin_enabled omarchy.polkit || plugin_enabled ntw.polkit; then
+  log "plugin state wrong after switch"
+  exit 1
+fi
 log "stock omarchy.polkit enabled and registered"
 t_begin=$(date '+%F %T')
 
@@ -94,8 +103,14 @@ cue "Locking now" "Touch the key once when it blinks. Wait 5 s, then unlock."
 sleep 3
 log "lock"
 omarchy system lock >>"$run_dir/test.log" 2>&1
-for _ in $(seq 1 100); do omarchy-hyprland-session-locked && break; sleep 0.1; done
-omarchy-hyprland-session-locked || { log "session did not lock"; exit 1; }
+for _ in $(seq 1 100); do
+  omarchy-hyprland-session-locked && break
+  sleep 0.1
+done
+omarchy-hyprland-session-locked || {
+  log "session did not lock"
+  exit 1
+}
 log "locked"
 sleep 2
 
@@ -106,12 +121,12 @@ pk_pid=$!
 # Wait for the request to finish, or for the unlock (then give it 3 s), at most 5 minutes.
 deadline=$((SECONDS + 300))
 unlocked_at=""
-while kill -0 "$pk_pid" 2>/dev/null && (( SECONDS < deadline )); do
+while kill -0 "$pk_pid" 2>/dev/null && ((SECONDS < deadline)); do
   if [[ -z $unlocked_at ]] && ! omarchy-hyprland-session-locked; then
     unlocked_at=$SECONDS
     log "unlocked while the request was still pending"
   fi
-  [[ -n $unlocked_at ]] && (( SECONDS - unlocked_at >= 3 )) && break
+  [[ -n $unlocked_at ]] && ((SECONDS - unlocked_at >= 3)) && break
   sleep 0.1
 done
 if kill -0 "$pk_pid" 2>/dev/null; then
@@ -124,7 +139,7 @@ pk_pid=""
 log "pkexec exit=$rc (0 authorized, 126 dismissed, 127 not authorized, 143 cancelled by the test)"
 
 # Wait for the unlock if the request finished first.
-while omarchy-hyprland-session-locked && (( SECONDS < deadline )); do sleep 0.2; done
+while omarchy-hyprland-session-locked && ((SECONDS < deadline)); do sleep 0.2; done
 sleep 1
 kill "$lock_watch" 2>/dev/null
 lock_watch=""
@@ -136,7 +151,8 @@ executed=$(grep -m1 "COMMAND=/usr/bin/true $label" "$run_dir/journal.log" | awk 
 unlock_line=$(awk '$3 == "locked" {seen = 1} seen && $3 == "unlocked" {print $2; exit}' "$run_dir/lock.log")
 {
   echo "label=$label exit=$rc"
-  echo "locks:"; sed 's/^/  /' "$run_dir/lock.log"
+  echo "locks:"
+  sed 's/^/  /' "$run_dir/lock.log"
   echo "executed_as_root=${executed:-no}"
   echo "unlocked=${unlock_line:-unknown}"
 } >"$run_dir/result.txt"

@@ -17,13 +17,21 @@ if TYPE_CHECKING:
 
     from authprompts.turns.turns import AnyEntry, KeyBusy, Outcome, TurnList, Verdict
 
-    Ready = Callable[[AnyEntry, list[AnyEntry], Sequence[KeyBusy], Sequence[KeyBusy]], Verdict]
+    Ready = Callable[
+        [AnyEntry, list[AnyEntry], Sequence[KeyBusy], Sequence[KeyBusy]], Verdict
+    ]
 
 
-def wait_for_turn(tl: TurnList, seq: int, *, timeout: float,
-                  line: Callable[[Verdict], str], ready: Ready, wait_turn: Callable[..., Outcome],
-                  cancelled: Callable[[], bool] | None = None
-                  ) -> tuple[Outcome, Verdict | None]:
+def wait_for_turn(
+    tl: TurnList,
+    seq: int,
+    *,
+    timeout: float,
+    line: Callable[[Verdict], str],
+    ready: Ready,
+    wait_turn: Callable[..., Outcome],
+    cancelled: Callable[[], bool] | None = None,
+) -> tuple[Outcome, Verdict | None]:
     """Wait for `seq`'s turn (`ready` and `wait_turn` are the caller's, so its tests can wrap them);
     the outcome and the last "not ready" verdict (for the limit text)."""
     uid = os.getuid()
@@ -61,7 +69,15 @@ def wait_for_turn(tl: TurnList, seq: int, *, timeout: float,
 
     try:
         options = {} if cancelled is None else {"cancelled": cancelled}
-        outcome = wait_turn(tl, seq, timeout=timeout, verdict=verdict, on_wait=waiting, sleep=sleep, **options)
+        outcome = wait_turn(
+            tl,
+            seq,
+            timeout=timeout,
+            verdict=verdict,
+            on_wait=waiting,
+            sleep=sleep,
+            **options,
+        )
     finally:
         if relay is not None:
             relay.close()

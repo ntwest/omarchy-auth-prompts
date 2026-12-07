@@ -33,7 +33,7 @@ class KeyWatch:
         self.paths: tuple[str, ...] = ()
         self.nodes: tuple[tuple[int, int], ...] = ()
         self.watched: int = 0
-        self._settled: bool = False        # this (paths, nodes) was set up, usable or not
+        self._settled: bool = False  # this (paths, nodes) was set up, usable or not
         self.ensure(paths)
 
     @staticmethod
@@ -65,7 +65,7 @@ class KeyWatch:
             libc = ctypes.CDLL(None, use_errno=True)
             init = libc.inotify_init1
             add = libc.inotify_add_watch
-        except (OSError, AttributeError):
+        except OSError, AttributeError:
             return
         fd = int(init(os.O_NONBLOCK | os.O_CLOEXEC))
         if fd < 0:
@@ -101,6 +101,10 @@ class KeyWatch:
     def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, kind: type[BaseException] | None, value: BaseException | None,
-                 tb: TracebackType | None) -> None:
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        value: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self.close()

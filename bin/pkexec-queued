@@ -33,7 +33,7 @@ if [[ ${OMARCHY_AUTH_PROMPTS_TEST:-} == 1 ]]; then
   dir=$rt
   pkexec_bin=${PKEXEC:?pkexec-queued: test mode needs PKEXEC (a stub)}
 fi
-mkdir -p -m 700 "$dir" && chmod 700 "$dir" || exit 1
+mkdir -p "$dir" && chmod 700 "$dir" || exit 1
 lock=$dir/pkexec.lock
 wait_s=${PKEXEC_QUEUED_WAIT:-600}
 
@@ -45,13 +45,19 @@ if [[ -x $at ]]; then
   [[ $seq =~ ^[0-9]+$ ]] || seq=""
 fi
 if [[ -n $seq ]]; then
-  "$at" wait "$seq" --timeout "$wait_s"; rc=$?
+  "$at" wait "$seq" --timeout "$wait_s"
+  rc=$?
   case $rc in
-    0) ;;
-    75) echo "pkexec-queued: gave up after ${wait_s}s waiting for the authentication queue" >&2
-        exit 75 ;;
-    130) exit 130 ;;   # cancelled from the waiting notification: pkexec never runs
-    *) "$at" release "$seq" 2>/dev/null; seq="" ;;   # auth-turn broken: the plain lock below
+  0) ;;
+  75)
+    echo "pkexec-queued: gave up after ${wait_s}s waiting for the authentication queue" >&2
+    exit 75
+    ;;
+  130) exit 130 ;; # cancelled from the waiting notification: pkexec never runs
+  *)
+    "$at" release "$seq" 2>/dev/null
+    seq=""
+    ;; # auth-turn broken: the plain lock below
   esac
 fi
 

@@ -11,13 +11,18 @@ from authprompts.base import procs
 from authprompts.base.diagnostics import DiagnosticRelay, emit
 
 
-def test_diagnostics_deliver_complete_normal_lines(capfd: pytest.CaptureFixture[str]) -> None:
+def test_diagnostics_deliver_complete_normal_lines(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
     relay = DiagnosticRelay()
     relay.write("full requester, destination, key, seat, job and expiry")
     relay.close()
     relay.close()
     relay.check()
-    assert capfd.readouterr().err == "full requester, destination, key, seat, job and expiry\n"
+    assert (
+        capfd.readouterr().err
+        == "full requester, destination, key, seat, job and expiry\n"
+    )
     assert relay.process.returncode == 0
     assert procs.stat(relay.process.pid) is None
 
@@ -27,7 +32,10 @@ def test_diagnostic_relay_death_is_detected_and_reaped() -> None:
     try:
         os.kill(relay.process.pid, signal.SIGKILL)
         until = time.monotonic() + 1
-        while os.waitid(os.P_PID, relay.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+        while (
+            os.waitid(os.P_PID, relay.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            is None
+        ):
             assert time.monotonic() < until
             time.sleep(0.005)
         with pytest.raises(OSError, match="diagnostic relay failed"):
@@ -37,26 +45,38 @@ def test_diagnostic_relay_death_is_detected_and_reaped() -> None:
     assert procs.stat(relay.process.pid) is None
 
 
-def test_diagnostic_input_setup_failure_cleans_started_child(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_diagnostic_input_setup_failure_cleans_started_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from authprompts.base import diagnostics
 
-    before = {entry.pid for entry in procs.scan().procs.values() if entry.ppid == os.getpid()}
+    before = {
+        entry.pid for entry in procs.scan().procs.values() if entry.ppid == os.getpid()
+    }
     created: list[int] = []
 
     def broken_flags(fd: int, blocking: bool) -> None:
-        created.extend(entry.pid for entry in procs.scan().procs.values() if entry.ppid == os.getpid() and entry.pid not in before)
+        created.extend(
+            entry.pid
+            for entry in procs.scan().procs.values()
+            if entry.ppid == os.getpid() and entry.pid not in before
+        )
         raise OSError("failed input setup")
 
     monkeypatch.setattr(diagnostics.os, "set_blocking", broken_flags)
     with pytest.raises(OSError, match="failed input setup"):
         DiagnosticRelay()
-    after = {entry.pid for entry in procs.scan().procs.values() if entry.ppid == os.getpid()}
+    after = {
+        entry.pid for entry in procs.scan().procs.values() if entry.ppid == os.getpid()
+    }
     assert len(created) == 1
     assert created[0] not in after
     assert after <= before
 
 
-def test_emit_start_failure_returns_without_recursive_stderr_write(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_emit_start_failure_returns_without_recursive_stderr_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from authprompts.base import diagnostics
 
     def unavailable() -> None:
@@ -107,7 +127,9 @@ def test_oversized_status_is_dropped_whole(capfd: pytest.CaptureFixture[str]) ->
 
 
 @pytest.mark.parametrize("death", [signal.SIGTERM, signal.SIGKILL])
-def test_relay_exits_after_caller_dies_with_full_sink(tmp_path: Path, death: signal.Signals) -> None:
+def test_relay_exits_after_caller_dies_with_full_sink(
+    tmp_path: Path, death: signal.Signals
+) -> None:
     import subprocess
 
     from authprompts.base import diagnostics
@@ -147,5 +169,11 @@ def test_relay_exits_after_caller_dies_with_full_sink(tmp_path: Path, death: sig
         " if relay is not None and not reaped: os.killpg(relay,signal.SIGKILL);os.waitpid(relay,0)\n"
         " unrelated.terminate();unrelated.wait();os.close(read);os.close(write)\n"
     )
-    result = subprocess.run(["/usr/bin/python3", "-I", "-c", harness], capture_output=True, text=True, timeout=5, check=False)
+    result = subprocess.run(
+        ["/usr/bin/python3", "-I", "-c", harness],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
     assert result.returncode == 0, result.stderr

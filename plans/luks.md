@@ -40,7 +40,7 @@ Options (systemd 261 man page): `--fido2-with-client-pin` (default yes),
 `--recovery-key` adds a long random key; `--wipe-slot=password` removes the passphrase.
 
 | Setup | On LUKS | Possible? |
-|---|---|---|
+| --- | --- | --- |
 | 1. touch or passphrase | touch-only slot per key, passphrase kept | yes |
 | 1b. PIN + touch or passphrase | PIN slot per key, passphrase kept | yes |
 | 2a. key + PIN only | PIN slot per key, recovery key, passphrase wiped | yes |

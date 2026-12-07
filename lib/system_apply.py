@@ -58,7 +58,10 @@ from typing import TYPE_CHECKING
 
 HERE = Path(__file__).resolve().parent
 # The release has polkit-dialog/ beside lib/; the installed layout (fido_locks.py in lib/) does not.
-sys.path[:0] = [str(HERE), *(str(d) for d in [HERE.parent / "polkit-dialog"] if d.is_dir())]
+sys.path[:0] = [
+    str(HERE),
+    *(str(d) for d in [HERE.parent / "polkit-dialog"] if d.is_dir()),
+]
 
 import pam_edit  # noqa: E402
 
@@ -84,14 +87,25 @@ FILES: dict[str, tuple[str, int]] = {
 # The polkit actions of the root helpers (spec v2.6: split by security direction). One action per
 # helper program: pkexec matches `exec.path` against the realpath of the program it runs, so which
 # action authorised a run is which program runs, never anything the caller passes.
-APPLY_ACTION = "org.ntw.auth-prompts.apply"     # the order, and (v2.5) turning the PIN on: no password
+APPLY_ACTION = "org.ntw.auth-prompts.apply"  # the order, and (v2.5) turning the PIN on: no password
 APPLY_HELPER = f"/{TARGET}/bin/auth-prompts-apply"
-PIN_OFF_ACTION = "org.ntw.auth-prompts.pin-off"  # turning the PIN off: it weakens authentication
+PIN_OFF_ACTION = (
+    "org.ntw.auth-prompts.pin-off"  # turning the PIN off: it weakens authentication
+)
 PIN_OFF_HELPER = f"/{TARGET}/bin/auth-prompts-pin-off"
-ACTIONS: dict[str, tuple[str, str, str]] = {    # id -> (helper, allow_active, description)
-    APPLY_ACTION: (APPLY_HELPER, "yes",
-                   "Put the security key or the fingerprint reader first, or require the security key PIN, for polkit"),
-    PIN_OFF_ACTION: (PIN_OFF_HELPER, "auth_admin", "Stop requiring the security key PIN for polkit"),
+ACTIONS: dict[
+    str, tuple[str, str, str]
+] = {  # id -> (helper, allow_active, description)
+    APPLY_ACTION: (
+        APPLY_HELPER,
+        "yes",
+        "Put the security key or the fingerprint reader first, or require the security key PIN, for polkit",
+    ),
+    PIN_OFF_ACTION: (
+        PIN_OFF_HELPER,
+        "auth_admin",
+        "Stop requiring the security key PIN for polkit",
+    ),
 }
 ACTIONS_DIR = "usr/share/polkit-1/actions"
 
@@ -160,7 +174,7 @@ def action_ready(root: Path, action: str) -> bool:
     helper = ACTIONS[action][0]
     try:
         written = (root / policy_path(action)).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+    except OSError, UnicodeDecodeError:
         return False
     return written == policy_text(action) and (root / helper.lstrip("/")).is_file()
 
@@ -231,7 +245,11 @@ def pam_file_problem(path: Path) -> str | None:
         mode = path.lstat().st_mode
     except OSError as e:
         return f"cannot read it ({e})"
-    return None if stat.S_ISREG(mode) else "not a regular file (a symlink or something else): refusing to edit it"
+    return (
+        None
+        if stat.S_ISREG(mode)
+        else "not a regular file (a symlink or something else): refusing to edit it"
+    )
 
 
 def install_files(release: Path, root: Path, as_root: bool) -> None:
@@ -248,7 +266,9 @@ def install_files(release: Path, root: Path, as_root: bool) -> None:
     except FileNotFoundError:
         version = b"dev\n"
     (stage / "VERSION").write_bytes(version)
-    subprocess.run(["/usr/bin/python3", "-I", "-m", "compileall", "-q", str(stage)], check=True)
+    subprocess.run(
+        ["/usr/bin/python3", "-I", "-m", "compileall", "-q", str(stage)], check=True
+    )
     for path in [stage, *stage.rglob("*")]:
         if as_root:
             os.chown(path, 0, 0, follow_symlinks=False)
@@ -280,7 +300,9 @@ def locked(root: Path) -> Generator[None]:
         os.close(fd)
 
 
-def write_synced(path: Path, text: str, like: os.stat_result | None = None, mode: int = 0o644) -> None:
+def write_synced(
+    path: Path, text: str, like: os.stat_result | None = None, mode: int = 0o644
+) -> None:
     """Replace `path` with `text`: a temp file of its own (mkstemp: never shared with another run),
     fsync, owner and mode (of `like`), rename, fsync dir."""
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
@@ -308,8 +330,13 @@ def prune_backups(backups: Path, keep: int = BACKUPS_KEPT) -> None:
         old.unlink(missing_ok=True)
 
 
-def edit_pam(root: Path, change: Callable[[str], str], problems: Callable[[str], list[str]],
-             out: Callable[[str], None], owner: int | None = None) -> bool:
+def edit_pam(
+    root: Path,
+    change: Callable[[str], str],
+    problems: Callable[[str], list[str]],
+    out: Callable[[str], None],
+    owner: int | None = None,
+) -> bool:
     """Back up, check the new text, write it in place of the old, check again; undo on failure.
     The caller holds `locked(root)`. With `owner`, the file read (its fstat, not its path) must be
     owned by that uid and not writable by group or others; and the file at the path must still be
@@ -347,7 +374,9 @@ def edit_pam(root: Path, change: Callable[[str], str], problems: Callable[[str],
     write_synced(backup, text, mode=0o600)
     prune_backups(backups)
     if not same_file(pam, st):
-        out(f"{pam}: changed while it was being edited (another file is at its path now); nothing changed")
+        out(
+            f"{pam}: changed while it was being edited (another file is at its path now); nothing changed"
+        )
         return False
     try:
         write_synced(pam, new, like=st)
@@ -358,10 +387,14 @@ def edit_pam(root: Path, change: Callable[[str], str], problems: Callable[[str],
         try:
             write_synced(pam, text, like=st)
         except OSError as e:
-            out(f"{pam}: the written file was wrong ({'; '.join(found)}) and putting the backup back failed "
-                f"({e}): restore {backup} by hand")
+            out(
+                f"{pam}: the written file was wrong ({'; '.join(found)}) and putting the backup back failed "
+                f"({e}): restore {backup} by hand"
+            )
             return False
-        out(f"{pam}: put the backup back, the written file was wrong: {'; '.join(found)}")
+        out(
+            f"{pam}: put the backup back, the written file was wrong: {'; '.join(found)}"
+        )
         return False
     out(f"{pam}: changed (backup {backup})")
     return True
@@ -379,15 +412,21 @@ def main(argv: list[str]) -> int:
         print("system_apply.py: --root is for tests only", file=sys.stderr)
         return 2
     try:
-        with locked(root):                     # read, check and write under the helpers' lock (M-2)
+        with locked(root):  # read, check and write under the helpers' lock (M-2)
             problem = pam_file_problem(root / PAM)
             if problem:
-                print(f"system_apply.py: {root / PAM}: {problem}; nothing changed", file=sys.stderr)
+                print(
+                    f"system_apply.py: {root / PAM}: {problem}; nothing changed",
+                    file=sys.stderr,
+                )
                 return 1
             try:
                 polkit = read_pam(root / PAM)[0]
             except (OSError, UnicodeDecodeError) as e:
-                print(f"system_apply.py: cannot read {root / PAM} ({e}); nothing changed", file=sys.stderr)
+                print(
+                    f"system_apply.py: cannot read {root / PAM} ({e}); nothing changed",
+                    file=sys.stderr,
+                )
                 return 1
             return run(args, root, polkit, as_root)
     except (OSError, subprocess.CalledProcessError) as e:
@@ -402,7 +441,7 @@ def system_auth(root: Path) -> str | None:
         if pam_file_problem(path) is not None:
             return None
         return read_pam(path)[0]
-    except (OSError, UnicodeDecodeError):
+    except OSError, UnicodeDecodeError:
         return None
 
 
@@ -417,7 +456,10 @@ def run(args: argparse.Namespace, root: Path, polkit: str, as_root: bool) -> int
     if args.action in ("install", "trial"):
         release: Path | None = args.release
         if release is None or not (release / "lib/pam_waiter.py").is_file():
-            print("system_apply.py: --release must name an installed release", file=sys.stderr)
+            print(
+                "system_apply.py: --release must name an installed release",
+                file=sys.stderr,
+            )
             return 2
         found = pam_edit.install_problems(pam_edit.analyse(polkit, system_auth(root)))
         if found:
@@ -429,15 +471,24 @@ def run(args: argparse.Namespace, root: Path, polkit: str, as_root: bool) -> int
             text = pam_edit.insert(polkit, system_auth(root))
             found = pam_edit.after_install_problems(text, system_auth(root))
             if found:
-                print(f"system_apply.py: the trial service would be wrong: {'; '.join(found)}", file=sys.stderr)
+                print(
+                    f"system_apply.py: the trial service would be wrong: {'; '.join(found)}",
+                    file=sys.stderr,
+                )
                 return 1
             write_synced(root / TRIAL, text)
             print(f"{root / TRIAL}: written (a copy of polkit-1 with our line)")
             return 0
-        if not edit_pam(root, lambda text: pam_edit.insert(text, system_auth(root)),
-                        lambda text: pam_edit.after_install_problems(text, system_auth(root)), print):
+        if not edit_pam(
+            root,
+            lambda text: pam_edit.insert(text, system_auth(root)),
+            lambda text: pam_edit.after_install_problems(text, system_auth(root)),
+            print,
+        ):
             return 1
-        write_policies(root, (root / PAM).read_text(encoding="utf-8"), system_auth(root))
+        write_policies(
+            root, (root / PAM).read_text(encoding="utf-8"), system_auth(root)
+        )
         return 0
     if not edit_pam(root, pam_edit.remove, pam_edit.after_remove_problems, print):
         return 1

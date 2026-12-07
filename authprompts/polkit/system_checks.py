@@ -27,8 +27,15 @@ from authprompts.turns import busy
 # 0.3.2.r7.g2b4501a-3.1, -8.1: Omarchy's package (upstream 2b4501a) + the same 0001 and 0002, from
 #            quickshell-arch ace1349 (-3.1) and cdb34ff (-8.1). 0003 is dropped there: upstream since
 #            18c95fa, which is an ancestor of 2b4501a. -8.1 has run on main since 11 November.
-PATCHED_QUICKSHELL = frozenset({"0.3.1-1.1", "0.3.1-1.4", "0.3.2-1.1", "0.3.2.r7.g2b4501a-3.1",
-                                "0.3.2.r7.g2b4501a-8.1"})
+PATCHED_QUICKSHELL = frozenset(
+    {
+        "0.3.1-1.1",
+        "0.3.1-1.4",
+        "0.3.2-1.1",
+        "0.3.2.r7.g2b4501a-3.1",
+        "0.3.2.r7.g2b4501a-8.1",
+    }
+)
 _QS_DIR = re.compile(r"^quickshell-(\d[^/]*)$")
 
 
@@ -58,7 +65,7 @@ def quickshell_install_time(local: Path | None = None) -> int | None:
     try:
         lines = (root / f"quickshell-{version}" / "desc").read_text().splitlines()
         return int(lines[lines.index("%INSTALLDATE%") + 1])
-    except (OSError, ValueError, IndexError):
+    except OSError, ValueError, IndexError:
         return None
 
 
@@ -66,9 +73,12 @@ def process_start_time(pid: int) -> float | None:
     """When a process started, in epoch seconds (boot time plus its start ticks)."""
     p = procs.stat(pid)
     try:
-        btime = next(int(line.split()[1]) for line in (Path(procs.PROC) / "stat").read_text().splitlines()
-                     if line.startswith("btime "))
-    except (OSError, StopIteration, ValueError, IndexError):
+        btime = next(
+            int(line.split()[1])
+            for line in (Path(procs.PROC) / "stat").read_text().splitlines()
+            if line.startswith("btime ")
+        )
+    except OSError, StopIteration, ValueError, IndexError:
         return None
     return None if p is None else btime + p.start / os.sysconf("SC_CLK_TCK")
 
@@ -100,14 +110,24 @@ def agent_problem(agent: int, local: Path | None = None) -> str:
 def quickshell_agents() -> list[int]:
     """This user's running Quickshell processes (the polkit agent is one of them)."""
     me = os.getuid()
-    return sorted(p.pid for p in procs.scan().procs.values()
-                  if p.comm == "quickshell" and p.state != "Z" and procs.uid(p.pid) == me and busy.counts(p.pid))
+    return sorted(
+        p.pid
+        for p in procs.scan().procs.values()
+        if p.comm == "quickshell"
+        and p.state != "Z"
+        and procs.uid(p.pid) == me
+        and busy.counts(p.pid)
+    )
 
 
 SANDBOX_WANTED: dict[str, frozenset[str]] = {
-    "ProtectHome": frozenset({"read-only", "no"}),       # /run/user readable (pam-u2f's drop-in)
-    "ProtectControlGroups": frozenset({"yes", "no"}),    # no cgroup namespace: the unit name shows
-    "ProtectProc": frozenset({"default"}),               # every /proc/<pid> visible to root
+    "ProtectHome": frozenset(
+        {"read-only", "no"}
+    ),  # /run/user readable (pam-u2f's drop-in)
+    "ProtectControlGroups": frozenset(
+        {"yes", "no"}
+    ),  # no cgroup namespace: the unit name shows
+    "ProtectProc": frozenset({"default"}),  # every /proc/<pid> visible to root
 }
 
 
@@ -118,18 +138,31 @@ def helper_sandbox_problems() -> list[str]:
     if tool is None:
         return ["cannot read the polkit helper unit (no systemctl)"]
     try:
-        done = subprocess.run([tool, "show", "polkit-agent-helper@0-0-0-0.service",
-                               *(f"-p{k}" for k in SANDBOX_WANTED)],
-                              capture_output=True, text=True, timeout=10, check=False, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
+        done = subprocess.run(
+            [
+                tool,
+                "show",
+                "polkit-agent-helper@0-0-0-0.service",
+                *(f"-p{k}" for k in SANDBOX_WANTED),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except OSError, subprocess.TimeoutExpired:
         return ["cannot read the polkit helper unit"]
     values: dict[str, str] = {}
     for line in done.stdout.splitlines():
         key, _, value = line.partition("=")
         values[key] = value
-    return [f"polkit helper unit: {k}={values.get(k, '?')} (needs {' or '.join(sorted(v))}; "
-            "pam-u2f's drop-in polkit-agent-helper@.service.d/pam-u2f.conf sets ProtectHome=read-only)"
-            for k, v in SANDBOX_WANTED.items() if values.get(k) not in v]
+    return [
+        f"polkit helper unit: {k}={values.get(k, '?')} (needs {' or '.join(sorted(v))}; "
+        "pam-u2f's drop-in polkit-agent-helper@.service.d/pam-u2f.conf sets ProtectHome=read-only)"
+        for k, v in SANDBOX_WANTED.items()
+        if values.get(k) not in v
+    ]
 
 
 def _polkit_setting(key: str, allowed: tuple[str, ...]) -> str:
@@ -137,10 +170,12 @@ def _polkit_setting(key: str, allowed: tuple[str, ...]) -> str:
     or anything else: the file is left as it is)."""
     try:
         data = tomllib.loads((Path.home() / ".config/omarchy/shell.toml").read_text())
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return ""
     polkit: object = data.get("polkit")
-    value = cast("dict[str, object]", polkit).get(key) if isinstance(polkit, dict) else None
+    value = (
+        cast("dict[str, object]", polkit).get(key) if isinstance(polkit, dict) else None
+    )
     return value if isinstance(value, str) and value in allowed else ""
 
 
@@ -162,7 +197,7 @@ def approval_verification_setting(path: Path) -> Literal["pin", "touch"]:
     """
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return "pin"
     privilege = data.get("privilege")
     if not isinstance(privilege, dict):
@@ -181,7 +216,11 @@ def pam_text() -> str:
 def system_auth_text() -> str | None:
     """The password fallback that polkit-1 includes on Asus, or None when it cannot be read."""
     try:
-        return settings.file("pam-polkit").with_name("system-auth").read_text(errors="replace")
+        return (
+            settings.file("pam-polkit")
+            .with_name("system-auth")
+            .read_text(errors="replace")
+        )
     except OSError:
         return None
 
@@ -200,15 +239,25 @@ def helper_socket_active() -> bool:
     if tool is None:
         return False
     try:
-        done = subprocess.run([tool, "is-active", "polkit-agent-helper.socket"], capture_output=True,
-                              text=True, timeout=10, check=False, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
+        done = subprocess.run(
+            [tool, "is-active", "polkit-agent-helper.socket"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except OSError, subprocess.TimeoutExpired:
         return False
     return done.stdout.strip() == "active"
 
 
-def may_hide(text: str | None = None, local: Path | None = None, agent: int | None = None,
-             system_auth: str | None = None) -> tuple[bool, str]:
+def may_hide(
+    text: str | None = None,
+    local: Path | None = None,
+    agent: int | None = None,
+    system_auth: str | None = None,
+) -> tuple[bool, str]:
     """Whether a polkit card may stay hidden while its request waits: the waiter is installed right
     above a known shape (pam_waiter.waiter_shape), nothing else in the file asks the user, a pam_u2f
     has `cue` (PAM speaks before the key blinks, and the card shows), no module that talks to the
@@ -216,17 +265,28 @@ def may_hide(text: str | None = None, local: Path | None = None, agent: int | No
     patched build and the running agent is that build, and the helper's sandbox lets the waiter see
     the turn list. The reason when not. (The companion also needs its helper claimed and its waiter
     running.)"""
-    state = pam_edit.analyse(pam_text() if text is None else text,
-                             system_auth_text() if system_auth is None else system_auth)
+    state = pam_edit.analyse(
+        pam_text() if text is None else text,
+        system_auth_text() if system_auth is None else system_auth,
+    )
     if state.shape is None:
         return False, "the PAM waiter is not installed"
     if problems := pam_edit.shape_problems(state, state.shape):
         return False, problems[0]
     if state.talker_first:
-        return False, ("a module that talks to the user (pam_fprintd, pam_u2f), the clamshell gate or an "
-                       "included stack runs before our line")
-    problem = agent_problem(agent, local) if agent is not None else (
-        "" if quickshell_patched(local) else f"Quickshell {quickshell_version(local) or '?'} is not the patched build")
+        return False, (
+            "a module that talks to the user (pam_fprintd, pam_u2f), the clamshell gate or an "
+            "included stack runs before our line"
+        )
+    problem = (
+        agent_problem(agent, local)
+        if agent is not None
+        else (
+            ""
+            if quickshell_patched(local)
+            else f"Quickshell {quickshell_version(local) or '?'} is not the patched build"
+        )
+    )
     if problem:
         return False, problem
     sandbox = helper_sandbox_problems()

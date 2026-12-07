@@ -1,3 +1,9 @@
+---
+kind: process
+status: active
+last_verified: 2026-09-16
+---
+
 # Live test tooling for the security key polkit dialog
 
 Scripts for the procedure in [`../../docs/_archive/plans/dialog-live-test.md`](../../docs/_archive/plans/dialog-live-test.md).
@@ -6,7 +12,7 @@ None needs root. State (baseline copies, `watch.log`, `cases.log`) goes to
 `FIDO_TEST_STATE` overrides the folder.
 
 | Script | Does |
-|---|---|
+| --- | --- |
 | `swap-in.sh` | `--update` reinstalls the current dialog files over the clone (with logging); `--update --no-instrument` does the same without it, for daily use. Checks preconditions, saves a baseline, keeps the screen awake, writes `~/.config/omarchy/shell.toml` (`security-key-hint = none`), clones `omarchy.polkit` to `ntw.polkit`, copies in the modified dialog, adds logging, restarts the shell, and verifies that the clone is the registered agent. `--dry-run` changes nothing. `--allow-stuck-helpers` goes on past a helper stuck activating. |
 | `instrument.py` | Adds `[fido-test]` state logging to the clone's `PolkitAgent.qml`. Refuses the repository copy and a second run. Never logs typed text; a logging error is caught so it cannot break the dialog. |
 | `watch.sh` | Follows the `[fido-test]` lines, the dialog layer opening and closing, and polkit/pkexec/pam_u2f journal lines, with timestamps, across shell restarts. Stop with Ctrl+C or TERM. |

@@ -1,3 +1,9 @@
+---
+kind: plan
+status: draft
+last_verified: 2026-09-20
+---
+
 # M2: failed key checks when the password is not a fallback
 
 Status: **stub**, 2026-09-16, plus diagnosis tooling added 2026-09-20. Applies to setups 2a (key +
@@ -36,7 +42,7 @@ the holder to finish (about 29 s if nobody touches it). Not tested with a key-on
 ## Failure reasons the dialog can infer
 
 | Reason | Evidence the dialog already has |
-|---|---|
+| --- | --- |
 | No key plugged in | `fido2-token -L` counted 0 devices |
 | Key held by another program | `security-key-status.py` names a non-polkit holder |
 | Key held by an orphaned polkit request | status shows an older polkit helper holding the lock |
@@ -55,7 +61,7 @@ dialog drops to the password field and nothing anywhere records *why*. On 2026-0
 exactly that, twice, and it could not be diagnosed afterwards — the state is transient and leaves
 no trace. So the polkit stack now logs pam_u2f's own reasoning:
 
-```
+```text
 auth      sufficient pam_u2f.so cue debug authfile=/etc/fido2/fido2
 ```
 
@@ -69,7 +75,7 @@ stays a separate `pkexec` that can be declined, keeping `swap-in.sh` itself root
 `pam-u2f-trace.py` is deployed into the plugin directory alongside `security-key-status.py`, so it
 travels with the dialog:
 
-```
+```text
 ~/.config/omarchy/plugins/ntw.polkit/pam-u2f-trace.py --all
 ```
 
@@ -143,7 +149,7 @@ The corrected filter inverts to an allow-list. **Measured after: 264 lines → 6
 bytes absent in every encoding** — checked by searching for the raw bytes, not the label. What
 survives is what a verdict needs:
 
-```
+```text
 Using authentication file /etc/fido2/fido2
 Found 2 device(s) for user ntw
 Unable to emit 'authentication started' notification: ...
@@ -161,7 +167,7 @@ the debug lines by helper PID — one PID is one authentication attempt — and 
 reached:
 
 | Verdict | Meaning |
-|---|---|
+| --- | --- |
 | `KEY_OK` | touched and accepted |
 | `KEY_SEEN` | credential found on the device, but the round failed — timeout or refusal |
 | `NO_DEVICE` | pam_u2f never opened a device: nothing plugged in, or another libfido2 user held it |
@@ -197,7 +203,7 @@ after a two-second touch.
 
 pam_u2f tries to announce the touch through its own channel and cannot:
 
-```
+```text
 Touch request notifications will be emitted via '/var/run/user/0/pam-u2f-authpending'
 Unable to emit 'authentication started' notification: No such file or directory
 ```
@@ -240,7 +246,7 @@ day** — see below.
 
 At 13:11 four polkit authentications failed in a row, each in about a second:
 
-```
+```text
 Authenticator path: /dev/hidraw0
 Key not found in authenticator 0
 Device for this keyhandle is not present
@@ -317,7 +323,7 @@ What that rules out:
 **Two callers at once wedges the applet.** One loop running `ykman list` (python-fido2) and one
 running `fido2-assert -G -t up=false` against the real credential (libfido2), concurrently:
 
-```
+```text
 13:52:14  two concurrent loops running
 13:52:51  *** WEDGED after ~10 s of concurrent access ***
 13:53:22  RECOVERED after 30 s, untouched
@@ -351,8 +357,6 @@ the device without a lock and needs no cooperation from the user), gnome-keyring
 `$PATH`.
 
 #### Remaining candidates, now much weaker
-
-
 
 1. ~~**Assertions specifically.**~~ **Tested and refuted**: 200 sequential assertions against the
    real credential (`rc=0`, the key returned assertions), applet healthy throughout.

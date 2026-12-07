@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+q=${QMLLINT:-/usr/lib/qt6/bin/qmllint}
+command -v "$q" >/dev/null || {
+	echo 'install Qt 6.8 or later qmllint, or set QMLLINT' >&2
+	exit 1
+}
+stage=$(mktemp -d "${TMPDIR:?}/qml.XXXXXX")
+trap 'rm -rf "$stage"' EXIT HUP INT TERM
+cp .qmllint.ini "$stage/"
+# AuthUi is supplied at release time. Lint the tracked consumers against its interface stub.
+git ls-files -z -- 'polkit-dialog/*.qml' 'polkit-dialog/*.js' 'ssh-askpass/plugin/*.qml' 'ssh-askpass/plugin/*.js' ':!:polkit-dialog/stock/**' | xargs -0 cp --parents -t "$stage"
+cp -R tests/qml/stubs/AuthUi "$stage/polkit-dialog/"
+cp -R tests/qml/stubs/AuthUi "$stage/ssh-askpass/plugin/"
+set -- "$stage"/polkit-dialog/*.qml "$stage"/ssh-askpass/plugin/*.qml
+"$q" --max-warnings 0 -I tests/qml/stubs "$@"

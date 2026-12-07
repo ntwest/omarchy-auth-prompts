@@ -125,9 +125,18 @@ def parse(lines: Iterable[str]) -> list[Attempt]:
         # A second "Using authentication file" under the same key is a new attempt; the finished
         # one stays in `order`.
         if a is None or (FIRST.search(body) and a["authfile"] is not None):
-            a = Attempt(pid=_field(rec, "_PID"), boot=_field(rec, "_BOOT_ID")[:8],
-                        first=stamp(rec), last=stamp(rec), authfile=None, devices=None,
-                        hidraw=None, found_key=None, result=None, notes=[])
+            a = Attempt(
+                pid=_field(rec, "_PID"),
+                boot=_field(rec, "_BOOT_ID")[:8],
+                first=stamp(rec),
+                last=stamp(rec),
+                authfile=None,
+                devices=None,
+                hidraw=None,
+                found_key=None,
+                result=None,
+                notes=[],
+            )
             attempts[key] = a
             order.append(a)
         a["last"] = stamp(rec)
@@ -136,22 +145,34 @@ def parse(lines: Iterable[str]) -> list[Attempt]:
             if hit:
                 _set_marker(a, name, hit.group(1))
         low = body.lower()
-        if ("unable to" in low or "error" in low or "failed" in low) \
-                and "authentication started" not in low:
+        if (
+            "unable to" in low or "error" in low or "failed" in low
+        ) and "authentication started" not in low:
             a["notes"].append(body)
     return order
 
 
 def collect(since: str) -> list[Attempt]:
-    cmd = ["journalctl", "--no-pager", "-o", "json", "--since", since,
-           "-u", "polkit-agent-helper@*"]
+    cmd = [
+        "journalctl",
+        "--no-pager",
+        "-o",
+        "json",
+        "--since",
+        since,
+        "-u",
+        "polkit-agent-helper@*",
+    ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     except FileNotFoundError:
         print("journalctl not found", file=sys.stderr)
         sys.exit(2)
     if proc.returncode:
-        print(proc.stderr.strip() or f"journalctl exited {proc.returncode}", file=sys.stderr)
+        print(
+            proc.stderr.strip() or f"journalctl exited {proc.returncode}",
+            file=sys.stderr,
+        )
         sys.exit(2)
     return parse(proc.stdout.splitlines())
 
@@ -160,13 +181,19 @@ def verdict(a: Attempt) -> tuple[str, str]:
     if a["result"] is None:
         # Never KEY_OK: without `done. [...]` the attempt did not finish, whatever it reached.
         if a["found_key"] is not None:
-            return "INCOMPLETE", "key found, but pam_u2f did not finish -- cancelled, or running"
+            return (
+                "INCOMPLETE",
+                "key found, but pam_u2f did not finish -- cancelled, or running",
+            )
         return "INCOMPLETE", "pam_u2f did not finish before it opened a device"
     if a["result"] == "Success":
         # A window that cut off the head of an attempt would otherwise diagnose a success as
         # NO_DEVICE, contradicting its own result line.
         if a["authfile"] is None:
-            return "KEY_OK", "touched and accepted (partial record: window began mid-attempt)"
+            return (
+                "KEY_OK",
+                "touched and accepted (partial record: window began mid-attempt)",
+            )
         return "KEY_OK", "touched and accepted"
     if a["found_key"] is not None:
         return "KEY_SEEN", f"key found, result [{a['result']}] -- timeout or refusal"
@@ -175,10 +202,12 @@ def verdict(a: Attempt) -> tuple[str, str]:
     if a["devices"] == "0":
         return "NO_CREDS", "the authfile lists no credentials for this user"
     if a["hidraw"] is None:
-        return "NO_DEVICE", ("pam_u2f never opened a device: nothing plugged in, or another "
-                             "libfido2 user (ssh, ssh-keygen, systemd-cryptenroll, ykman, "
-                             "fido2-*) held it. The dialog correctly shows no key and falls "
-                             "through to the password field.")
+        return "NO_DEVICE", (
+            "pam_u2f never opened a device: nothing plugged in, or another "
+            "libfido2 user (ssh, ssh-keygen, systemd-cryptenroll, ykman, "
+            "fido2-*) held it. The dialog correctly shows no key and falls "
+            "through to the password field."
+        )
     return "NO_MATCH", f"opened {a['hidraw']} but found no registered credential on it"
 
 
@@ -198,7 +227,9 @@ def summary(a: Attempt) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--since", default="-2 h")
-    ap.add_argument("--all", action="store_true", help="include attempts that ended in a touch")
+    ap.add_argument(
+        "--all", action="store_true", help="include attempts that ended in a touch"
+    )
     args = ap.parse_args()
     since: str = args.since
     show_all: bool = args.all
@@ -225,7 +256,9 @@ def main() -> int:
             print(f"    note: {n}")
         print()
 
-    print(f"{len(attempts)} attempt(s) since {since}; {bad} did not end in an accepted touch.")
+    print(
+        f"{len(attempts)} attempt(s) since {since}; {bad} did not end in an accepted touch."
+    )
     if not show_all and bad == 0:
         print("All of them used the key. Re-run with --all to list them.")
     return 1 if bad else 0

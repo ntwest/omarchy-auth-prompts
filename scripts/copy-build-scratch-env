@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+# post-checkout arguments: old revision, new revision, branch checkout flag.
+[ "${1:-}" = 0000000000000000000000000000000000000000 ] || exit 0
+[ "${3:-}" = 1 ] || exit 0
+[ ! -e .env.just ] || exit 0
+git check-ignore -q .env.just || exit 0
+common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 0
+source=${common%/.git}/.env.just
+[ -f "$source" ] || exit 0
+cp -n "$source" .env.just || {
+  echo 'Could not copy .env.just from main checkout' >&2
+  exit 0
+}

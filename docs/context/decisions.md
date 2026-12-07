@@ -111,7 +111,6 @@ The accepted live scope is main approving laptop requester/target commands with 
 - Limits: Asus live root acceptance, physical root approval from Legion/Asus, key 0406, a fresh Legion local password dialog, cached basement/Asus local UI checks, wider status/lifecycle/reboot and rollback acceptance remain open. The simplification plan remains partial for its one outstanding local password check.
 - Governance: this is a scoped migration without a configured repository-wide docgraph workflow. Unrelated historical freshness warnings remain. At preflight, the old upgrade spec lacked its required Adversarial Review record. The actual scoped documentation review is now recorded there; it supports supersession, not implementation or deployment acceptance. The historical design is retained.
 
-
 ### 2026-11-07 Retired: docs/plans/2026-11-04-shared-auth-ui.md
 
 - Plan ID: `e6743f747918cd5ce57f1e2cde136f127dc720ee940089230e03641385e44da3`
@@ -121,7 +120,6 @@ The accepted live scope is main approving laptop requester/target commands with 
 - Decision: Shared UI is implemented and promoted to architecture. Later release closes the obsolete pending-laptop checkbox.
 - Residual intent: Broader physical acceptance is in plans/README.md.
 - Retained evidence: `docs/architecture/authentication-ui.md`
-
 
 ### 2026-11-07 Retired: docs/plans/2026-11-02-remote-privilege-root-upgrade.md
 
@@ -133,7 +131,6 @@ The accepted live scope is main approving laptop requester/target commands with 
 - Residual intent: General recovery acceptance is in plans/README.md; further upgrader work is deferred.
 - Retained evidence: `docs/architecture/remote-privilege.md`
 
-
 ### 2026-11-07 Retired: docs/plans/2026-11-03-supervised-feature-reinstall.md
 
 - Plan ID: `e6743f747918cd5ce57f1e2cde136f127dc720ee940089230e03641385e44da3`
@@ -143,7 +140,6 @@ The accepted live scope is main approving laptop requester/target commands with 
 - Decision: Owner rejected a reinstall tool and selected manual installation. This plan was not implemented.
 - Residual intent: No reinstall tooling needed for normal SSH integration.
 - Retained evidence: `docs/architecture/remote-privilege.md`
-
 
 ### 2026-11-07 Retired: docs/specs/2026-11-02-remote-privilege-root-upgrade-design.md
 

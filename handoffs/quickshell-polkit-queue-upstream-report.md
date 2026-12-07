@@ -1,3 +1,9 @@
+---
+kind: research
+status: draft
+last_verified: 2026-10-06
+---
+
 # Quickshell polkit agent loses overlapping requests: notes for an upstream report
 
 **Unsent. Not paste-ready on purpose.** Quickshell's `CONTRIBUTING.md` (master, 2026-10) says
@@ -28,6 +34,7 @@ If B is answered first instead (the user sees B's dialog), A is the one that han
 never deleted or cancelled, and its PAM helper keeps running until the shell restarts.
 
 Side effects seen on this machine:
+
 - With `pam_u2f`, the hidden flow A can be waiting for a key touch at the same time, so a touch
   meant for B's dialog can approve A.
 - Cancelling the orphaned request logs `the cancelled request was not found in the queue.`
@@ -115,6 +122,7 @@ returns 404.
 **Our fix for #1016** (separate, as upstream wants unrelated changes in separate PRs): branch
 `polkit-cancel-uaf` in `/mnt/work/projects/quickshell`, one commit on master,
 `service/polkit: disconnect request cancellation handlers on destroy`.
+
 - A small `CancelConnection` member of `AuthRequest` owns the handler: `connect()` takes a
   reference on the cancellable (libpolkit-agent drops its own in `auth_data_free` when the task
   is returned, before a `deleteLater`'d request is deleted), and its destructor disconnects.

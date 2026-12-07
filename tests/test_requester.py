@@ -22,7 +22,10 @@ def test_clean_strips_unicode_format_characters() -> None:
     zwsp, bom = "\N{ZERO WIDTH SPACE}", "\N{ZERO WIDTH NO-BREAK SPACE}"
     assert textutil.clean(f"root@{rlo}liam.evil{pdf}") == "root@liam.evil"
     assert textutil.clean(f"ro{zwsp}ot@h{bom}x") == "root@hx"
-    assert textutil.clean("caf\N{LATIN SMALL LETTER E WITH ACUTE} ok") == "caf\N{LATIN SMALL LETTER E WITH ACUTE} ok"
+    assert (
+        textutil.clean("caf\N{LATIN SMALL LETTER E WITH ACUTE} ok")
+        == "caf\N{LATIN SMALL LETTER E WITH ACUTE} ok"
+    )
 
 
 def test_markup_escape() -> None:

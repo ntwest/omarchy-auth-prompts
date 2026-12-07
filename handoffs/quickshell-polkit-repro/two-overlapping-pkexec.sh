@@ -15,28 +15,32 @@ set -u
 
 timeout_s=${1:-180}
 if [[ ! $timeout_s =~ ^[1-9][0-9]*$ ]]; then
-	echo "usage: $0 [timeout-seconds]" >&2
-	exit 64
+  echo "usage: $0 [timeout-seconds]" >&2
+  exit 64
 fi
 
-timeout -k 5 "$timeout_s" pkexec /usr/bin/true APPROVE-1 & a=$!
+timeout -k 5 "$timeout_s" pkexec /usr/bin/true APPROVE-1 &
+a=$!
 sleep 2
-timeout -k 5 "$timeout_s" pkexec /usr/bin/true APPROVE-2 & b=$!
+timeout -k 5 "$timeout_s" pkexec /usr/bin/true APPROVE-2 &
+b=$!
 sleep 1
 echo "Both requests are open. Approve each dialog now (${timeout_s}s limit for both)."
 
-wait "$a"; rc_a=$?
-wait "$b"; rc_b=$?
+wait "$a"
+rc_a=$?
+wait "$b"
+rc_b=$?
 
 # timeout(1) exits 124 when it had to kill pkexec (137 if it needed SIGKILL).
 echo "A exit $rc_a, B exit $rc_b"
 if [[ $rc_a -eq 0 && $rc_b -eq 0 ]]; then
-	echo "PASS: both requests were answered"
+  echo "PASS: both requests were answered"
 elif [[ $rc_a -eq 124 || $rc_b -eq 124 || $rc_a -eq 137 || $rc_b -eq 137 ]]; then
-	echo "FAIL: a request was never answered (lost-request bug, or both not approved in time)"
-	echo "Restart the shell (omarchy-restart-shell) before anything else authenticates."
-	exit 1
+  echo "FAIL: a request was never answered (lost-request bug, or both not approved in time)"
+  echo "Restart the shell (omarchy-restart-shell) before anything else authenticates."
+  exit 1
 else
-	echo "INCONCLUSIVE: a request was denied or cancelled, not lost"
-	exit 2
+  echo "INCONCLUSIVE: a request was denied or cancelled, not lost"
+  exit 2
 fi
