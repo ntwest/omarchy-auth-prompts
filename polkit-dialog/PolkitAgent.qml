@@ -474,7 +474,7 @@ Item {
     function endPreview(): string { return root.endPreview() }
   }
 
-  ShellIpc {
+  Commons.ShellIpc {
     target: "omarchy.polkit"
     function expect(program: string, label: string): string {
       root.expected = { program: program, label: label, until: Date.now() + 60000 }
