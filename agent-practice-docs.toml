@@ -9,7 +9,6 @@ include = [
   '*.md',
   'docs/**/*.md',
   'plans/**/*.md',
-  'machines/*.md',
   'handoffs/**/*.md',
   'polkit-dialog/**/*.md',
   'ssh-askpass/**/*.md',
@@ -59,7 +58,6 @@ reference_exclude = [
 ]
 
 [infer]
-"machines/**" = { kind = "process", status = "active" }
 "specs/**" = { kind = "spec", status = "active" }
 "plans/**" = { kind = "plan", status = "active" }
 "architecture/**" = { kind = "architecture", status = "built" }

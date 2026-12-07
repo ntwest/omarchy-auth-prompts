@@ -72,9 +72,9 @@ blocks delivery.
 ## Documentation governance
 
 The [Agent Practice Docs configuration](../../agent-practice-docs.toml) indexes root Markdown and
-documents under `docs/` outside the archive. Root-level `plans/` and `machines/` remain available by
-direct link. Run `just docs-check` to verify the index with the touched-document metadata rule
-active.
+documents under `docs/` outside the archive. Root-level `plans/` remains available by
+direct link; host-specific notes live in the private `machine-configuration-*` repos. Run
+`just docs-check` to verify the index with the touched-document metadata rule active.
 
 Checked 2026-12-05 after the architecture migration: broker-era specs, plans, proofs and pictures
 moved to `docs/_archive/retired-privilege-20261201/`, and implemented plans promoted into

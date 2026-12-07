@@ -20,7 +20,7 @@ way back.
   Tests run in test mode (`just test`).
 - Both towers install from here. Changes to a `keepLoaded` shell plugin need
   `omarchy-restart-shell`, with no `pkexec` in flight (the polkit agent restarts too).
-- Machine-specific state (what is installed where, PAM files as installed) goes in
-  `machines/<host>.md`.
+- Machine-specific state (what is installed where, PAM files as installed) goes in each host's
+  private `machine-configuration-<host>` repository (`yubikey/<host>.md`).
 
 Read [AGENT-PRACTICE-DOCS.md](AGENT-PRACTICE-DOCS.md) for repository documentation retrieval and checks.

@@ -18,10 +18,10 @@ repo records its installed state and points here.
 
 | Machine | Role | Notes |
 | --- | --- | --- |
-| `omarchy-main` | Main desktop, approval seat and target | [`machines/omarchy-main.md`](machines/omarchy-main.md) |
-| `omarchy-legion-laptop` | Approval seat and target | [`machines/omarchy-legion-laptop.md`](machines/omarchy-legion-laptop.md) |
-| `omarchy-basement` | Basement server (Jellyfin, Immich) and command target | [`machines/omarchy-basement.md`](machines/omarchy-basement.md) |
-| `omarchy-asus-l203m` | Approval seat and target | [`machines/omarchy-asus-l203m.md`](machines/omarchy-asus-l203m.md) |
+| `omarchy-main` | Main desktop, approval seat and target | Private `machine-configuration-omarchy-main` repo (`yubikey/omarchy-main.md`) |
+| `omarchy-legion-laptop` | Approval seat and target | Private `machine-configuration-omarchy-legion-laptop` repo (`yubikey/omarchy-legion-laptop.md`) |
+| `omarchy-basement` | Basement server and command target | Private `machine-configuration-omarchy-basement` repo (`yubikey/omarchy-basement.md`) |
+| `omarchy-asus-l203m` | Approval seat and target | Private `machine-configuration-omarchy-asus-l203m` repo (`yubikey/omarchy-asus-l203m.md`) |
 
 On November 29 all four machines completed the broker cutover, and on December 1 the broker,
 seat signer and patched OpenSSH were removed from this repository. The

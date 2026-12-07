@@ -38,9 +38,9 @@ legacy retirement, six feature and fix tracks merged to `master`:
   `3a039c8` with `quiet`. Asus's `polkit-1` uses the checked `system-auth` shape; basement's
   September waiter is removed.
 - **Enrolled keys:** all three named keys (`ntw-nfc-a` / 0406, `ntw-nano-a` / 0407, `ntw-nano-c` /
-  0408) remain active. Main, Legion and Asus are approval seats; basement is a target only. See the
-  [0408 enrollment record](../proof/2026-11-14-yubikey-0408-enrollment.md) for historical enrollment
-  details.
+  0408) remain active. Main, Legion and Asus are approval seats; basement is a target only.
+  Historical enrollment details live in the private `machine-configuration-omarchy-main` repo
+  (`yubikey/2026-11-14-yubikey-0408-enrollment.md`).
 
 ## November 29–December 1: legacy broker retirement
 
@@ -67,7 +67,6 @@ archives and proof logs:
 - [Archived November 21 touch-only rollout fix plan](../_archive/retired-privilege-20261201/plans/2026-11-21-touch-only-rollout-fixes.md)
 - [November 13–14 rollout proof](../_archive/retired-privilege-20261201/research/2026-11-13-unified-ssh-touch-rollout.md)
 - [November 7 cancellation acceptance proof](../_archive/retired-privilege-20261201/research/2026-11-07-ordinary-ssh-cancellation-acceptance.md)
-- [October 23 stock polkit policy audit](../../machines/polkit-policy-audit-2026-10-23.md)
 
 ## Known limits and operating constraints
 

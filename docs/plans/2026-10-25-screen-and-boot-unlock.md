@@ -28,7 +28,7 @@ The 25 November review did not check those UUIDs again.
 
 The proposal names two keys: the YubiKey 5 NFC, serial REDACTED-NFC-A, and the YubiKey 5C Nano, serial REDACTED-NANO-C.
 
-The [14 November enrollment record](../proof/2026-11-14-yubikey-0408-enrollment.md) names a third key, the YubiKey 5 Nano, serial REDACTED-NANO-A, with connector name USB-A.
+The 14 November enrollment record (moved to private `machine-configuration-omarchy-main`, `yubikey/2026-11-14-yubikey-0408-enrollment.md`) names a third key, the YubiKey 5 Nano, with connector name USB-A.
 
 This proposal's key list leaves that key out.
 
