@@ -1,5 +1,5 @@
 [growth]
-mode = "observe"
+mode = "enforce"
 # Plans and diff size measure from the local master; origin/HEAD is weeks behind it.
 base = "master"
 dup_min_lines = 8
