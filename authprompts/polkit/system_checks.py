@@ -24,9 +24,9 @@ from authprompts.turns import busy
 # 0.3.1-1.4: upstream master 11ca60b + the queue and flow-order patch (0001) + the cancellation-
 #            handler patch (0002).
 # 0.3.2-1.1: upstream v0.3.2 (4f508be) + 0001 and 0002 rebased + the session-lock patch (0003).
-# 0.3.2.r7.g2b4501a-3.1, -8.1: Omarchy's package (upstream 2b4501a) + the same 0001 and 0002, from
-#            quickshell-arch ace1349 (-3.1) and cdb34ff (-8.1). 0003 is dropped there: upstream since
-#            18c95fa, which is an ancestor of 2b4501a. -8.1 has run on main since 11 November.
+# 0.3.2.r7.g2b4501a-3.1, -8.1, -16.1: Omarchy's package (upstream 2b4501a) + the same 0001 and 0002,
+#            from quickshell-arch ace1349 (-3.1), cdb34ff (-8.1), and 43bbf38 (-16.1). 0003 is
+#            dropped there: upstream since 18c95fa, which is an ancestor of 2b4501a.
 PATCHED_QUICKSHELL = frozenset(
     {
         "0.3.1-1.1",
@@ -34,6 +34,7 @@ PATCHED_QUICKSHELL = frozenset(
         "0.3.2-1.1",
         "0.3.2.r7.g2b4501a-3.1",
         "0.3.2.r7.g2b4501a-8.1",
+        "0.3.2.r7.g2b4501a-16.1",
     }
 )
 _QS_DIR = re.compile(r"^quickshell-(\d[^/]*)$")
