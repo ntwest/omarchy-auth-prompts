@@ -41,8 +41,8 @@ paths = [
   "**/*.test.*",
   "**/*.spec.*",
 ]
-budget_lines = 11022
-reason = "Tightened 2026-12-01 after the legacy broker tests were removed: current size plus 15%."
+budget_lines = 16500
+reason = "Raised 2026-12-07 with owner approval after Ruff formatting pass (current size plus ~15%)."
 
 [[module]]
 name = "lib-base"
@@ -58,8 +58,8 @@ consumers = ["lib-cli", "install", "lib-ssh", "lib-polkit", "lib-turns"]
 name = "lib-turns"
 paths = ["authprompts/turns/**", "lib/pam_waiter.py"]
 may_import = ["lib-base", "polkit-dialog-helpers"]
-budget_lines = 2053
-reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+budget_lines = 2920
+reason = "Raised 2026-12-07 with owner approval after Ruff formatting pass (current size plus ~15%)."
 owns = "The turn list that lets one authentication at a time use the security key: queueing and releasing turns, the root PAM waiter that holds a polkit request until its turn, watching and scanning FIDO devices without opening them, the words and timing of the waiting notifications (notices), and the shared wait loop."
 capabilities = ["subprocess"]
 consumers = ["lib-cli", "install", "lib-ssh", "lib-polkit"]
@@ -83,8 +83,8 @@ paths = [
   "lib/auth_apply.py",
 ]
 may_import = ["lib-turns", "lib-base", "polkit-dialog-helpers"]
-budget_lines = 1961
-reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+budget_lines = 2710
+reason = "Raised 2026-12-07 with owner approval after Ruff formatting pass (current size plus ~15%)."
 owns = "Polkit's use of the security key and the root side of installing: the companion process for one polkit card, guarded key recovery, the machine checks that decide whether a card may hide, and the root helpers that edit /etc/pam.d/polkit-1."
 capabilities = ["subprocess"]
 consumers = ["lib-cli", "install"]
@@ -93,8 +93,8 @@ consumers = ["lib-cli", "install"]
 name = "lib-cli"
 paths = ["authprompts/cli/**"]
 may_import = ["lib-ssh", "lib-polkit", "lib-turns", "lib-base"]
-budget_lines = 224
-reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+budget_lines = 265
+reason = "Raised 2026-12-07 with owner approval after Ruff formatting pass (current size plus ~15%)."
 owns = "The auth-turn command line: parses the subcommand and hands it to the turn, SSH or polkit code. Holds no rules of its own."
 capabilities = []
 consumers = []
@@ -109,8 +109,8 @@ paths = [
   "scripts/**",
 ]
 may_import = ["lib-ssh", "lib-polkit", "lib-turns", "lib-base"]
-budget_lines = 1553
-reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+budget_lines = 2165
+reason = "Raised 2026-12-07 with owner approval after Ruff formatting pass (current size plus ~15%)."
 owns = "Installing, upgrading and rolling back a release under ~/.local/share/omarchy-auth-prompts, the root install step, and the small launchers in bin/ (auth-turn, pkexec-queued, omarchy-ssh-askpass, auth-prompts-apply)."
 capabilities = ["subprocess"]
 consumers = []
@@ -183,8 +183,8 @@ consumers = []
 [[module]]
 name = "tools"
 paths = ["tools/**"]
-budget_lines = 650
-reason = "Charter rewritten 2026-12-01 at the owner's request: split lib by responsibility; budget is current size plus 15%."
+budget_lines = 1050
+reason = "Raised 2026-12-07 with owner approval after Ruff formatting pass (current size plus ~15%)."
 owns = "Developer tools, never installed: dialog contact sheets, in-flight request listings, a key survey, a PAM trial runner and the build-scratch wrapper."
 capabilities = ["network", "subprocess"]
 consumers = []

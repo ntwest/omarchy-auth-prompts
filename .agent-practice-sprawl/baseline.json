@@ -82,7 +82,248 @@
         "value": 9
       }
     },
-    "edges": {},
+    "edges": {
+      "install -> lib-base : authprompts/base/procs.py": {
+        "accepted": "2026-12-07",
+        "reason": "Allowed cross-module import after authprompts package split (1fc1b5f), approved by owner",
+        "value": 1
+      },
+      "install -> lib-base : authprompts/base/settings.py": {
+        "accepted": "2026-12-07",
+        "reason": "install -> lib-base : authprompts/base/settings.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "install -> lib-polkit : authprompts/polkit/system_checks.py": {
+        "accepted": "2026-12-07",
+        "reason": "install -> lib-polkit : authprompts/polkit/system_checks.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "install -> lib-turns : authprompts/turns/busy.py": {
+        "accepted": "2026-12-07",
+        "reason": "install -> lib-turns : authprompts/turns/busy.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-cli -> lib-base : authprompts/base/events.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-cli -> lib-base : authprompts/base/events.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-cli -> lib-base : authprompts/base/requester.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-cli -> lib-base : authprompts/base/requester.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-cli -> lib-base : authprompts/base/settings.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-cli -> lib-base : authprompts/base/settings.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-cli -> lib-polkit : authprompts/polkit/key_recovery.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-cli -> lib-polkit : authprompts/polkit/key_recovery.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-cli -> lib-polkit : authprompts/polkit/polkit_session.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-cli -> lib-polkit : authprompts/polkit/polkit_session.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-cli -> lib-polkit : authprompts/polkit/system_checks.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-cli -> lib-polkit : authprompts/polkit/system_checks.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-cli -> lib-ssh : authprompts/ssh/gate.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-cli -> lib-ssh : authprompts/ssh/gate.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-cli -> lib-ssh : authprompts/ssh/watchdog.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-cli -> lib-ssh : authprompts/ssh/watchdog.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-cli -> lib-turns : authprompts/turns/keys.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-cli -> lib-turns : authprompts/turns/keys.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-cli -> lib-turns : authprompts/turns/keyuse.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-cli -> lib-turns : authprompts/turns/keyuse.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-cli -> lib-turns : authprompts/turns/notices.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-cli -> lib-turns : authprompts/turns/notices.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-cli -> lib-turns : authprompts/turns/turns.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-cli -> lib-turns : authprompts/turns/turns.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-cli -> lib-turns : authprompts/turns/waiting.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-cli -> lib-turns : authprompts/turns/waiting.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-polkit -> lib-base : authprompts/base/events.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-polkit -> lib-base : authprompts/base/events.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-polkit -> lib-base : authprompts/base/procs.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-polkit -> lib-base : authprompts/base/procs.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-polkit -> lib-base : authprompts/base/settings.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-polkit -> lib-base : authprompts/base/settings.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-polkit -> lib-turns : authprompts/turns/agent_context.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-polkit -> lib-turns : authprompts/turns/agent_context.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-polkit -> lib-turns : authprompts/turns/busy.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-polkit -> lib-turns : authprompts/turns/busy.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-polkit -> lib-turns : authprompts/turns/keys.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-polkit -> lib-turns : authprompts/turns/keys.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-polkit -> lib-turns : authprompts/turns/keyuse.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-polkit -> lib-turns : authprompts/turns/keyuse.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-polkit -> lib-turns : authprompts/turns/keywatch.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-polkit -> lib-turns : authprompts/turns/keywatch.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-polkit -> lib-turns : authprompts/turns/notices.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-polkit -> lib-turns : authprompts/turns/notices.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-polkit -> lib-turns : authprompts/turns/turns.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-polkit -> lib-turns : authprompts/turns/turns.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-polkit -> lib-turns : authprompts/turns/wrong_pin.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-polkit -> lib-turns : authprompts/turns/wrong_pin.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-ssh -> lib-base : authprompts/base/events.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-ssh -> lib-base : authprompts/base/events.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-ssh -> lib-base : authprompts/base/procs.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-ssh -> lib-base : authprompts/base/procs.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-ssh -> lib-base : authprompts/base/requester.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-ssh -> lib-base : authprompts/base/requester.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-ssh -> lib-base : authprompts/base/settings.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-ssh -> lib-base : authprompts/base/settings.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-ssh -> lib-base : authprompts/base/textutil.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-ssh -> lib-base : authprompts/base/textutil.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-ssh -> lib-turns : authprompts/turns/agent_context.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-ssh -> lib-turns : authprompts/turns/agent_context.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-ssh -> lib-turns : authprompts/turns/keys.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-ssh -> lib-turns : authprompts/turns/keys.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-ssh -> lib-turns : authprompts/turns/keyuse.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-ssh -> lib-turns : authprompts/turns/keyuse.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-ssh -> lib-turns : authprompts/turns/keywatch.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-ssh -> lib-turns : authprompts/turns/keywatch.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-ssh -> lib-turns : authprompts/turns/notices.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-ssh -> lib-turns : authprompts/turns/notices.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-ssh -> lib-turns : authprompts/turns/ssh_args.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-ssh -> lib-turns : authprompts/turns/ssh_args.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-ssh -> lib-turns : authprompts/turns/turns.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-ssh -> lib-turns : authprompts/turns/turns.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-ssh -> lib-turns : authprompts/turns/waiting.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-ssh -> lib-turns : authprompts/turns/waiting.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-ssh -> lib-turns : authprompts/turns/wrong_pin.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-ssh -> lib-turns : authprompts/turns/wrong_pin.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-turns -> lib-base : authprompts/base/diagnostics.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-turns -> lib-base : authprompts/base/diagnostics.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-turns -> lib-base : authprompts/base/events.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-turns -> lib-base : authprompts/base/events.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-turns -> lib-base : authprompts/base/names.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-turns -> lib-base : authprompts/base/names.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-turns -> lib-base : authprompts/base/procs.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-turns -> lib-base : authprompts/base/procs.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-turns -> lib-base : authprompts/base/settings.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-turns -> lib-base : authprompts/base/settings.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      },
+      "lib-turns -> lib-base : authprompts/base/textutil.py": {
+        "accepted": "2026-12-07",
+        "reason": "lib-turns -> lib-base : authprompts/base/textutil.py: allowed by charter after authprompts package split (1fc1b5f), owner approved",
+        "value": 1
+      }
+    },
     "exceptions": {},
     "fork-or-upstream": {},
     "functions": {
