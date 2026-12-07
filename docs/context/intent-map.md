@@ -3,7 +3,7 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-12-05
+last_verified: 2026-12-07
 ---
 
 # Remaining authentication work
@@ -32,8 +32,6 @@ one. Legacy broker items retired on 2026-12-01 are archived under
 | --- | --- | --- |
 | Local card check on the laptops | Release `323aa3d` runs on all four machines (5 December). A labelled local `pkexec` card on Legion's and Asus's own screens has not been checked. | [Current state](current-state.md) |
 | Locked-host seat approval live check | Merged on `master` (`10f1a23`). Step 5 live checks on a locked host and the `remote-approval` `docs/architecture.md` note remain open. | [Locked-host plan](../plans/2026-12-02-locked-host-seat-approval.md) |
-| Dead delegated-card prune | Legacy broker jobs are gone, leaving unreachable delegated-card code in `ssh-askpass` and `authprompts/turns`. | [ssh-askpass/README.md](../../ssh-askpass/README.md), [Open items](../open-items.md) |
-| Sprawl baseline for `authprompts/` | Package split merged (`1fc1b5f`). 48 allowed cross-module imports need owner acceptance into the sprawl baseline. | [lib package plan](../_archive/plans/2026-12-01-lib-package.md) |
 | 30 s touch-timeout notice | Low-priority polish: no "timed out" notice when the 30 s touch limit cancels a local polkit request. | [Open items](../open-items.md) |
 
 ## Deferred
@@ -42,9 +40,8 @@ one. Legacy broker items retired on 2026-12-01 are archived under
 - **Upgrader and reinstall tools:** the owner chose manual deployment on 2026-11-04.
 - **Desktop connection opener:** a requested opener for SSH connections from the desktop or Herdr is
   not built. Herdr's own reconnect behavior belongs to Herdr.
-- **Older worktrees:** `auth-plugin-spec` still holds the companion spec (left off `master` on
-  2026-11-25 pending rewrite), `unlock-ux-plan` holds the screen draft without the review note, and
-  `build-scratch` holds uncommitted scratch work.
+- **Older worktrees:** `auth-plugin-spec` and `unlock-ux-plan` were removed on 2026-12-07.
+  `build-scratch` remains on disk pending owner inspection.
 
 ## Separate product tracks
 

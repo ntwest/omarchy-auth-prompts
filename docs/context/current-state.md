@@ -3,7 +3,7 @@ kind: context
 status: active
 owner: ntw
 created: 2026-11-02
-last_verified: 2026-12-05
+last_verified: 2026-12-07
 ---
 
 # Current authentication delivery state
@@ -67,6 +67,7 @@ archives and proof logs:
 - [Archived November 21 touch-only rollout fix plan](../_archive/retired-privilege-20261201/plans/2026-11-21-touch-only-rollout-fixes.md)
 - [November 13–14 rollout proof](../_archive/retired-privilege-20261201/research/2026-11-13-unified-ssh-touch-rollout.md)
 - [November 7 cancellation acceptance proof](../_archive/retired-privilege-20261201/research/2026-11-07-ordinary-ssh-cancellation-acceptance.md)
+- [October 23 stock polkit policy audit](../../machines/polkit-policy-audit-2026-10-23.md)
 
 ## Known limits and operating constraints
 
@@ -86,10 +87,10 @@ archives and proof logs:
   rollout.
 - Run the locked-host live checks in step 5 of
   [2026-12-02-locked-host-seat-approval.md](../plans/2026-12-02-locked-host-seat-approval.md).
-- Complete step 6 of the retirement plan (monitoring, lifting `hold:update` on main, final release
-  matrix).
-- Prune dead delegated-card code in `ssh-askpass` and `authprompts/turns`, and accept the 48
-  allowed `authprompts/` sprawl edges into the baseline.
+- Complete step 6 of the retirement plan (lifting `hold:update` on main via `rollout test` and
+  recording the final release matrix).
+- Roll out `b1f63f3` (Omarchy 4.6 polkit drive unlock, `expect`, and requester support) and push
+  local `master` across the three auth repos when ready.
 
 Follow the [roadmap](../../plans/README.md), [open items](../open-items.md), and the
 [intent map](intent-map.md) for detailed tracking.

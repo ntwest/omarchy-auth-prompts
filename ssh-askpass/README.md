@@ -1,7 +1,7 @@
 ---
 kind: process
 status: active
-last_verified: 2026-10-05
+last_verified: 2026-12-07
 ---
 
 # SSH askpass in the polkit dialog's style

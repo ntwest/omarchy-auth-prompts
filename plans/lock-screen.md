@@ -1,3 +1,9 @@
+---
+kind: plan
+status: draft
+last_verified: 2026-10-09
+---
+
 # Lock screen: security key, key + PIN, or password
 
 Status: **requested 2026-10-09, not designed.** Brainstorm and spec here before building.

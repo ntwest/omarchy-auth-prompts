@@ -1,3 +1,9 @@
+---
+kind: research
+status: implemented
+last_verified: 2026-09-16
+---
+
 # Live test record, 2026-09-16
 
 Everything the M1 live test of the security key polkit dialog produced on the tower, kept so the

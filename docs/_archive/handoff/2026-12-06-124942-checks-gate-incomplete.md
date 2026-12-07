@@ -1,20 +1,21 @@
 ---
-kind: handoff
-status: active
-created: "2026-12-06T12:49:42Z"
+kind: archive
+status: retired
 created_at: "2026-12-06T12:49:42Z"
-last_verified: 2026-12-06
-owner: agent:codex
-branch: checks-20261205
-scope: checks-20261205
-worktree: /mnt/work/worktrees/omarchy-auth-prompts/checks-20261205
-base_commit: 6a961bcc7a3bcc0bffe01ab5713e438ad46bbbb7
-supersedes: ""
-handoff_reason: user_requested
-host: codex
+owner: "agent:codex"
+branch: "checks-20261205"
+scope: "checks-20261205"
+worktree: "/mnt/work/worktrees/omarchy-auth-prompts/checks-20261205"
+base_commit: "6a961bcc7a3bcc0bffe01ab5713e438ad46bbbb7"
+handoff_reason: "user_requested"
+host: "codex"
+created: "2026-12-06T12:49:42Z"
+last_verified: "2026-12-07"
 ---
 
 # Checks gate remains incomplete
+
+> **Retired — superseded by `docs/handoff/docs/context/current-state.md`.**
 
 ## Goal
 

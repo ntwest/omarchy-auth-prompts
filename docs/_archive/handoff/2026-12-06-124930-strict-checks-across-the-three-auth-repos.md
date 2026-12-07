@@ -1,19 +1,21 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-12-06T12:49:32Z"
+kind: archive
+status: retired
 created_at: "2026-12-06T12:49:32Z"
 owner: "agent:claude"
-branch: master
-scope: auth-repos-strict-checks
-worktree: /mnt/work/projects/omarchy-auth-prompts
-base_commit: 9212774
-supersedes: ""
-handoff_reason: user_requested
-host: claude-code
+branch: "master"
+scope: "auth-repos-strict-checks"
+worktree: "/mnt/work/projects/omarchy-auth-prompts"
+base_commit: "9212774"
+handoff_reason: "user_requested"
+host: "claude-code"
+created: "2026-12-06T12:49:32Z"
+last_verified: "2026-12-07"
 ---
 
 # Strict checks across the three authentication repositories
+
+> **Retired — superseded by `docs/handoff/docs/context/current-state.md`.**
 
 ## Goal
 

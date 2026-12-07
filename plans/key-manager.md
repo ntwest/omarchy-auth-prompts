@@ -1,3 +1,9 @@
+---
+kind: plan
+status: draft
+last_verified: 2026-09-16
+---
+
 # M2/M3: FIDO2 setup and key manager
 
 Status: **stub.** Nothing built.

@@ -1,3 +1,9 @@
+---
+kind: plan
+status: draft
+last_verified: 2026-09-16
+---
+
 # M3: device selection in pamu2fcfg (Yubico/pam-u2f)
 
 Status: **stub.** Nothing proposed upstream.

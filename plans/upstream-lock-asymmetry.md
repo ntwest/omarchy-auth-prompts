@@ -1,3 +1,9 @@
+---
+kind: research
+status: draft
+last_verified: 2026-09-20
+---
+
 # Upstream: python-fido2 takes no lock where libfido2 takes an exclusive one
 
 Status: **drafted 2026-09-20, not sent.** Two reproductions in hand. Target: Yubico, since both
