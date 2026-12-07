@@ -671,59 +671,77 @@ function requestFacts(o, action, fallback) {
   return {command:command, rows:rows, subtitle:(runAs ? "as " + runAs : "") + where || fallback}
 }
 
+function drivePresentation(o) {
+  var driveStatus = o.submitted ? "Unlocking drive…" : (o.failed ? "Incorrect passphrase. Try again." : "")
+  var driveDetails = []
+  if (o.driveDevice) driveDetails.push({text: "Device: " + shownText(o.driveDevice, 256)})
+  return {
+    title: shortenTitle("Unlock " + singleLine(o.driveLabel)),
+    subtitle: "",
+    command: "",
+    status: driveStatus,
+    iconOnly: false,
+    warning: "",
+    details: driveDetails,
+    promptLabel: "Drive passphrase",
+    showInput: true,
+    showSubmit: true,
+    submitLabel: "Unlock"
+  }
+}
+
+function collectPresentationMessages(messages, details) {
+  var warnings = []
+  var status = ""
+  for (var i = 0; i < messages.length; i++) {
+    var item = messages[i]
+    if (item.level === "warn" || item.level === "error") warnings.push(item.text)
+    else if (String(item.text || "").indexOf("PIN tries left") === -1 && !status) status = item.text
+    else details.push({text: item.text})
+  }
+  return {warnings: warnings, status: status}
+}
+
+function presentationStatus(o, status) {
+  if (o.mode === "key") return o.bio ? "Scan your finger on the key" : (status || "Touch your security key")
+  if (o.mode === "fingerprint") return "Scan your finger"
+  if (o.mode === "waiting") return status || "Waiting for authentication"
+  if (o.submitted) return "Checking authentication…"
+  if (o.failed) return "Authentication failed. Try again."
+  return status
+}
+
 function presentation(options) {
   var o = options || {}
-  if (o.driveLabel) {
-    var driveStatus = o.submitted ? "Unlocking drive…" : (o.failed ? "Incorrect passphrase. Try again." : "")
-    var driveDetails = []
-    if (o.driveDevice) driveDetails.push({text: "Device: " + shownText(o.driveDevice, 256)})
-    return {
-      title: shortenTitle("Unlock " + singleLine(o.driveLabel)),
-      subtitle: "",
-      command: "",
-      status: driveStatus,
-      iconOnly: false,
-      warning: "",
-      details: driveDetails,
-      promptLabel: "Drive passphrase",
-      showInput: true,
-      showSubmit: true,
-      submitLabel: "Unlock"
-    }
-  }
+  if (o.driveLabel) return drivePresentation(o)
   var context = o.context || {}
-  var messages = o.messages || []
-  var warnings = [], details = [], status = ""
   // polkit's message names the requester's program path: drawn escaped, like the command.
   var rawAction = String(context.action || "Authorize local action")
   var originalAction = shownText(rawAction, 512)
   var exp = singleLine(o.expectedLabel)
   var title = exp !== "" ? shortenTitle(exp) : displayTitle(originalAction, o.agentName)
-  details.push({text:"Requested action: " + originalAction})
-  for (var i = 0; i < messages.length; i++) {
-    var item = messages[i]
-    if (item.level === "warn" || item.level === "error") warnings.push(item.text)
-    else if (String(item.text || "").indexOf("PIN tries left") === -1) {
-      if (!status) status = item.text
-      else details.push({text:item.text})
-    } else details.push({text:item.text})
-  }
-  if (o.mode === "key") status = o.bio ? "Scan your finger on the key" : (status || "Touch your security key")
-  else if (o.mode === "fingerprint") status = "Scan your finger"
-  else if (o.mode === "waiting") status = status || "Waiting for authentication"
-  else if (o.submitted) status = "Checking authentication…"
-  else if (o.failed) status = "Authentication failed. Try again."
+  var details = [{text: "Requested action: " + originalAction}]
+  var collected = collectPresentationMessages(o.messages || [], details)
   var countdown = countdownText(o)
-  status += countdown
+  var status = presentationStatus(o, collected.status) + countdown
   var facts = requestFacts(o, rawAction, originalAction)
   details = details.concat(facts.rows)
-  details.push({text:"Authentication: " + (context.method || "Local authentication")})
-  if (o.actionId) details.push({text:"Polkit action: " + o.actionId})
-  return {title:title, subtitle:facts.subtitle, command:facts.command, status:status, iconOnly:!countdown && !o.submitted && !o.failed && ["key","fingerprint"].indexOf(o.mode) !== -1, warning:warnings.join("\n"), details:details,
-    promptLabel:o.mode === "pin" ? "Local authorization security-key PIN" : "Account password",
-    showInput:["key","fingerprint","waiting"].indexOf(o.mode) === -1,
-    showSubmit:["key","fingerprint","waiting"].indexOf(o.mode) === -1,
-    submitLabel:"Authorize"}
+  details.push({text: "Authentication: " + (context.method || "Local authentication")})
+  if (o.actionId) details.push({text: "Polkit action: " + o.actionId})
+  var passiveMode = ["key", "fingerprint", "waiting"].indexOf(o.mode) !== -1
+  return {
+    title: title,
+    subtitle: facts.subtitle,
+    command: facts.command,
+    status: status,
+    iconOnly: !countdown && !o.submitted && !o.failed && ["key", "fingerprint"].indexOf(o.mode) !== -1,
+    warning: collected.warnings.join("\n"),
+    details: details,
+    promptLabel: o.mode === "pin" ? "Local authorization security-key PIN" : "Account password",
+    showInput: !passiveMode,
+    showSubmit: !passiveMode,
+    submitLabel: "Authorize"
+  }
 }
 if (typeof module !== "undefined" && module.exports) module.exports.presentation = presentation
 if (typeof module !== "undefined") Object.assign(module.exports, {shownText: shownText, secondsLeft: secondsLeft, expiresNow: expiresNow,

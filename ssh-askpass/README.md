@@ -12,10 +12,8 @@ the key's PIN and shows the touch notice in an Omarchy shell dialog that looks l
 tested 2026-10-05: a fresh `verify-required` login to the old tower, PIN + touch, 8 s.
 
 Seat SSH logins and remote root approval now belong to the remote-approval seat key service. The
-older seat-signing jobs (`ssh-seat-job`, `ssh-seat-remote`) and `yk-ssh` were retired on 2026-12-01;
-their source is gone and the installer refuses a release that ships them. `authprompts/ssh/askpass.py` still
-carries the delegated-card code those jobs used; it is no longer reachable from any installed
-program.
+older seat-signing jobs (`ssh-seat-job`, `ssh-seat-remote`), `yk-ssh`, and the delegated-card path
+they used were retired and removed from source; the installer refuses a release that ships them.
 
 | Piece | Installed as | What |
 | --- | --- | --- |

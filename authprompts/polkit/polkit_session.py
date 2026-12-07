@@ -772,7 +772,7 @@ class Terminated(BaseException):
     """SIGTERM (the shell or the plugin going away): not the end of the flow."""
 
 
-def _term(signum: int, frame: FrameType | None) -> None:
+def _term(_signum: int, _frame: FrameType | None) -> None:
     raise Terminated
 
 

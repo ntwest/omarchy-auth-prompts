@@ -236,7 +236,7 @@ def _key_taken(tl: TurnList, debounce: keyuse.Debounce) -> list[KeyBusy]:
 def _exit_on_signals() -> dict[signal.Signals, _Handler]:
     """SIGTERM and SIGHUP raise SystemExit, so run()'s finally removes the entry."""
 
-    def leave(signum: int, frame: FrameType | None) -> None:
+    def leave(signum: int, _frame: FrameType | None) -> None:
         raise SystemExit(128 + signum)
 
     previous: dict[signal.Signals, _Handler] = {}

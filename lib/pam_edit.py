@@ -135,22 +135,32 @@ def _runs_first_unseen(line: str) -> bool:
     return f[1] in ("include", "substack") or module(line) in TALKERS
 
 
+def _lines_above_waiter(
+    stack: list[str], bare: list[str], first: int | None
+) -> list[str]:
+    """Lines above our waiter when present, else above where it would be inserted."""
+    ours_at = next((i for i, line in enumerate(stack) if is_waiter_line(line)), None)
+    if ours_at is not None:
+        return stack[:ours_at]
+    return bare[:first] if first is not None else bare
+
+
+def _u2f_lines(stack: list[str]) -> list[tuple[str, str, str, list[str]]]:
+    result: list[tuple[str, str, str, list[str]]] = []
+    for line in stack:
+        if is_u2f_line(line):
+            fields = pam_fields(line)
+            if fields is not None:
+                result.append(fields)
+    return result
+
+
 def analyse(text: str, system_auth: str | None = None) -> PamState:
     stack = stack_lines(text)
     bare = [line for line in stack if not is_waiter_line(line)]
     first = next((i for i, line in enumerate(bare) if asks_user(line)), None)
-    ours_at = next((i for i, line in enumerate(stack) if is_waiter_line(line)), None)
-    # Above our line when it is there; else above where it would go (nothing there asks, by construction).
-    above = (
-        stack[:ours_at]
-        if ours_at is not None
-        else bare[:first]
-        if first is not None
-        else bare
-    )
-    u2f = [
-        f for line in stack if is_u2f_line(line) and (f := pam_fields(line)) is not None
-    ]
+    above = _lines_above_waiter(stack, bare, first)
+    u2f = _u2f_lines(stack)
     return PamState(
         u2f=len(u2f),
         cue=len(u2f) == 1 and "cue" in u2f[0][3],
